@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::{
     batch_prediction::BatchPredictionRequest, FoundationModel, FoundationPredictor,
-    FoundationPredictorConfig,
+    FoundationPredictorConfig, ResearchV0520Mobility,
 };
 use redeem_properties::models::model_interface::PredictionModel;
 use std::{
@@ -79,10 +79,18 @@ fn run() -> Result<()> {
         options.get("--rt-ms2-checkpoint"),
         options.get("--ccs-checkpoint"),
     ) {
-        (Some(rt), Some(ccs)) => Some(FoundationPredictor::load(
-            FoundationPredictorConfig::new(rt, ccs),
-            Device::Cpu,
-        )?),
+        // Production checkpoints first; else the original v0.52 student + v0.35 teacher.
+        (Some(rt), Some(ccs)) => Some(
+            match FoundationPredictor::load(FoundationPredictorConfig::new(rt, ccs), Device::Cpu) {
+                Ok(p) => Box::new(p) as Box<dyn PredictionModel>,
+                Err(production) => Box::new(
+                    ResearchV0520Mobility::load(rt.as_ref(), ccs.as_ref(), Device::Cpu)
+                        .with_context(|| {
+                            format!("not a production checkpoint pair either: {production:#}")
+                        })?,
+                ),
+            },
+        ),
         (None, None) => None,
         _ => bail!("property inference requires both --rt-ms2-checkpoint and --ccs-checkpoint"),
     };
@@ -91,7 +99,7 @@ fn run() -> Result<()> {
         .map(|p| FoundationModel::load(p, Device::Cpu))
         .transpose()?;
     let response = serde_yaml::to_string(&request.predict(
-        predictor.as_ref().map(|p| p as &dyn PredictionModel),
+        predictor.as_deref(),
         inverse.as_ref(),
         batch_size,
     )?)?;

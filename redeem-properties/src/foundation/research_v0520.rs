@@ -289,6 +289,35 @@ impl ResearchV0520Mobility {
     }
 }
 
+/// RT/MS2 from the v0.52 student, CCS from the v0.35 teacher + v0.52 correction.
+/// RT is the checkpoint's harmonized coordinate, not seconds.
+impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
+    fn predict_batch(
+        &self,
+        inputs: &[crate::models::model_interface::PredictionInput],
+    ) -> Result<Vec<crate::models::model_interface::PredictionOutput>> {
+        let records = inputs
+            .iter()
+            .map(super::predictor::prediction_record)
+            .collect::<Result<Vec<_>>>()?;
+        let forward = self.student.infer(&records)?;
+        let mobility = self.infer(&records)?;
+        ensure!(
+            forward.len() == records.len() && mobility.len() == records.len(),
+            "v0.52 prediction batch length mismatch"
+        );
+        Ok(forward
+            .into_iter()
+            .zip(mobility)
+            .map(|(f, m)| crate::models::model_interface::PredictionOutput {
+                rt: Some(f.rt),
+                ccs: Some(m.ccs),
+                ms2: Some(f.ms2),
+            })
+            .collect())
+    }
+}
+
 // Exact tensor operations and constant from historical
 // foundation_train_multimodal_v0520.rs::bruker_ccs_factor.
 fn original_bruker_ccs_factor(
