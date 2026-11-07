@@ -1,0 +1,15 @@
+schema_version: 1
+rows:
+  - id: psm-1
+    sequence: ACDMPEPTIDEK
+    modifications:
+      - {position: 2, mass_delta: 57.021464, unimod_id: 4}
+      - {position: 4, mass_delta: 15.994915, unimod_id: 35}
+    charge: 2
+    precursor_mz: 660.3
+    rt: 1234.5
+    peaks:
+      - {mz: 147.1128, intensity: 100.0}
+      - {mz: 250.1254, intensity: 30.0}
+    nce: 30.0
+    instrument: timsTOF

@@ -4,6 +4,7 @@
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
+pub mod batch_prediction;
 mod auxiliary_supervision;
 mod causal;
 pub mod ccs_physics;
