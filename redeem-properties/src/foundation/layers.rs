@@ -1,7 +1,76 @@
 //! Candle layers used by the hierarchical graph/Transformer encoder.
 
 use candle_core::{Module, ModuleT, Result, Tensor, D};
-use candle_nn::{self as nn, ops, Dropout, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, Dropout, VarBuilder};
+
+/// Drop-in for `candle_nn::Linear` (same constructors, same `weight`/`bias` names).
+///
+/// candle's 3D/4D path broadcasts the weight per batch item and repacks it on every
+/// call. For inference weights (not trainable `Var`s) this flattens the input to 2D
+/// and multiplies by a weight transposed once at load: identical math, fewer copies.
+/// Trainable weights keep candle's path so autograd behaves exactly as before.
+#[derive(Clone, Debug)]
+pub struct Linear {
+    inner: candle_nn::Linear,
+    weight_t: Option<Tensor>,
+}
+
+impl Linear {
+    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+        let weight_t = (!weight.is_variable())
+            .then(|| weight.t().and_then(|w| w.contiguous()).ok())
+            .flatten();
+        Self {
+            inner: candle_nn::Linear::new(weight, bias),
+            weight_t,
+        }
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        self.inner.weight()
+    }
+
+    pub fn bias(&self) -> Option<&Tensor> {
+        self.inner.bias()
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let Some(weight_t) = &self.weight_t else {
+            return self.inner.forward(x);
+        };
+        let dims = x.dims();
+        let (in_dim, out_dim) = weight_t.dims2()?;
+        let rows = x.elem_count() / in_dim;
+        // 2D inputs already take candle's direct path. Single-row products pick a
+        // different gemm kernel for a contiguous weight (changes float summation order),
+        // so they stay on candle's path too, keeping outputs bit-identical.
+        if dims.len() < 3 || rows <= 1 {
+            return self.inner.forward(x);
+        }
+        let y = x.contiguous()?.reshape((rows, in_dim))?.matmul(weight_t)?;
+        let y = match self.inner.bias() {
+            Some(bias) => y.broadcast_add(bias)?,
+            None => y,
+        };
+        let mut out = dims.to_vec();
+        *out.last_mut().expect("rank >= 2") = out_dim;
+        y.reshape(out)
+    }
+}
+
+/// `candle_nn::linear` returning the fast [`Linear`].
+pub fn linear(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
+    let l = nn::linear(in_dim, out_dim, vb)?;
+    Ok(Linear::new(l.weight().clone(), l.bias().cloned()))
+}
+
+/// `candle_nn::linear_no_bias` returning the fast [`Linear`].
+pub fn linear_no_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
+    let l = nn::linear_no_bias(in_dim, out_dim, vb)?;
+    Ok(Linear::new(l.weight().clone(), None))
+}
 
 /// Differentiable LayerNorm for foundation training on Candle 0.8.x.
 ///
@@ -52,9 +121,9 @@ impl GraphMessageLayer {
     /// Build one graph layer.
     pub fn new(hidden_dim: usize, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
-            self_projection: nn::linear(hidden_dim, hidden_dim, vb.pp("self"))?,
-            neighbor_projection: nn::linear(hidden_dim, hidden_dim, vb.pp("neighbor"))?,
-            output_projection: nn::linear(hidden_dim, hidden_dim, vb.pp("output"))?,
+            self_projection: linear(hidden_dim, hidden_dim, vb.pp("self"))?,
+            neighbor_projection: linear(hidden_dim, hidden_dim, vb.pp("neighbor"))?,
+            output_projection: linear(hidden_dim, hidden_dim, vb.pp("output"))?,
             norm: FoundationLayerNorm::new(hidden_dim, 1e-5, vb.pp("norm"))?,
         })
     }
@@ -98,10 +167,10 @@ impl MultiHeadSelfAttention {
     pub fn new(model_dim: usize, num_heads: usize, vb: VarBuilder<'_>) -> Result<Self> {
         let head_dim = model_dim / num_heads;
         Ok(Self {
-            query: nn::linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
-            key: nn::linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
-            value: nn::linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
-            output: nn::linear(model_dim, model_dim, vb.pp("output"))?,
+            query: linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
+            key: linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
+            value: linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
+            output: linear(model_dim, model_dim, vb.pp("output"))?,
             num_heads,
             head_dim,
         })
@@ -204,10 +273,10 @@ impl MultiHeadCrossAttention {
     pub fn new(model_dim: usize, num_heads: usize, vb: VarBuilder<'_>) -> Result<Self> {
         let head_dim = model_dim / num_heads;
         Ok(Self {
-            query: nn::linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
-            key: nn::linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
-            value: nn::linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
-            output: nn::linear(model_dim, model_dim, vb.pp("output"))?,
+            query: linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
+            key: linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
+            value: linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
+            output: linear(model_dim, model_dim, vb.pp("output"))?,
             num_heads,
             head_dim,
         })
@@ -290,8 +359,8 @@ impl PeptideTransformerBlock {
             attention_norm: FoundationLayerNorm::new(model_dim, 1e-5, vb.pp("attention_norm"))?,
             attention: MultiHeadSelfAttention::new(model_dim, num_heads, vb.pp("attention"))?,
             feed_forward_norm: FoundationLayerNorm::new(model_dim, 1e-5, vb.pp("ff_norm"))?,
-            feed_forward_in: nn::linear(model_dim, ff_dim, vb.pp("ff_in"))?,
-            feed_forward_out: nn::linear(ff_dim, model_dim, vb.pp("ff_out"))?,
+            feed_forward_in: linear(model_dim, ff_dim, vb.pp("ff_in"))?,
+            feed_forward_out: linear(ff_dim, model_dim, vb.pp("ff_out"))?,
             dropout: Dropout::new(dropout),
         })
     }
@@ -387,6 +456,38 @@ mod gradient_tests {
             }
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fast_linear_tests {
+    use super::Linear;
+    use candle_core::{Device, Module, Tensor};
+
+    /// The inference fast path must be bit-identical to candle's Linear and leave
+    /// trainable (Var) weights on candle's autograd path.
+    #[test]
+    fn fast_linear_matches_candle_exactly() -> candle_core::Result<()> {
+        let d = Device::Cpu;
+        for (shape, i, o) in [
+            (vec![2usize, 17, 17, 128], 128usize, 512usize),
+            (vec![1, 17, 17, 512], 512, 128),
+            (vec![3, 17, 320], 320, 1280),
+            (vec![1, 1, 320], 320, 320),
+            (vec![4, 320], 320, 320),
+        ] {
+            let w = Tensor::randn(0f32, 1.0, (o, i), &d)?;
+            let b = Tensor::randn(0f32, 1.0, o, &d)?;
+            let x = Tensor::randn(0f32, 1.0, shape.as_slice(), &d)?;
+            let reference = candle_nn::Linear::new(w.clone(), Some(b.clone())).forward(&x)?;
+            let fast = Linear::new(w, Some(b)).forward(&x)?;
+            assert_eq!(fast.dims(), reference.dims());
+            let diff = (fast - reference)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            assert_eq!(diff, 0.0, "shape {shape:?}");
+        }
+        let var = candle_core::Var::randn(0f32, 1.0, (8, 4), &d)?;
+        assert!(Linear::new(var.as_tensor().clone(), None).weight_t.is_none());
         Ok(())
     }
 }

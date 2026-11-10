@@ -21,7 +21,7 @@
 //! branch rather than through the old v0.51 mobility residual.
 
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, PeptideTransformerBlock, Linear, linear};
 use super::model::PrecursorContextBatch;
 use super::multimodal_v0270::FoundationFragmentContextBatchV0270;
 use super::multimodal_v0360::{
@@ -35,7 +35,7 @@ use super::multimodal_v0510::{
     PeptideFoundationV0510Model,
 };
 use candle_core::{DType, Module, Result, Tensor};
-use candle_nn::{self as nn, ops, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0520: &str =
@@ -172,40 +172,40 @@ impl MobilityAwarePairRefinementV0520 {
         }
         let head_input = 4 * residue_dim + FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            physics_projection: nn::linear(
+            physics_projection: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 residue_dim,
                 vb.pp("physics_projection"),
             )?,
-            physics_pair_gate: nn::linear(
+            physics_pair_gate: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 pair_dim,
                 vb.pp("physics_pair_gate"),
             )?,
-            mobility_to_residue_projection: nn::linear(
+            mobility_to_residue_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("mobility_to_residue_projection"),
             )?,
-            residue_to_mobility_projection: nn::linear(
+            residue_to_mobility_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("residue_to_mobility_projection"),
             )?,
-            residue_pair_projection: nn::linear(
+            residue_pair_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("residue_pair_projection"),
             )?,
-            pair_global_projection: nn::linear(
+            pair_global_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("pair_global_projection"),
             )?,
             input_norm: FoundationLayerNorm::new(residue_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(
+            hidden: linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(
                 config.specialist_hidden,
                 config.specialist_bottleneck,
                 vb.pp("bottleneck"),
@@ -215,7 +215,7 @@ impl MobilityAwarePairRefinementV0520 {
                 1,
                 vb.pp("output"),
             )?,
-            conformation_proxy: nn::linear(
+            conformation_proxy: linear(
                 residue_dim,
                 config.conformation_proxy_dim,
                 vb.pp("conformation_proxy"),

@@ -273,22 +273,30 @@ impl BatchPredictionRequest {
             }
             slot.push(i);
         }
-        let chunks: Vec<Vec<PredictionInput>> = unique
-            .chunks(batch_size)
-            .map(|c| c.iter().map(|i| (*i).clone()).collect())
-            .collect();
-        let outputs = chunks
+        // Sort by length so each batch pads only to near-equal peptides (dynamic padding).
+        let mut order: Vec<usize> = (0..unique.len()).collect();
+        order.sort_by_key(|&i| unique[i].sequence.len());
+        let chunks: Vec<Vec<usize>> = order.chunks(batch_size).map(<[usize]>::to_vec).collect();
+        let mut outputs: Vec<Option<PredictionOutput>> = vec![None; unique.len()];
+        let predicted = chunks
             .par_iter()
             .map(|chunk| {
-                let out = model.predict_batch(chunk)?;
+                let inputs: Vec<PredictionInput> =
+                    chunk.iter().map(|&i| unique[i].clone()).collect();
+                let out = model.predict_batch(&inputs)?;
                 ensure!(out.len() == chunk.len(), "predictor batch length mismatch");
                 Ok(out)
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<Vec<_>>>()?;
+        for (chunk, out) in chunks.iter().zip(predicted) {
+            for (&i, o) in chunk.iter().zip(out) {
+                outputs[i] = Some(o);
+            }
+        }
+        Ok(slot
             .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        Ok(slot.into_iter().map(|i| outputs[i].clone()).collect())
+            .map(|i| outputs[i].clone().expect("every unique input predicted"))
+            .collect())
     }
 }
 

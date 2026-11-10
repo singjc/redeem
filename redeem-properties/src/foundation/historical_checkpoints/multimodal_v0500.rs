@@ -9,13 +9,13 @@
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::FoundationConfig;
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, GraphMessageLayer};
+use super::layers::{FoundationLayerNorm, GraphMessageLayer, Linear, linear, linear_no_bias};
 use super::model::PrecursorContextBatch;
 use super::multimodal_v0350::{
     FoundationFragmentContextBatchV0350, PeptideFoundationMultimodalV0350Model,
 };
 use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
-use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, Dropout, Embedding, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0500: &str =
@@ -226,13 +226,13 @@ impl PairConditionedSelfAttentionV0500 {
     ) -> Result<Self> {
         let head_dim = residue_dim / num_heads;
         let pair_bias_heads = (0..num_heads)
-            .map(|head| nn::linear_no_bias(pair_dim, 1, vb.pp(format!("pair_bias.{head}"))))
+            .map(|head| linear_no_bias(pair_dim, 1, vb.pp(format!("pair_bias.{head}"))))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            query: nn::linear_no_bias(residue_dim, residue_dim, vb.pp("query"))?,
-            key: nn::linear_no_bias(residue_dim, residue_dim, vb.pp("key"))?,
-            value: nn::linear_no_bias(residue_dim, residue_dim, vb.pp("value"))?,
-            output: nn::linear(residue_dim, residue_dim, vb.pp("output"))?,
+            query: linear_no_bias(residue_dim, residue_dim, vb.pp("query"))?,
+            key: linear_no_bias(residue_dim, residue_dim, vb.pp("key"))?,
+            value: linear_no_bias(residue_dim, residue_dim, vb.pp("value"))?,
+            output: linear(residue_dim, residue_dim, vb.pp("output"))?,
             pair_bias_heads,
             num_heads,
             head_dim,
@@ -353,17 +353,17 @@ impl ResiduePairInteractionBlockV0500 {
                 1e-5,
                 vb.pp("residue_to_pair_norm"),
             )?,
-            pair_update_left: nn::linear(
+            pair_update_left: linear(
                 config.residue_dim,
                 config.pair_dim,
                 vb.pp("pair_update_left"),
             )?,
-            pair_update_right: nn::linear(
+            pair_update_right: linear(
                 config.residue_dim,
                 config.pair_dim,
                 vb.pp("pair_update_right"),
             )?,
-            pair_update_out: nn::linear(
+            pair_update_out: linear(
                 config.pair_dim,
                 config.pair_dim,
                 vb.pp("pair_update_out"),
@@ -373,12 +373,12 @@ impl ResiduePairInteractionBlockV0500 {
                 1e-5,
                 vb.pp("pair_transition_norm"),
             )?,
-            pair_transition_in: nn::linear(
+            pair_transition_in: linear(
                 config.pair_dim,
                 config.pair_feed_forward_dim,
                 vb.pp("pair_transition_in"),
             )?,
-            pair_transition_out: nn::linear(
+            pair_transition_out: linear(
                 config.pair_feed_forward_dim,
                 config.pair_dim,
                 vb.pp("pair_transition_out"),
@@ -388,12 +388,12 @@ impl ResiduePairInteractionBlockV0500 {
                 1e-5,
                 vb.pp("residue_transition_norm"),
             )?,
-            residue_transition_in: nn::linear(
+            residue_transition_in: linear(
                 config.residue_dim,
                 config.feed_forward_dim,
                 vb.pp("residue_transition_in"),
             )?,
-            residue_transition_out: nn::linear(
+            residue_transition_out: linear(
                 config.feed_forward_dim,
                 config.residue_dim,
                 vb.pp("residue_transition_out"),
@@ -527,7 +527,7 @@ impl PeptideFoundationV0500Model {
     pub fn new(config: PeptideFoundationV0500Config, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate()?;
         let vb = vb.pp(FOUNDATION_V0500_STUDENT_NAMESPACE);
-        let atom_input = nn::linear(
+        let atom_input = linear(
             ATOM_FEATURE_DIM,
             config.graph_hidden_dim,
             vb.pp("chemistry.atom_input"),
@@ -540,12 +540,12 @@ impl PeptideFoundationV0500Model {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let graph_to_residue = nn::linear(
+        let graph_to_residue = linear(
             config.graph_hidden_dim,
             config.residue_dim,
             vb.pp("chemistry.graph_to_residue"),
         )?;
-        let chemistry_to_residue = nn::linear(
+        let chemistry_to_residue = linear(
             ATOM_FEATURE_DIM,
             config.residue_dim,
             vb.pp("chemistry.raw_to_residue"),
@@ -564,7 +564,7 @@ impl PeptideFoundationV0500Model {
             config.residue_dim,
             vb.pp("task.embedding"),
         )?;
-        let mobility_context_projection = nn::linear(
+        let mobility_context_projection = linear(
             FOUNDATION_V0500_MOBILITY_CONTEXT_DIM,
             config.residue_dim,
             vb.pp("task.mobility_context"),
@@ -574,28 +574,28 @@ impl PeptideFoundationV0500Model {
             config.instrument_dim,
             vb.pp("task.ms2_instrument_embedding"),
         )?;
-        let ms2_context_projection = nn::linear(
+        let ms2_context_projection = linear(
             config.instrument_dim + FOUNDATION_V0500_MS2_CONTEXT_SCALAR_DIM,
             config.residue_dim,
             vb.pp("task.ms2_context"),
         )?;
-        let pair_left = nn::linear(config.residue_dim, config.pair_dim, vb.pp("pair.init_left"))?;
-        let pair_right = nn::linear(
+        let pair_left = linear(config.residue_dim, config.pair_dim, vb.pp("pair.init_left"))?;
+        let pair_right = linear(
             config.residue_dim,
             config.pair_dim,
             vb.pp("pair.init_right"),
         )?;
-        let pair_chemistry_left = nn::linear(
+        let pair_chemistry_left = linear(
             ATOM_FEATURE_DIM,
             config.pair_dim,
             vb.pp("pair.chemistry_left"),
         )?;
-        let pair_chemistry_right = nn::linear(
+        let pair_chemistry_right = linear(
             ATOM_FEATURE_DIM,
             config.pair_dim,
             vb.pp("pair.chemistry_right"),
         )?;
-        let pair_relative_projection = nn::linear(
+        let pair_relative_projection = linear(
             FOUNDATION_V0500_RELATIVE_FEATURE_DIM,
             config.pair_dim,
             vb.pp("pair.relative_projection"),
@@ -616,49 +616,49 @@ impl PeptideFoundationV0500Model {
             FoundationLayerNorm::new(config.pair_dim, 1e-5, vb.pp("output.pair_norm"))?;
 
         Ok(Self {
-            rt_head_hidden: nn::linear(
+            rt_head_hidden: linear(
                 config.residue_dim,
                 config.residue_dim,
                 vb.pp("heads.rt.hidden"),
             )?,
-            rt_head_output: nn::linear(config.residue_dim, 1, vb.pp("heads.rt.output"))?,
-            mobility_head_hidden: nn::linear(
+            rt_head_output: linear(config.residue_dim, 1, vb.pp("heads.rt.output"))?,
+            mobility_head_hidden: linear(
                 config.residue_dim,
                 config.residue_dim,
                 vb.pp("heads.mobility.hidden"),
             )?,
-            mobility_head_output: nn::linear(
+            mobility_head_output: linear(
                 config.residue_dim,
                 1,
                 vb.pp("heads.mobility.output"),
             )?,
-            ms2_head_hidden: nn::linear(
+            ms2_head_hidden: linear(
                 3 * config.residue_dim,
                 config.feed_forward_dim,
                 vb.pp("heads.ms2.hidden"),
             )?,
-            ms2_head_output: nn::linear(
+            ms2_head_output: linear(
                 config.feed_forward_dim,
                 config.ms2_fragment_channels,
                 vb.pp("heads.ms2.output"),
             )?,
-            residue_head: nn::linear(config.residue_dim, 21, vb.pp("heads.residue"))?,
-            chemistry_head: nn::linear(
+            residue_head: linear(config.residue_dim, 21, vb.pp("heads.residue"))?,
+            chemistry_head: linear(
                 config.residue_dim,
                 ATOM_FEATURE_DIM,
                 vb.pp("heads.chemistry"),
             )?,
-            contrastive_head: nn::linear(
+            contrastive_head: linear(
                 config.residue_dim,
                 config.contrastive_dim,
                 vb.pp("heads.contrastive"),
             )?,
-            pair_interaction_head: nn::linear(
+            pair_interaction_head: linear(
                 config.pair_dim,
                 FOUNDATION_V0500_PAIR_CLASS_COUNT,
                 vb.pp("heads.pair_interaction"),
             )?,
-            chemistry_summary_head: nn::linear(
+            chemistry_summary_head: linear(
                 config.residue_dim,
                 FOUNDATION_V0500_CHEMISTRY_SUMMARY_DIM,
                 vb.pp("heads.chemistry_summary"),
