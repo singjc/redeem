@@ -84,12 +84,12 @@ impl ResearchV0520Forward {
         )?;
         // Instantiate *all* historical namespaces, including student_v052,
         // so checkpoint shape/parameter coverage matches the original exporter.
-        let mut varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let model = PeptideFoundationV0520Model::new(metadata.v0520_config, vb)?;
+        // Inference-only: plain tensors, not trainable Vars, so candle records no autograd
+        // graph. Every parameter must still exist in the checkpoint (missing names error).
         let weights = checkpoint.join("model.safetensors");
-        varmap
-            .load(&weights)
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &device) }
+            .with_context(|| format!("load original v0.52 weights {}", weights.display()))?;
+        let model = PeptideFoundationV0520Model::new(metadata.v0520_config, vb)
             .with_context(|| format!("load original v0.52 weights {}", weights.display()))?;
         Ok(Self {
             model,
@@ -218,16 +218,16 @@ impl ResearchV0520Mobility {
                 == serde_yaml::to_value(&student.normalization)?,
             "v0.35 teacher/v0.52 student normalization mismatch"
         );
-        let mut variables = VarMap::new();
-        let vb = VarBuilder::from_varmap(&variables, DType::F32, &student.device);
+        let weights = teacher_checkpoint.join("model.safetensors");
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &student.device)
+        }
+        .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
         let model = super::multimodal_v0350::PeptideFoundationMultimodalV0350Model::new(
             meta.v0350_config,
             vb,
-        )?;
-        let weights = teacher_checkpoint.join("model.safetensors");
-        variables
-            .load(&weights)
-            .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
+        )
+        .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
         Ok(Self {
             student,
             teacher: super::multimodal_v0510::FoundationV0350TeacherV0510::new(model),
@@ -300,20 +300,61 @@ impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
             .iter()
             .map(super::predictor::prediction_record)
             .collect::<Result<Vec<_>>>()?;
-        let forward = self.student.infer(&records)?;
-        let mobility = self.infer(&records)?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One collate + one trunk pass serves RT, MS2 and CCS. Same ops and inputs as
+        // `student.infer` + `self.infer`, which each rebuilt the batch and reran the trunk.
+        let s = &self.student;
+        let batch = s.collator.collate(&records, &s.device, 0)?;
+        let physics = FoundationScalarPhysicsBatchV0360::from_records(
+            &records,
+            s.max_sequence_len,
+            &s.device,
+        )?;
+        let fragments = FoundationFragmentContextBatchV0350::from_records(
+            &records,
+            &s.model.config().base_v0510.base_v0500.featurizer_config(),
+            &s.device,
+        )?;
+        let (forward, mobility) = s.model.property_and_mobility_t(
+            &batch.input,
+            &batch.context,
+            &physics,
+            &fragments,
+            false,
+        )?;
+        let rt = s
+            .normalization
+            .rt
+            .denormalize_tensor(&forward.rt)?
+            .squeeze(1)?
+            .to_vec1::<f32>()?;
+        let ms2 = forward.ms2.to_vec3::<f32>()?;
+        let base_ccs = s.normalization.ccs.denormalize_tensor(
+            &self
+                .teacher
+                .protected_ccs_detached_t(&batch.input, &batch.context)?,
+        )?;
+        let factor = original_bruker_ccs_factor(&batch.context)?;
+        let ccs = ((base_ccs.broadcast_div(&factor)? + &mobility.mobility_residual_native)?
+            .broadcast_mul(&factor))?
+        .to_vec2::<f32>()?;
         ensure!(
-            forward.len() == records.len() && mobility.len() == records.len(),
+            rt.len() == records.len() && ms2.len() == records.len() && ccs.len() == records.len(),
             "v0.52 prediction batch length mismatch"
         );
-        Ok(forward
+        Ok(rt
             .into_iter()
-            .zip(mobility)
-            .map(|(f, m)| crate::models::model_interface::PredictionOutput {
-                rt: Some(f.rt),
-                ccs: Some(m.ccs),
-                ms2: Some(f.ms2),
-            })
+            .zip(ms2)
+            .zip(ccs)
+            .map(
+                |((rt, ms2), ccs)| crate::models::model_interface::PredictionOutput {
+                    rt: Some(rt),
+                    ccs: Some(ccs[0]),
+                    ms2: Some(ms2),
+                },
+            )
             .collect())
     }
 }

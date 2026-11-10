@@ -82,7 +82,7 @@ fn run() -> Result<()> {
         // Production checkpoints first; else the original v0.52 student + v0.35 teacher.
         (Some(rt), Some(ccs)) => Some(
             match FoundationPredictor::load(FoundationPredictorConfig::new(rt, ccs), Device::Cpu) {
-                Ok(p) => Box::new(p) as Box<dyn PredictionModel>,
+                Ok(p) => Box::new(p) as Box<dyn PredictionModel + Sync>,
                 Err(production) => Box::new(
                     ResearchV0520Mobility::load(rt.as_ref(), ccs.as_ref(), Device::Cpu)
                         .with_context(|| {

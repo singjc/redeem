@@ -395,6 +395,40 @@ impl PeptideFoundationV0520Model {
         let (base_v0500, baseline_v0510_residual_native) = self
             .base_v0510
             .mobility_components_t(batch, context, physics, train)?;
+        self.mobility_from_base_t(base_v0500, baseline_v0510_residual_native, physics, train)
+    }
+
+    /// Inference: RT/MS2 and the mobility correction from ONE v0.50 trunk pass.
+    /// Same ops as `property_forward_t` + `mobility_aware_t`, which each rerun the trunk.
+    pub fn property_and_mobility_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        fragment: &FoundationFragmentContextBatchV0270,
+        train: bool,
+    ) -> Result<(
+        FoundationMultimodalForwardOutputV0510,
+        FoundationMobilityAwareOutputV0520,
+    )> {
+        let forward = self
+            .base_v0510
+            .property_forward_t(batch, context, physics, fragment, train)?;
+        let baseline =
+            self.base_v0510
+                .mobility_residual_from_base_t(&forward.base_v0500, physics, train)?;
+        let mobility =
+            self.mobility_from_base_t(forward.base_v0500.clone(), baseline, physics, train)?;
+        Ok((forward, mobility))
+    }
+
+    fn mobility_from_base_t(
+        &self,
+        base_v0500: FoundationMultimodalForwardOutputV0500,
+        baseline_v0510_residual_native: Tensor,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        train: bool,
+    ) -> Result<FoundationMobilityAwareOutputV0520> {
         let baseline_v0510_residual_native = baseline_v0510_residual_native.detach();
         let (mobility_correction_native, conformation_proxy) = self
             .mobility_pair_refinement

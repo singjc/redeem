@@ -700,6 +700,16 @@ impl PeptideFoundationV0510Model {
         Ok(residual)
     }
 
+    /// The v0.51 mobility residual from an already computed v0.50 trunk output.
+    pub fn mobility_residual_from_base_t(
+        &self,
+        base: &FoundationMultimodalForwardOutputV0500,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        train: bool,
+    ) -> Result<Tensor> {
+        self.mobility_residual.forward_t(base, physics, train)
+    }
+
     pub fn property_forward_t(
         &self,
         batch: &FoundationBatch,

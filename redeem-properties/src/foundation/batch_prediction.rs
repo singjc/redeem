@@ -2,10 +2,11 @@
 use super::{predictor::prediction_record, FoundationModel, ObservedSpectrumPeak};
 use crate::models::model_interface::{
     PredictionInput, PredictionModel, PredictionModification, PredictionModificationSite,
+    PredictionOutput,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +163,7 @@ impl BatchPredictionRequest {
     /// Chunking bounds model tensor memory. Fail the whole request on any error.
     pub fn predict(
         &self,
-        predictor: Option<&dyn PredictionModel>,
+        predictor: Option<&(dyn PredictionModel + Sync)>,
         inverse: Option<&FoundationModel>,
         batch_size: usize,
     ) -> Result<BatchPredictionResponse> {
@@ -173,20 +174,22 @@ impl BatchPredictionRequest {
             "at least one prediction model is required"
         );
         let mut results = Vec::with_capacity(self.rows.len());
-        for chunk in self.rows.chunks(batch_size) {
-            let inputs = chunk
-                .iter()
-                .map(BatchPredictionRow::input)
-                .collect::<Result<Vec<_>>>()?;
-            let outputs = match predictor {
-                Some(model) => model.predict_batch(&inputs)?,
-                None => vec![Default::default(); inputs.len()],
+        let properties = match predictor {
+            Some(model) => Some(self.predict_properties(model, batch_size)?),
+            None => None,
+        };
+        for (i, (row, input)) in self
+            .rows
+            .iter()
+            .zip(self.rows.iter().map(BatchPredictionRow::input))
+            .enumerate()
+        {
+            let input = input?;
+            let output = match &properties {
+                Some(p) => p[i].clone(),
+                None => Default::default(),
             };
-            ensure!(
-                outputs.len() == chunk.len(),
-                "predictor batch length mismatch"
-            );
-            for ((row, input), output) in chunk.iter().zip(&inputs).zip(outputs) {
+            {
                 let mut inverse_input = input.clone();
                 if let (Some(model), Some(name)) = (inverse, row.instrument.as_deref()) {
                     inverse_input.instrument_id = model
@@ -242,6 +245,51 @@ impl BatchPredictionRequest {
         Ok(BatchPredictionResponse { schema_version: 1, predicted_rt_units: "checkpoint_native_not_necessarily_seconds".into(),
             inverse_score_semantics: "neural_teacher_forced_mean_token_negative_log_likelihood_including_EOS_lower_is_better_not_calibrated_probability_absent_without_inverse_checkpoint_or_positive_peaks".into(), rows: results })
     }
+
+    /// Property predictions per row. Rows with identical model inputs (same peptidoform,
+    /// charge, precursor m/z, NCE, instrument) are predicted once; property models do not
+    /// read peaks or observed RT. Batches run on the rayon pool (`RAYON_NUM_THREADS`).
+    fn predict_properties(
+        &self,
+        model: &(dyn PredictionModel + Sync),
+        batch_size: usize,
+    ) -> Result<Vec<PredictionOutput>> {
+        use rayon::prelude::*;
+        let inputs = self
+            .rows
+            .iter()
+            .map(BatchPredictionRow::input)
+            .collect::<Result<Vec<_>>>()?;
+        let mut unique: Vec<&PredictionInput> = Vec::new();
+        let mut slot = Vec::with_capacity(inputs.len());
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for input in &inputs {
+            // ponytail: Debug string as the dedup key (f32 fields are not Hash).
+            let key = format!("{input:?}");
+            let next = unique.len();
+            let i = *seen.entry(key).or_insert(next);
+            if i == next {
+                unique.push(input);
+            }
+            slot.push(i);
+        }
+        let chunks: Vec<Vec<PredictionInput>> = unique
+            .chunks(batch_size)
+            .map(|c| c.iter().map(|i| (*i).clone()).collect())
+            .collect();
+        let outputs = chunks
+            .par_iter()
+            .map(|chunk| {
+                let out = model.predict_batch(chunk)?;
+                ensure!(out.len() == chunk.len(), "predictor batch length mismatch");
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        Ok(slot.into_iter().map(|i| outputs[i].clone()).collect())
+    }
 }
 
 #[cfg(test)]
@@ -249,17 +297,18 @@ mod tests {
     use super::*;
     use crate::foundation::{FoundationModelConfig, FoundationPeptideBackbone};
     use crate::models::model_interface::PredictionOutput;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const REQUEST: &str = "schema_version: 1\nrows:\n- id: psm-1\n  sequence: PEPTIDE\n  charge: 2\n  precursor_mz: 400.2\n  rt: 123.4\n  peaks: []\n  modifications: [{position: 0, mass_delta: 42.010565}, {position: 3, mass_delta: 15.994915}, {position: 8, mass_delta: -0.984}]\n";
     fn request() -> BatchPredictionRequest {
         serde_yaml::from_str(REQUEST).unwrap()
     }
 
-    struct Fake(Cell<usize>);
+    /// Counts predicted rows (not calls) so dedup is observable.
+    struct Fake(AtomicUsize);
     impl PredictionModel for Fake {
         fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
-            self.0.set(self.0.get() + 1);
+            self.0.fetch_add(inputs.len(), Ordering::SeqCst);
             Ok(inputs
                 .iter()
                 .map(|i| PredictionOutput {
@@ -319,14 +368,20 @@ mod tests {
     #[test]
     fn batching_order_duplicates_empty_and_output_yaml() {
         let mut r = request();
-        let fake = Fake(Cell::new(0));
+        let fake = Fake(AtomicUsize::new(0));
         r.rows.push(request().rows.remove(0));
         assert!(r.predict(Some(&fake), None, 1).is_err());
-        assert_eq!(fake.0.get(), 0);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 0);
         r.rows[1].id = "psm-2".into();
+        // Same model inputs (peaks/RT differ only) are predicted once, results fanned out.
+        r.rows[1].rt = Some(999.);
         let response = r.predict(Some(&fake), None, 1).unwrap();
-        assert_eq!(fake.0.get(), 2);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 1);
         assert_eq!(response.rows[1].id, "psm-2");
+        assert_eq!(response.rows[1].predicted_ccs, Some(200.));
+        r.rows[1].charge = 3;
+        r.predict(Some(&fake), None, 1).unwrap();
+        assert_eq!(fake.0.load(Ordering::SeqCst), 3);
         let yaml = serde_yaml::to_string(&response).unwrap();
         let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         assert!(parsed["rows"][0].get("inverse_score").is_none());
