@@ -238,7 +238,8 @@ impl MobilityAwarePairRefinementV0520 {
         let (batch, sequence, residue_dim) = residues.dims3()?;
         let (pair_batch, pair_left, pair_right, pair_dim) = pair.dims4()?;
         let expected_tokens = FOUNDATION_V0500_TASK_COUNT + sequence;
-        if sequence != self.max_sequence_len
+        if sequence < 2
+            || sequence > self.max_sequence_len
             || residue_dim != self.residue_dim
             || pair_batch != batch
             || pair_left != expected_tokens

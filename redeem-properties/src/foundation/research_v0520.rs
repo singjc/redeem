@@ -317,13 +317,45 @@ impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
             &s.model.config().base_v0510.base_v0500.featurizer_config(),
             &s.device,
         )?;
-        let (forward, mobility) = s.model.property_and_mobility_t(
-            &batch.input,
-            &batch.context,
-            &physics,
-            &fragments,
-            false,
-        )?;
+        let (forward, mobility, cropped) = {
+            // Dynamic padding: features are built at the trained width (normalizers stay
+            // at max_sequence_len), then the trunk runs only over the longest peptide in
+            // this batch. Padded positions are masked, so real-token outputs are unchanged.
+            let width = records
+                .iter()
+                .map(|r| r.peptidoform.sequence.chars().count())
+                .max()
+                .unwrap_or(2)
+                .clamp(2, s.max_sequence_len);
+            let input = &batch.input;
+            let cropped = super::featurize::FoundationBatch {
+                atom_features: input.atom_features.narrow(1, 0, width)?,
+                adjacency: input.adjacency.narrow(1, 0, width)?,
+                atom_mask: input.atom_mask.narrow(1, 0, width)?,
+                residue_ids: input.residue_ids.narrow(1, 0, width)?,
+                residue_mask: input.residue_mask.narrow(1, 0, width)?,
+            };
+            let mut fragments = fragments;
+            fragments.output_cleavage_count = width - 1;
+            let (mut forward, mobility) = s.model.property_and_mobility_t(
+                &cropped,
+                &batch.context,
+                &physics,
+                &fragments,
+                false,
+            )?;
+            let full = s.max_sequence_len - 1;
+            let channels = forward.ms2.dim(2)?;
+            if width - 1 < full {
+                let pad = candle_core::Tensor::zeros(
+                    (records.len(), full - (width - 1), channels),
+                    forward.ms2.dtype(),
+                    forward.ms2.device(),
+                )?;
+                forward.ms2 = candle_core::Tensor::cat(&[&forward.ms2, &pad], 1)?;
+            }
+            (forward, mobility, cropped)
+        };
         let rt = s
             .normalization
             .rt
@@ -334,7 +366,7 @@ impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
         let base_ccs = s.normalization.ccs.denormalize_tensor(
             &self
                 .teacher
-                .protected_ccs_detached_t(&batch.input, &batch.context)?,
+                .protected_ccs_detached_t(&cropped, &batch.context)?,
         )?;
         let factor = original_bruker_ccs_factor(&batch.context)?;
         let ccs = ((base_ccs.broadcast_div(&factor)? + &mobility.mobility_residual_native)?

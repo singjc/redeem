@@ -781,9 +781,11 @@ impl PeptideFoundationV0500Model {
         train: bool,
     ) -> Result<FoundationMultimodalForwardOutputV0500> {
         let (batch_size, sequence_len, atom_count, feature_dim) = batch.atom_features.dims4()?;
-        if sequence_len != self.config.max_sequence_len {
+        // Batch width may be cropped below max_sequence_len (dynamic padding); padded
+        // positions are masked everywhere, so real-token outputs do not depend on width.
+        if sequence_len < 2 || sequence_len > self.config.max_sequence_len {
             candle_core::bail!(
-                "v0.50 expected sequence width {}, got {}",
+                "v0.50 expected sequence width 2..={}, got {}",
                 self.config.max_sequence_len,
                 sequence_len
             );
@@ -833,7 +835,7 @@ impl PeptideFoundationV0500Model {
         let ms2_embedding = hidden.narrow(1, TASK_MS2, 1)?.squeeze(1)?.contiguous()?;
         let global_embedding = hidden.narrow(1, TASK_GLOBAL, 1)?.squeeze(1)?.contiguous()?;
         let residue_embeddings = hidden
-            .narrow(1, FOUNDATION_V0500_TASK_COUNT, self.config.max_sequence_len)?
+            .narrow(1, FOUNDATION_V0500_TASK_COUNT, sequence_len)?
             .contiguous()?;
 
         let rt = self
@@ -851,20 +853,18 @@ impl PeptideFoundationV0500Model {
         let contrastive_projection = self.contrastive_head.forward(&global_embedding)?;
         let chemistry_summary = self.chemistry_summary_head.forward(&global_embedding)?;
 
-        let residue_pair =
-            pair.narrow(1, FOUNDATION_V0500_TASK_COUNT, self.config.max_sequence_len)?;
-        let residue_pair =
-            residue_pair.narrow(2, FOUNDATION_V0500_TASK_COUNT, self.config.max_sequence_len)?;
+        let residue_pair = pair.narrow(1, FOUNDATION_V0500_TASK_COUNT, sequence_len)?;
+        let residue_pair = residue_pair.narrow(2, FOUNDATION_V0500_TASK_COUNT, sequence_len)?;
         let pair_flat = residue_pair
             .reshape((
-                batch_size * self.config.max_sequence_len * self.config.max_sequence_len,
+                batch_size * sequence_len * sequence_len,
                 self.config.pair_dim,
             ))?
             .contiguous()?;
         let pair_interaction_logits = self.pair_interaction_head.forward(&pair_flat)?.reshape((
             batch_size,
-            self.config.max_sequence_len,
-            self.config.max_sequence_len,
+            sequence_len,
+            sequence_len,
             FOUNDATION_V0500_PAIR_CLASS_COUNT,
         ))?;
         let residue_pair_mask = batch
@@ -874,8 +874,8 @@ impl PeptideFoundationV0500Model {
             .unsqueeze(3)?
             .broadcast_as((
                 batch_size,
-                self.config.max_sequence_len,
-                self.config.max_sequence_len,
+                sequence_len,
+                sequence_len,
                 FOUNDATION_V0500_PAIR_CLASS_COUNT,
             ))?;
         let pair_interaction_logits = pair_interaction_logits.broadcast_mul(&residue_pair_mask)?;
@@ -1030,7 +1030,7 @@ impl PeptideFoundationV0500Model {
         pair_mask: &Tensor,
     ) -> Result<Tensor> {
         let (batch, tokens, _) = hidden.dims3()?;
-        let sequence = self.config.max_sequence_len;
+        let sequence = tokens - FOUNDATION_V0500_TASK_COUNT;
         let pair_dim = self.config.pair_dim;
         let hidden = hidden.contiguous()?;
 
@@ -1062,7 +1062,8 @@ impl PeptideFoundationV0500Model {
             .unsqueeze(1)?
             .broadcast_as((batch, tokens, tokens, pair_dim))?;
 
-        let relative = relative_pair_features_v0500(sequence, hidden.device())?;
+        let relative =
+            relative_pair_features_v0500(sequence, self.config.max_sequence_len, hidden.device())?;
         let relative = self
             .pair_relative_projection
             .forward(
@@ -1192,10 +1193,13 @@ fn mask_pair_state(pair: &Tensor, pair_mask: &Tensor) -> Result<Tensor> {
 /// the learned task embeddings distinguish RT, mobility, MS2, and global roles.
 fn relative_pair_features_v0500(
     sequence_len: usize,
+    normalizer_len: usize,
     device: &candle_core::Device,
 ) -> Result<Tensor> {
     let tokens = FOUNDATION_V0500_TASK_COUNT + sequence_len;
-    let denom = sequence_len.max(1) as f32;
+    // Trained with sequence_len == normalizer_len == max_sequence_len. A narrower batch
+    // width keeps the trained normalizer so every real-token feature is unchanged.
+    let denom = normalizer_len.max(1) as f32;
     let mut values = Vec::with_capacity(tokens * tokens * FOUNDATION_V0500_RELATIVE_FEATURE_DIM);
     for i in 0..tokens {
         for j in 0..tokens {
