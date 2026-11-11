@@ -81,6 +81,8 @@ pub struct FoundationDistillConfig {
     pub ms2_loss: FoundationMs2LossConfig,
     /// Teacher batch size when generating labels.
     pub teacher_batch_size: usize,
+    /// Per-task loss weights (RT, CCS, MS2). Defaults to 1.0 each.
+    pub task_weights: [f64; 3],
 }
 
 impl Default for FoundationDistillConfig {
@@ -99,6 +101,7 @@ impl Default for FoundationDistillConfig {
                 cosine_epsilon: 1e-8,
             },
             teacher_batch_size: 1,
+            task_weights: [1.0, 1.0, 1.0],
         }
     }
 }
@@ -288,9 +291,9 @@ pub fn distill_from_records(
     )?;
     // Supervised distillation only: self-supervised reconstruction terms off.
     let weights = FoundationLossWeights {
-        rt: 1.0,
-        ccs: 1.0,
-        ms2: 1.0,
+        rt: config.task_weights[0],
+        ccs: config.task_weights[1],
+        ms2: config.task_weights[2],
         masked_residue: 0.0,
         chemistry: 0.0,
         contrastive: 0.0,
