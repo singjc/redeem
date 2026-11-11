@@ -2,7 +2,7 @@
 //!
 //! foundation_distill --peptides peptides.yaml --output STUDENT_DIR
 //!     (--rt-ms2-checkpoint V052 --ccs-checkpoint V035 | --labels teacher_response.yaml)
-//!     [--config distill.yaml] [--size small|tiny] [--train-threads N]
+//!     [--config distill.yaml] [--size tiny|small|medium] [--train-threads N]
 //!
 //! `peptides.yaml` uses the batch-prediction request schema (rows of sequence,
 //! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. With
@@ -63,7 +63,14 @@ fn main() -> Result<()> {
             student.peptide.transformer_layers = 2;
             student.peptide.graph_hidden_dim = 32;
         }
-        other => bail!("unknown --size {other} (small|tiny)"),
+        "medium" => {
+            student.peptide.model_dim = 256;
+            student.peptide.num_attention_heads = 8;
+            student.peptide.transformer_ff_dim = 512;
+            student.peptide.transformer_layers = 4;
+            student.peptide.graph_hidden_dim = 128;
+        }
+        other => bail!("unknown --size {other} (tiny|small|medium)"),
     }
     let t = Instant::now();
     let records = match options.get("--labels") {
