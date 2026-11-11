@@ -24,8 +24,12 @@ fn run() -> Result<()> {
     let mut options = HashMap::new();
     while let Some(key) = args.next() {
         if key == "--help" {
-            eprintln!("foundation_batch_predict [--rt-ms2-checkpoint DIR --ccs-checkpoint DIR] [--inverse-checkpoint DIR] [--request PATH|-] [--response PATH|-] [--batch-size 32]\nSupply the property checkpoint pair, inverse checkpoint, or both.");
+            eprintln!("foundation_batch_predict [--rt-ms2-checkpoint DIR --ccs-checkpoint DIR] [--inverse-checkpoint DIR] [--request PATH|-] [--response PATH|-] [--batch-size 32] [--fast-math]\nSupply the property checkpoint pair, inverse checkpoint, or both.\n--fast-math: fused LayerNorm kernel, faster but float-reordered (~1e-6 relative) vs default.");
             return Ok(());
+        }
+        if key == "--fast-math" {
+            redeem_properties::foundation::layers::set_fused_layer_norm(true);
+            continue;
         }
         ensure!(
             [

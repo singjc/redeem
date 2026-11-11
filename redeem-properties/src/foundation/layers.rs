@@ -72,6 +72,19 @@ pub fn linear_no_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<L
     Ok(Linear::new(l.weight().clone(), None))
 }
 
+/// Opt-in for [`FoundationLayerNorm`]'s fused inference kernel. Off by default so
+/// outputs stay bit-identical; set once at process start (e.g. by a CLI flag).
+static FUSED_LAYER_NORM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable or disable the fused LayerNorm inference kernel process-wide.
+pub fn set_fused_layer_norm(enabled: bool) {
+    FUSED_LAYER_NORM.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fused_layer_norm_enabled() -> bool {
+    FUSED_LAYER_NORM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Differentiable LayerNorm for foundation training on Candle 0.8.x.
 ///
 /// Candle 0.8.x fused `LayerNorm` uses a forward-only custom op that can sever
@@ -97,6 +110,12 @@ impl FoundationLayerNorm {
 
 impl Module for FoundationLayerNorm {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        // Inference (non-Var weights, opt-in): candle's fused row kernel, ~6x faster on
+        // the pair grid. It has no autograd in candle 0.8 and reorders the float sum
+        // (~1e-6 relative), so training and the default path keep the op-by-op form.
+        if fused_layer_norm_enabled() && !self.weight.is_variable() && !xs.track_op() {
+            return ops::layer_norm(&xs.contiguous()?, &self.weight, &self.bias, self.eps as f32);
+        }
         let mean = xs.mean_keepdim(D::Minus1)?;
         let centered = xs.broadcast_sub(&mean)?;
         let variance = centered.sqr()?.mean_keepdim(D::Minus1)?;
@@ -483,11 +502,17 @@ mod fast_linear_tests {
             let reference = candle_nn::Linear::new(w.clone(), Some(b.clone())).forward(&x)?;
             let fast = Linear::new(w, Some(b)).forward(&x)?;
             assert_eq!(fast.dims(), reference.dims());
-            let diff = (fast - reference)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            let diff = (fast - reference)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
             assert_eq!(diff, 0.0, "shape {shape:?}");
         }
         let var = candle_core::Var::randn(0f32, 1.0, (8, 4), &d)?;
-        assert!(Linear::new(var.as_tensor().clone(), None).weight_t.is_none());
+        assert!(Linear::new(var.as_tensor().clone(), None)
+            .weight_t
+            .is_none());
         Ok(())
     }
 }
