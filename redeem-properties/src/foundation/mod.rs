@@ -14,6 +14,7 @@ pub mod config;
 pub mod corpus;
 pub mod data;
 pub mod dataset;
+pub mod distill;
 pub mod diffusion;
 pub mod experiment;
 pub mod export;

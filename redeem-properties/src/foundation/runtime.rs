@@ -997,8 +997,38 @@ impl FoundationModel {
         if records.is_empty() {
             return Ok(Vec::new());
         }
-        let batch = self.peptide_collator.collate(records, &self.device, 0)?;
-        let output = self.forward_properties_t(&batch.input, &batch.context, false)?;
+        let mut batch = self.peptide_collator.collate(records, &self.device, 0)?;
+        // ResidueTransformer is width-agnostic (masked attention/means, positions from 0):
+        // run it over the batch's longest peptide, then pad MS2 back to the fixed width.
+        let full = batch.input.residue_ids.dim(1)?;
+        let width = records
+            .iter()
+            .map(|r| r.peptidoform.sequence.chars().count())
+            .max()
+            .unwrap_or(2)
+            .clamp(2, full);
+        let crop = matches!(
+            self.config.peptide_backbone,
+            FoundationPeptideBackbone::ResidueTransformer
+        ) && width < full;
+        if crop {
+            let i = &mut batch.input;
+            i.atom_features = i.atom_features.narrow(1, 0, width)?;
+            i.adjacency = i.adjacency.narrow(1, 0, width)?;
+            i.atom_mask = i.atom_mask.narrow(1, 0, width)?;
+            i.residue_ids = i.residue_ids.narrow(1, 0, width)?;
+            i.residue_mask = i.residue_mask.narrow(1, 0, width)?;
+        }
+        let mut output = self.forward_properties_t(&batch.input, &batch.context, false)?;
+        if crop {
+            let (b, c, ch) = output.ms2.dims3()?;
+            let pad = Tensor::zeros(
+                (b, full - 1 - c, ch),
+                output.ms2.dtype(),
+                output.ms2.device(),
+            )?;
+            output.ms2 = Tensor::cat(&[&output.ms2, &pad], 1)?;
+        }
         outputs_to_predictions(&output, self.normalization, records.len())
     }
 

@@ -146,6 +146,12 @@ impl BatchPredictionRow {
 }
 
 impl BatchPredictionRequest {
+    /// Validated model inputs, one per row, in row order (used by distillation).
+    pub fn prediction_inputs(&self) -> Result<Vec<PredictionInput>> {
+        self.validate()?;
+        self.rows.iter().map(BatchPredictionRow::input).collect()
+    }
+
     /// Validate the complete request before loading models or running inference.
     pub fn validate(&self) -> Result<()> {
         ensure!(
