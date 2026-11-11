@@ -146,26 +146,33 @@ pub fn teacher_labelled_records(
     inputs
         .iter()
         .zip(outputs)
-        .map(|(input, output)| {
-            let mut record = prediction_record(input)?;
-            record.retention_time.harmonized = output.rt;
-            record.ccs = output.ccs;
-            let cleavages = input.sequence.chars().count().saturating_sub(1);
-            if let Some(ms2) = output.ms2 {
-                for (cleavage_index, row) in ms2.iter().take(cleavages).enumerate() {
-                    for (channel, &intensity) in row.iter().enumerate() {
-                        record.fragments.push(FragmentTarget {
-                            cleavage_index,
-                            channel,
-                            intensity,
-                            product_mz: None,
-                        });
-                    }
-                }
-            }
-            Ok(record)
-        })
+        .map(|(input, output)| labelled_record(input, output))
         .collect()
+}
+
+/// One training record from a teacher prediction (RT as the harmonized target, CCS, and
+/// all MS2 channels of every real cleavage). Shared by live and cached labelling.
+pub fn labelled_record(
+    input: &PredictionInput,
+    output: PredictionOutput,
+) -> Result<FoundationTrainingRecord> {
+    let mut record = prediction_record(input)?;
+    record.retention_time.harmonized = output.rt;
+    record.ccs = output.ccs;
+    let cleavages = input.sequence.chars().count().saturating_sub(1);
+    if let Some(ms2) = output.ms2 {
+        for (cleavage_index, row) in ms2.iter().take(cleavages).enumerate() {
+            for (channel, &intensity) in row.iter().enumerate() {
+                record.fragments.push(FragmentTarget {
+                    cleavage_index,
+                    channel,
+                    intensity,
+                    product_mz: None,
+                });
+            }
+        }
+    }
+    Ok(record)
 }
 
 fn fit_standardize(values: impl Iterator<Item = f32>) -> FoundationRegressionNormalization {
@@ -209,6 +216,30 @@ pub fn distill_foundation_student(
         "validation_fraction must be in [0, 1)"
     );
     let records = teacher_labelled_records(teacher, inputs, config.teacher_batch_size)?;
+    distill_from_records(records, student_config, config, output_dir, device)
+}
+
+/// Train a student on already teacher-labelled records (see [`teacher_labelled_records`]).
+/// Lets callers cache the expensive teacher pass and re-run training cheaply.
+pub fn distill_from_records(
+    records: Vec<FoundationTrainingRecord>,
+    student_config: FoundationModelConfig,
+    config: &FoundationDistillConfig,
+    output_dir: &Path,
+    device: Device,
+) -> Result<FoundationDistillSummary> {
+    ensure!(
+        !records.is_empty(),
+        "distillation needs at least one labelled record"
+    );
+    ensure!(
+        config.epochs > 0 && config.batch_size > 0,
+        "epochs and batch_size must be positive"
+    );
+    ensure!(
+        (0.0..1.0).contains(&config.validation_fraction),
+        "validation_fraction must be in [0, 1)"
+    );
     let stride = if config.validation_fraction > 0.0 {
         (1.0 / config.validation_fraction).round().max(2.0) as usize
     } else {

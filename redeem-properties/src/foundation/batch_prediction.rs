@@ -47,7 +47,7 @@ pub struct BatchPeak {
     pub intensity: f32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BatchPredictionResponse {
     pub schema_version: u32,
     pub predicted_rt_units: String,
@@ -55,17 +55,17 @@ pub struct BatchPredictionResponse {
     pub rows: Vec<BatchPredictionResult>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BatchPredictionResult {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_rt: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_ccs: Option<f32>,
     /// Native [cleavage][channel] intensities, including checkpoint padding.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_ms2: Option<Vec<Vec<f32>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inverse_score: Option<f32>,
 }
 

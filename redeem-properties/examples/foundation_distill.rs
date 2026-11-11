@@ -1,19 +1,28 @@
 //! Distil a foundation teacher into a small fast student checkpoint.
 //!
-//! foundation_distill --rt-ms2-checkpoint V052 --ccs-checkpoint V035 \
-//!     --peptides peptides.yaml --output STUDENT_DIR [--config distill.yaml] [--size small|tiny]
+//! foundation_distill --peptides peptides.yaml --output STUDENT_DIR
+//!     (--rt-ms2-checkpoint V052 --ccs-checkpoint V035 | --labels teacher_response.yaml)
+//!     [--config distill.yaml] [--size small|tiny] [--train-threads N]
 //!
 //! `peptides.yaml` uses the batch-prediction request schema (rows of sequence,
-//! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. The
-//! teacher is the original v0.52 research stack. The student is a standard
-//! FoundationModel checkpoint for `foundation_batch_predict --rt-ms2-checkpoint`.
+//! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. With
+//! checkpoints the teacher (original v0.52 research stack) labels the peptides live. With
+//! `--labels`, a cached `foundation_batch_predict` response for the same request is used
+//! instead, so training can be re-run without the slow teacher. `--train-threads` caps
+//! training parallelism: the student's small matrices do not scale past a few threads.
+//! The student is a standard FoundationModel checkpoint for
+//! `foundation_batch_predict --rt-ms2-checkpoint STUDENT_DIR`.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::batch_prediction::BatchPredictionRequest;
+use redeem_properties::foundation::batch_prediction::{
+    BatchPredictionRequest, BatchPredictionResponse,
+};
 use redeem_properties::foundation::distill::{
-    distill_foundation_student, small_student_config, FoundationDistillConfig,
+    distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
+    FoundationDistillConfig,
 };
 use redeem_properties::foundation::ResearchV0520Mobility;
+use redeem_properties::models::model_interface::PredictionOutput;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {
@@ -25,10 +34,12 @@ fn main() -> Result<()> {
             [
                 "--rt-ms2-checkpoint",
                 "--ccs-checkpoint",
+                "--labels",
                 "--peptides",
                 "--output",
                 "--config",
-                "--size"
+                "--size",
+                "--train-threads"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -55,14 +66,60 @@ fn main() -> Result<()> {
         other => bail!("unknown --size {other} (small|tiny)"),
     }
     let t = Instant::now();
-    let teacher = ResearchV0520Mobility::load(
-        Path::new(get("--rt-ms2-checkpoint")?),
-        Path::new(get("--ccs-checkpoint")?),
-        Device::Cpu,
-    )?;
+    let records = match options.get("--labels") {
+        Some(path) => {
+            let response: BatchPredictionResponse =
+                serde_yaml::from_str(&std::fs::read_to_string(path)?)
+                    .with_context(|| format!("parse teacher labels {path}"))?;
+            let by_id: HashMap<_, _> = response
+                .rows
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            ensure!(
+                by_id.len() == request.rows.len(),
+                "labels must cover every peptide row"
+            );
+            request
+                .rows
+                .iter()
+                .zip(&inputs)
+                .map(|(row, input)| {
+                    let label = by_id
+                        .get(&row.id)
+                        .with_context(|| format!("no teacher label for row {}", row.id))?;
+                    let output = PredictionOutput {
+                        rt: label.predicted_rt,
+                        ccs: label.predicted_ccs,
+                        ms2: label.predicted_ms2.clone(),
+                    };
+                    labelled_record(input, output)
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        None => {
+            let teacher = ResearchV0520Mobility::load(
+                Path::new(get("--rt-ms2-checkpoint")?),
+                Path::new(get("--ccs-checkpoint")?),
+                Device::Cpu,
+            )?;
+            teacher_labelled_records(&teacher, &inputs, config.teacher_batch_size)?
+        }
+    };
+    eprintln!(
+        "teacher labels for {} peptides ready in {:.0}s",
+        records.len(),
+        t.elapsed().as_secs_f64()
+    );
     let output = Path::new(get("--output")?);
-    let summary =
-        distill_foundation_student(&teacher, &inputs, student, &config, output, Device::Cpu)?;
+    let train = || distill_from_records(records, student, &config, output, Device::Cpu);
+    let summary = match options.get("--train-threads") {
+        Some(n) => rayon::ThreadPoolBuilder::new()
+            .num_threads(n.parse().context("--train-threads must be a number")?)
+            .build()?
+            .install(train)?,
+        None => train()?,
+    };
     std::fs::write(
         output.join("distill_summary.yaml"),
         serde_yaml::to_string(&summary)?,
