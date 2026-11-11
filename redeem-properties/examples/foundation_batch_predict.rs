@@ -95,8 +95,12 @@ fn run() -> Result<()> {
                 ),
             },
         ),
+        // A single FoundationModel checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
+        (Some(rt), None) => Some(Box::new(FoundationModel::load(rt, Device::Cpu).context(
+            "--rt-ms2-checkpoint without --ccs-checkpoint must be a FoundationModel checkpoint",
+        )?) as Box<dyn PredictionModel + Sync>),
         (None, None) => None,
-        _ => bail!("property inference requires both --rt-ms2-checkpoint and --ccs-checkpoint"),
+        _ => bail!("--ccs-checkpoint requires --rt-ms2-checkpoint"),
     };
     let inverse = options
         .get("--inverse-checkpoint")
