@@ -39,6 +39,110 @@ pub struct FoundationTargets {
     pub chemistry_mask: Option<Tensor>,
 }
 
+/// Optional outputs from a frozen foundation-model teacher.
+#[derive(Debug, Clone, Default)]
+pub struct FoundationTeacherOutputs {
+    /// Teacher RT/iRT prediction `[batch, 1]`.
+    pub rt: Option<Tensor>,
+    /// Teacher CCS prediction `[batch, 1]`.
+    pub ccs: Option<Tensor>,
+    /// Teacher fragment intensities matching the native MS2 output.
+    pub ms2: Option<Tensor>,
+}
+
+/// Weights for combining frozen-teacher regression with native objectives.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FoundationDistillationConfig {
+    pub rt_weight: f64,
+    pub ccs_weight: f64,
+    pub ms2_weight: f64,
+}
+
+impl Default for FoundationDistillationConfig {
+    fn default() -> Self {
+        Self {
+            rt_weight: 0.0,
+            ccs_weight: 0.0,
+            ms2_weight: 0.0,
+        }
+    }
+}
+
+impl FoundationDistillationConfig {
+    pub fn validate(self) -> Result<Self> {
+        for (name, value) in [
+            ("RT", self.rt_weight),
+            ("CCS", self.ccs_weight),
+            ("MS2", self.ms2_weight),
+        ] {
+            if !(value >= 0.0 && value.is_finite()) {
+                candle_core::bail!(
+                    "foundation distillation {name} weight must be finite and non-negative"
+                );
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// Native loss plus optional RT, CCS, and MS2 teacher matching terms.
+#[derive(Debug, Clone)]
+pub struct FoundationDistillationLosses {
+    pub total: Tensor,
+    pub native: FoundationLosses,
+    pub teacher_rt: Option<Tensor>,
+    pub teacher_ccs: Option<Tensor>,
+    pub teacher_ms2: Option<Tensor>,
+}
+
+/// Compose native supervised losses with available frozen-teacher predictions.
+pub fn multi_task_loss_with_distillation(
+    output: &FoundationMultiTaskOutput,
+    targets: &FoundationTargets,
+    teacher: &FoundationTeacherOutputs,
+    weights: FoundationLossWeights,
+    ms2_config: FoundationMs2LossConfig,
+    distillation: FoundationDistillationConfig,
+) -> Result<FoundationDistillationLosses> {
+    let distillation = distillation.validate()?;
+    let native = multi_task_loss_with_ms2_config(output, targets, weights, ms2_config)?;
+    let teacher_rt = paired_teacher_mse(&output.rt, teacher.rt.as_ref())?;
+    let teacher_ccs = paired_teacher_mse(&output.ccs, teacher.ccs.as_ref())?;
+    let teacher_ms2 = paired_teacher_mse(&output.ms2, teacher.ms2.as_ref())?;
+    let mut total = native.total.clone();
+    for (term, weight) in [
+        (&teacher_rt, distillation.rt_weight),
+        (&teacher_ccs, distillation.ccs_weight),
+        (&teacher_ms2, distillation.ms2_weight),
+    ] {
+        if let Some(term) = term {
+            total = (total + term.affine(weight, 0.0)?)?;
+        }
+    }
+    Ok(FoundationDistillationLosses {
+        total,
+        native,
+        teacher_rt,
+        teacher_ccs,
+        teacher_ms2,
+    })
+}
+
+fn paired_teacher_mse(prediction: &Tensor, teacher: Option<&Tensor>) -> Result<Option<Tensor>> {
+    let Some(teacher) = teacher else {
+        return Ok(None);
+    };
+    if prediction.dims() != teacher.dims() {
+        candle_core::bail!(
+            "teacher loss shape mismatch: prediction {:?}, teacher {:?}",
+            prediction.dims(),
+            teacher.dims()
+        );
+    }
+    Ok(Some((prediction - teacher)?.sqr()?.mean_all()?))
+}
+
 fn legacy_ms2_pearson_weight() -> f64 {
     0.0
 }
@@ -510,5 +614,34 @@ mod tests {
         assert_eq!(config.pointwise_weight, 1.0);
         assert_eq!(config.cosine_weight, 0.25);
         assert_eq!(config.pearson_weight, 0.25);
+    }
+
+    #[test]
+    fn distillation_config_round_trips_and_defaults_to_disabled() {
+        let config = FoundationDistillationConfig::default();
+        assert_eq!(config, serde_yaml::from_str("{}").unwrap());
+        let restored: FoundationDistillationConfig =
+            serde_yaml::from_str("rt_weight: 0.5\nccs_weight: 0.25\nms2_weight: 0.75\n").unwrap();
+        assert_eq!(restored.rt_weight, 0.5);
+        assert_eq!(restored.ccs_weight, 0.25);
+        assert_eq!(restored.ms2_weight, 0.75);
+    }
+
+    #[test]
+    fn teacher_mse_is_optional_and_shape_checked() {
+        let device = Device::Cpu;
+        let prediction = Tensor::new(&[[1.0f32], [3.0]], &device).unwrap();
+        let teacher = Tensor::new(&[[0.0f32], [1.0]], &device).unwrap();
+        let loss = paired_teacher_mse(&prediction, Some(&teacher))
+            .unwrap()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!((loss - 2.5).abs() < 1e-6);
+        assert!(paired_teacher_mse(&prediction, None).unwrap().is_none());
+        assert!(
+            paired_teacher_mse(&prediction, Some(&Tensor::new(&[1.0f32], &device).unwrap()))
+                .is_err()
+        );
     }
 }
