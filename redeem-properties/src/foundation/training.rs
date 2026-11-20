@@ -15,8 +15,8 @@ use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
-    contrastive_info_nce_loss, multi_task_loss_with_ms2_config, FoundationLossWeights,
-    FoundationMs2LossConfig, FoundationTargets,
+    contrastive_info_nce_loss, multi_task_loss_with_distillation, FoundationDistillationConfig,
+    FoundationLossWeights, FoundationMs2LossConfig, FoundationTeacherOutputs, FoundationTargets,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
@@ -138,6 +138,12 @@ pub struct FoundationTrainingConfig {
     pub generation_evaluation_records: usize,
     pub forward_loss_weights: FoundationLossWeights,
     pub ms2_loss: FoundationMs2LossConfig,
+    /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
+    #[serde(default)]
+    pub teacher_checkpoint: Option<PathBuf>,
+    /// Weights for optional frozen-teacher distillation terms.
+    #[serde(default)]
+    pub distillation: FoundationDistillationConfig,
     pub peptide_contrastive_weight: f64,
     pub inverse_weight: f64,
     pub inverse_ptm_mass_weight: f64,
@@ -187,6 +193,8 @@ impl Default for FoundationTrainingConfig {
                 pearson_weight: 0.25,
                 cosine_epsilon: 1.0e-8,
             },
+            teacher_checkpoint: None,
+            distillation: FoundationDistillationConfig::default(),
             peptide_contrastive_weight: 0.10,
             inverse_weight: 1.0,
             inverse_ptm_mass_weight: 0.10,
@@ -316,6 +324,7 @@ impl FoundationTrainingConfig {
             anyhow::bail!("foundation contrastive_temperature must be positive and finite");
         }
         self.ms2_loss.validate()?;
+        self.distillation.validate().map_err(anyhow::Error::msg)?;
         Ok(())
     }
 }
@@ -543,6 +552,20 @@ pub fn train_foundation_model(
     if let Some(checkpoint) = initial_checkpoint {
         model.load_weights(checkpoint)?;
     }
+    let teacher = if let Some(checkpoint) = training.teacher_checkpoint.as_ref() {
+        let mut teacher = FoundationModel::new(
+            model_config.clone(),
+            normalization.clone(),
+            corpus.instrument_names.clone(),
+            device.clone(),
+        )?;
+        teacher.load_weights(checkpoint).with_context(|| {
+            format!("load foundation teacher checkpoint {}", checkpoint.display())
+        })?;
+        Some(teacher)
+    } else {
+        None
+    };
     let start_epoch = match training.resume_from_epoch {
         None => 0,
         Some(resume) => {
@@ -726,6 +749,7 @@ pub fn train_foundation_model(
                 &mut global_update,
                 planned_updates,
                 &device,
+                teacher.as_ref(),
             )?,
             FoundationTrainingStrategy::ResearchCurriculum => run_epoch_research_curriculum(
                 &model,
@@ -745,6 +769,7 @@ pub fn train_foundation_model(
                 &mut global_update,
                 planned_updates,
                 &device,
+                teacher.as_ref(),
             )?,
         };
         if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
@@ -771,6 +796,7 @@ pub fn train_foundation_model(
             &mut global_update,
             planned_updates,
             &device,
+            teacher.as_ref(),
         )?;
         if !train_losses.total.is_finite() || !validation_losses.total.is_finite() {
             anyhow::bail!(
@@ -924,6 +950,7 @@ fn run_epoch_joint(
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
+    teacher: Option<&FoundationModel>,
 ) -> Result<FoundationEpochLosses> {
     let mut aggregate = FoundationEpochLosses::default();
     for (batch_index, chunk) in indices
@@ -951,6 +978,7 @@ fn run_epoch_joint(
             batch_seed,
             optimizer.is_some(),
             device,
+            teacher,
         )?;
         if let Some(opt) = optimizer.as_mut() {
             let lr = scheduled_learning_rate(config, *global_update, planned_updates);
@@ -1080,6 +1108,7 @@ fn run_epoch_research_curriculum(
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
+    teacher: Option<&FoundationModel>,
 ) -> Result<FoundationEpochLosses> {
     let mut aggregate = FoundationEpochLosses::default();
     let mut stage_loss_sums = [0.0f64; 5];
@@ -1173,6 +1202,7 @@ fn run_epoch_research_curriculum(
                     stage_seed,
                     true,
                     device,
+                    teacher,
                 )?
             };
             let lr = scheduled_learning_rate(config, *global_update, planned_updates);
@@ -1479,6 +1509,7 @@ fn batch_loss(
     seed: u64,
     train: bool,
     device: &Device,
+    teacher: Option<&FoundationModel>,
 ) -> Result<BatchLoss> {
     let views = collator.collate_views(records, device, seed)?;
     let use_auxiliary = train
@@ -1498,16 +1529,40 @@ fn batch_loss(
         )
     };
     let targets = normalized_targets(&views.first.targets, model.target_normalization())?;
-    let forward = multi_task_loss_with_ms2_config(
+    let teacher_outputs = if let Some(teacher) = teacher {
+        let output = teacher.forward_properties_t(
+            &views.first.input,
+            &views.first.context,
+            false,
+        )?;
+        FoundationTeacherOutputs {
+            rt: Some(output.rt.detach()),
+            ccs: Some(output.ccs.detach()),
+            ms2: Some(output.ms2.detach()),
+        }
+    } else {
+        FoundationTeacherOutputs::default()
+    };
+    let distilled = multi_task_loss_with_distillation(
         &first,
         &targets,
+        &teacher_outputs,
         config.forward_loss_weights,
         config.ms2_loss,
+        config.distillation,
     )?;
+    let forward = distilled.native.clone();
     let mut total = forward.total.clone();
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
     let mut terms: Vec<(&'static str, Tensor)> = Vec::new();
+    if teacher.is_some() {
+        let weighted = (distilled.total - &forward.total)?;
+        terms.push(("distillation", weighted.clone()));
+        total = (total + weighted)?;
+    }
+    // Weighted terms in the same order they are summed. Forward terms use the configured
+    // task weights, exactly as in multi_task_loss_with_ms2_config.
     let w = config.forward_loss_weights;
     for (name, value, weight) in [
         ("rt", &forward.rt, w.rt),
@@ -2221,6 +2276,23 @@ mod tests {
     }
 
     #[test]
+    fn training_config_distillation_fields_round_trip() {
+        let mut config = FoundationTrainingConfig::default();
+        config.teacher_checkpoint = Some(PathBuf::from("teacher/checkpoint"));
+        config.distillation = FoundationDistillationConfig {
+            rt_weight: 0.2,
+            ccs_weight: 0.3,
+            ms2_weight: 0.4,
+        };
+        config.inverse_weight = 0.0;
+        let restored: FoundationTrainingConfig =
+            serde_yaml::from_value(serde_yaml::to_value(&config).unwrap()).unwrap();
+        assert_eq!(restored.teacher_checkpoint, config.teacher_checkpoint);
+        assert_eq!(restored.distillation, config.distillation);
+        assert_eq!(restored.inverse_weight, 0.0);
+    }
+
+    #[test]
     fn unified_defaults_use_research_curriculum_controls() {
         let config = FoundationTrainingConfig::default();
         assert_eq!(
@@ -2340,6 +2412,7 @@ mod tests {
             7,
             true,
             &Device::Cpu,
+            None,
         )
         .unwrap();
         let names: Vec<_> = loss.terms.iter().map(|(n, _)| *n).collect();
