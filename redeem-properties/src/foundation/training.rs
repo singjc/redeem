@@ -141,6 +141,9 @@ pub struct FoundationTrainingConfig {
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
+    /// Architecture of the frozen teacher. When omitted, the student architecture is used.
+    #[serde(default)]
+    pub teacher_model: Option<FoundationModelConfig>,
     /// Weights for optional frozen-teacher distillation terms.
     #[serde(default)]
     pub distillation: FoundationDistillationConfig,
@@ -194,6 +197,7 @@ impl Default for FoundationTrainingConfig {
                 cosine_epsilon: 1.0e-8,
             },
             teacher_checkpoint: None,
+            teacher_model: None,
             distillation: FoundationDistillationConfig::default(),
             peptide_contrastive_weight: 0.10,
             inverse_weight: 1.0,
@@ -553,8 +557,13 @@ pub fn train_foundation_model(
         model.load_weights(checkpoint)?;
     }
     let teacher = if let Some(checkpoint) = training.teacher_checkpoint.as_ref() {
+        let mut teacher_model_config = training
+            .teacher_model
+            .clone()
+            .unwrap_or_else(|| model_config.clone());
+        teacher_model_config.peptide.instrument_vocab_size = source.corpus.instrument_vocab_size;
         let mut teacher = FoundationModel::new(
-            model_config.clone(),
+            teacher_model_config,
             normalization.clone(),
             corpus.instrument_names.clone(),
             device.clone(),
@@ -2279,6 +2288,7 @@ mod tests {
     fn training_config_distillation_fields_round_trip() {
         let mut config = FoundationTrainingConfig::default();
         config.teacher_checkpoint = Some(PathBuf::from("teacher/checkpoint"));
+        config.teacher_model = Some(FoundationModelConfig::default());
         config.distillation = FoundationDistillationConfig {
             rt_weight: 0.2,
             ccs_weight: 0.3,
@@ -2288,6 +2298,7 @@ mod tests {
         let restored: FoundationTrainingConfig =
             serde_yaml::from_value(serde_yaml::to_value(&config).unwrap()).unwrap();
         assert_eq!(restored.teacher_checkpoint, config.teacher_checkpoint);
+        assert_eq!(restored.teacher_model, config.teacher_model);
         assert_eq!(restored.distillation, config.distillation);
         assert_eq!(restored.inverse_weight, 0.0);
     }
