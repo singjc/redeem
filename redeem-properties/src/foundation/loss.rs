@@ -48,6 +48,8 @@ pub struct FoundationTeacherOutputs {
     pub ccs: Option<Tensor>,
     /// Teacher fragment intensities matching the native MS2 output.
     pub ms2: Option<Tensor>,
+    /// Teacher-forced inverse decoder logits `[batch, tokens, vocabulary]`.
+    pub inverse_token_logits: Option<Tensor>,
 }
 
 /// Weights for combining frozen-teacher regression with native objectives.
@@ -57,6 +59,7 @@ pub struct FoundationDistillationConfig {
     pub rt_weight: f64,
     pub ccs_weight: f64,
     pub ms2_weight: f64,
+    pub inverse_token_weight: f64,
 }
 
 impl Default for FoundationDistillationConfig {
@@ -65,6 +68,7 @@ impl Default for FoundationDistillationConfig {
             rt_weight: 0.0,
             ccs_weight: 0.0,
             ms2_weight: 0.0,
+            inverse_token_weight: 0.0,
         }
     }
 }
@@ -75,6 +79,7 @@ impl FoundationDistillationConfig {
             ("RT", self.rt_weight),
             ("CCS", self.ccs_weight),
             ("MS2", self.ms2_weight),
+            ("inverse token", self.inverse_token_weight),
         ] {
             if !(value >= 0.0 && value.is_finite()) {
                 candle_core::bail!(
@@ -94,6 +99,7 @@ pub struct FoundationDistillationLosses {
     pub teacher_rt: Option<Tensor>,
     pub teacher_ccs: Option<Tensor>,
     pub teacher_ms2: Option<Tensor>,
+    pub teacher_inverse_tokens: Option<Tensor>,
 }
 
 /// Compose native supervised losses with available frozen-teacher predictions.
@@ -110,6 +116,7 @@ pub fn multi_task_loss_with_distillation(
     let teacher_rt = paired_teacher_mse(&output.rt, teacher.rt.as_ref())?;
     let teacher_ccs = paired_teacher_mse(&output.ccs, teacher.ccs.as_ref())?;
     let teacher_ms2 = paired_teacher_mse(&output.ms2, teacher.ms2.as_ref())?;
+    let teacher_inverse_tokens = None;
     let mut total = native.total.clone();
     for (term, weight) in [
         (&teacher_rt, distillation.rt_weight),
@@ -126,7 +133,16 @@ pub fn multi_task_loss_with_distillation(
         teacher_rt,
         teacher_ccs,
         teacher_ms2,
+        teacher_inverse_tokens,
     })
+}
+
+/// Match teacher-forced inverse decoder logits.
+pub fn inverse_token_distillation_loss(
+    prediction: &Tensor,
+    teacher: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
+    paired_teacher_mse(prediction, teacher)
 }
 
 fn paired_teacher_mse(prediction: &Tensor, teacher: Option<&Tensor>) -> Result<Option<Tensor>> {

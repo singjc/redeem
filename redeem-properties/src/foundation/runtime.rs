@@ -30,6 +30,7 @@ use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -193,6 +194,15 @@ pub struct FoundationCheckpointMetadata {
     pub benchmark_fingerprint: Option<String>,
     #[serde(default)]
     pub instrument_names: Vec<String>,
+}
+
+/// Counts for a partial teacher warm start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoundationCompatibleWarmStartReport {
+    pub loaded_variables: usize,
+    pub missing_student_variables: usize,
+    pub shape_mismatches: usize,
+    pub ignored_teacher_variables: usize,
 }
 
 impl FoundationCheckpointMetadata {
@@ -472,6 +482,63 @@ impl FoundationModel {
             .load(&model_path)
             .with_context(|| format!("load foundation initialization {}", model_path.display()))?;
         Ok(())
+    }
+
+    /// Load shape-compatible teacher tensors into a smaller student.
+    ///
+    /// The student keeps its own architecture. Teacher-only layers and tensors with
+    /// different shapes are skipped. This supports layer dropping while retaining
+    /// teacher weights for all shared components, including the inverse decoder.
+    pub(crate) fn load_compatible_weights(
+        &mut self,
+        checkpoint: impl AsRef<Path>,
+    ) -> Result<FoundationCompatibleWarmStartReport> {
+        let checkpoint = checkpoint.as_ref();
+        if !checkpoint.is_dir() {
+            anyhow::bail!(
+                "foundation compatible warm start requires a checkpoint directory: {}",
+                checkpoint.display()
+            );
+        }
+        let metadata = read_metadata(checkpoint)?;
+        if metadata.instrument_names != self.instrument_names {
+            anyhow::bail!(
+                "foundation compatible warm-start instrument vocabulary does not match the current corpus"
+            );
+        }
+        ensure_warm_start_target_space(metadata.target_normalization, self.normalization)?;
+        let model_path = checkpoint.join("model.safetensors");
+        let checkpoint_tensors = candle_core::safetensors::load(&model_path, &self.device)
+            .with_context(|| format!("load foundation teacher weights {}", model_path.display()))?;
+        let data = self
+            .variables
+            .data()
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("foundation VarMap lock poisoned".into()))?;
+        let current_names: HashSet<String> = data.keys().cloned().collect();
+        let mut report = FoundationCompatibleWarmStartReport {
+            loaded_variables: 0,
+            missing_student_variables: 0,
+            shape_mismatches: 0,
+            ignored_teacher_variables: 0,
+        };
+        for (name, variable) in data.iter() {
+            let Some(tensor) = checkpoint_tensors.get(name) else {
+                report.missing_student_variables += 1;
+                continue;
+            };
+            if variable.as_tensor().dims() != tensor.dims() {
+                report.shape_mismatches += 1;
+                continue;
+            }
+            variable.set(tensor)?;
+            report.loaded_variables += 1;
+        }
+        report.ignored_teacher_variables = checkpoint_tensors
+            .keys()
+            .filter(|name| !current_names.contains(*name))
+            .count();
+        Ok(report)
     }
 
     pub(crate) fn save_checkpoint(

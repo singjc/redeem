@@ -15,8 +15,9 @@ use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
-    contrastive_info_nce_loss, multi_task_loss_with_distillation, FoundationDistillationConfig,
-    FoundationLossWeights, FoundationMs2LossConfig, FoundationTeacherOutputs, FoundationTargets,
+    contrastive_info_nce_loss, inverse_token_distillation_loss,
+    multi_task_loss_with_distillation, FoundationDistillationConfig, FoundationLossWeights,
+    FoundationMs2LossConfig, FoundationTeacherOutputs, FoundationTargets,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
@@ -141,6 +142,11 @@ pub struct FoundationTrainingConfig {
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
+    /// Optional teacher checkpoint used to initialize shared student tensors.
+    /// Teacher-only layers are ignored and unmatched student tensors keep their
+    /// random initialization.
+    #[serde(default)]
+    pub teacher_initialization_checkpoint: Option<PathBuf>,
     /// Architecture of the frozen teacher. When omitted, the student architecture is used.
     #[serde(default)]
     pub teacher_model: Option<FoundationModelConfig>,
@@ -197,6 +203,7 @@ impl Default for FoundationTrainingConfig {
                 cosine_epsilon: 1.0e-8,
             },
             teacher_checkpoint: None,
+            teacher_initialization_checkpoint: None,
             teacher_model: None,
             distillation: FoundationDistillationConfig::default(),
             peptide_contrastive_weight: 0.10,
@@ -553,6 +560,16 @@ pub fn train_foundation_model(
         corpus.instrument_names.clone(),
         device.clone(),
     )?;
+    if let Some(checkpoint) = training.teacher_initialization_checkpoint.as_ref() {
+        let report = model.load_compatible_weights(checkpoint)?;
+        eprintln!(
+            "foundation_teacher_initialization loaded={} missing_student={} shape_mismatches={} ignored_teacher={}",
+            report.loaded_variables,
+            report.missing_student_variables,
+            report.shape_mismatches,
+            report.ignored_teacher_variables
+        );
+    }
     if let Some(checkpoint) = initial_checkpoint {
         model.load_weights(checkpoint)?;
     }
@@ -1548,6 +1565,7 @@ fn batch_loss(
             rt: Some(output.rt.detach()),
             ccs: Some(output.ccs.detach()),
             ms2: Some(output.ms2.detach()),
+            inverse_token_logits: None,
         }
     } else {
         FoundationTeacherOutputs::default()
@@ -1668,6 +1686,31 @@ fn batch_loss(
         terms.push(("inverse", weighted.clone()));
         total = (total + weighted)?;
         inverse_loss = Some(token_loss);
+
+        if let Some(teacher) = teacher {
+            if config.distillation.inverse_token_weight > 0.0 {
+                let teacher_spectrum_batch = teacher.spectrum_collator().collate(&spectra, device)?;
+                let teacher_causal_batch = teacher.causal_collator().collate(&peptides, device)?;
+                let teacher_clean = teacher
+                    .peptide_collator()
+                    .collate(&inverse_records, device, 0)?;
+                let teacher_output = teacher.inverse_forward_t(
+                    &teacher_causal_batch,
+                    &teacher_spectrum_batch,
+                    &teacher_clean.context,
+                    false,
+                )?;
+                let distillation = inverse_token_distillation_loss(
+                    &inverse_output.token_logits,
+                    Some(&teacher_output.token_logits.detach()),
+                )?
+                .context("inverse token distillation produced no loss")?;
+                let weighted =
+                    distillation.affine(config.distillation.inverse_token_weight, 0.0)?;
+                terms.push(("inverse_distillation", weighted.clone()));
+                total = (total + weighted)?;
+            }
+        }
 
         if config.inverse_ptm_mass_weight > 0.0 {
             let mass_loss = model.inverse_mass_loss(&inverse_output, &causal_batch)?;
@@ -2293,11 +2336,17 @@ mod tests {
             rt_weight: 0.2,
             ccs_weight: 0.3,
             ms2_weight: 0.4,
+            inverse_token_weight: 0.5,
         };
+        config.teacher_initialization_checkpoint = Some(PathBuf::from("teacher/initialization"));
         config.inverse_weight = 0.0;
         let restored: FoundationTrainingConfig =
             serde_yaml::from_value(serde_yaml::to_value(&config).unwrap()).unwrap();
         assert_eq!(restored.teacher_checkpoint, config.teacher_checkpoint);
+        assert_eq!(
+            restored.teacher_initialization_checkpoint,
+            config.teacher_initialization_checkpoint
+        );
         assert_eq!(restored.teacher_model, config.teacher_model);
         assert_eq!(restored.distillation, config.distillation);
         assert_eq!(restored.inverse_weight, 0.0);
