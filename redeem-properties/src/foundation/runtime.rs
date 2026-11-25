@@ -1074,4 +1074,160 @@ mod tests {
         assert!(token_allowed(FOUNDATION_DIFFUSION_EOS, true, false));
         assert!(!token_allowed(3, true, true));
     }
+
+    /// Greedy decoding re-runs the decoder on a growing compact prefix. Each
+    /// step must reproduce the teacher-forced next-token logits and PTM mass
+    /// at the same position, otherwise free generation diverges from the
+    /// objective that training optimizes.
+    #[test]
+    fn incremental_prefix_matches_teacher_forced_logits() {
+        use super::super::data::{
+            FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
+        };
+        use super::super::featurize::FoundationModification;
+
+        let mut config = FoundationModelConfig::default();
+        config.peptide = FoundationConfig {
+            max_sequence_len: 16,
+            graph_hidden_dim: 16,
+            graph_layers: 1,
+            model_dim: 32,
+            num_attention_heads: 4,
+            transformer_ff_dim: 64,
+            transformer_layers: 1,
+            contrastive_dim: 16,
+            dropout: 0.0,
+            ..config.peptide.clone()
+        };
+        config.inverse.model_dim = 32;
+        config.inverse.num_attention_heads = 4;
+        config.inverse.feed_forward_dim = 64;
+        config.inverse.spectrum_layers = 1;
+        config.inverse.decoder_layers = 2;
+        config.inverse.dropout = 0.0;
+        let model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            Vec::new(),
+            Device::Cpu,
+        )
+        .unwrap();
+
+        let mut peptidoform = PeptidoformInput::unmodified("PEPMTIDEK");
+        peptidoform
+            .modifications
+            .push(FoundationModification::mass_delta(3, 15.9949));
+        let record = FoundationTrainingRecord {
+            peptidoform: peptidoform.clone(),
+            retention_time: RetentionTimeLabels::default(),
+            ccs: None,
+            fragments: Vec::<FragmentTarget>::new(),
+            observed_spectrum_peaks: [175.119f32, 304.161, 401.214, 548.249, 663.276]
+                .iter()
+                .zip([0.3f32, 1.0, 0.6, 0.8, 0.2])
+                .map(|(&mz, intensity)| ObservedSpectrumPeak { mz, intensity })
+                .collect(),
+            context: TrainingContext {
+                charge: Some(2),
+                precursor_mz: Some(532.26),
+                nce: Some(27.0),
+                ..TrainingContext::default()
+            },
+            run_id: None,
+        };
+
+        let device = Device::Cpu;
+        let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
+        let spectrum = model.spectrum_collator.collate(&[spectrum], &device).unwrap();
+        let peptide = model
+            .peptide_collator
+            .collate(std::slice::from_ref(&record), &device, 0)
+            .unwrap();
+        let causal = model
+            .causal_collator
+            .collate(&[peptidoform.clone()], &device)
+            .unwrap();
+        let teacher = model
+            .inverse
+            .forward_t(&causal.input, &spectrum, &peptide.context, false)
+            .unwrap();
+        let teacher_logits = teacher.token_logits.squeeze(0).unwrap();
+        let teacher_mass = model
+            .inverse
+            .open_ptm_mass_prediction(&teacher)
+            .unwrap()
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        let row = FoundationDiffusionVocabulary
+            .encode_open_ptm(
+                &peptidoform,
+                model.config.inverse.max_tokens,
+                FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+            )
+            .unwrap();
+        let active = row
+            .tokens
+            .iter()
+            .position(|&token| token == FOUNDATION_DIFFUSION_EOS)
+            .unwrap()
+            + 1;
+        assert!(
+            row.modification_mask[..active].iter().any(|&m| m > 0.0),
+            "test peptide must exercise an open-PTM token"
+        );
+
+        let context = model
+            .inverse
+            .prepare_context(&spectrum, &peptide.context, false)
+            .unwrap();
+        for step in 0..active {
+            let input = compact_open_prefix(
+                &row.tokens[..step],
+                &row.modification_mass_scaled[..step],
+                &device,
+            )
+            .unwrap();
+            let output = model
+                .inverse
+                .forward_t_with_context(&input, &context, false)
+                .unwrap();
+            let incremental = output
+                .token_logits
+                .narrow(1, step, 1)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let expected = teacher_logits.get(step).unwrap().to_vec1::<f32>().unwrap();
+            let max_diff = incremental
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1.0e-4,
+                "step {step}: incremental logits differ from teacher forcing by {max_diff}"
+            );
+
+            let mass = model
+                .inverse
+                .open_ptm_mass_prediction(&output)
+                .unwrap()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()[step];
+            assert!(
+                (mass - teacher_mass[step]).abs() < 1.0e-4,
+                "step {step}: incremental PTM mass {mass} differs from teacher {}",
+                teacher_mass[step]
+            );
+        }
+    }
 }
