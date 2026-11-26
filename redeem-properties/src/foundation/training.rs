@@ -2909,4 +2909,82 @@ mod tests {
         }
         assert!(FoundationDistillationConfig::default().validate().is_ok());
     }
+
+    /// The forward RT/CCS/MS2 teacher term must appear only with a teacher, be zero
+    /// when all forward weights are zero, train the student, and leave the teacher frozen.
+    #[test]
+    fn forward_distillation_term_is_gated_and_teacher_frozen() {
+        let student = tiny_distillation_model(1, 1);
+        let teacher = tiny_distillation_model(2, 1);
+        let records = spectrum_records();
+        let base = staged_training_config(
+            &FoundationTrainingConfig::default(),
+            FoundationCurriculumStage::Property,
+        );
+        let run = |teacher: Option<&FoundationModel>, weight: f64| {
+            let mut staged = base.clone();
+            staged.distillation = FoundationDistillationConfig {
+                rt_weight: weight,
+                ccs_weight: weight,
+                ms2_weight: weight,
+                inverse_token_weight: 0.0,
+            };
+            batch_loss(
+                &student,
+                &records,
+                student.peptide_collator(),
+                &staged,
+                7,
+                false,
+                &Device::Cpu,
+                teacher,
+            )
+            .unwrap()
+        };
+        let term = |loss: &BatchLoss| {
+            loss.terms
+                .iter()
+                .find(|(name, _)| *name == "distillation")
+                .map(|(_, t)| t.clone())
+        };
+
+        assert!(term(&run(None, 0.5)).is_none(), "no teacher, no term");
+        let zero = term(&run(Some(&teacher), 0.0)).expect("term present with teacher");
+        assert!(zero.to_scalar::<f32>().unwrap().abs() < 1e-7);
+
+        let quarter = run(Some(&teacher), 0.25);
+        let half = term(&run(Some(&teacher), 0.5))
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        let weighted = term(&quarter).unwrap();
+        let quarter_value = weighted.to_scalar::<f32>().unwrap();
+        assert!(quarter_value.is_finite() && quarter_value > 0.0);
+        assert!(
+            (half - 2.0 * quarter_value).abs() <= 1e-4 * half.abs().max(1.0),
+            "forward distillation must scale linearly: {quarter_value} vs {half}"
+        );
+        let total = quarter.total.to_scalar::<f32>().unwrap();
+        let sum: f32 = quarter
+            .terms
+            .iter()
+            .map(|(_, t)| t.to_scalar::<f32>().unwrap())
+            .sum();
+        assert!(
+            (total - sum).abs() <= 1e-5 * total.abs().max(1.0),
+            "terms must sum to total: {total} vs {sum}"
+        );
+
+        let grads = weighted.backward().unwrap();
+        assert!(student
+            .varmap()
+            .all_vars()
+            .iter()
+            .any(|var| grads.get(var.as_tensor()).is_some()));
+        assert!(!teacher
+            .varmap()
+            .all_vars()
+            .iter()
+            .any(|var| grads.get(var.as_tensor()).is_some()));
+    }
 }
