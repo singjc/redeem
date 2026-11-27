@@ -642,11 +642,11 @@ struct NativeRtSpecialist {
 }
 
 impl NativeRtSpecialist {
-    fn new(model_dim: usize, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(model_dim: usize, hidden: usize, bottleneck: usize, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
-            hidden: nn::linear(2 * model_dim + 6, 640, vb.pp("hidden"))?,
-            bottleneck: nn::linear(640, 320, vb.pp("bottleneck"))?,
-            output: nn::linear(320, 1, vb.pp("output"))?,
+            hidden: nn::linear(2 * model_dim + 6, hidden, vb.pp("hidden"))?,
+            bottleneck: nn::linear(hidden, bottleneck, vb.pp("bottleneck"))?,
+            output: nn::linear(bottleneck, 1, vb.pp("output"))?,
         })
     }
 
@@ -809,9 +809,11 @@ impl NativeMs2Specialist {
         config: &FoundationConfig,
         residual_blend: bool,
         fragment_tokens: bool,
+        context_layers: usize,
+        fragment_layers: usize,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
-        let context_blocks = (0..3)
+        let context_blocks = (0..context_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -822,7 +824,7 @@ impl NativeMs2Specialist {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let fragment_blocks = (0..2)
+        let fragment_blocks = (0..fragment_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -1034,9 +1036,11 @@ impl PairAwareMobilitySpecialist {
         config: &FoundationConfig,
         auxiliary_heads: bool,
         length_mass: bool,
+        sizes: &FoundationSpecialistConfig,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
-        let blocks = (0..2)
+        let (hidden, bottleneck) = (sizes.mlp_hidden_dim, sizes.mlp_bottleneck_dim);
+        let blocks = (0..sizes.mobility_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -1064,21 +1068,21 @@ impl PairAwareMobilitySpecialist {
             pair_global_projection: nn::linear(PAIR_DIM, config.model_dim, vb.pp("pair_global"))?,
             input_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(4 * config.model_dim + 6, 640, vb.pp("hidden"))?,
-            bottleneck: nn::linear(640, 320, vb.pp("bottleneck"))?,
-            output: nn::linear(320, 1, vb.pp("output"))?,
+            hidden: nn::linear(4 * config.model_dim + 6, hidden, vb.pp("hidden"))?,
+            bottleneck: nn::linear(hidden, bottleneck, vb.pp("bottleneck"))?,
+            output: nn::linear(bottleneck, 1, vb.pp("output"))?,
             conformation_proxy: auxiliary_heads
-                .then(|| nn::linear(320, 14, vb.pp("conformation_proxy")))
+                .then(|| nn::linear(bottleneck, 14, vb.pp("conformation_proxy")))
                 .transpose()?,
             length_mass: length_mass
                 .then(|| {
                     // Exactly zero at initialization: the specialist starts as the historical one.
                     let weight = vb.get_with_hints(
-                        (640, MOBILITY_LENGTH_MASS_FEATURES),
+                        (hidden, MOBILITY_LENGTH_MASS_FEATURES),
                         "length_mass.weight",
                         nn::Init::Const(0.0),
                     )?;
-                    let bias = vb.get_with_hints(640, "length_mass.bias", nn::Init::Const(0.0))?;
+                    let bias = vb.get_with_hints(hidden, "length_mass.bias", nn::Init::Const(0.0))?;
                     Ok::<_, candle_core::Error>(Linear::new(weight, Some(bias)))
                 })
                 .transpose()?,
@@ -1324,7 +1328,14 @@ impl PairTaskPeptideModel {
                 .then(|| nn::linear(config.model_dim, 8, vb.pp("heads.chemistry_summary")))
                 .transpose()?,
             rt_specialist: (specialist_config.enabled && specialist_config.rt)
-                .then(|| NativeRtSpecialist::new(config.model_dim, vb.pp("specialists.rt")))
+                .then(|| {
+                    NativeRtSpecialist::new(
+                        config.model_dim,
+                        specialist_config.mlp_hidden_dim,
+                        specialist_config.mlp_bottleneck_dim,
+                        vb.pp("specialists.rt"),
+                    )
+                })
                 .transpose()?,
             ms2_specialist: (specialist_config.enabled && specialist_config.ms2)
                 .then(|| {
@@ -1332,6 +1343,8 @@ impl PairTaskPeptideModel {
                         &config,
                         specialist_config.ms2_residual_blend,
                         specialist_config.ms2_fragment_tokens,
+                        specialist_config.ms2_context_layers,
+                        specialist_config.ms2_fragment_layers,
                         vb.pp("specialists.ms2"),
                     )
                 })
@@ -1342,6 +1355,7 @@ impl PairTaskPeptideModel {
                         &config,
                         auxiliary_heads,
                         specialist_config.mobility_length_mass,
+                        &specialist_config,
                         vb.pp("specialists.mobility_ccs"),
                     )
                 })

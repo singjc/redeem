@@ -79,6 +79,37 @@ pub struct FoundationSpecialistConfig {
     /// the historical specialist with no new variables.
     #[serde(default)]
     pub mobility_length_mass: bool,
+    /// MS2 specialist context Transformer blocks. Default 3 (historical).
+    #[serde(default = "default_ms2_context_layers")]
+    pub ms2_context_layers: usize,
+    /// MS2 specialist fragment Transformer blocks. Default 2 (historical).
+    #[serde(default = "default_ms2_fragment_layers")]
+    pub ms2_fragment_layers: usize,
+    /// Mobility/CCS specialist Transformer blocks. Default 2 (historical).
+    #[serde(default = "default_mobility_layers")]
+    pub mobility_layers: usize,
+    /// Hidden width of the RT and mobility MLP heads. Default 640 (historical).
+    #[serde(default = "default_specialist_mlp_hidden")]
+    pub mlp_hidden_dim: usize,
+    /// Bottleneck width of the RT and mobility MLP heads. Default 320 (historical).
+    #[serde(default = "default_specialist_mlp_bottleneck")]
+    pub mlp_bottleneck_dim: usize,
+}
+
+fn default_ms2_context_layers() -> usize {
+    3
+}
+fn default_ms2_fragment_layers() -> usize {
+    2
+}
+fn default_mobility_layers() -> usize {
+    2
+}
+fn default_specialist_mlp_hidden() -> usize {
+    640
+}
+fn default_specialist_mlp_bottleneck() -> usize {
+    320
 }
 
 impl Default for FoundationSpecialistConfig {
@@ -91,6 +122,11 @@ impl Default for FoundationSpecialistConfig {
             ms2_residual_blend: true,
             ms2_fragment_tokens: false,
             mobility_length_mass: false,
+            ms2_context_layers: default_ms2_context_layers(),
+            ms2_fragment_layers: default_ms2_fragment_layers(),
+            mobility_layers: default_mobility_layers(),
+            mlp_hidden_dim: default_specialist_mlp_hidden(),
+            mlp_bottleneck_dim: default_specialist_mlp_bottleneck(),
         }
     }
 }
@@ -104,6 +140,7 @@ fn legacy_foundation_specialists() -> FoundationSpecialistConfig {
         ms2_residual_blend: false,
         ms2_fragment_tokens: false,
         mobility_length_mass: false,
+        ..FoundationSpecialistConfig::default()
     }
 }
 
@@ -906,6 +943,7 @@ fn no_corruption() -> FoundationCorruptionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn warm_start_requires_identical_rt_and_ccs_target_space() {
@@ -936,6 +974,90 @@ mod tests {
         let mut changed_policy = saved;
         changed_policy.rt.strategy = FoundationRegressionNormalizationStrategy::None;
         assert!(ensure_warm_start_target_space(saved, changed_policy).is_err());
+    }
+
+    #[test]
+    fn specialist_size_fields_default_to_historical_values() {
+        let legacy = "enabled: true\nrt: true\nms2: true\nmobility_ccs: true\nms2_residual_blend: true\nms2_fragment_tokens: false\nmobility_length_mass: false\n";
+        let parsed: FoundationSpecialistConfig = serde_yaml::from_str(legacy).unwrap();
+        assert_eq!(parsed, FoundationSpecialistConfig::default());
+        assert_eq!(
+            (
+                parsed.ms2_context_layers,
+                parsed.ms2_fragment_layers,
+                parsed.mobility_layers,
+                parsed.mlp_hidden_dim,
+                parsed.mlp_bottleneck_dim
+            ),
+            (3, 2, 2, 640, 320)
+        );
+    }
+
+    fn parameter_breakdown(config: FoundationModelConfig) -> BTreeMap<String, usize> {
+        let model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let mut groups = BTreeMap::new();
+        for (name, var) in model.varmap().data().lock().unwrap().iter() {
+            let group = if name.contains("specialists.") {
+                let rest = &name[name.find("specialists.").unwrap() + 12..];
+                format!("specialists.{}", rest.split('.').next().unwrap())
+            } else {
+                name.split('.').take(2).collect::<Vec<_>>().join(".")
+            };
+            *groups.entry(group).or_insert(0) += var.elem_count();
+        }
+        groups
+    }
+
+    /// v2 compact student: half the specialist blocks and half the inverse layers.
+    /// Layer-count reductions keep every remaining tensor shape-compatible with the teacher.
+    pub(crate) fn compact_v2_config() -> FoundationModelConfig {
+        let mut config = FoundationModelConfig::default();
+        config.peptide.graph_layers = 3;
+        config.peptide.transformer_layers = 4;
+        config.specialists.ms2_context_layers = 1;
+        config.specialists.ms2_fragment_layers = 1;
+        config.specialists.mobility_layers = 1;
+        config.inverse.spectrum_layers = 3;
+        config.inverse.decoder_layers = 3;
+        config
+    }
+
+    #[test]
+    fn compact_specialists_and_inverse_shrink_parameter_count() {
+        let teacher = parameter_breakdown(FoundationModelConfig::default());
+        let mut v1 = FoundationModelConfig::default();
+        v1.peptide.graph_layers = 3;
+        v1.peptide.transformer_layers = 4;
+        let v1 = parameter_breakdown(v1);
+        let v2 = parameter_breakdown(compact_v2_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        let specialists = |g: &BTreeMap<String, usize>| {
+            g.iter()
+                .filter(|(k, _)| k.starts_with("specialists."))
+                .map(|(_, v)| v)
+                .sum::<usize>()
+        };
+        for (group, count) in &v2 {
+            println!(
+                "PARAMS\t{group}\tteacher={}\tv1={}\tv2={count}",
+                teacher.get(group).copied().unwrap_or(0),
+                v1.get(group).copied().unwrap_or(0)
+            );
+        }
+        println!(
+            "PARAMS\tTOTAL\tteacher={}\tv1={}\tv2={}",
+            total(&teacher),
+            total(&v1),
+            total(&v2)
+        );
+        assert!(specialists(&v2) * 2 <= specialists(&v1) + 1_000_000);
+        assert!(total(&v2) < total(&v1));
     }
 
     #[test]
