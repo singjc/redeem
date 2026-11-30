@@ -97,6 +97,12 @@ pub struct FoundationTrainingConfig {
     pub conformation_proxy_weight: f64,
     pub epochs: usize,
     pub early_stopping_patience: usize,
+    /// Do not early-stop before this many completed epochs. Historical configs use zero.
+    #[serde(default)]
+    pub early_stopping_min_epochs: usize,
+    /// Minimum validation-loss improvement required to reset patience. Historical configs use zero.
+    #[serde(default)]
+    pub early_stopping_min_delta: f64,
     pub seed: u64,
     /// Opt-in CUDA device RNG seed, set once before model creation. It changes weight
     /// initialization and all later device-side random draws. `None` keeps Candle's
@@ -177,6 +183,8 @@ impl Default for FoundationTrainingConfig {
             conformation_proxy_weight: 0.10,
             epochs: 20,
             early_stopping_patience: 4,
+            early_stopping_min_epochs: 0,
+            early_stopping_min_delta: 0.0,
             seed: 20_261_006,
             init_seed: None,
             save_epoch_checkpoints: false,
@@ -221,6 +229,16 @@ impl FoundationTrainingConfig {
         if self.batch_size == 0 || self.epochs == 0 || self.early_stopping_patience == 0 {
             anyhow::bail!(
                 "foundation batch_size, epochs, and early_stopping_patience must be positive"
+            );
+        }
+        if self.early_stopping_min_epochs > self.epochs {
+            anyhow::bail!(
+                "foundation early_stopping_min_epochs must not exceed epochs"
+            );
+        }
+        if !(self.early_stopping_min_delta >= 0.0 && self.early_stopping_min_delta.is_finite()) {
+            anyhow::bail!(
+                "foundation early_stopping_min_delta must be finite and non-negative"
             );
         }
         if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
@@ -918,7 +936,9 @@ pub fn train_foundation_model(
             optional_metric(validation_metrics.generation_sequence_exact_rate),
         );
 
-        if validation_losses.total < best_validation_loss {
+        let validation_improved = validation_losses.total + training.early_stopping_min_delta
+            < best_validation_loss;
+        if validation_improved {
             best_validation_loss = validation_losses.total;
             epochs_without_improvement = 0;
             let metadata = checkpoint_metadata(
@@ -930,7 +950,7 @@ pub fn train_foundation_model(
                 best_validation_loss,
             );
             model.save_checkpoint(output_dir, &metadata)?;
-        } else {
+        } else if completed_epochs >= training.early_stopping_min_epochs {
             epochs_without_improvement += 1;
             if epochs_without_improvement >= training.early_stopping_patience {
                 break;
@@ -2551,6 +2571,40 @@ mod tests {
         assert_eq!(restored.init_seed, None);
         assert!(!restored.save_epoch_checkpoints);
         assert_eq!(restored.term_gradient_probe_every, None);
+    }
+
+    #[test]
+    fn early_stopping_guards_preserve_legacy_defaults_and_reject_invalid_values() {
+        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .remove(&serde_yaml::Value::String(
+                "early_stopping_min_epochs".into(),
+            ));
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .remove(&serde_yaml::Value::String(
+                "early_stopping_min_delta".into(),
+            ));
+        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(restored.early_stopping_min_epochs, 0);
+        assert_eq!(restored.early_stopping_min_delta, 0.0);
+
+        let mut config = FoundationTrainingConfig::default();
+        config.epochs = 60;
+        config.early_stopping_min_epochs = 30;
+        config.early_stopping_min_delta = 1.0e-4;
+        config.validate().unwrap();
+
+        config.early_stopping_min_epochs = 61;
+        assert!(config.validate().is_err());
+        config.early_stopping_min_epochs = 30;
+        config.early_stopping_min_delta = -1.0;
+        assert!(config.validate().is_err());
+        config.early_stopping_min_delta = f64::NAN;
+        assert!(config.validate().is_err());
     }
 
     #[test]
