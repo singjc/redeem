@@ -4,8 +4,8 @@
 //! proved useful during the foundation-model research: local chemistry is encoded
 //! per residue, four learned task tokens join the residue sequence, and an explicit
 //! O(L^2) pair state both biases attention and is updated from residue interactions.
-//! Historical checkpoint compatibility remains quarantined in `checkpoint_compat`;
-//! this module owns only the current production implementation.
+//! Historical checkpoint implementations remain private in the historical-checkpoint
+//! modules; this module owns only the current production implementation.
 
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{FoundationCcsContextMode, FoundationConfig};

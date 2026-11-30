@@ -1,13 +1,12 @@
 //! Production foundation-model surface.
 //!
 //! [`FoundationModel`] is the stable train-from-scratch and inference path for the
-//! joint forward/inverse model. Historical accepted RT/MS2 and CCS checkpoints
-//! remain available through [`FoundationPredictor`] for compatibility and parity.
+//! joint forward/inverse model. Historical checkpoint implementations remain
+//! private compatibility details.
 
 mod auxiliary_supervision;
 mod causal;
 pub mod ccs_physics;
-mod checkpoint_compat;
 pub mod chemistry;
 pub mod collate;
 pub mod config;
@@ -46,7 +45,6 @@ mod multimodal_v0520;
 pub mod normalization;
 pub mod optimizer;
 mod pair_encoder;
-pub mod predictor;
 mod research_v0520;
 pub mod rt_harmonization;
 pub mod runtime;
@@ -209,8 +207,6 @@ pub use normalization::{
     FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
     FoundationTargetNormalizationConfig,
 };
-
-pub use predictor::{FoundationPredictor, FoundationPredictorConfig};
 
 pub use research_v0520::{
     ResearchForwardPrediction, ResearchMobilityPrediction, ResearchV0520Forward,

@@ -10,22 +10,26 @@ use super::causal::{
 };
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::config::{FoundationCcsContextMode, FoundationConfig, FoundationMs2OutputActivation};
-use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
+use super::data::{
+    FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
+};
 use super::diffusion::{
-    foundation_diffusion_token_residue, FoundationDiffusionConfig, FoundationDiffusionVocabulary,
-    FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
+    foundation_diffusion_token_residue, foundation_peptidoform_neutral_mass,
+    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS,
+    FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
     FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
     FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
-use super::featurize::PeptidoformInput;
+use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
     FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
 };
 use super::normalization::FoundationTargetNormalizationConfig;
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
-use super::predictor::prediction_record;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
-use crate::models::model_interface::{PredictionInput, PredictionModel, PredictionOutput};
+use crate::models::model_interface::{
+    PredictionInput, PredictionModificationSite, PredictionModel, PredictionOutput,
+};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
@@ -35,6 +39,7 @@ use std::fs;
 use std::path::Path;
 
 const CHECKPOINT_SCHEMA: &str = "redeem.foundation.model";
+const PROTON_MASS_DA: f64 = 1.007_276_466_77;
 
 /// Production peptide representation used by the end-to-end foundation model.
 ///
@@ -940,10 +945,109 @@ fn no_corruption() -> FoundationCorruptionConfig {
     }
 }
 
+pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
+    if input.sequence.is_empty() {
+        anyhow::bail!("foundation prediction sequence cannot be empty");
+    }
+    let charge = input.charge.filter(|charge| *charge > 0).ok_or_else(|| {
+        anyhow::anyhow!("foundation RT/CCS/MS2 prediction requires positive charge")
+    })?;
+    let peptide_len = input.sequence.chars().count();
+    let modifications = input
+        .modifications
+        .iter()
+        .map(|modification| {
+            let (site, residue_index) = match modification.site {
+                PredictionModificationSite::Residue(index) => {
+                    if index >= peptide_len {
+                        anyhow::bail!(
+                            "foundation prediction modification residue index {index} is outside peptide length {peptide_len}"
+                        );
+                    }
+                    (FoundationModificationSite::Residue(index), index)
+                }
+                PredictionModificationSite::NTerm => (FoundationModificationSite::NTerm, 0),
+                PredictionModificationSite::CTerm => (
+                    FoundationModificationSite::CTerm,
+                    peptide_len.saturating_sub(1),
+                ),
+            };
+            Ok(match modification.unimod_id {
+                Some(unimod_id) => FoundationModification::unimod(
+                    site,
+                    residue_index,
+                    unimod_id,
+                    modification.mass_delta,
+                ),
+                None => FoundationModification::mass_delta_at_site(
+                    site,
+                    residue_index,
+                    modification.mass_delta,
+                ),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let peptidoform = PeptidoformInput {
+        sequence: input.sequence.clone(),
+        modifications,
+    };
+
+    let precursor_mz = match input.precursor_mz {
+        Some(mz) if mz.is_finite() && mz > 0.0 => mz,
+        Some(mz) => anyhow::bail!(
+            "foundation prediction precursor m/z must be positive and finite, got {mz}"
+        ),
+        None => {
+            let neutral_mass =
+                foundation_peptidoform_neutral_mass(&peptidoform).map_err(anyhow::Error::msg)?;
+            ((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32
+        }
+    };
+
+    Ok(FoundationTrainingRecord {
+        peptidoform,
+        retention_time: RetentionTimeLabels::default(),
+        ccs: None,
+        fragments: Vec::new(),
+        observed_spectrum_peaks: Vec::new(),
+        context: TrainingContext {
+            charge: Some(charge),
+            precursor_mz: Some(precursor_mz),
+            nce: input.nce.filter(|value| value.is_finite()),
+            instrument_id: input.instrument_id,
+            instrument_name: input.instrument_name.clone(),
+            ion_mobility: None,
+            gradient_seconds: None,
+        },
+        run_id: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn production_input_maps_terminal_and_residue_modifications() {
+        let mut input = PredictionInput::unmodified("PEPTIDE");
+        input.charge = Some(2);
+        input.modifications = vec![
+            crate::models::model_interface::PredictionModification {
+                site: PredictionModificationSite::Residue(2),
+                mass_delta: 15.994_915,
+                unimod_id: Some(35),
+            },
+            crate::models::model_interface::PredictionModification {
+                site: PredictionModificationSite::NTerm,
+                mass_delta: 42.010_567,
+                unimod_id: Some(1),
+            },
+        ];
+        let record = prediction_record(&input).unwrap();
+        assert_eq!(record.peptidoform.modifications.len(), 2);
+        assert!(record.context.precursor_mz.unwrap() > 0.0);
+    }
 
     #[test]
     fn warm_start_requires_identical_rt_and_ccs_target_space() {
