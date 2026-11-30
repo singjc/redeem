@@ -1069,6 +1069,42 @@ mod tests {
         config
     }
 
+    /// v4 compact candidate: retain both forward and inverse paths while using
+    /// the requested narrow inverse width/depth. The peptide path stays at v3
+    /// widths so forward-head and encoder warm starts remain shape-compatible.
+    pub(crate) fn compact_v4_config() -> FoundationModelConfig {
+        let mut config = compact_v3_config();
+        config.inverse.model_dim = 128;
+        config.inverse.num_attention_heads = 8;
+        config.inverse.feed_forward_dim = 512;
+        config.inverse.spectrum_layers = 2;
+        config.inverse.decoder_layers = 2;
+        config
+    }
+
+    #[test]
+    fn compact_v4_requested_inverse_shape_and_parameter_count() {
+        let v3 = parameter_breakdown(compact_v3_config());
+        let v4 = parameter_breakdown(compact_v4_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        for (group, count) in &v4 {
+            println!(
+                "PARAMS\\tV4_GROUP\\t{group}\\tv3={}\\tv4={count}",
+                v3.get(group).copied().unwrap_or(0)
+            );
+        }
+        println!(
+            "PARAMS\\tV4_CANDIDATE\\ttotal_v3={}\\ttotal_v4={}",
+            total(&v3),
+            total(&v4)
+        );
+        assert_eq!(compact_v4_config().inverse.model_dim, 128);
+        assert_eq!(compact_v4_config().inverse.feed_forward_dim, 512);
+        assert_eq!(compact_v4_config().inverse.spectrum_layers, 2);
+        assert_eq!(compact_v4_config().inverse.decoder_layers, 2);
+        assert!(total(&v4) < total(&v3));
+    }
+
     #[test]
     fn compact_v3_encoder_reduction_has_shape_compatible_widths() {
         let v2 = parameter_breakdown(compact_v2_config());
