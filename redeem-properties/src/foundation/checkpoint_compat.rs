@@ -1,7 +1,9 @@
 //! Private compatibility implementation for the accepted foundation checkpoints.
 //!
 //! This file intentionally quarantines the historical architecture lineage required
-//! to load already-trained checkpoints. Production callers use `FoundationPredictor`;
+//! to load already-trained checkpoints. Legacy compatibility callers use
+//! `FoundationPredictor`. Current trainable and compact inference uses
+//! `FoundationModel`.
 //! none of these versioned implementation names are part of the public API.
 #![allow(dead_code, unused_imports, unused_variables)]
 
