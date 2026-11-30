@@ -1060,6 +1060,38 @@ mod tests {
         assert!(total(&v2) < total(&v1));
     }
 
+    /// v3 feasibility candidate: halve the remaining peptide interaction depth while
+    /// retaining every width and all v2 specialist/inverse settings.
+    pub(crate) fn compact_v3_config() -> FoundationModelConfig {
+        let mut config = compact_v2_config();
+        config.peptide.graph_layers = 2;
+        config.peptide.transformer_layers = 2;
+        config
+    }
+
+    #[test]
+    fn compact_v3_encoder_reduction_has_shape_compatible_widths() {
+        let v2 = parameter_breakdown(compact_v2_config());
+        let v3 = parameter_breakdown(compact_v3_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        let v2_total = total(&v2);
+        let v3_total = total(&v3);
+        println!(
+            "PARAMS\\tV3_CANDIDATE\\ttotal_v2={}\\ttotal_v3={}\\tencoder_v2={}\\tencoder_v3={}",
+            v2_total,
+            v3_total,
+            v2.get("peptide.encoder").copied().unwrap_or(0),
+            v3.get("peptide.encoder").copied().unwrap_or(0)
+        );
+        assert_eq!(compact_v3_config().peptide.model_dim, compact_v2_config().peptide.model_dim);
+        assert_eq!(
+            compact_v3_config().peptide.transformer_ff_dim,
+            compact_v2_config().peptide.transformer_ff_dim
+        );
+        assert!(v3_total < v2_total);
+        assert!(v3.get("peptide.encoder").copied().unwrap_or(0) < v2.get("peptide.encoder").copied().unwrap_or(0));
+    }
+
     #[test]
     fn default_model_is_deep_and_cross_modal_dimensions_are_valid() {
         let config = FoundationModelConfig::default();
