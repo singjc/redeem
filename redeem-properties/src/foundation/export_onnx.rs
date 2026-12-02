@@ -321,6 +321,51 @@ pub fn build_foundation_atom_input_gemm_graph(
     Ok(graph)
 }
 
+/// Build the next executable operation in the production pair encoder.
+///
+/// `pair_encoder::encode_residues` applies the flattened `[B*L,A,H]` atom mask after
+/// `chemistry.atom_input`. This slice restores the public four-dimensional atom-hidden
+/// boundary and uses ONNX broadcasting for `hidden * atom_mask[..., None]`.
+pub fn build_foundation_atom_mask_graph(
+    metadata: &FoundationCheckpointMetadata,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let atom_count = metadata.model.peptide.max_atoms_per_residue;
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_atom_mask");
+    let atom_hidden = graph.add_input(
+        "atom_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("sequence"),
+            Dim::from(atom_count),
+            Dim::from(hidden),
+        ]),
+    );
+    let atom_mask = graph.add_input(
+        "atom_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("sequence"),
+            Dim::from(atom_count),
+        ]),
+    );
+    let expanded_mask = ops::unsqueeze_axes(&mut graph, atom_mask, &[3], "atom_mask_expanded")?;
+    let output = ops::mul(&mut graph, atom_hidden, expanded_mask, "masked_atom_hidden")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("sequence"),
+            Dim::from(atom_count),
+            Dim::from(hidden),
+        ]),
+    ));
+    Ok(graph)
+}
+
 /// Build one checkpoint-backed masked residual linear block.
 ///
 /// The block is the executable primitive shared by the graph-message path: callers provide
@@ -666,6 +711,33 @@ mod tests {
                 "chemistry.atom_input.weight",
                 "chemistry.atom_input.bias"
             ]
+        );
+    }
+
+    #[test]
+    fn atom_mask_is_applied_to_four_dimensional_atom_hidden_state() {
+        let metadata = metadata();
+        let graph = build_foundation_atom_mask_graph(&metadata).unwrap();
+
+        assert_eq!(graph.name(), "redeem_foundation_atom_mask");
+        assert_eq!(graph.inputs().len(), 2);
+        assert_eq!(graph.inputs()[0].name, "atom_hidden");
+        assert_eq!(graph.inputs()[0].shape.dims.len(), 4);
+        assert_eq!(graph.inputs()[1].name, "atom_mask");
+        assert_eq!(graph.inputs()[1].shape.dims.len(), 3);
+        assert_eq!(graph.outputs()[0].name, "masked_atom_hidden");
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 4);
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .map(|node| node.op_type.as_str())
+                .collect::<Vec<_>>(),
+            ["Unsqueeze", "Mul"]
+        );
+        assert_eq!(
+            graph.nodes()[1].inputs,
+            ["atom_hidden", "atom_mask_expanded"]
         );
     }
 
