@@ -130,7 +130,9 @@ pub use export::{
     FoundationExportManifest, prepare_foundation_forward_export,
 };
 #[cfg(feature = "onnx-export")]
-pub use export_onnx::build_foundation_input_graph;
+pub use export_onnx::{
+    build_foundation_forward_graph, build_foundation_input_graph, FoundationExportInitializers,
+};
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,
     PeptidoformInput, exact_graph_modification_for,
