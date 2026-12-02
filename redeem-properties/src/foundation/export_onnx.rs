@@ -2129,6 +2129,83 @@ pub fn build_foundation_post_encoder_graph(
     Ok(graph)
 }
 
+/// Compose the native post-encoder boundary with the RT specialist.
+///
+/// The six inputs are intentionally unchanged from `build_foundation_post_encoder_graph`.
+/// Only the specialist's explicit six-element context is added. The specialist consumes the
+/// post-encoder's normalized hidden state, rather than re-exposing or fabricating an upstream
+/// hidden input.
+pub fn build_foundation_rt_composed_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
+    let specialist = build_foundation_rt_specialist_graph(metadata, tensors)?;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let model_dim = metadata.model.peptide.model_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_rt_composed");
+
+    for input in post_encoder.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    let rt_context = specialist
+        .inputs()
+        .iter()
+        .find(|input| input.name == "rt_context")
+        .expect("RT specialist graph must expose rt_context");
+    graph.add_input(&rt_context.name, rt_context.elem_type, rt_context.shape.clone());
+
+    compose_fragment(
+        &mut graph,
+        &post_encoder,
+        "post_encoder",
+        HashMap::from([
+            ("contextual_task_tokens".to_string(), "contextual_task_tokens".to_string()),
+            ("residue_embeddings".to_string(), "residue_embeddings".to_string()),
+            ("relative_pair_chemistry".to_string(), "relative_pair_chemistry".to_string()),
+            ("relative_pair_features".to_string(), "relative_pair_features".to_string()),
+            ("token_mask".to_string(), "token_mask".to_string()),
+            ("pair_mask".to_string(), "pair_mask".to_string()),
+        ]),
+        HashMap::from([
+            ("normalized_hidden".to_string(), "normalized_hidden".to_string()),
+            ("pair_state".to_string(), "pair_state".to_string()),
+        ]),
+    );
+    compose_fragment(
+        &mut graph,
+        &specialist,
+        "rt_specialist",
+        HashMap::from([
+            ("hidden".to_string(), "normalized_hidden".to_string()),
+            ("rt_context".to_string(), "rt_context".to_string()),
+        ]),
+        HashMap::from([("rt".to_string(), "rt".to_string())]),
+    );
+
+    graph.add_output(Value::new(
+        "rt",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
+    ));
+    graph.add_output(Value::new(
+        "normalized_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    ));
+    graph.add_output(Value::new(
+        "pair_state",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(128usize),
+        ]),
+    ));
+    Ok(graph)
+}
+
 fn compose_fragment(
     graph: &mut OnnxGraph,
     fragment: &OnnxGraph,
@@ -4366,6 +4443,21 @@ mod tests {
             "output.residue_norm.bias".to_string(),
             Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
         );
+        let rt_hidden = metadata.model.specialists.mlp_hidden_dim;
+        let rt_bottleneck = metadata.model.specialists.mlp_bottleneck_dim;
+        for (name, shape) in [
+            ("specialists.rt.hidden.weight", vec![rt_hidden, 2 * model_dim + 6]),
+            ("specialists.rt.hidden.bias", vec![rt_hidden]),
+            ("specialists.rt.bottleneck.weight", vec![rt_bottleneck, rt_hidden]),
+            ("specialists.rt.bottleneck.bias", vec![rt_bottleneck]),
+            ("specialists.rt.output.weight", vec![1, rt_bottleneck]),
+            ("specialists.rt.output.bias", vec![1]),
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
         let table = FoundationTensorTable::from_tensors(tensors);
         let graph = build_foundation_pair_interaction_chain_graph(&metadata, &table).unwrap();
         assert_eq!(
@@ -4416,6 +4508,30 @@ mod tests {
         assert_eq!(post_encoder.outputs()[0].shape.dims.len(), 3);
         assert_eq!(post_encoder.outputs()[1].shape.dims.len(), 4);
         assert!(post_encoder.has_initializer("output.residue_norm.weight"));
+
+        let composed = build_foundation_rt_composed_graph(&metadata, &table).unwrap();
+        assert_eq!(
+            composed.inputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(),
+            [
+                "contextual_task_tokens",
+                "residue_embeddings",
+                "relative_pair_chemistry",
+                "relative_pair_features",
+                "token_mask",
+                "pair_mask",
+                "rt_context",
+            ]
+        );
+        assert_eq!(
+            composed.outputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(),
+            ["rt", "normalized_hidden", "pair_state"]
+        );
+        assert_eq!(composed.outputs()[0].shape.dims, vec![Dim::from("batch"), Dim::from(1usize)]);
+        assert!(composed.nodes().iter().any(|node| {
+            node.inputs.contains(&"normalized_hidden".to_string())
+                && node.inputs.contains(&"specialists.rt.hidden.weight".to_string())
+        }));
+        assert!(composed.has_initializer("specialists.rt.output.bias"));
     }
 
     #[test]
