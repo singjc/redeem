@@ -518,6 +518,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
             Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
         );
     }
+    let fragment_hidden_name = features.name.clone();
     let presence_logits = ops::linear(
         &mut graph,
         features.clone(),
@@ -590,7 +591,17 @@ pub fn build_foundation_ms2_specialist_head_graph(
     };
     let prediction = ops::mul(&mut graph, presence, intensity, "factorized_ms2")?;
     let mask = ops::unsqueeze_axes(&mut graph, cleavage_mask, &[2], "cleavage_mask_expanded")?;
-    let output = ops::mul(&mut graph, prediction, mask, "ms2")?;
+    let output = ops::mul(&mut graph, prediction.clone(), mask, "ms2")?;
+    graph.add_output(Value::new(
+        prediction.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]),
+    ));
+    graph.add_output(Value::new(
+        fragment_hidden_name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+    ));
     graph.add_output(Value::new(
         output.name,
         TensorElementType::Float32,
@@ -2256,9 +2267,9 @@ pub fn build_foundation_ms2_composed_graph(
             "native MS2 specialist is disabled in checkpoint configuration".into(),
         ));
     }
-    if specialist_config.ms2_fragment_tokens || specialist_config.ms2_residual_blend {
+    if specialist_config.ms2_fragment_tokens {
         return Err(candle_onnx_export::Error::InvalidGraph(
-            "native MS2 composed export requires the fragment-token and residual-blend slices; full forward remains blocked until those exact checkpoint paths are lowered".into(),
+            "native MS2 composed export does not support fragment-token mode".into(),
         ));
     }
     let mut graph = OnnxGraph::new("redeem_foundation_ms2_composed");
@@ -2288,6 +2299,12 @@ pub fn build_foundation_ms2_composed_graph(
         ("specialists.ms2.context_projection.bias", vec![d]),
         ("specialists.ms2.input_norm.weight", vec![d]),
         ("specialists.ms2.input_norm.bias", vec![d]),
+        ("heads.ms2.hidden.weight", vec![metadata.model.peptide.transformer_ff_dim, 3 * d]),
+        ("heads.ms2.hidden.bias", vec![metadata.model.peptide.transformer_ff_dim]),
+        ("heads.ms2.output.weight", vec![channels, metadata.model.peptide.transformer_ff_dim]),
+        ("heads.ms2.output.bias", vec![channels]),
+        ("specialists.ms2.blend_gate.weight", vec![channels, d]),
+        ("specialists.ms2.blend_gate.bias", vec![channels]),
     ] {
         let init = tensors
             .initializer(name, name)
@@ -2391,10 +2408,57 @@ pub fn build_foundation_ms2_composed_graph(
             ("ms2_embedding".into(), ms2_embedding.name),
             ("cleavage_mask".into(), "cleavage_mask".into()),
         ]),
-        HashMap::from([("ms2".into(), "ms2".into())]),
+        HashMap::from([
+            ("ms2".into(), "specialist_ms2_masked".into()),
+            ("factorized_ms2".into(), "factorized_ms2".into()),
+            (
+                format!(
+                    "fragment_transformer_{}",
+                    specialist_config.ms2_fragment_layers.saturating_sub(1)
+                ),
+                "fragment_hidden".into(),
+            ),
+        ]),
     );
+    let left = ops::slice_i64(&mut graph, Value::new("normalized_hidden", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)])), &[1], &[4], Some(&[tokens as i64 - 1]), None, "base_left")?;
+    let right = ops::slice_i64(&mut graph, Value::new("normalized_hidden", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)])), &[1], &[5], Some(&[tokens as i64]), None, "base_right")?;
+    let base_task = ops::slice_i64(&mut graph, Value::new("normalized_hidden", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)])), &[1], &[1], Some(&[2]), None, "base_task_slice")?;
+    let base_task = ops::squeeze_axes(&mut graph, base_task, &[1], "base_task")?;
+    let base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
+    graph.add_initializer(TensorData::from_i64("base_task_shape", &[3], &[ -1, -1, d as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Expand", "base_task_broadcast", vec!["base_task_expanded".into(), "base_task_shape".into()], vec![]);
+    let base_task = Value::new("base_task_broadcast", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]));
+    let base_features = ops::concat(&mut graph, &[left, right, base_task], 2, "base_features")?;
+    let base_hidden = ops::linear(&mut graph, base_features, "heads.ms2.hidden.weight", Some("heads.ms2.hidden.bias"), "base_hidden_linear")?;
+    let base_hidden = ops::relu(&mut graph, base_hidden, "base_hidden")?;
+    let base_logits = ops::linear(&mut graph, base_hidden, "heads.ms2.output.weight", Some("heads.ms2.output.bias"), "base_logits")?;
+    let base = match metadata.model.peptide.ms2_output_activation {
+        FoundationMs2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
+        FoundationMs2OutputActivation::SoftplusV0138 => {
+            graph.add_initializer(TensorData::from_f32("base_softplus_beta", &[], &[5.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+            graph.add_initializer(TensorData::from_f32("base_softplus_one", &[], &[1.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+            add_raw_node(&mut graph, "Mul", "base_scaled", vec!["base_logits".into(), "base_softplus_beta".into()], vec![]);
+            add_raw_node(&mut graph, "Exp", "base_exp", vec!["base_scaled".into()], vec![]);
+            add_raw_node(&mut graph, "Add", "base_exp_one", vec!["base_exp".into(), "base_softplus_one".into()], vec![]);
+            add_raw_node(&mut graph, "Log", "base_log", vec!["base_exp_one".into()], vec![]);
+            add_raw_node(&mut graph, "Div", "base_output", vec!["base_log".into(), "base_softplus_beta".into()], vec![]);
+            Value::new("base_output", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]))
+        }
+    };
+    let gate_logits = ops::linear(&mut graph, Value::new("fragment_hidden", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)])), "specialists.ms2.blend_gate.weight", Some("specialists.ms2.blend_gate.bias"), "blend_gate_logits")?;
+    let gate = ops::sigmoid(&mut graph, gate_logits, "blend_gate_sigmoid")?;
+    graph.add_initializer(TensorData::from_f32("blend_gate_two", &[], &[2.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_f32("blend_gate_minus_one", &[], &[-1.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Mul", "blend_gate_scaled", vec![gate.name.clone(), "blend_gate_two".into()], vec![]);
+    add_raw_node(&mut graph, "Add", "blend_gate_affine", vec!["blend_gate_scaled".into(), "blend_gate_minus_one".into()], vec![]);
+    add_raw_node(&mut graph, "Sub", "ms2_delta", vec!["factorized_ms2".into(), "base_output".into()], vec![]);
+    add_raw_node(&mut graph, "Mul", "ms2_delta_blended", vec!["blend_gate_affine".into(), "ms2_delta".into()], vec![]);
+    add_raw_node(&mut graph, "Add", "ms2_blended", vec!["base_output".into(), "ms2_delta_blended".into()], vec![]);
+    add_raw_node(&mut graph, "Relu", "ms2_blended_relu", vec!["ms2_blended".into()], vec![]);
+    let mask = ops::unsqueeze_axes(&mut graph, Value::new("cleavage_mask", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")])), &[2], "final_cleavage_mask")?;
+    let output = ops::mul(&mut graph, Value::new("ms2_blended_relu", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)])), mask, "ms2")?;
     graph.add_output(Value::new(
-        "ms2",
+        output.name,
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
