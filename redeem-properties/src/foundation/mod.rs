@@ -16,6 +16,8 @@ pub mod dataset;
 pub mod diffusion;
 pub mod experiment;
 pub mod export;
+#[cfg(feature = "onnx-export")]
+pub mod export_onnx;
 pub mod featurize;
 pub mod fragment_likelihood;
 pub mod fragment_relation;
@@ -127,6 +129,8 @@ pub use export::{
     FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY, FOUNDATION_EXPORT_SCHEMA_VERSION,
     FoundationExportManifest, prepare_foundation_forward_export,
 };
+#[cfg(feature = "onnx-export")]
+pub use export_onnx::build_foundation_input_graph;
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,
     PeptidoformInput, exact_graph_modification_for,

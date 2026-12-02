@@ -57,12 +57,18 @@ version = "0.8.4"
 default-features = false
 features = []
 
+[dependencies.candle-onnx-export]
+package = "candle-onnx-export"
+path = "../../candle/candle-onnx-export"
+optional = true
+
 [features]
 default = ["legacy-peptdeep-models", "pretrained-download"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 embed-pretrained = ["include_dir"]
 legacy-peptdeep-models = []
 pretrained-download = ["dep:reqwest", "dep:zip"]
+onnx-export = ["dep:candle-onnx-export"]
 
 
 [lib]
