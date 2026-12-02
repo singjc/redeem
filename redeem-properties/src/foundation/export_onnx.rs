@@ -820,6 +820,101 @@ pub fn build_foundation_ccs_specialist_graph(
     Ok(graph)
 }
 
+/// Build one native mobility-specialist Transformer block.
+///
+/// This is deliberately a boundary graph rather than an implicit splice into the CCS head:
+/// the production specialist applies `transformer.{index}` to `[B,L,D]` states after
+/// `ccs_input_norm`.  Every parameter is loaded from that exact checkpoint namespace and the
+/// graph preserves the masked `[B,L,D]` contract.
+pub fn build_foundation_mobility_transformer_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    index: usize,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let d = metadata.model.peptide.model_dim;
+    let heads = metadata.model.peptide.num_attention_heads;
+    let ff = metadata.model.peptide.transformer_ff_dim;
+    if d == 0 || heads == 0 || d % heads != 0 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "mobility transformer requires positive divisible model dimensions".into(),
+        ));
+    }
+    let h = d / heads;
+    let names = [
+        (format!("specialists.mobility_ccs.transformer.{index}.attention_norm.weight"), vec![d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention_norm.bias"), vec![d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention.query.weight"), vec![d, d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention.key.weight"), vec![d, d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention.value.weight"), vec![d, d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention.output.weight"), vec![d, d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.attention.output.bias"), vec![d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_norm.weight"), vec![d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_norm.bias"), vec![d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_in.weight"), vec![ff, d]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_in.bias"), vec![ff]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_out.weight"), vec![d, ff]),
+        (format!("specialists.mobility_ccs.transformer.{index}.ff_out.bias"), vec![d]),
+    ];
+    let mut graph = OnnxGraph::new(&format!("redeem_foundation_mobility_transformer_{index}"));
+    graph.add_input("hidden", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]));
+    graph.add_input("token_mask", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]));
+    for (name, expected) in names {
+        let init = tensors.initializer(name.as_str(), name.as_str()).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+        if init.dims != expected.iter().map(|v| *v as i64).collect::<Vec<_>>() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!("{name} has shape {:?}, expected {expected:?}", init.dims)));
+        }
+        graph.add_initializer(init);
+    }
+    for (name, values) in [
+        ("shape.flat", vec![-1, d as i64]),
+        ("shape.hidden", vec![-1, -1, d as i64]),
+        ("shape.heads", vec![-1, -1, heads as i64, h as i64]),
+    ] {
+        graph.add_initializer(TensorData::from_i64(name, &[values.len() as i64], &values).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    }
+    for (name, value) in [("scale", (h as f32).sqrt()), ("one", 1.0), ("neg_inf", -10_000.0)] {
+        graph.add_initializer(TensorData::from_f32(name, &[], &[value]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    }
+    for (name, value) in [("axis.1", 1i64), ("axis.2", 2i64)] {
+        graph.add_initializer(TensorData::from_i64(name, &[1], &[value]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    }
+    let p = format!("specialists.mobility_ccs.transformer.{index}");
+    macro_rules! raw { ($op:expr, $out:expr, [$($input:expr),+], [$($attr:expr),*]) => { add_raw_node(&mut graph, $op, $out, vec![$($input.into()),+], vec![$($attr),*]); }; }
+    raw!("LayerNormalization", "attn_norm", ["hidden", format!("{p}.attention_norm.weight"), format!("{p}.attention_norm.bias")], [Attribute::int("axis", -1), Attribute::float("epsilon", 1e-5)]);
+    for qkv in ["query", "key", "value"] {
+        raw!("Reshape", &format!("{qkv}_flat"), ["attn_norm", "shape.flat"], []);
+        raw!("Gemm", &format!("{qkv}_gemm"), [format!("{qkv}_flat"), format!("{p}.attention.{qkv}.weight")], [Attribute::int("transB", 1)]);
+        raw!("Reshape", &format!("{qkv}_reshaped"), [format!("{qkv}_gemm"), "shape.heads"], []);
+        raw!("Transpose", &format!("{qkv}_heads"), [format!("{qkv}_reshaped")], [Attribute::ints("perm", vec![0, 2, 1, 3])]);
+    }
+    raw!("Transpose", "key_t", ["key_heads"], [Attribute::ints("perm", vec![0, 1, 3, 2])]);
+    raw!("MatMul", "scores", ["query_heads", "key_t"], []);
+    raw!("Div", "scaled_scores", ["scores", "scale"], []);
+    raw!("Unsqueeze", "mask_1", ["token_mask", "axis.1"], []);
+    raw!("Unsqueeze", "mask_2", ["mask_1", "axis.1"], []);
+    raw!("Sub", "mask_inv", ["one", "mask_2"], []);
+    raw!("Mul", "mask_bias", ["mask_inv", "neg_inf"], []);
+    raw!("Add", "masked_scores", ["scaled_scores", "mask_bias"], []);
+    raw!("Softmax", "probabilities", ["masked_scores"], [Attribute::int("axis", -1)]);
+    raw!("MatMul", "context_heads", ["probabilities", "value_heads"], []);
+    raw!("Transpose", "context", ["context_heads"], [Attribute::ints("perm", vec![0, 2, 1, 3])]);
+    raw!("Reshape", "context_flat", ["context", "shape.hidden"], []);
+    raw!("Gemm", "attention_out", ["context_flat", format!("{p}.attention.output.weight"), format!("{p}.attention.output.bias")], []);
+    raw!("Reshape", "attention", ["attention_out", "shape.hidden"], []);
+    raw!("Add", "attention_residual", ["hidden", "attention"], []);
+    raw!("LayerNormalization", "ff_norm", ["attention_residual", format!("{p}.ff_norm.weight"), format!("{p}.ff_norm.bias")], [Attribute::int("axis", -1), Attribute::float("epsilon", 1e-5)]);
+    raw!("Reshape", "ff_flat", ["ff_norm", "shape.flat"], []);
+    raw!("Gemm", "ff_in", ["ff_flat", format!("{p}.ff_in.weight"), format!("{p}.ff_in.bias")], []);
+    raw!("Relu", "ff_relu", ["ff_in"], []);
+    raw!("Gemm", "ff_out", ["ff_relu", format!("{p}.ff_out.weight"), format!("{p}.ff_out.bias")], []);
+    raw!("Reshape", "ff", ["ff_out", "shape.hidden"], []);
+    raw!("Add", "residual", ["attention_residual", "ff"], []);
+    raw!("Unsqueeze", "mask_expanded", ["token_mask", "axis.2"], []);
+    raw!("Mul", "masked", ["residual", "mask_expanded"], []);
+    graph.add_output(Value::new("masked", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)])));
+    Ok(graph)
+}
+
 /// Build the first executable operation in the production pair encoder.
 ///
 /// `pair_encoder::encode_residues` applies `chemistry.atom_input` to flattened atom
@@ -3576,6 +3671,67 @@ mod tests {
                 .iter()
                 .any(|name| name == "pair_transition_masked")
         }));
+    }
+
+    #[test]
+    fn mobility_transformer_graph_contract_uses_exact_namespace_and_shapes() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let ff = metadata.model.peptide.transformer_ff_dim;
+        let prefix = "specialists.mobility_ccs.transformer.0";
+        let mut tensors = HashMap::new();
+        for (suffix, shape) in [
+            ("attention_norm.weight", vec![d]),
+            ("attention_norm.bias", vec![d]),
+            ("attention.query.weight", vec![d, d]),
+            ("attention.key.weight", vec![d, d]),
+            ("attention.value.weight", vec![d, d]),
+            ("attention.output.weight", vec![d, d]),
+            ("attention.output.bias", vec![d]),
+            ("ff_norm.weight", vec![d]),
+            ("ff_norm.bias", vec![d]),
+            ("ff_in.weight", vec![ff, d]),
+            ("ff_in.bias", vec![ff]),
+            ("ff_out.weight", vec![d, ff]),
+            ("ff_out.bias", vec![d]),
+        ] {
+            tensors.insert(
+                format!("{prefix}.{suffix}"),
+                Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
+        let graph = build_foundation_mobility_transformer_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+            0,
+        )
+        .unwrap();
+        assert_eq!(graph.inputs().len(), 2);
+        assert_eq!(graph.outputs()[0].name, "masked");
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Softmax"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "LayerNormalization"));
+        assert!(graph.has_initializer(&format!("{prefix}.attention.query.weight")));
+        assert!(graph.has_initializer(&format!("{prefix}.ff_out.bias")));
+    }
+
+    #[test]
+    fn mobility_transformer_graph_rejects_wrong_checkpoint_shape() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "specialists.mobility_ccs.transformer.0.attention_norm.weight".to_string(),
+            Tensor::zeros(d - 1, DType::F32, &Device::Cpu).unwrap(),
+        );
+        let error = build_foundation_mobility_transformer_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+            0,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("attention_norm.weight"));
+        assert!(error.to_string().contains("expected"));
     }
 
     #[test]
