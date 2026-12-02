@@ -1041,7 +1041,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
                 .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
         );
     }
-    graph.add_initializer(TensorData::from_u32("task.ids", &[4], &[0, 1, 2, 3])?);
+    graph.add_initializer(TensorData::from_i64("task.ids", &[4], &[0, 1, 2, 3])?);
     for (name, value) in [
         ("scale.charge", 6.0),
         ("scale.mz", 1000.0),
@@ -1050,121 +1050,218 @@ pub fn build_foundation_contextual_task_tokens_graph(
     ] {
         graph.add_initializer(TensorData::from_f32(name, &[], &[value])?);
     }
-    let node = |graph: &mut OnnxGraph, op: &str, inputs: &[&str], output: &str| {
-        let node_name = graph.unique_name(op);
+    let batch = Dim::from("batch");
+    let scalar = Shape::from_dims([batch.clone()]);
+    let charge = Value::new("charge", TensorElementType::Float32, scalar.clone());
+    let charge_present = Value::new("charge_present", TensorElementType::Float32, scalar.clone());
+    let precursor_mz = Value::new("precursor_mz", TensorElementType::Float32, scalar.clone());
+    let precursor_mz_present = Value::new(
+        "precursor_mz_present",
+        TensorElementType::Float32,
+        scalar.clone(),
+    );
+    let nce = Value::new("nce", TensorElementType::Float32, scalar.clone());
+    let nce_present = Value::new("nce_present", TensorElementType::Float32, scalar.clone());
+    let instrument_ids = Value::new("instrument_ids", TensorElementType::Uint32, scalar.clone());
+    let instrument_present = Value::new(
+        "instrument_present",
+        TensorElementType::Float32,
+        scalar.clone(),
+    );
+
+    let task_tokens = ops::gather(
+        &mut graph,
+        "task.embedding",
+        "task.ids",
+        0,
+        "task_tokens_unbatched",
+    )?;
+    let task_tokens = ops::unsqueeze_axes(&mut graph, task_tokens, &[0], "task_tokens_single")?;
+    let batch_shape = ops::shape(&mut graph, charge.clone(), "batch_shape")?;
+    let four = ops::constant(
+        &mut graph,
+        TensorData::from_i64("task_count", &[1], &[4])?,
+        "task_count",
+    )?;
+    let model_width = ops::constant(
+        &mut graph,
+        TensorData::from_i64("model_width", &[1], &[model_dim as i64])?,
+        "model_width",
+    )?;
+    let task_shape = ops::concat(
+        &mut graph,
+        &[batch_shape, four, model_width],
+        0,
+        "task_shape",
+    )?;
+    let task_tokens = {
+        let output = Value::new("task_tokens", TensorElementType::Float32, Shape::unknown());
+        let node_name = graph.unique_name("expand");
         graph.add_node(Node::new(
             node_name,
-            op,
-            inputs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>(),
-            vec![output.to_string()],
+            "Expand",
+            vec![task_tokens.name, task_shape.name],
+            vec![output.name.clone()],
         ));
+        output
     };
-    node(
+
+    let known_charge = ops::mul(&mut graph, charge, charge_present.clone(), "known_charge")?;
+    let known_mz = ops::mul(
         &mut graph,
-        "Gather",
-        &["task.embedding", "task.ids"],
-        "task_tokens",
-    );
-    node(
-        &mut graph,
-        "Mul",
-        &["charge", "charge_present"],
-        "known_charge",
-    );
-    node(
-        &mut graph,
-        "Mul",
-        &["precursor_mz", "precursor_mz_present"],
+        precursor_mz,
+        precursor_mz_present.clone(),
         "known_mz",
-    );
-    node(
+    )?;
+    let physical_present = ops::mul(
         &mut graph,
-        "Mul",
-        &["charge_present", "precursor_mz_present"],
+        charge_present.clone(),
+        precursor_mz_present.clone(),
         "physical_present",
-    );
-    node(
+    )?;
+    let charge_mz = ops::mul(
         &mut graph,
-        "Mul",
-        &["known_charge", "known_mz"],
+        known_charge.clone(),
+        known_mz.clone(),
         "charge_mz",
-    );
-    node(
+    )?;
+    let neutral_mass = ops::mul(
         &mut graph,
-        "Mul",
-        &["charge_mz", "physical_present"],
+        charge_mz,
+        physical_present.clone(),
         "neutral_mass",
-    );
-    node(
+    )?;
+    let charge_scaled = ops::div(&mut graph, known_charge, "scale.charge", "charge_scaled")?;
+    let mz_scaled = ops::div(&mut graph, known_mz, "scale.mz", "mz_scaled")?;
+    let mass_scaled = ops::div(&mut graph, neutral_mass, "scale.mass", "mass_scaled")?;
+    let charge_scaled_2d =
+        ops::unsqueeze_axes(&mut graph, charge_scaled.clone(), &[1], "charge_scaled_2d")?;
+    let charge_present_2d = ops::unsqueeze_axes(
         &mut graph,
-        "Div",
-        &["known_charge", "scale.charge"],
-        "charge_scaled",
-    );
-    node(&mut graph, "Div", &["known_mz", "scale.mz"], "mz_scaled");
-    node(
+        charge_present.clone(),
+        &[1],
+        "charge_present_2d",
+    )?;
+    let mz_scaled_2d = ops::unsqueeze_axes(&mut graph, mz_scaled, &[1], "mz_scaled_2d")?;
+    let mz_present_2d =
+        ops::unsqueeze_axes(&mut graph, precursor_mz_present, &[1], "mz_present_2d")?;
+    let mass_scaled_2d = ops::unsqueeze_axes(&mut graph, mass_scaled, &[1], "mass_scaled_2d")?;
+    let physical_present_2d =
+        ops::unsqueeze_axes(&mut graph, physical_present, &[1], "physical_present_2d")?;
+    let ccs_features = ops::concat(
         &mut graph,
-        "Div",
-        &["neutral_mass", "scale.mass"],
-        "mass_scaled",
-    );
-    node(
-        &mut graph,
-        "Concat",
         &[
-            "charge_scaled",
-            "charge_present",
-            "mz_scaled",
-            "precursor_mz_present",
-            "mass_scaled",
-            "physical_present",
+            charge_scaled_2d,
+            charge_present_2d,
+            mz_scaled_2d,
+            mz_present_2d,
+            mass_scaled_2d,
+            physical_present_2d,
         ],
+        1,
         "ccs_features",
-    );
-    node(
+    )?;
+    let ccs_context = ops::linear(
         &mut graph,
-        "Gemm",
-        &["ccs_features", "task.ccs_context"],
-        "ccs_context",
-    );
-    node(
+        ccs_features,
+        "task.ccs_context",
+        None,
+        "ccs_context_2d",
+    )?;
+    let ccs_context = ops::unsqueeze_axes(&mut graph, ccs_context, &[1], "ccs_context")?;
+
+    let instrument_indices = ops::cast(
         &mut graph,
-        "Cast",
-        &["instrument_ids"],
+        instrument_ids,
+        TensorElementType::Int64,
         "instrument_ids_i64",
-    );
-    node(
+    )?;
+    let instrument_embedding = ops::gather(
         &mut graph,
-        "Gather",
-        &["task.ms2_instrument_embedding", "instrument_ids_i64"],
+        "task.ms2_instrument_embedding",
+        instrument_indices,
+        0,
         "instrument_embedding",
-    );
-    node(&mut graph, "Div", &["nce", "scale.nce"], "nce_scaled");
-    node(
+    )?;
+    let nce_scaled = ops::div(&mut graph, nce, "scale.nce", "nce_scaled")?;
+    let ms2_charge_scaled =
+        ops::unsqueeze_axes(&mut graph, charge_scaled, &[1], "ms2_charge_scaled")?;
+    let ms2_charge_present =
+        ops::unsqueeze_axes(&mut graph, charge_present, &[1], "ms2_charge_present")?;
+    let nce_scaled_2d = ops::unsqueeze_axes(&mut graph, nce_scaled, &[1], "nce_scaled_2d")?;
+    let nce_present_2d = ops::unsqueeze_axes(&mut graph, nce_present, &[1], "nce_present_2d")?;
+    let instrument_present_2d = ops::unsqueeze_axes(
         &mut graph,
-        "Concat",
+        instrument_present,
+        &[1],
+        "instrument_present_2d",
+    )?;
+    let ms2_features = ops::concat(
+        &mut graph,
         &[
-            "instrument_embedding",
-            "charge_scaled",
-            "charge_present",
-            "nce_scaled",
-            "nce_present",
-            "instrument_present",
+            instrument_embedding,
+            ms2_charge_scaled,
+            ms2_charge_present,
+            nce_scaled_2d,
+            nce_present_2d,
+            instrument_present_2d,
         ],
+        1,
         "ms2_features",
-    );
-    node(
+    )?;
+    let ms2_context = ops::linear(
         &mut graph,
-        "Gemm",
-        &["ms2_features", "task.ms2_context"],
-        "ms2_context",
-    );
-    node(
+        ms2_features,
+        "task.ms2_context",
+        None,
+        "ms2_context_2d",
+    )?;
+    let ms2_context = ops::unsqueeze_axes(&mut graph, ms2_context, &[1], "ms2_context")?;
+
+    let rt = ops::slice_i64(
         &mut graph,
-        "Concat",
-        &["task_tokens", "ccs_context", "ms2_context"],
+        task_tokens.clone(),
+        &[0],
+        &[1],
+        Some(&[1]),
+        None,
+        "rt_task",
+    )?;
+    let ccs_task = ops::slice_i64(
+        &mut graph,
+        task_tokens.clone(),
+        &[1],
+        &[2],
+        Some(&[1]),
+        None,
+        "ccs_task",
+    )?;
+    let ccs = ops::add(&mut graph, ccs_task, ccs_context, "ccs_task_contextual")?;
+    let ms2_task = ops::slice_i64(
+        &mut graph,
+        task_tokens.clone(),
+        &[2],
+        &[3],
+        Some(&[1]),
+        None,
+        "ms2_task",
+    )?;
+    let ms2 = ops::add(&mut graph, ms2_task, ms2_context, "ms2_task_contextual")?;
+    let global = ops::slice_i64(
+        &mut graph,
+        task_tokens,
+        &[3],
+        &[4],
+        Some(&[1]),
+        None,
+        "global_task",
+    )?;
+    let contextual_task_tokens = ops::concat(
+        &mut graph,
+        &[rt, ccs, ms2, global],
+        1,
         "contextual_task_tokens",
-    );
+    )?;
     graph.add_output(Value::new(
         "contextual_task_tokens",
         TensorElementType::Float32,
