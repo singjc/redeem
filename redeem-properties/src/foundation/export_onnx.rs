@@ -1714,6 +1714,91 @@ pub fn build_foundation_pair_interaction_graph(
     Ok(graph)
 }
 
+/// Build the native final residue-state normalization and token-mask slice.
+///
+/// The normalization parameters are required from the checkpoint under their native tensor
+/// names. No fallback or placeholder weights are accepted by this numerical export.
+pub fn build_foundation_output_normalization_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    for (name, expected) in [
+        ("output.residue_norm.weight", vec![model_dim]),
+        ("output.residue_norm.bias", vec![model_dim]),
+    ] {
+        let tensor = tensors
+            .tensor(name)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if tensor.dims() != expected.as_slice() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {expected:?}",
+                tensor.dims()
+            )));
+        }
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_output_normalization");
+    graph.add_input(
+        "hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    );
+    graph.add_input(
+        "token_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+    );
+    for name in ["output.residue_norm.weight", "output.residue_norm.bias"] {
+        graph.add_initializer(
+            tensors
+                .initializer(name, name)
+                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+        );
+    }
+    add_raw_node(
+        &mut graph,
+        "LayerNormalization",
+        "normalized_hidden",
+        vec![
+            "hidden".into(),
+            "output.residue_norm.weight".into(),
+            "output.residue_norm.bias".into(),
+        ],
+        vec![
+            Attribute::int("axis", -1),
+            Attribute::float("epsilon", 1e-5),
+        ],
+    );
+    let mask = ops::unsqueeze_axes(
+        &mut graph,
+        Value::new(
+            "token_mask",
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        ),
+        &[2],
+        "token_mask_expanded",
+    )?;
+    let output = ops::mul(
+        &mut graph,
+        Value::new(
+            "normalized_hidden",
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        ),
+        mask,
+        "output_hidden",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    ));
+    Ok(graph)
+}
+
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
 /// call it, and model internals remain private.
@@ -2701,5 +2786,55 @@ mod tests {
                 .iter()
                 .any(|name| name == "pair_transition_masked")
         }));
+    }
+
+    #[test]
+    fn output_normalization_graph_contract_uses_native_checkpoint_names_and_mask() {
+        let metadata = metadata();
+        let dim = metadata.model.peptide.model_dim;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "output.residue_norm.weight".to_string(),
+                Tensor::ones(dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "output.residue_norm.bias".to_string(),
+                Tensor::zeros(dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let graph = build_foundation_output_normalization_graph(&metadata, &tensors).unwrap();
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .map(|node| node.op_type.as_str())
+                .collect::<Vec<_>>(),
+            ["LayerNormalization", "Unsqueeze", "Mul"]
+        );
+        assert_eq!(
+            graph.nodes()[0].inputs,
+            [
+                "hidden",
+                "output.residue_norm.weight",
+                "output.residue_norm.bias"
+            ]
+        );
+        assert_eq!(
+            graph.nodes()[2].inputs,
+            ["normalized_hidden", "token_mask_expanded"]
+        );
+        assert!(graph.has_initializer("output.residue_norm.weight"));
+        assert!(graph.has_initializer("output.residue_norm.bias"));
+        assert_eq!(graph.outputs()[0].name, "output_hidden");
+    }
+
+    #[test]
+    fn output_normalization_graph_rejects_missing_checkpoint_weights() {
+        let error = build_foundation_output_normalization_graph(
+            &metadata(),
+            &FoundationTensorTable::from_tensors(HashMap::new()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("output.residue_norm.weight"));
     }
 }
