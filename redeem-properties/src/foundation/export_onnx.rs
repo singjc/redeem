@@ -3553,9 +3553,23 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 /// as a single explicit boundary until the ONNX branch gains the pair-aware attention and graph
 /// message operation helpers required for numerical parity.
 pub fn build_foundation_forward_graph(
-    _metadata: &FoundationCheckpointMetadata,
+    metadata: &FoundationCheckpointMetadata,
     _initializers: &FoundationExportInitializers,
 ) -> candle_onnx_export::Result<OnnxGraph> {
+    let specialists = &metadata.model.specialists;
+    if specialists.ms2_residual_blend || specialists.ms2_fragment_tokens {
+        let mut unsupported = Vec::new();
+        if specialists.ms2_residual_blend {
+            unsupported.push("MS2 residual/base-blend");
+        }
+        if specialists.ms2_fragment_tokens {
+            unsupported.push("MS2 fragment-token");
+        }
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "Foundation forward composition is blocked: the checkpoint configuration enables {} path(s), but those exact checkpoint-backed MS2 variants are not lowered; full 13-input RT/CCS/MS2 export remains disabled until they are lowered",
+            unsupported.join(" and ")
+        )));
+    }
     Err(candle_onnx_export::Error::InvalidGraph(
         "Foundation forward composition is blocked: candle-onnx-export exposes only primitive add_node/add_initializer APIs, and the validated slices do not form a complete chain from the native 13-input boundary to RT, CCS, and MS2. The missing exact checkpoint-backed encoder, pair-aware attention, mobility-transformer, and MS2 context-transformer slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
     ))
@@ -4481,6 +4495,41 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Foundation forward composition is blocked"));
+    }
+
+    #[test]
+    fn forward_export_reports_enabled_ms2_residual_blend_blocker() {
+        let mut metadata = metadata();
+        metadata.model.specialists.ms2_residual_blend = true;
+        metadata.model.specialists.ms2_fragment_tokens = false;
+
+        let error = build_foundation_forward_graph(
+            &metadata,
+            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("MS2 residual/base-blend"));
+        assert!(error.contains("exact checkpoint-backed MS2 variants are not lowered"));
+        assert!(error.contains("full 13-input RT/CCS/MS2 export remains disabled"));
+    }
+
+    #[test]
+    fn forward_export_reports_fragment_token_blocker_when_enabled() {
+        let mut metadata = metadata();
+        metadata.model.specialists.ms2_residual_blend = false;
+        metadata.model.specialists.ms2_fragment_tokens = true;
+
+        let error = build_foundation_forward_graph(
+            &metadata,
+            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("MS2 fragment-token"));
+        assert!(error.contains("exact checkpoint-backed MS2 variants are not lowered"));
     }
 
     #[test]
