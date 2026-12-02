@@ -233,6 +233,69 @@ pub fn build_foundation_rt_head_graph(
     Ok(graph)
 }
 
+/// Build one checkpoint-backed masked residual linear block.
+///
+/// The block is the executable primitive shared by the graph-message path: callers provide
+/// flattened `[batch_items, hidden]` states and an equally shaped mask. It emits
+/// `mask * (input + input @ weight.T + bias)` using real ONNX nodes and the exact checkpoint
+/// namespace supplied by the caller. Keeping the flattened boundary avoids inventing dynamic
+/// reshape metadata while still making the residual and masking semantics testable.
+pub fn build_foundation_masked_linear_residual_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    weight_name: &str,
+    bias_name: &str,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    let weight = tensors
+        .initializer(weight_name, "layer.weight")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let bias = tensors
+        .initializer(bias_name, "layer.bias")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    if weight.dims != vec![hidden as i64, hidden as i64] {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "masked residual weight has shape {:?}, expected [{hidden}, {hidden}]",
+            weight.dims
+        )));
+    }
+    if bias.dims != vec![hidden as i64] {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "masked residual bias has shape {:?}, expected [{hidden}]",
+            bias.dims
+        )));
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_masked_linear_residual");
+    let state = graph.add_input(
+        "state",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_items"), Dim::from(hidden)]),
+    );
+    let mask = graph.add_input(
+        "mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_items"), Dim::from(hidden)]),
+    );
+    graph.add_initializer(weight);
+    graph.add_initializer(bias);
+    let projected = ops::linear(
+        &mut graph,
+        state.clone(),
+        "layer.weight",
+        Some("layer.bias"),
+        "projected",
+    )?;
+    let residual = ops::add(&mut graph, state, projected, "residual")?;
+    let output = ops::mul(&mut graph, residual, mask, "masked_residual")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_items"), Dim::from(hidden)]),
+    ));
+    Ok(graph)
+}
+
 ///
 /// This is the explicit export hook beside the private model internals. It emits the stable
 /// inputs, checkpoint head initializers, and named output contract. The encoder body is retained
@@ -469,6 +532,55 @@ mod tests {
         initializers.rt_weight.pop();
         let error = build_foundation_rt_head_graph(&metadata, &initializers).unwrap_err();
         assert!(error.to_string().contains("RT weight"));
+    }
+
+    #[test]
+    fn masked_residual_is_checkpoint_backed_and_masked() {
+        let metadata = metadata();
+        let hidden = metadata.model.peptide.graph_hidden_dim;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "chemistry.graph.0.output.weight".to_string(),
+            Tensor::zeros((hidden, hidden), DType::F32, &Device::Cpu).unwrap(),
+        );
+        tensors.insert(
+            "chemistry.graph.0.output.bias".to_string(),
+            Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
+        );
+        let graph = build_foundation_masked_linear_residual_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+            "chemistry.graph.0.output.weight",
+            "chemistry.graph.0.output.bias",
+        )
+        .unwrap();
+
+        assert_eq!(graph.inputs().len(), 2);
+        assert_eq!(graph.outputs()[0].name, "masked_residual");
+        assert_eq!(graph.nodes().iter().map(|node| node.op_type.as_str()).collect::<Vec<_>>(), [
+            "Gemm", "Add", "Mul"
+        ]);
+        assert!(graph.has_initializer("layer.weight"));
+        assert!(graph.has_initializer("layer.bias"));
+    }
+
+    #[test]
+    fn masked_residual_rejects_checkpoint_shape_mismatch() {
+        let metadata = metadata();
+        let hidden = metadata.model.peptide.graph_hidden_dim;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "weight".to_string(),
+                Tensor::zeros((hidden, hidden - 1), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "bias".to_string(),
+                Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let error = build_foundation_masked_linear_residual_graph(&metadata, &tensors, "weight", "bias")
+            .unwrap_err();
+        assert!(error.to_string().contains("expected"));
     }
     #[test]
     fn forward_graph_has_contract_outputs_and_checkpoint_initializers() {
