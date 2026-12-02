@@ -2673,6 +2673,91 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
     graph
 }
 
+/// Build the checkpoint-free preprocessing slice consumed by the native pair encoder.
+///
+/// The graph keeps the complete 13-input public boundary, but derives the pair inputs from the
+/// three chemistry/mask tensors and `residue_mask`. No learned values are introduced. The fixed
+/// relative features are emitted as an ONNX `Constant` using the same six-column construction as
+/// `pair_encoder::relative_pair_features`.
+pub fn build_foundation_derived_pair_inputs_graph(
+    metadata: &FoundationCheckpointMetadata,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let sequence = metadata.model.peptide.max_sequence_len;
+    let features = metadata.model.peptide.atom_feature_dim;
+    let tokens = sequence + 4;
+    let mut graph = build_foundation_input_graph(metadata);
+    let input = |name: &str, graph: &OnnxGraph| {
+        graph
+            .inputs()
+            .iter()
+            .find(|value| value.name == name)
+            .cloned()
+            .expect("public input exists")
+    };
+    let atom_features = input("atom_features", &graph);
+    let atom_mask = input("atom_mask", &graph);
+    let residue_mask = input("residue_mask", &graph);
+
+    let chemistry_sum = ops::reduce_sum_axes(&mut graph, atom_features, &[2], false, "chemistry_sum")?;
+    let denominator = ops::reduce_sum_axes(&mut graph, atom_mask, &[2], false, "chemistry_count")?;
+    let one = graph.add_initializer_value(TensorData::from_f32("derived_one", &[], &[1.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    let denominator = {
+        add_raw_node(
+            &mut graph,
+            "Max",
+            "chemistry_count_clamped",
+            vec![denominator.name, one.name.clone()],
+            vec![],
+        );
+        Value::new("chemistry_count_clamped", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]))
+    };
+    let denominator = ops::unsqueeze_axes(&mut graph, denominator, &[2], "chemistry_count_expanded")?;
+    let mean = ops::div(&mut graph, chemistry_sum, denominator, "mean_raw_chemistry")?;
+
+    let residue_row = ops::slice_i64(
+        &mut graph,
+        residue_mask.clone(),
+        &[0],
+        &[1],
+        Some(&[1]),
+        Some(&[1]),
+        "residue_mask_first",
+    )?;
+    let zero = graph.add_initializer_value(TensorData::from_f32("derived_zero", &[], &[0.0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    let residue_row_expanded = ops::unsqueeze_axes(&mut graph, residue_row.clone(), &[2], "residue_row_expanded")?;
+    let zero_row_scalar = ops::mul(&mut graph, residue_row_expanded, zero.clone(), "zero_task_row_scalar")?;
+    let feature_zeros = ops::constant(&mut graph, TensorData::from_f32("derived_feature_zeros", &[features as i64], &vec![0.0; features]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?, "derived_feature_zeros")?;
+    let zero_row = ops::mul(&mut graph, zero_row_scalar, feature_zeros, "zero_task_row")?;
+    let task_chemistry = ops::concat(&mut graph, &[zero_row.clone(), zero_row.clone(), zero_row.clone(), zero_row], 1, "task_zero_chemistry")?;
+    let token_aligned_chemistry = ops::concat(&mut graph, &[task_chemistry, mean], 1, "token_aligned_chemistry")?;
+
+    let task_one_row = ops::mul(&mut graph, residue_row, one, "task_one_row")?;
+    let token_mask = ops::concat(&mut graph, &[task_one_row.clone(), task_one_row.clone(), task_one_row.clone(), task_one_row, residue_mask.clone()], 1, "token_mask")?;
+    let left_mask = ops::unsqueeze_axes(&mut graph, token_mask.clone(), &[2], "pair_mask_left")?;
+    let right_mask = ops::unsqueeze_axes(&mut graph, token_mask, &[1], "pair_mask_right")?;
+    let pair_mask = ops::mul(&mut graph, left_mask, right_mask, "pair_mask")?;
+
+    let denom = sequence.max(1) as f32;
+    let mut relative_values = Vec::with_capacity(tokens * tokens * 6);
+    for i in 0..tokens {
+        for j in 0..tokens {
+            let ir = i >= 4;
+            let jr = j >= 4;
+            let ip = if ir { (i - 4) as f32 } else { 0.0 };
+            let jp = if jr { (j - 4) as f32 } else { 0.0 };
+            let signed = if ir && jr { (jp - ip) / denom } else { 0.0 };
+            relative_values.extend_from_slice(&[signed, signed.abs(), ip / denom, jp / denom, (i == j) as u8 as f32, (ir && jr) as u8 as f32]);
+        }
+    }
+    let relative = ops::constant(&mut graph, TensorData::from_f32("relative_pair_features", &[1, tokens as i64, tokens as i64, 6], &relative_values).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?, "relative_pair_features")?;
+
+    graph.add_output(Value::new(token_aligned_chemistry.name, TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(features)])));
+    graph.add_output(Value::new("token_mask", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens)])));
+    graph.add_output(Value::new(pair_mask.name, TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)])));
+    graph.add_output(Value::new(relative.name, TensorElementType::Float32, Shape::from_dims([Dim::from(1usize), Dim::from(tokens), Dim::from(tokens), Dim::from(6usize)])));
+    Ok(graph)
+}
+
 /// Build the checkpoint-backed contextual task-token slice over the native 13-input boundary.
 pub fn build_foundation_contextual_task_tokens_graph(
     metadata: &FoundationCheckpointMetadata,
@@ -3821,5 +3906,42 @@ mod tests {
         assert!(graph.nodes().iter().any(|node| node.op_type == "LayerNormalization"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Relu"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
+    }
+
+    #[test]
+    fn derived_pair_inputs_contract_has_public_inputs_and_fixed_relative_constant() {
+        let metadata = metadata();
+        let sequence = metadata.model.peptide.max_sequence_len;
+        let tokens = sequence + 4;
+        let graph = build_foundation_derived_pair_inputs_graph(&metadata).unwrap();
+        assert_eq!(graph.inputs().len(), 13);
+        assert_eq!(
+            graph.outputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(),
+            ["token_aligned_chemistry", "token_mask", "pair_mask", "relative_pair_features"]
+        );
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
+        assert_eq!(graph.outputs()[1].shape.dims.len(), 2);
+        assert_eq!(graph.outputs()[2].shape.dims.len(), 3);
+        assert_eq!(graph.outputs()[3].shape.dims.len(), 4);
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Max"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Concat" && node.outputs == ["token_mask"]));
+        let constant = graph
+            .nodes()
+            .iter()
+            .find(|node| node.op_type == "Constant" && node.outputs == ["relative_pair_features"])
+            .expect("relative features are a graph Constant");
+        let Attribute::Tensor { tensor, .. } = &constant.attributes[0] else {
+            panic!("relative Constant has tensor value")
+        };
+        assert_eq!(tensor.dims, vec![1, tokens as i64, tokens as i64, 6]);
+        let first = tensor.raw_data[..24]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(first, vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let offset = ((4 * tokens + 5) * 6) * 4;
+        let signed = f32::from_le_bytes(tensor.raw_data[offset..offset + 4].try_into().unwrap());
+        assert_eq!(signed, 1.0 / sequence as f32);
+        assert!(graph.nodes().iter().any(|node| node.op_type == "ReduceSum"));
     }
 }
