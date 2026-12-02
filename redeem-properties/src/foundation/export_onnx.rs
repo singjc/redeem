@@ -4562,7 +4562,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_export_reports_enabled_ms2_residual_blend_blocker() {
+    fn forward_export_keeps_full_chain_blocked_after_ms2_blend_lowering() {
         let mut metadata = metadata();
         metadata.model.specialists.ms2_residual_blend = true;
         metadata.model.specialists.ms2_fragment_tokens = false;
@@ -4574,9 +4574,9 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("MS2 residual/base-blend"));
-        assert!(error.contains("exact checkpoint-backed MS2 variants are not lowered"));
-        assert!(error.contains("full 13-input RT/CCS/MS2 export remains disabled"));
+        assert!(error.contains("Foundation forward composition is blocked"));
+        assert!(!error.contains("MS2 residual/base-blend"));
+        assert!(error.contains("exact checkpoint-backed encoder"));
     }
 
     #[test]
@@ -4632,9 +4632,20 @@ mod tests {
         assert_eq!(graph.inputs()[0].name, "contextual_residue_embeddings");
         assert_eq!(graph.inputs()[1].name, "ms2_embedding");
         assert_eq!(graph.inputs()[2].name, "cleavage_mask");
-        assert_eq!(graph.outputs()[0].name, "ms2");
-        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
-        assert!(graph.has_initializer("specialists.ms2.fragment_projection.weight"));
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            ["factorized_ms2", "fragment_hidden", "ms2"]
+        );
+        assert!(graph.nodes().iter().any(|node| {
+            node.op_type == "Mul" && node.outputs == ["ms2"]
+        }));
+        assert!(graph.nodes().iter().any(|node| {
+            node.op_type == "Sigmoid" && node.outputs == ["presence"]
+        }));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Sigmoid"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Relu"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
