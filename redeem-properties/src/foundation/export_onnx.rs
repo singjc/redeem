@@ -22,7 +22,9 @@ pub struct FoundationTensorTable {
 
 impl FoundationTensorTable {
     pub fn from_safetensors(path: impl AsRef<Path>, device: &Device) -> candle_core::Result<Self> {
-        Ok(Self::from_tensors(candle_core::safetensors::load(path, device)?))
+        Ok(Self::from_tensors(candle_core::safetensors::load(
+            path, device,
+        )?))
     }
 
     pub fn from_tensors(tensors: HashMap<String, Tensor>) -> Self {
@@ -35,20 +37,63 @@ impl FoundationTensorTable {
         })
     }
 
-    pub fn initializer(&self, checkpoint_name: &str, initializer_name: &str) -> candle_core::Result<TensorData> {
+    pub fn initializer(
+        &self,
+        checkpoint_name: &str,
+        initializer_name: &str,
+    ) -> candle_core::Result<TensorData> {
         let tensor = self.tensor(checkpoint_name)?;
-        let dims = tensor.dims().iter().map(|&dim| dim as i64).collect::<Vec<_>>();
+        let dims = tensor
+            .dims()
+            .iter()
+            .map(|&dim| dim as i64)
+            .collect::<Vec<_>>();
         let result = match tensor.dtype() {
-            DType::F32 => TensorData::from_f32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::F64 => TensorData::from_f64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::U8 => TensorData::from_u8(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::U32 => TensorData::from_u32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::U64 => TensorData::from_u64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::I8 => TensorData::from_i8(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::I16 => TensorData::from_i16(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::I32 => TensorData::from_i32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            DType::I64 => TensorData::from_i64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
-            dtype => return Err(candle_core::Error::Msg(format!("unsupported Foundation initializer dtype {dtype:?}"))),
+            DType::F32 => TensorData::from_f32(
+                initializer_name,
+                &dims,
+                &tensor
+                    .flatten_all()?
+                    .to_vec1()
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
+            ),
+            DType::F64 => TensorData::from_f64(
+                initializer_name,
+                &dims,
+                &tensor
+                    .flatten_all()?
+                    .to_vec1()
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
+            ),
+            DType::U8 => TensorData::from_u8(
+                initializer_name,
+                &dims,
+                &tensor
+                    .flatten_all()?
+                    .to_vec1()
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
+            ),
+            DType::U32 => TensorData::from_u32(
+                initializer_name,
+                &dims,
+                &tensor
+                    .flatten_all()?
+                    .to_vec1()
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
+            ),
+            DType::I64 => TensorData::from_i64(
+                initializer_name,
+                &dims,
+                &tensor
+                    .flatten_all()?
+                    .to_vec1()
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
+            ),
+            dtype => {
+                return Err(candle_core::Error::Msg(format!(
+                    "unsupported Foundation initializer dtype {dtype:?}"
+                )))
+            }
         };
         result.map_err(|error| candle_core::Error::Msg(error.to_string()))
     }
@@ -288,6 +333,7 @@ fn add_identity(
 mod tests {
     use super::*;
     use crate::foundation::{FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use std::collections::HashMap;
 
     fn metadata() -> FoundationCheckpointMetadata {
         FoundationCheckpointMetadata::new(
@@ -295,6 +341,52 @@ mod tests {
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".to_string()],
         )
+    }
+
+    fn tensor_table() -> FoundationTensorTable {
+        let tensor = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &Device::Cpu).unwrap();
+        FoundationTensorTable::from_tensors(HashMap::from([(
+            "heads.rt.weight".to_string(),
+            tensor,
+        )]))
+    }
+
+    #[test]
+    fn tensor_table_supplies_required_initializer_by_opaque_name() {
+        let initializer = tensor_table()
+            .initializer("heads.rt.weight", "onnx.rt.weight")
+            .unwrap();
+        assert_eq!(initializer.name, "onnx.rt.weight");
+        assert_eq!(initializer.dims, vec![2, 2]);
+        assert_eq!(initializer.elem_type, TensorElementType::Float32);
+        assert_eq!(initializer.raw_data.len(), 4 * std::mem::size_of::<f32>());
+    }
+
+    #[test]
+    fn tensor_table_preserves_shape_and_dtype() {
+        let tensor = Tensor::from_vec(vec![1u32, 2, 3], (3,), &Device::Cpu).unwrap();
+        let table =
+            FoundationTensorTable::from_tensors(HashMap::from([("ids".to_string(), tensor)]));
+        let initializer = table.initializer("ids", "ids").unwrap();
+        assert_eq!(initializer.dims, vec![3]);
+        assert_eq!(initializer.elem_type, TensorElementType::Uint32);
+        assert_eq!(
+            initializer.raw_data,
+            [1u32, 2, 3]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn tensor_table_reports_missing_required_tensor() {
+        let error = tensor_table()
+            .initializer("heads.ccs.weight", "onnx.ccs.weight")
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
     }
 
     #[test]
@@ -336,7 +428,9 @@ mod tests {
         assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
         assert_eq!(plan.initializers.len(), 25);
         assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
-        assert!(plan.initializers.contains(&"interaction.0.attention.pair_bias.3.weight"));
+        assert!(plan
+            .initializers
+            .contains(&"interaction.0.attention.pair_bias.3.weight"));
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
