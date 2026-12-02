@@ -6,7 +6,7 @@
 
 use candle_core::{DType, Device, Tensor};
 use candle_onnx_export::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
+    Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value, ops,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -271,6 +271,123 @@ pub fn build_foundation_rt_head_graph(
         representation,
         "heads.rt.weight",
         Some("heads.rt.bias"),
+        "rt",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
+    ));
+    Ok(graph)
+}
+
+/// Build the native RT specialist from the post-interaction task-token boundary.
+///
+/// The input hidden state is `[batch, 4+L, model_dim]`; task token zero is the RT
+/// representation. The explicit context is the six-element native specialist scalar
+/// contract, already assembled by the caller.
+pub fn build_foundation_rt_specialist_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    let hidden_dim = metadata.model.specialists.mlp_hidden_dim;
+    let bottleneck_dim = metadata.model.specialists.mlp_bottleneck_dim;
+    let names = [
+        (
+            "specialists.rt.hidden.weight",
+            vec![hidden_dim as i64, (2 * model_dim + 6) as i64],
+        ),
+        ("specialists.rt.hidden.bias", vec![hidden_dim as i64]),
+        (
+            "specialists.rt.bottleneck.weight",
+            vec![bottleneck_dim as i64, hidden_dim as i64],
+        ),
+        (
+            "specialists.rt.bottleneck.bias",
+            vec![bottleneck_dim as i64],
+        ),
+        (
+            "specialists.rt.output.weight",
+            vec![1, bottleneck_dim as i64],
+        ),
+        ("specialists.rt.output.bias", vec![1]),
+    ];
+    let mut initializers = Vec::with_capacity(names.len());
+    for (name, expected) in names {
+        let initializer = tensors
+            .initializer(name, name)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if initializer.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "RT specialist tensor `{name}` has shape {:?}, expected {:?}",
+                initializer.dims, expected
+            )));
+        }
+        initializers.push(initializer);
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_rt_specialist");
+    let hidden = graph.add_input(
+        "hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("task_and_sequence"),
+            Dim::from(model_dim),
+        ]),
+    );
+    let context = graph.add_input(
+        "rt_context",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(6usize)]),
+    );
+    for initializer in initializers {
+        graph.add_initializer(initializer);
+    }
+    let rt_token = ops::slice_i64(
+        &mut graph,
+        hidden.clone(),
+        &[0],
+        &[1],
+        Some(&[1]),
+        None,
+        "rt_token",
+    )?;
+    let rt_token = ops::squeeze_axes(&mut graph, rt_token, &[1], "rt_representation")?;
+    let global_token = ops::slice_i64(
+        &mut graph,
+        hidden,
+        &[3],
+        &[4],
+        Some(&[1]),
+        None,
+        "global_token",
+    )?;
+    let global_token = ops::squeeze_axes(&mut graph, global_token, &[1], "peptide_representation")?;
+    let features = ops::concat(&mut graph, &[rt_token, global_token], 1, "rt_features_base")?;
+    let features = ops::concat(&mut graph, &[features, context], 1, "rt_features")?;
+    let hidden = ops::linear(
+        &mut graph,
+        features,
+        "specialists.rt.hidden.weight",
+        Some("specialists.rt.hidden.bias"),
+        "rt_hidden",
+    )?;
+    let hidden = ops::relu(&mut graph, hidden, "rt_hidden_relu")?;
+    let hidden = ops::linear(
+        &mut graph,
+        hidden,
+        "specialists.rt.bottleneck.weight",
+        Some("specialists.rt.bottleneck.bias"),
+        "rt_bottleneck",
+    )?;
+    let hidden = ops::relu(&mut graph, hidden, "rt_bottleneck_relu")?;
+    let output = ops::linear(
+        &mut graph,
+        hidden,
+        "specialists.rt.output.weight",
+        Some("specialists.rt.output.bias"),
         "rt",
     )?;
     graph.add_output(Value::new(
@@ -2293,9 +2410,11 @@ mod tests {
         let error = tensor_table()
             .initializer("heads.ccs.weight", "onnx.ccs.weight")
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
+        assert!(
+            error
+                .to_string()
+                .contains("missing Foundation checkpoint tensor `heads.ccs.weight`")
+        );
     }
 
     #[test]
@@ -2327,6 +2446,90 @@ mod tests {
         initializers.rt_weight.pop();
         let error = build_foundation_rt_head_graph(&metadata, &initializers).unwrap_err();
         assert!(error.to_string().contains("RT weight"));
+    }
+
+    #[test]
+    fn rt_specialist_extracts_rt_and_global_tokens_and_emits_scalar() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let h = metadata.model.specialists.mlp_hidden_dim;
+        let b = metadata.model.specialists.mlp_bottleneck_dim;
+        let tensors = HashMap::from([
+            (
+                "specialists.rt.hidden.weight".to_string(),
+                Tensor::zeros((h, 2 * d + 6), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.rt.hidden.bias".to_string(),
+                Tensor::zeros(h, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.rt.bottleneck.weight".to_string(),
+                Tensor::zeros((b, h), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.rt.bottleneck.bias".to_string(),
+                Tensor::zeros(b, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.rt.output.weight".to_string(),
+                Tensor::zeros((1, b), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.rt.output.bias".to_string(),
+                Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]);
+        let graph = build_foundation_rt_specialist_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+        )
+        .unwrap();
+        assert_eq!(graph.inputs()[0].shape.dims.len(), 3);
+        assert_eq!(
+            graph.inputs()[1].shape.dims,
+            vec![Dim::from("batch"), Dim::from(6usize)]
+        );
+        assert_eq!(graph.outputs()[0].name, "rt");
+        assert_eq!(
+            graph.outputs()[0].shape.dims,
+            vec![Dim::from("batch"), Dim::from(1usize)]
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|node| node.op_type == "Slice")
+                .count(),
+            2
+        );
+        assert!(graph.has_initializer("specialists.rt.hidden.weight"));
+        assert!(graph.has_initializer("specialists.rt.bottleneck.weight"));
+        assert!(graph.has_initializer("specialists.rt.output.weight"));
+    }
+
+    #[test]
+    fn rt_specialist_rejects_checkpoint_shape_mismatch() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let h = metadata.model.specialists.mlp_hidden_dim;
+        let b = metadata.model.specialists.mlp_bottleneck_dim;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "specialists.rt.hidden.weight".to_string(),
+            Tensor::zeros((h, 2 * d + 5), DType::F32, &Device::Cpu).unwrap(),
+        );
+        tensors.insert("specialists.rt.hidden.bias".to_string(), Tensor::zeros(h, DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("specialists.rt.bottleneck.weight".to_string(), Tensor::zeros((b, h), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("specialists.rt.bottleneck.bias".to_string(), Tensor::zeros(b, DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("specialists.rt.output.weight".to_string(), Tensor::zeros((1, b), DType::F32, &Device::Cpu).unwrap());
+        tensors.insert("specialists.rt.output.bias".to_string(), Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap());
+        let error = build_foundation_rt_specialist_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("specialists.rt.hidden.weight"));
     }
 
     #[test]
@@ -2513,10 +2716,12 @@ mod tests {
         assert!(graph.has_initializer("sequence.position_embedding.weight"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Cast"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Gather"));
-        assert!(graph
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .any(|node| node.op_type == "LayerNormalization")
+        );
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 
@@ -2628,9 +2833,10 @@ mod tests {
         assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
         assert_eq!(plan.initializers.len(), 25);
         assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
-        assert!(plan
-            .initializers
-            .contains(&"interaction.0.attention.pair_bias.3.weight"));
+        assert!(
+            plan.initializers
+                .contains(&"interaction.0.attention.pair_bias.3.weight")
+        );
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
