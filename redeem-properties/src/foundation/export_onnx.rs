@@ -838,14 +838,63 @@ pub fn build_foundation_ccs_specialist_graph(
 }
 
 /// Build one native mobility-specialist Transformer block.
+pub fn build_foundation_mobility_transformer_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    index: usize,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    build_foundation_transformer_graph_with_namespace(
+        metadata,
+        tensors,
+        "specialists.mobility_ccs.transformer",
+        index,
+    )
+}
+
+/// Build one exact native MS2 context or fragment Transformer block.
+///
+/// The namespace is selected from the serialized specialist configuration. No block is emitted
+/// for a disabled path, and every parameter is required from the matching checkpoint namespace.
+pub fn build_foundation_ms2_transformer_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    context: bool,
+    index: usize,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let specialist = &metadata.model.specialists;
+    if !specialist.enabled || !specialist.ms2 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "native MS2 specialist is disabled in checkpoint configuration".into(),
+        ));
+    }
+    let limit = if context {
+        specialist.ms2_context_layers
+    } else {
+        specialist.ms2_fragment_layers
+    };
+    if index >= limit {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "native MS2 {} transformer index {index} exceeds configured layer count {limit}",
+            if context { "context" } else { "fragment" }
+        )));
+    }
+    let namespace = if context {
+        "specialists.ms2.context_transformer"
+    } else {
+        "specialists.ms2.fragment_transformer"
+    };
+    build_foundation_transformer_graph_with_namespace(metadata, tensors, namespace, index)
+}
+
 ///
 /// This is deliberately a boundary graph rather than an implicit splice into the CCS head:
 /// the production specialist applies `transformer.{index}` to `[B,L,D]` states after
 /// `ccs_input_norm`.  Every parameter is loaded from that exact checkpoint namespace and the
 /// graph preserves the masked `[B,L,D]` contract.
-pub fn build_foundation_mobility_transformer_graph(
+fn build_foundation_transformer_graph_with_namespace(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
+    namespace: &str,
     index: usize,
 ) -> candle_onnx_export::Result<OnnxGraph> {
     let d = metadata.model.peptide.model_dim;
@@ -859,59 +908,40 @@ pub fn build_foundation_mobility_transformer_graph(
     let h = d / heads;
     let names = [
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention_norm.weight"),
+            format!("{namespace}.{index}.attention_norm.weight"),
             vec![d],
         ),
+        (format!("{namespace}.{index}.attention_norm.bias"), vec![d]),
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention_norm.bias"),
-            vec![d],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.attention.query.weight"),
+            format!("{namespace}.{index}.attention.query.weight"),
             vec![d, d],
         ),
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention.key.weight"),
+            format!("{namespace}.{index}.attention.key.weight"),
             vec![d, d],
         ),
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention.value.weight"),
+            format!("{namespace}.{index}.attention.value.weight"),
             vec![d, d],
         ),
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention.output.weight"),
+            format!("{namespace}.{index}.attention.output.weight"),
             vec![d, d],
         ),
         (
-            format!("specialists.mobility_ccs.transformer.{index}.attention.output.bias"),
+            format!("{namespace}.{index}.attention.output.bias"),
             vec![d],
         ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_norm.weight"),
-            vec![d],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_norm.bias"),
-            vec![d],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_in.weight"),
-            vec![ff, d],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_in.bias"),
-            vec![ff],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_out.weight"),
-            vec![d, ff],
-        ),
-        (
-            format!("specialists.mobility_ccs.transformer.{index}.ff_out.bias"),
-            vec![d],
-        ),
+        (format!("{namespace}.{index}.ff_norm.weight"), vec![d]),
+        (format!("{namespace}.{index}.ff_norm.bias"), vec![d]),
+        (format!("{namespace}.{index}.ff_in.weight"), vec![ff, d]),
+        (format!("{namespace}.{index}.ff_in.bias"), vec![ff]),
+        (format!("{namespace}.{index}.ff_out.weight"), vec![d, ff]),
+        (format!("{namespace}.{index}.ff_out.bias"), vec![d]),
     ];
-    let mut graph = OnnxGraph::new(&format!("redeem_foundation_mobility_transformer_{index}"));
+    let mut graph = OnnxGraph::new(&format!(
+        "redeem_foundation_transformer_{namespace}_{index}"
+    ));
     graph.add_input(
         "hidden",
         TensorElementType::Float32,
@@ -960,7 +990,7 @@ pub fn build_foundation_mobility_transformer_graph(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
-    let p = format!("specialists.mobility_ccs.transformer.{index}");
+    let p = format!("{namespace}.{index}");
     macro_rules! raw { ($op:expr, $out:expr, [$($input:expr),+], [$($attr:expr),*]) => { add_raw_node(&mut graph, $op, $out, vec![$($input.into()),+], vec![$($attr),*]); }; }
     raw!(
         "LayerNormalization",
