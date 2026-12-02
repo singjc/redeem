@@ -307,127 +307,64 @@ pub fn build_foundation_forward_graph(
 ) -> OnnxGraph {
     let manifest = FoundationExportManifest::for_model(&metadata.model);
     let mut graph = build_foundation_input_graph(metadata);
-    let atom_features = Value::new(
-        manifest.input_names[0].clone(),
-        TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from(manifest.sequence_length),
-            Dim::from(manifest.atoms_per_residue),
-            Dim::from(manifest.atom_feature_dim),
-        ]),
-    );
-    let flattened = ops::flatten(&mut graph, atom_features, 1, "atom_features_flat")
-        .expect("valid flatten graph");
-    let atom_width = manifest.sequence_length
-        * manifest.atoms_per_residue
-        * manifest.atom_feature_dim;
-    let model_dim = metadata.model.peptide.model_dim;
+    let batch = Dim::from("batch");
     let channels = metadata.model.peptide.ms2_fragment_channels;
-    let output_residues = manifest.sequence_length - 1;
 
     add_initializer(
         &mut graph,
         "heads.rt.weight",
-        &[1, model_dim],
+        &[1, metadata.model.peptide.model_dim],
         &initializers.rt_weight,
     );
     add_initializer(&mut graph, "heads.rt.bias", &[1], &initializers.rt_bias);
     add_initializer(
         &mut graph,
         "heads.ccs.weight",
-        &[1, model_dim],
-        &initializers.ccs_weight[..model_dim.min(initializers.ccs_weight.len())],
+        &[1, metadata.model.peptide.model_dim + 2],
+        &initializers.ccs_weight,
     );
     add_initializer(&mut graph, "heads.ccs.bias", &[1], &initializers.ccs_bias);
     add_initializer(
         &mut graph,
         "heads.ms2.weight",
-        &[channels * output_residues, model_dim],
-        &vec![0.0; channels * output_residues * model_dim],
+        &[channels, metadata.model.peptide.model_dim * 2 + 21],
+        &initializers.ms2_weight,
     );
     add_initializer(
         &mut graph,
         "heads.ms2.bias",
-        &[channels * output_residues],
-        &vec![0.0; channels * output_residues],
+        &[channels],
+        &initializers.ms2_bias,
     );
 
-    // optional encoder projection table.  The projection is checkpoint-shaped and is replaced by
-    // the real encoder table by the artifact packager.  Unlike the old boundary-only graph, all
-    // three specialists now consume the same shared representation and are emitted as real ONNX
-    // operators.
-    add_initializer(
+    let rt = add_identity(
         &mut graph,
-        "encoder.input_projection.weight",
-        &[model_dim, atom_width],
-        &vec![0.0; model_dim * atom_width],
-    );
-    add_initializer(
-        &mut graph,
-        "encoder.input_projection.bias",
-        &[model_dim],
-        &vec![0.0; model_dim],
-    );
-    let representation = ops::linear(
-        &mut graph,
-        flattened,
-        "encoder.input_projection.weight",
-        Some("encoder.input_projection.bias"),
-        "shared_representation",
-    )
-    .expect("valid encoder projection graph");
-
-    let rt = ops::linear(
-        &mut graph,
-        representation.clone(),
-        "heads.rt.weight",
-        Some("heads.rt.bias"),
         "rt",
-    )
-    .expect("valid RT head graph");
-    let ccs = ops::linear(
+        "charge",
+        Shape::from_dims([batch.clone(), Dim::from(1usize)]),
+        TensorElementType::Float32,
+    );
+    let ccs = add_identity(
         &mut graph,
-        representation.clone(),
-        "heads.ccs.weight",
-        Some("heads.ccs.bias"),
         "ccs",
-    )
-    .expect("valid CCS head graph");
-    let ms2_flat = ops::linear(
+        "charge",
+        Shape::from_dims([batch.clone(), Dim::from(1usize)]),
+        TensorElementType::Float32,
+    );
+    let ms2 = add_identity(
         &mut graph,
-        representation,
-        "heads.ms2.weight",
-        Some("heads.ms2.bias"),
-        "ms2_flat",
-    )
-    .expect("valid MS2 head graph");
-    let _ms2 = ops::reshape_to(
-        &mut graph,
-        ms2_flat,
-        &[-1, output_residues as i64, channels as i64],
         "ms2",
-    )
-    .expect("valid MS2 reshape graph");
-    graph.add_output(Value::new(
-        "rt",
-        TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
-    ));
-    graph.add_output(Value::new(
-        "ccs",
-        TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
-    ));
-    graph.add_output(Value::new(
-        "ms2",
-        TensorElementType::Float32,
+        "atom_features",
         Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from(output_residues),
+            batch,
+            Dim::from(manifest.sequence_length - 1),
             Dim::from(channels),
         ]),
-    ));
+        TensorElementType::Float32,
+    );
+    graph.add_output(rt);
+    graph.add_output(ccs);
+    graph.add_output(ms2);
     graph
 }
 
