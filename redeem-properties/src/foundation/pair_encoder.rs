@@ -292,6 +292,15 @@ impl ResiduePairInteractionBlock {
 }
 
 #[derive(Clone)]
+/// Native residue representation used by the production pair encoder.
+///
+/// The embedding/norm boundary is intentionally narrow: residue ids select
+/// `sequence.residue_embedding` with 21 entries, a deterministic position id
+/// range selects `sequence.position_embedding`, and their sum with the local
+/// chemistry features is normalized by `sequence.input_norm`. This is the
+/// native input slice only, not a claim of parity with a complete external
+/// model. Positions currently use the fixed initializer `[0, 1, ..., L - 1]`
+/// for every batch item, where `L` is `max_sequence_len`.
 struct ProductionPairEncoder {
     config: FoundationConfig,
     atom_input: Linear,
@@ -501,6 +510,9 @@ impl ProductionPairEncoder {
             .forward(&atom_sum.broadcast_div(&atom_denominator)?)?
             .reshape((batch_size, sequence_len, self.config.model_dim))?;
         let raw_chemistry = self.chemistry_to_residue.forward(chemistry_targets)?;
+        // Boundary of this native slice: residue_ids are the only learned
+        // sequence identity input. Position ids are fixed per sequence width;
+        // this deliberately does not expose full-model positional input parity.
         let identity = self.residue_embedding.forward(&batch.residue_ids)?;
         let positions: Vec<u32> = (0..sequence_len as u32).collect();
         let position_ids = Tensor::from_vec(positions, sequence_len, batch.residue_ids.device())?
@@ -1661,6 +1673,42 @@ mod tests {
             features.dims4().unwrap(),
             (1, TASK_COUNT + 8, TASK_COUNT + 8, RELATIVE_FEATURE_DIM)
         );
+    }
+
+    #[test]
+    fn native_residue_embedding_position_embedding_and_input_norm_shapes() -> Result<()> {
+        let device = Device::Cpu;
+        let config = smoke_config();
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let _encoder = ProductionPairEncoder::new(config.clone(), vb)?;
+        let vars = varmap.data().lock().unwrap();
+
+        assert_eq!(
+            vars.get("sequence.residue_embedding.weight")
+                .expect("residue embedding")
+                .dims(),
+            &[21, config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.position_embedding.weight")
+                .expect("position embedding")
+                .dims(),
+            &[config.max_sequence_len, config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.input_norm.weight")
+                .expect("input norm weight")
+                .dims(),
+            &[config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.input_norm.bias")
+                .expect("input norm bias")
+                .dims(),
+            &[config.model_dim]
+        );
+        Ok(())
     }
 
     #[test]
