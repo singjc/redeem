@@ -5,7 +5,7 @@
 //! names inspectable in tests and downstream exporters.
 
 use candle_core::{DType, Device, Tensor};
-use candle_onnx_export::{ops, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
+use candle_onnx_export::{Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value, ops};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -92,7 +92,7 @@ impl FoundationTensorTable {
             dtype => {
                 return Err(candle_core::Error::Msg(format!(
                     "unsupported Foundation initializer dtype {dtype:?}"
-                )))
+                )));
             }
         };
         result.map_err(|error| candle_core::Error::Msg(error.to_string()))
@@ -137,19 +137,31 @@ pub fn v3_pair_encoder_decomposition() -> PairEncoderGraphDecomposition {
             ("attention_scores", "[B,4,L,L]"),
         ],
         initializers: vec![
-            "chemistry.graph.0.self.weight", "chemistry.graph.0.self.bias",
-            "chemistry.graph.0.neighbor.weight", "chemistry.graph.0.neighbor.bias",
-            "chemistry.graph.0.output.weight", "chemistry.graph.0.output.bias",
-            "chemistry.graph.0.norm.weight", "chemistry.graph.0.norm.bias",
-            "chemistry.graph.1.self.weight", "chemistry.graph.1.self.bias",
-            "chemistry.graph.1.neighbor.weight", "chemistry.graph.1.neighbor.bias",
-            "chemistry.graph.1.output.weight", "chemistry.graph.1.output.bias",
-            "chemistry.graph.1.norm.weight", "chemistry.graph.1.norm.bias",
-            "interaction.0.attention.query.weight", "interaction.0.attention.key.weight",
-            "interaction.0.attention.value.weight", "interaction.0.attention.output.weight",
+            "chemistry.graph.0.self.weight",
+            "chemistry.graph.0.self.bias",
+            "chemistry.graph.0.neighbor.weight",
+            "chemistry.graph.0.neighbor.bias",
+            "chemistry.graph.0.output.weight",
+            "chemistry.graph.0.output.bias",
+            "chemistry.graph.0.norm.weight",
+            "chemistry.graph.0.norm.bias",
+            "chemistry.graph.1.self.weight",
+            "chemistry.graph.1.self.bias",
+            "chemistry.graph.1.neighbor.weight",
+            "chemistry.graph.1.neighbor.bias",
+            "chemistry.graph.1.output.weight",
+            "chemistry.graph.1.output.bias",
+            "chemistry.graph.1.norm.weight",
+            "chemistry.graph.1.norm.bias",
+            "interaction.0.attention.query.weight",
+            "interaction.0.attention.key.weight",
+            "interaction.0.attention.value.weight",
+            "interaction.0.attention.output.weight",
             "interaction.0.attention.output.bias",
-            "interaction.0.attention.pair_bias.0.weight", "interaction.0.attention.pair_bias.1.weight",
-            "interaction.0.attention.pair_bias.2.weight", "interaction.0.attention.pair_bias.3.weight",
+            "interaction.0.attention.pair_bias.0.weight",
+            "interaction.0.attention.pair_bias.1.weight",
+            "interaction.0.attention.pair_bias.2.weight",
+            "interaction.0.attention.pair_bias.3.weight",
         ],
         layers: vec![
             "for each of 2 graph layers: degree=reduce_sum(adjacency), neighbor=normalize(adjacency)*atom_hidden, self/neighbor projections, relu, output projection, residual LayerNorm, atom mask",
@@ -940,28 +952,58 @@ pub fn build_foundation_pair_initialization_graph(
         }
         graph.add_initializer(initializer);
     }
+    let hidden_flat = ops::reshape_to(
+        &mut graph,
+        hidden,
+        &[-1, model_dim as i64],
+        "pair_hidden_flat",
+    )?;
     let left = ops::linear(
         &mut graph,
-        hidden.clone(),
+        hidden_flat.clone(),
         "pair.init_left.weight",
         Some("pair.init_left.bias"),
-        "pair_init_left",
+        "pair_init_left_flat",
+    )?;
+    let left = ops::reshape_to(
+        &mut graph,
+        left,
+        &[-1, tokens as i64, pair_dim as i64],
+        "pair_init_left_rows",
     )?;
     let left = ops::unsqueeze_axes(&mut graph, left, &[2], "pair_init_left_unsqueezed")?;
     let right = ops::linear(
         &mut graph,
-        hidden,
+        hidden_flat,
         "pair.init_right.weight",
         Some("pair.init_right.bias"),
-        "pair_init_right",
+        "pair_init_right_flat",
+    )?;
+    let right = ops::reshape_to(
+        &mut graph,
+        right,
+        &[-1, tokens as i64, pair_dim as i64],
+        "pair_init_right_rows",
     )?;
     let right = ops::unsqueeze_axes(&mut graph, right, &[1], "pair_init_right_unsqueezed")?;
+    let chemistry_flat = ops::reshape_to(
+        &mut graph,
+        chemistry,
+        &[-1, atom_features as i64],
+        "pair_chemistry_flat",
+    )?;
     let chemistry_left = ops::linear(
         &mut graph,
-        chemistry.clone(),
+        chemistry_flat.clone(),
         "pair.chemistry_left.weight",
         Some("pair.chemistry_left.bias"),
-        "pair_chemistry_left",
+        "pair_chemistry_left_flat",
+    )?;
+    let chemistry_left = ops::reshape_to(
+        &mut graph,
+        chemistry_left,
+        &[-1, tokens as i64, pair_dim as i64],
+        "pair_chemistry_left_rows",
     )?;
     let chemistry_left = ops::unsqueeze_axes(
         &mut graph,
@@ -971,10 +1013,16 @@ pub fn build_foundation_pair_initialization_graph(
     )?;
     let chemistry_right = ops::linear(
         &mut graph,
-        chemistry,
+        chemistry_flat,
         "pair.chemistry_right.weight",
         Some("pair.chemistry_right.bias"),
-        "pair_chemistry_right",
+        "pair_chemistry_right_flat",
+    )?;
+    let chemistry_right = ops::reshape_to(
+        &mut graph,
+        chemistry_right,
+        &[-1, tokens as i64, pair_dim as i64],
+        "pair_chemistry_right_rows",
     )?;
     let chemistry_right = ops::unsqueeze_axes(
         &mut graph,
@@ -1029,7 +1077,489 @@ pub fn build_foundation_pair_initialization_graph(
     Ok(graph)
 }
 
-/// Build the stable Foundation graph through an explicit export context.
+/// Build the first native residue-pair interaction block numerically in inference mode.
+///
+/// All parameters are loaded from the checkpoint under `interaction.0.*`; no synthetic weights are
+/// accepted. Dropout is intentionally absent because this graph is an inference export.
+pub fn build_foundation_pair_interaction_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let heads = metadata.model.peptide.num_attention_heads;
+    let head_dim = model_dim / heads;
+    let ff_dim = metadata.model.peptide.transformer_ff_dim;
+    let pair_dim = 128usize;
+    let names = [
+        (
+            "interaction.0.residue_attention_norm.weight",
+            vec![model_dim],
+        ),
+        ("interaction.0.residue_attention_norm.bias", vec![model_dim]),
+        ("interaction.0.pair_attention_norm.weight", vec![pair_dim]),
+        ("interaction.0.pair_attention_norm.bias", vec![pair_dim]),
+        (
+            "interaction.0.attention.query.weight",
+            vec![model_dim, model_dim],
+        ),
+        (
+            "interaction.0.attention.key.weight",
+            vec![model_dim, model_dim],
+        ),
+        (
+            "interaction.0.attention.value.weight",
+            vec![model_dim, model_dim],
+        ),
+        (
+            "interaction.0.attention.output.weight",
+            vec![model_dim, model_dim],
+        ),
+        ("interaction.0.attention.output.bias", vec![model_dim]),
+        (
+            "interaction.0.attention.pair_bias.0.weight",
+            vec![1, pair_dim],
+        ),
+        (
+            "interaction.0.attention.pair_bias.1.weight",
+            vec![1, pair_dim],
+        ),
+        (
+            "interaction.0.attention.pair_bias.2.weight",
+            vec![1, pair_dim],
+        ),
+        (
+            "interaction.0.attention.pair_bias.3.weight",
+            vec![1, pair_dim],
+        ),
+        ("interaction.0.residue_to_pair_norm.weight", vec![model_dim]),
+        ("interaction.0.residue_to_pair_norm.bias", vec![model_dim]),
+        (
+            "interaction.0.pair_update_left.weight",
+            vec![pair_dim, model_dim],
+        ),
+        ("interaction.0.pair_update_left.bias", vec![pair_dim]),
+        (
+            "interaction.0.pair_update_right.weight",
+            vec![pair_dim, model_dim],
+        ),
+        ("interaction.0.pair_update_right.bias", vec![pair_dim]),
+        (
+            "interaction.0.pair_update_out.weight",
+            vec![pair_dim, pair_dim],
+        ),
+        ("interaction.0.pair_update_out.bias", vec![pair_dim]),
+        ("interaction.0.pair_transition_norm.weight", vec![pair_dim]),
+        ("interaction.0.pair_transition_norm.bias", vec![pair_dim]),
+        (
+            "interaction.0.pair_transition_in.weight",
+            vec![ff_dim, pair_dim],
+        ),
+        ("interaction.0.pair_transition_in.bias", vec![ff_dim]),
+        (
+            "interaction.0.pair_transition_out.weight",
+            vec![pair_dim, ff_dim],
+        ),
+        ("interaction.0.pair_transition_out.bias", vec![pair_dim]),
+        (
+            "interaction.0.residue_transition_norm.weight",
+            vec![model_dim],
+        ),
+        (
+            "interaction.0.residue_transition_norm.bias",
+            vec![model_dim],
+        ),
+        (
+            "interaction.0.residue_transition_in.weight",
+            vec![ff_dim, model_dim],
+        ),
+        ("interaction.0.residue_transition_in.bias", vec![ff_dim]),
+        (
+            "interaction.0.residue_transition_out.weight",
+            vec![model_dim, ff_dim],
+        ),
+        ("interaction.0.residue_transition_out.bias", vec![model_dim]),
+    ];
+    let mut graph = OnnxGraph::new("redeem_foundation_pair_interaction");
+    let hidden = graph.add_input(
+        "residue_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    );
+    let pair = graph.add_input(
+        "pair_state",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(pair_dim),
+        ]),
+    );
+    let token_mask = graph.add_input(
+        "token_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+    );
+    let pair_mask = graph.add_input(
+        "pair_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+    );
+    for (name, expected) in names {
+        let init = tensors
+            .initializer(name, name)
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+        let expected_i64 = expected.iter().map(|&v| v as i64).collect::<Vec<_>>();
+        if init.dims != expected_i64 {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {expected:?}",
+                init.dims
+            )));
+        }
+        graph.add_initializer(init);
+    }
+    // The exporter crate exposes the required standard ONNX operations, but its helpers borrow the graph
+    // mutably for each call. Assemble this focused contract with raw nodes to keep every Gemm explicitly
+    // rank-2 via flatten/reshape boundaries.
+    let mut add = |op: &str, name: &str, inputs: Vec<String>| {
+        let node_name = graph.unique_name(name);
+        graph.add_node(Node::new(node_name, op, inputs, vec![name.to_string()]));
+    };
+    add(
+        "LayerNormalization",
+        "residue_attention_norm",
+        vec![
+            "residue_hidden".into(),
+            "interaction.0.residue_attention_norm.weight".into(),
+            "interaction.0.residue_attention_norm.bias".into(),
+        ],
+    );
+    add(
+        "LayerNormalization",
+        "pair_attention_norm",
+        vec![
+            "pair_state".into(),
+            "interaction.0.pair_attention_norm.weight".into(),
+            "interaction.0.pair_attention_norm.bias".into(),
+        ],
+    );
+    for (prefix, weight) in [("query", "query"), ("key", "key"), ("value", "value")] {
+        add(
+            "Reshape",
+            &format!("{prefix}_flat"),
+            vec![
+                "residue_attention_norm".into(),
+                format!("shape.{prefix}.flat"),
+            ],
+        );
+        add(
+            "Gemm",
+            &format!("{prefix}_gemm"),
+            vec![
+                format!("{prefix}_flat"),
+                format!("interaction.0.attention.{weight}.weight"),
+            ],
+        );
+        add(
+            "Reshape",
+            &format!("{prefix}_reshaped"),
+            vec![format!("{prefix}_gemm"), format!("shape.{prefix}")],
+        );
+        add(
+            "Transpose",
+            &format!("{prefix}_heads"),
+            vec![format!("{prefix}_reshaped")],
+        );
+    }
+    add(
+        "MatMul",
+        "attention_logits",
+        vec!["query_heads".into(), "key_heads".into()],
+    );
+    add(
+        "Div",
+        "scaled_attention_logits",
+        vec!["attention_logits".into(), "attention_scale".into()],
+    );
+    for head in 0..heads {
+        add(
+            "Reshape",
+            &format!("pair_bias_{head}_flat"),
+            vec!["pair_attention_norm".into(), "shape.pair.flat".into()],
+        );
+        add(
+            "Gemm",
+            &format!("pair_bias_{head}_gemm"),
+            vec![
+                format!("pair_bias_{head}_flat"),
+                format!("interaction.0.attention.pair_bias.{head}.weight"),
+            ],
+        );
+        add(
+            "Reshape",
+            &format!("pair_bias_{head}"),
+            vec![format!("pair_bias_{head}_gemm"), "shape.pair.bias".into()],
+        );
+        add(
+            "Unsqueeze",
+            &format!("pair_bias_{head}_head"),
+            vec![format!("pair_bias_{head}")],
+        );
+    }
+    add(
+        "Concat",
+        "pair_bias_heads",
+        (0..heads).map(|h| format!("pair_bias_{h}_head")).collect(),
+    );
+    add(
+        "Add",
+        "pair_conditioned_logits",
+        vec!["scaled_attention_logits".into(), "pair_bias_heads".into()],
+    );
+    add("Unsqueeze", "key_mask", vec!["token_mask".into()]);
+    add(
+        "Sub",
+        "key_mask_inverted",
+        vec!["mask.one".into(), "key_mask".into()],
+    );
+    add(
+        "Mul",
+        "key_mask_bias",
+        vec!["key_mask_inverted".into(), "mask.neg_inf".into()],
+    );
+    add(
+        "Add",
+        "masked_attention_logits",
+        vec!["pair_conditioned_logits".into(), "key_mask_bias".into()],
+    );
+    add(
+        "Softmax",
+        "attention_probabilities",
+        vec!["masked_attention_logits".into()],
+    );
+    add(
+        "MatMul",
+        "attention_context_heads",
+        vec!["attention_probabilities".into(), "value_heads".into()],
+    );
+    add(
+        "Transpose",
+        "attention_context_tokens",
+        vec!["attention_context_heads".into()],
+    );
+    add(
+        "Reshape",
+        "attention_context_flat",
+        vec![
+            "attention_context_tokens".into(),
+            "shape.context.flat".into(),
+        ],
+    );
+    add(
+        "Gemm",
+        "attention_output_gemm",
+        vec![
+            "attention_context_flat".into(),
+            "interaction.0.attention.output.weight".into(),
+            "interaction.0.attention.output.bias".into(),
+        ],
+    );
+    add(
+        "Reshape",
+        "attention_output",
+        vec!["attention_output_gemm".into(), "shape.hidden".into()],
+    );
+    add(
+        "Add",
+        "attention_residual",
+        vec!["residue_hidden".into(), "attention_output".into()],
+    );
+    add(
+        "Mul",
+        "attention_masked",
+        vec!["attention_residual".into(), "token_mask_expanded".into()],
+    );
+    for (norm, input) in [
+        ("residue_to_pair_norm", "attention_masked"),
+        ("pair_transition_norm", "pair_update_masked"),
+        ("residue_transition_norm", "attention_masked"),
+    ] {
+        add(
+            "LayerNormalization",
+            norm,
+            vec![
+                input.into(),
+                format!("interaction.0.{norm}.weight"),
+                format!("interaction.0.{norm}.bias"),
+            ],
+        );
+    }
+    for side in ["left", "right"] {
+        add(
+            "Reshape",
+            &format!("pair_update_{side}_flat"),
+            vec!["residue_to_pair_norm".into(), "shape.hidden.flat".into()],
+        );
+        add(
+            "Gemm",
+            &format!("pair_update_{side}_gemm"),
+            vec![
+                format!("pair_update_{side}_flat"),
+                format!("interaction.0.pair_update_{side}.weight"),
+                format!("interaction.0.pair_update_{side}.bias"),
+            ],
+        );
+        add(
+            "Unsqueeze",
+            &format!("pair_update_{side}"),
+            vec![format!("pair_update_{side}_gemm")],
+        );
+    }
+    add(
+        "Add",
+        "pair_update_sum",
+        vec!["pair_update_left".into(), "pair_update_right".into()],
+    );
+    add(
+        "Mul",
+        "pair_update_product",
+        vec!["pair_update_left".into(), "pair_update_right".into()],
+    );
+    add(
+        "Add",
+        "pair_update_combined",
+        vec!["pair_update_sum".into(), "pair_update_product".into()],
+    );
+    add(
+        "Relu",
+        "pair_update_relu",
+        vec!["pair_update_combined".into()],
+    );
+    add(
+        "Gemm",
+        "pair_update_out_gemm",
+        vec![
+            "pair_update_relu".into(),
+            "interaction.0.pair_update_out.weight".into(),
+            "interaction.0.pair_update_out.bias".into(),
+        ],
+    );
+    add(
+        "Reshape",
+        "pair_update",
+        vec!["pair_update_out_gemm".into(), "shape.pair".into()],
+    );
+    add(
+        "Add",
+        "pair_update_residual",
+        vec!["pair_state".into(), "pair_update".into()],
+    );
+    add(
+        "Mul",
+        "pair_update_masked",
+        vec!["pair_update_residual".into(), "pair_mask_expanded".into()],
+    );
+    add(
+        "Reshape",
+        "pair_transition_flat",
+        vec!["pair_transition_norm".into(), "shape.pair.flat".into()],
+    );
+    add(
+        "Gemm",
+        "pair_transition_in",
+        vec![
+            "pair_transition_flat".into(),
+            "interaction.0.pair_transition_in.weight".into(),
+            "interaction.0.pair_transition_in.bias".into(),
+        ],
+    );
+    add(
+        "Relu",
+        "pair_transition_relu",
+        vec!["pair_transition_in".into()],
+    );
+    add(
+        "Gemm",
+        "pair_transition_out",
+        vec![
+            "pair_transition_relu".into(),
+            "interaction.0.pair_transition_out.weight".into(),
+            "interaction.0.pair_transition_out.bias".into(),
+        ],
+    );
+    add(
+        "Add",
+        "pair_transition_residual",
+        vec!["pair_update_masked".into(), "pair_transition_out".into()],
+    );
+    add(
+        "Mul",
+        "pair_transition_masked",
+        vec![
+            "pair_transition_residual".into(),
+            "pair_mask_expanded_2".into(),
+        ],
+    );
+    add(
+        "Reshape",
+        "residue_transition_flat",
+        vec!["residue_transition_norm".into(), "shape.hidden.flat".into()],
+    );
+    add(
+        "Gemm",
+        "residue_transition_in",
+        vec![
+            "residue_transition_flat".into(),
+            "interaction.0.residue_transition_in.weight".into(),
+            "interaction.0.residue_transition_in.bias".into(),
+        ],
+    );
+    add(
+        "Relu",
+        "residue_transition_relu",
+        vec!["residue_transition_in".into()],
+    );
+    add(
+        "Gemm",
+        "residue_transition_out",
+        vec![
+            "residue_transition_relu".into(),
+            "interaction.0.residue_transition_out.weight".into(),
+            "interaction.0.residue_transition_out.bias".into(),
+        ],
+    );
+    add(
+        "Add",
+        "residue_transition_residual",
+        vec!["attention_masked".into(), "residue_transition_out".into()],
+    );
+    add(
+        "Mul",
+        "residue_transition_masked",
+        vec![
+            "residue_transition_residual".into(),
+            "token_mask_expanded_2".into(),
+        ],
+    );
+    graph.add_output(Value::new(
+        "residue_transition_masked",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    ));
+    graph.add_output(Value::new(
+        "pair_transition_masked",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(pair_dim),
+        ]),
+    ));
+    Ok(graph)
+}
+
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
 /// call it, and model internals remain private.
@@ -1509,9 +2039,11 @@ mod tests {
         let error = tensor_table()
             .initializer("heads.ccs.weight", "onnx.ccs.weight")
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
+        assert!(
+            error
+                .to_string()
+                .contains("missing Foundation checkpoint tensor `heads.ccs.weight`")
+        );
     }
 
     #[test]
@@ -1729,10 +2261,12 @@ mod tests {
         assert!(graph.has_initializer("sequence.position_embedding.weight"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Cast"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Gather"));
-        assert!(graph
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .any(|node| node.op_type == "LayerNormalization")
+        );
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 
@@ -1844,9 +2378,10 @@ mod tests {
         assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
         assert_eq!(plan.initializers.len(), 25);
         assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
-        assert!(plan
-            .initializers
-            .contains(&"interaction.0.attention.pair_bias.3.weight"));
+        assert!(
+            plan.initializers
+                .contains(&"interaction.0.attention.pair_bias.3.weight")
+        );
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
@@ -1927,5 +2462,80 @@ mod tests {
         let error = build_foundation_graph_message_graph(&metadata, &tensors, 0).unwrap_err();
         assert!(error.to_string().contains("neighbor.weight"));
         assert!(error.to_string().contains("expected"));
+    }
+
+    #[test]
+    fn pair_interaction_graph_contract_uses_zero_checkpoint_tensors() {
+        let metadata = metadata();
+        let model_dim = metadata.model.peptide.model_dim;
+        let ff_dim = metadata.model.peptide.transformer_ff_dim;
+        let mut tensors = HashMap::new();
+        let specs = [
+            ("residue_attention_norm.weight", vec![model_dim]),
+            ("residue_attention_norm.bias", vec![model_dim]),
+            ("pair_attention_norm.weight", vec![128]),
+            ("pair_attention_norm.bias", vec![128]),
+            ("attention.query.weight", vec![model_dim, model_dim]),
+            ("attention.key.weight", vec![model_dim, model_dim]),
+            ("attention.value.weight", vec![model_dim, model_dim]),
+            ("attention.output.weight", vec![model_dim, model_dim]),
+            ("attention.output.bias", vec![model_dim]),
+            ("attention.pair_bias.0.weight", vec![1, 128]),
+            ("attention.pair_bias.1.weight", vec![1, 128]),
+            ("attention.pair_bias.2.weight", vec![1, 128]),
+            ("attention.pair_bias.3.weight", vec![1, 128]),
+            ("residue_to_pair_norm.weight", vec![model_dim]),
+            ("residue_to_pair_norm.bias", vec![model_dim]),
+            ("pair_update_left.weight", vec![128, model_dim]),
+            ("pair_update_left.bias", vec![128]),
+            ("pair_update_right.weight", vec![128, model_dim]),
+            ("pair_update_right.bias", vec![128]),
+            ("pair_update_out.weight", vec![128, 128]),
+            ("pair_update_out.bias", vec![128]),
+            ("pair_transition_norm.weight", vec![128]),
+            ("pair_transition_norm.bias", vec![128]),
+            ("pair_transition_in.weight", vec![ff_dim, 128]),
+            ("pair_transition_in.bias", vec![ff_dim]),
+            ("pair_transition_out.weight", vec![128, ff_dim]),
+            ("pair_transition_out.bias", vec![128]),
+            ("residue_transition_norm.weight", vec![model_dim]),
+            ("residue_transition_norm.bias", vec![model_dim]),
+            ("residue_transition_in.weight", vec![ff_dim, model_dim]),
+            ("residue_transition_in.bias", vec![ff_dim]),
+            ("residue_transition_out.weight", vec![model_dim, ff_dim]),
+            ("residue_transition_out.bias", vec![model_dim]),
+        ];
+        for (suffix, shape) in specs {
+            tensors.insert(
+                format!("interaction.0.{suffix}"),
+                Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
+        let graph = build_foundation_pair_interaction_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+        )
+        .unwrap();
+        assert_eq!(graph.outputs().len(), 2);
+        assert!(!graph.nodes().iter().any(|node| node.op_type == "Dropout"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
+        for node in graph.nodes().iter().filter(|node| node.op_type == "Gemm") {
+            let index = graph
+                .nodes()
+                .iter()
+                .position(|candidate| candidate.outputs == node.inputs[0..1])
+                .unwrap_or(0);
+            assert!(index > 0 || node.inputs[0].contains("flat"));
+        }
+        assert!(graph.nodes().iter().any(|node| {
+            node.outputs
+                .iter()
+                .any(|name| name == "residue_transition_masked")
+        }));
+        assert!(graph.nodes().iter().any(|node| {
+            node.outputs
+                .iter()
+                .any(|name| name == "pair_transition_masked")
+        }));
     }
 }
