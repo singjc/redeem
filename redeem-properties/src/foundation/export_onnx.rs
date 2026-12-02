@@ -3353,7 +3353,9 @@ mod tests {
             &FoundationExportInitializers::with_zero_heads(&metadata.model),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("not yet composable"));
+        assert!(error
+            .to_string()
+            .contains("Foundation forward composition is blocked"));
     }
 
     #[test]
@@ -3475,7 +3477,9 @@ mod tests {
         let initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
         let context = FoundationExportContext::new(&metadata, &initializers);
         let error = export_foundation_forward_graph(context).unwrap_err();
-        assert!(error.to_string().contains("not yet composable"));
+        assert!(error
+            .to_string()
+            .contains("Foundation forward composition is blocked"));
     }
 
     #[test]
