@@ -267,6 +267,60 @@ pub fn build_foundation_rt_head_graph(
     Ok(graph)
 }
 
+/// Build the first executable operation in the production pair encoder.
+///
+/// `pair_encoder::encode_residues` applies `chemistry.atom_input` to flattened atom
+/// feature rows. Keeping this slice at that internal `[batch_atoms, features]`
+/// boundary preserves the existing four-dimensional public input contract while
+/// exposing the real checkpoint-backed GEMM.
+pub fn build_foundation_atom_input_gemm_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let features = metadata.model.peptide.atom_feature_dim;
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    let weight = tensors
+        .initializer("chemistry.atom_input.weight", "chemistry.atom_input.weight")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let bias = tensors
+        .initializer("chemistry.atom_input.bias", "chemistry.atom_input.bias")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    if weight.dims != vec![hidden as i64, features as i64] {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "atom input weight has shape {:?}, expected [{hidden}, {features}]",
+            weight.dims
+        )));
+    }
+    if bias.dims != vec![hidden as i64] {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "atom input bias has shape {:?}, expected [{hidden}]",
+            bias.dims
+        )));
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_atom_input_gemm");
+    let atoms = graph.add_input(
+        "atom_features_flat",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(features)]),
+    );
+    graph.add_initializer(weight);
+    graph.add_initializer(bias);
+    let output = ops::linear(
+        &mut graph,
+        atoms,
+        "chemistry.atom_input.weight",
+        Some("chemistry.atom_input.bias"),
+        "atom_hidden",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(hidden)]),
+    ));
+    Ok(graph)
+}
+
 /// Build one checkpoint-backed masked residual linear block.
 ///
 /// The block is the executable primitive shared by the graph-message path: callers provide
@@ -581,6 +635,38 @@ mod tests {
         initializers.rt_weight.pop();
         let error = build_foundation_rt_head_graph(&metadata, &initializers).unwrap_err();
         assert!(error.to_string().contains("RT weight"));
+    }
+
+    #[test]
+    fn atom_input_is_a_checkpoint_backed_gemm_slice() {
+        let metadata = metadata();
+        let features = metadata.model.peptide.atom_feature_dim;
+        let hidden = metadata.model.peptide.graph_hidden_dim;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "chemistry.atom_input.weight".to_string(),
+                Tensor::zeros((hidden, features), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "chemistry.atom_input.bias".to_string(),
+                Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let graph = build_foundation_atom_input_gemm_graph(&metadata, &tensors).unwrap();
+
+        assert_eq!(graph.name(), "redeem_foundation_atom_input_gemm");
+        assert_eq!(graph.inputs()[0].name, "atom_features_flat");
+        assert_eq!(graph.outputs()[0].name, "atom_hidden");
+        assert_eq!(graph.nodes().len(), 1);
+        assert_eq!(graph.nodes()[0].op_type, "Gemm");
+        assert_eq!(
+            graph.nodes()[0].inputs,
+            [
+                "atom_features_flat",
+                "chemistry.atom_input.weight",
+                "chemistry.atom_input.bias"
+            ]
+        );
     }
 
     #[test]
