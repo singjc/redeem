@@ -5,7 +5,7 @@
 //! names inspectable in tests and downstream exporters.
 
 use candle_core::{DType, Device, Tensor};
-use candle_onnx_export::{Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
+use candle_onnx_export::{ops, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -181,7 +181,58 @@ impl FoundationExportInitializers {
     }
 }
 
-/// Build the fixed-length Foundation forward graph, including all three prediction outputs.
+/// Build the numerical RT regression head over an already computed peptide representation.
+///
+/// This is intentionally narrower than the full Foundation exporter: callers provide the
+/// `[batch, model_dim]` representation produced by the encoder, and this hook emits the actual
+/// checkpoint-backed `y = x @ weight.T + bias` computation. It is safe to use as a reusable graph
+/// slice and does not claim to export the encoder or CCS/MS2 specialists.
+pub fn build_foundation_rt_head_graph(
+    metadata: &FoundationCheckpointMetadata,
+    initializers: &FoundationExportInitializers,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    if initializers.rt_weight.len() != model_dim {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "RT weight has {} values, expected {model_dim}",
+            initializers.rt_weight.len()
+        )));
+    }
+    if initializers.rt_bias.len() != 1 {
+        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            "RT bias has {} values, expected 1",
+            initializers.rt_bias.len()
+        )));
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_rt_head");
+    let representation = graph.add_input(
+        "peptide_representation",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(model_dim)]),
+    );
+    add_initializer(
+        &mut graph,
+        "heads.rt.weight",
+        &[1, model_dim],
+        &initializers.rt_weight,
+    );
+    add_initializer(&mut graph, "heads.rt.bias", &[1], &initializers.rt_bias);
+    let output = ops::linear(
+        &mut graph,
+        representation,
+        "heads.rt.weight",
+        Some("heads.rt.bias"),
+        "rt",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
+    ));
+    Ok(graph)
+}
+
 ///
 /// This is the explicit export hook beside the private model internals. It emits the stable
 /// inputs, checkpoint head initializers, and named output contract. The encoder body is retained
@@ -389,6 +440,36 @@ mod tests {
             .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
     }
 
+    #[test]
+    fn rt_head_is_a_real_checkpoint_backed_gemm_slice() {
+        let metadata = metadata();
+        let mut initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
+        initializers.rt_weight[0] = 2.0;
+        initializers.rt_bias[0] = -1.0;
+        let graph = build_foundation_rt_head_graph(&metadata, &initializers).unwrap();
+
+        assert_eq!(graph.name(), "redeem_foundation_rt_head");
+        assert_eq!(graph.inputs()[0].name, "peptide_representation");
+        assert_eq!(graph.outputs()[0].name, "rt");
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 2);
+        assert_eq!(graph.nodes().len(), 1);
+        assert_eq!(graph.nodes()[0].op_type, "Gemm");
+        assert_eq!(
+            graph.nodes()[0].inputs,
+            ["peptide_representation", "heads.rt.weight", "heads.rt.bias"]
+        );
+        assert!(graph.has_initializer("heads.rt.weight"));
+        assert!(graph.has_initializer("heads.rt.bias"));
+    }
+
+    #[test]
+    fn rt_head_rejects_mismatched_checkpoint_shapes() {
+        let metadata = metadata();
+        let mut initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
+        initializers.rt_weight.pop();
+        let error = build_foundation_rt_head_graph(&metadata, &initializers).unwrap_err();
+        assert!(error.to_string().contains("RT weight"));
+    }
     #[test]
     fn forward_graph_has_contract_outputs_and_checkpoint_initializers() {
         let metadata = metadata();

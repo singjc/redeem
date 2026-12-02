@@ -131,7 +131,8 @@ pub use export::{
 };
 #[cfg(feature = "onnx-export")]
 pub use export_onnx::{
-    build_foundation_forward_graph, build_foundation_input_graph, FoundationExportInitializers,
+    build_foundation_forward_graph, build_foundation_input_graph, build_foundation_rt_head_graph,
+    FoundationExportInitializers,
 };
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,
