@@ -24,6 +24,24 @@ pub struct FoundationTensorTable {
     tensors: HashMap<String, Tensor>,
 }
 
+/// Model-owned contract for the private production encoder.
+///
+/// This is deliberately a boundary, not a second implementation of the encoder. The model fills
+/// it from its native encoder configuration so an exporter can splice a future lowering at the
+/// exact 13-input boundary without guessing dimensions or checkpoint namespaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundationEncoderExportBoundary {
+    pub input_names: [String; 13],
+    pub model_dim: usize,
+    pub graph_hidden_dim: usize,
+    pub pair_dim: usize,
+    pub pair_ff_dim: usize,
+    pub sequence_len: usize,
+    pub graph_layers: usize,
+    pub interaction_layers: usize,
+    pub checkpoint_prefix: String,
+}
+
 impl FoundationTensorTable {
     pub fn from_safetensors(path: impl AsRef<Path>, device: &Device) -> candle_core::Result<Self> {
         Ok(Self::from_tensors(candle_core::safetensors::load(

@@ -24,8 +24,8 @@ use super::diffusion::{
 use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
-    export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
-    FoundationModelExport,
+    export_foundation_forward_graph, FoundationEncoderExportBoundary, FoundationExportContext,
+    FoundationExportInitializers, FoundationModelExport,
 };
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
@@ -507,6 +507,53 @@ impl FoundationModel {
             .validate_against(&metadata)
             .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
         self.export_forward(FoundationExportContext::new(&metadata, initializers))
+    }
+
+    /// Expose the native encoder contract without reimplementing its private Candle layers.
+    ///
+    /// This validates that the requested export context describes this exact model instance. The
+    /// full forward exporter still retains its explicit InvalidGraph gate until a graph-splice
+    /// implementation can consume this boundary and lower the checkpoint-backed encoder.
+    #[cfg(feature = "onnx-export")]
+    pub fn encoder_export_boundary(
+        &self,
+        context: &FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<FoundationEncoderExportBoundary> {
+        let metadata = context.metadata;
+        if metadata.model != self.config
+            || metadata.target_normalization != self.normalization
+            || metadata.instrument_names != self.instrument_names
+        {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder export context does not match the model instance".into(),
+            ));
+        }
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder export boundary requires the production pair/task-token backbone".into(),
+            ));
+        };
+        let boundary = model.encoder_export_boundary();
+        let manifest = self.export_manifest();
+        let input_names: [String; 13] = manifest.input_names.try_into().map_err(
+            |names: Vec<String>| {
+                candle_onnx_export::Error::InvalidGraph(format!(
+                    "Foundation export manifest has {} inputs, expected 13",
+                    names.len()
+                ))
+            },
+        )?;
+        Ok(FoundationEncoderExportBoundary {
+            input_names,
+            model_dim: boundary.model_dim,
+            graph_hidden_dim: boundary.graph_hidden_dim,
+            pair_dim: boundary.pair_dim,
+            pair_ff_dim: boundary.pair_ff_dim,
+            sequence_len: boundary.sequence_len,
+            graph_layers: boundary.graph_layers,
+            interaction_layers: boundary.interaction_layers,
+            checkpoint_prefix: boundary.checkpoint_prefix.to_owned(),
+        })
     }
 
     pub(crate) fn varmap(&self) -> &VarMap {
