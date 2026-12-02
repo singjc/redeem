@@ -55,7 +55,10 @@ impl FoundationExportManifest {
             atom_feature_dim: config.peptide.atom_feature_dim,
             instrument_vocabulary_size: config.peptide.instrument_vocab_size,
             input_names: INPUT_NAMES.iter().map(|name| (*name).to_string()).collect(),
-            output_names: OUTPUT_NAMES.iter().map(|name| (*name).to_string()).collect(),
+            output_names: OUTPUT_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
         }
     }
 
