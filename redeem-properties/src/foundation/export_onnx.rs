@@ -2607,7 +2607,7 @@ pub fn build_foundation_forward_graph(
     _initializers: &FoundationExportInitializers,
 ) -> candle_onnx_export::Result<OnnxGraph> {
     Err(candle_onnx_export::Error::InvalidGraph(
-        "Foundation forward composition is not available: the checkpoint-backed graph-message, pair-aware attention, mobility, and MS2 Transformer paths are not yet composable into one graph".to_string(),
+        "Foundation forward composition is blocked: candle-onnx-export exposes only primitive add_node/add_initializer APIs, and the validated slices do not form a complete chain from the native 13-input boundary to RT, CCS, and MS2. The missing exact checkpoint-backed encoder, pair-aware attention, mobility-transformer, and MS2 context-transformer slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
     ))
 }
 
