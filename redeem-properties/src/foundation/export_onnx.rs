@@ -429,6 +429,141 @@ pub fn build_foundation_masked_linear_residual_graph(
     Ok(graph)
 }
 
+/// Build one native `GraphMessageLayer` export slice from the production pair encoder.
+///
+/// The boundary is the layer's actual flattened graph contract:
+/// `hidden [B*L,A,H]`, dense `adjacency [B*L,A,A]`, and `atom_mask [B*L,A]`.
+/// The emitted graph performs degree-normalized adjacency aggregation, learned self and
+/// neighbor projections, ReLU, learned output projection, residual LayerNorm, and atom masking.
+pub fn build_foundation_graph_message_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    layer: usize,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let atoms = metadata.model.peptide.max_atoms_per_residue;
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    let prefix = format!("chemistry.graph.{layer}");
+    let names = [
+        ("self.weight", format!("{prefix}.self.weight")),
+        ("self.bias", format!("{prefix}.self.bias")),
+        ("neighbor.weight", format!("{prefix}.neighbor.weight")),
+        ("neighbor.bias", format!("{prefix}.neighbor.bias")),
+        ("output.weight", format!("{prefix}.output.weight")),
+        ("output.bias", format!("{prefix}.output.bias")),
+        ("norm.weight", format!("{prefix}.norm.weight")),
+        ("norm.bias", format!("{prefix}.norm.bias")),
+    ];
+    for (short, checkpoint_name) in &names {
+        let expected = if short == &"norm.weight" {
+            vec![hidden as i64]
+        } else if short.ends_with("weight") {
+            vec![hidden as i64, hidden as i64]
+        } else {
+            vec![hidden as i64]
+        };
+        let initializer = tensors
+            .initializer(checkpoint_name, &format!("graph.{layer}.{short}"))
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if initializer.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "graph layer tensor `{checkpoint_name}` has shape {:?}, expected {:?}",
+                initializer.dims, expected
+            )));
+        }
+    }
+
+    let mut graph = OnnxGraph::new(format!("redeem_foundation_graph_message_{layer}"));
+    let hidden_input = graph.add_input(
+        "atom_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_atoms"),
+            Dim::from(atoms),
+            Dim::from(hidden),
+        ]),
+    );
+    let adjacency = graph.add_input(
+        "adjacency",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atoms), Dim::from(atoms)]),
+    );
+    let atom_mask = graph.add_input(
+        "atom_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atoms)]),
+    );
+
+    for (short, checkpoint_name) in &names {
+        let initializer = tensors
+            .initializer(checkpoint_name, &format!("graph.{layer}.{short}"))
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        graph.add_initializer(initializer);
+    }
+
+    let degrees = ops::reduce_sum_axes(&mut graph, adjacency.clone(), &[2], true, "degrees")?;
+    let epsilon = TensorData::from_f32("degree_epsilon", &[], &[1e-6])
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    graph.add_initializer(epsilon);
+    let epsilon = Value::new(
+        "degree_epsilon",
+        TensorElementType::Float32,
+        Shape::from_dims(Vec::<Dim>::new()),
+    );
+    let safe_degrees = ops::add(&mut graph, degrees, epsilon, "safe_degrees")?;
+    let normalized = ops::div(&mut graph, adjacency, safe_degrees, "normalized_adjacency")?;
+    let neighbor_state = ops::matmul(
+        &mut graph,
+        normalized,
+        hidden_input.clone(),
+        "neighbor_state",
+    )?;
+    let self_state = ops::linear(
+        &mut graph,
+        hidden_input.clone(),
+        &format!("graph.{layer}.self.weight"),
+        Some(&format!("graph.{layer}.self.bias")),
+        "self_projection",
+    )?;
+    let neighbor_state = ops::linear(
+        &mut graph,
+        neighbor_state,
+        &format!("graph.{layer}.neighbor.weight"),
+        Some(&format!("graph.{layer}.neighbor.bias")),
+        "neighbor_projection",
+    )?;
+    let pre_activation = ops::add(&mut graph, self_state, neighbor_state, "pre_activation")?;
+    let update = ops::relu(&mut graph, pre_activation, "update")?;
+    let update = ops::linear(
+        &mut graph,
+        update,
+        &format!("graph.{layer}.output.weight"),
+        Some(&format!("graph.{layer}.output.bias")),
+        "output_projection",
+    )?;
+    let residual = ops::add(&mut graph, hidden_input, update, "residual")?;
+    let normalized = ops::layer_normalization(
+        &mut graph,
+        residual,
+        format!("graph.{layer}.norm.weight"),
+        Some(format!("graph.{layer}.norm.bias")),
+        -1,
+        1e-5,
+        "normalized_hidden",
+    )?;
+    let expanded_mask = ops::unsqueeze_axes(&mut graph, atom_mask, &[2], "atom_mask_expanded")?;
+    let output = ops::mul(&mut graph, normalized, expanded_mask, "masked_atom_hidden")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_atoms"),
+            Dim::from(atoms),
+            Dim::from(hidden),
+        ]),
+    ));
+    Ok(graph)
+}
+
 /// Build the stable Foundation graph through an explicit export context.
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
@@ -870,5 +1005,82 @@ mod tests {
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
+    }
+
+    fn graph_layer_tensors(hidden: usize) -> FoundationTensorTable {
+        let mut tensors = HashMap::new();
+        for name in ["self", "neighbor", "output"] {
+            tensors.insert(
+                format!("chemistry.graph.0.{name}.weight"),
+                Tensor::ones((hidden, hidden), DType::F32, &Device::Cpu).unwrap(),
+            );
+            tensors.insert(
+                format!("chemistry.graph.0.{name}.bias"),
+                Tensor::ones(hidden, DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
+        tensors.insert(
+            "chemistry.graph.0.norm.weight".to_string(),
+            Tensor::ones(hidden, DType::F32, &Device::Cpu).unwrap(),
+        );
+        tensors.insert(
+            "chemistry.graph.0.norm.bias".to_string(),
+            Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
+        );
+        FoundationTensorTable::from_tensors(tensors)
+    }
+
+    #[test]
+    fn graph_message_emits_real_aggregation_projection_norm_and_mask() {
+        let metadata = metadata();
+        let hidden = metadata.model.peptide.graph_hidden_dim;
+        let graph =
+            build_foundation_graph_message_graph(&metadata, &graph_layer_tensors(hidden), 0)
+                .unwrap();
+
+        assert_eq!(graph.inputs().len(), 3);
+        assert_eq!(graph.inputs()[0].shape.dims.len(), 3);
+        assert_eq!(graph.inputs()[1].shape.dims.len(), 3);
+        assert_eq!(graph.inputs()[2].shape.dims.len(), 2);
+        assert_eq!(graph.outputs()[0].name, "masked_atom_hidden");
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .map(|node| node.op_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ReduceSum",
+                "Add",
+                "Div",
+                "MatMul",
+                "Gemm",
+                "Gemm",
+                "Add",
+                "Relu",
+                "Gemm",
+                "Add",
+                "LayerNormalization",
+                "Unsqueeze",
+                "Mul"
+            ]
+        );
+        assert!(graph.has_initializer("graph.0.self.weight"));
+        assert!(graph.has_initializer("graph.0.norm.bias"));
+    }
+
+    #[test]
+    fn graph_message_rejects_mismatched_checkpoint_shape() {
+        let metadata = metadata();
+        let hidden = metadata.model.peptide.graph_hidden_dim;
+        let mut tensors = graph_layer_tensors(hidden);
+        tensors.tensors.insert(
+            "chemistry.graph.0.neighbor.weight".to_string(),
+            Tensor::zeros((hidden, hidden - 1), DType::F32, &Device::Cpu).unwrap(),
+        );
+        let error = build_foundation_graph_message_graph(&metadata, &tensors, 0).unwrap_err();
+        assert!(error.to_string().contains("neighbor.weight"));
+        assert!(error.to_string().contains("expected"));
     }
 }
