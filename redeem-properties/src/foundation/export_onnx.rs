@@ -2175,6 +2175,17 @@ pub fn build_foundation_ms2_composed_graph(
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     let d = metadata.model.peptide.model_dim;
     let channels = metadata.model.peptide.ms2_fragment_channels;
+    let specialist_config = &metadata.model.specialists;
+    if !specialist_config.enabled || !specialist_config.ms2 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "native MS2 specialist is disabled in checkpoint configuration".into(),
+        ));
+    }
+    if specialist_config.ms2_fragment_tokens || specialist_config.ms2_residual_blend {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "native MS2 composed export requires the fragment-token and residual-blend slices; full forward remains blocked until those exact checkpoint paths are lowered".into(),
+        ));
+    }
     let mut graph = OnnxGraph::new("redeem_foundation_ms2_composed");
 
     for input in post_encoder.inputs() {
@@ -2185,6 +2196,34 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
     );
+    for (name, ty) in [
+        ("instrument_ids", TensorElementType::Uint32),
+        ("charge", TensorElementType::Float32),
+        ("charge_present", TensorElementType::Float32),
+        ("precursor_mz", TensorElementType::Float32),
+        ("precursor_mz_present", TensorElementType::Float32),
+        ("nce", TensorElementType::Float32),
+        ("nce_present", TensorElementType::Float32),
+    ] {
+        graph.add_input(name.to_string(), ty, Shape::from_dims([Dim::from("batch")]));
+    }
+    for (name, expected) in [
+        ("specialists.ms2.instrument_embedding", vec![metadata.model.peptide.instrument_vocab_size, 32]),
+        ("specialists.ms2.context_projection.weight", vec![d, 38]),
+        ("specialists.ms2.context_projection.bias", vec![d]),
+        ("specialists.ms2.input_norm.weight", vec![d]),
+        ("specialists.ms2.input_norm.bias", vec![d]),
+    ] {
+        let init = tensors
+            .initializer(name, name)
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+        if init.dims != expected.iter().map(|v| *v as i64).collect::<Vec<_>>() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {expected:?}", init.dims
+            )));
+        }
+        graph.add_initializer(init);
+    }
     compose_fragment(
         &mut graph,
         &post_encoder,
@@ -2223,7 +2262,7 @@ pub fn build_foundation_ms2_composed_graph(
         "ms2_embedding_slice",
     )?;
     let ms2_embedding = ops::squeeze_axes(&mut graph, ms2_embedding, &[1], "ms2_embedding")?;
-    let contextual_residues = ops::slice_i64(
+    let mut contextual_residues = ops::slice_i64(
         &mut graph,
         hidden,
         &[1],
@@ -2232,6 +2271,39 @@ pub fn build_foundation_ms2_composed_graph(
         None,
         "contextual_residue_embeddings",
     )?;
+    let instrument_ids = ops::cast(
+        &mut graph,
+        Value::new("instrument_ids", TensorElementType::Uint32, Shape::from_dims([Dim::from("batch")])),
+        TensorElementType::Int64,
+        "instrument_ids_i64",
+    )?;
+    let instrument = ops::gather(
+        &mut graph,
+        "specialists.ms2.instrument_embedding",
+        instrument_ids,
+        0,
+        "ms2_instrument",
+    )?;
+    let charge = ops::div(&mut graph, Value::new("charge", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")])), "ms2.scale.charge", "ms2_charge")?;
+    let mz = ops::div(&mut graph, Value::new("precursor_mz", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")])), "ms2.scale.mz", "ms2_mz")?;
+    let nce = ops::div(&mut graph, Value::new("nce", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")])), "ms2.scale.nce", "ms2_nce")?;
+    let charge_present = Value::new("charge_present", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")]));
+    let mz_present = Value::new("precursor_mz_present", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")]));
+    let nce_present = Value::new("nce_present", TensorElementType::Float32, Shape::from_dims([Dim::from("batch")]));
+    let scalar = ops::concat(&mut graph, &[charge, charge_present, mz, mz_present, nce, nce_present], 1, "ms2_scalar_context")?;
+    let context_features = ops::concat(&mut graph, &[instrument, scalar], 1, "ms2_context_features")?;
+    let context_hidden = ops::linear(&mut graph, context_features, "specialists.ms2.context_projection.weight", Some("specialists.ms2.context_projection.bias"), "ms2_context_projection")?;
+    let context_hidden = ops::unsqueeze_axes(&mut graph, context_hidden, &[1], "ms2_context_expanded")?;
+    contextual_residues = ops::add(&mut graph, contextual_residues, context_hidden, "ms2_context_added")?;
+    contextual_residues = ops::layer_normalization(&mut graph, contextual_residues, "specialists.ms2.input_norm.weight", Some("specialists.ms2.input_norm.bias"), -1, 1e-5, "ms2_input_norm")?;
+    for index in 0..specialist_config.ms2_context_layers {
+        let block = build_foundation_ms2_transformer_graph(metadata, tensors, true, index)?;
+        compose_fragment(&mut graph, &block, &format!("ms2_context_transformer_{index}"), HashMap::from([
+            ("hidden".into(), contextual_residues.name),
+            ("token_mask".into(), "token_mask".into()),
+        ]), HashMap::from([("masked".into(), format!("ms2_context_{index}"))]));
+        contextual_residues = Value::new(format!("ms2_context_{index}"), TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]));
+    }
     compose_fragment(
         &mut graph,
         &specialist,
