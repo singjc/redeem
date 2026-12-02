@@ -1231,135 +1231,135 @@ fn build_foundation_pair_interaction_graph_at(
     let pair_dim = 128usize;
     let names = [
         (
-            format!("interaction.{{index}}.residue_attention_norm.weight"),
+            format!("interaction.{index}.residue_attention_norm.weight"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_attention_norm.bias"),
+            format!("interaction.{index}.residue_attention_norm.bias"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_attention_norm.weight"),
+            format!("interaction.{index}.pair_attention_norm.weight"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_attention_norm.bias"),
+            format!("interaction.{index}.pair_attention_norm.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.query.weight"),
+            format!("interaction.{index}.attention.query.weight"),
             vec![model_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.key.weight"),
+            format!("interaction.{index}.attention.key.weight"),
             vec![model_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.value.weight"),
+            format!("interaction.{index}.attention.value.weight"),
             vec![model_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.output.weight"),
+            format!("interaction.{index}.attention.output.weight"),
             vec![model_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.output.bias"),
+            format!("interaction.{index}.attention.output.bias"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.pair_bias.0.weight"),
+            format!("interaction.{index}.attention.pair_bias.0.weight"),
             vec![1, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.pair_bias.1.weight"),
+            format!("interaction.{index}.attention.pair_bias.1.weight"),
             vec![1, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.pair_bias.2.weight"),
+            format!("interaction.{index}.attention.pair_bias.2.weight"),
             vec![1, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.attention.pair_bias.3.weight"),
+            format!("interaction.{index}.attention.pair_bias.3.weight"),
             vec![1, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_to_pair_norm.weight"),
+            format!("interaction.{index}.residue_to_pair_norm.weight"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_to_pair_norm.bias"),
+            format!("interaction.{index}.residue_to_pair_norm.bias"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_left.weight"),
+            format!("interaction.{index}.pair_update_left.weight"),
             vec![pair_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_left.bias"),
+            format!("interaction.{index}.pair_update_left.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_right.weight"),
+            format!("interaction.{index}.pair_update_right.weight"),
             vec![pair_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_right.bias"),
+            format!("interaction.{index}.pair_update_right.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_out.weight"),
+            format!("interaction.{index}.pair_update_out.weight"),
             vec![pair_dim, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_update_out.bias"),
+            format!("interaction.{index}.pair_update_out.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_norm.weight"),
+            format!("interaction.{index}.pair_transition_norm.weight"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_norm.bias"),
+            format!("interaction.{index}.pair_transition_norm.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_in.weight"),
+            format!("interaction.{index}.pair_transition_in.weight"),
             vec![ff_dim, pair_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_in.bias"),
+            format!("interaction.{index}.pair_transition_in.bias"),
             vec![ff_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_out.weight"),
+            format!("interaction.{index}.pair_transition_out.weight"),
             vec![pair_dim, ff_dim],
         ),
         (
-            format!("interaction.{{index}}.pair_transition_out.bias"),
+            format!("interaction.{index}.pair_transition_out.bias"),
             vec![pair_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_norm.weight"),
+            format!("interaction.{index}.residue_transition_norm.weight"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_norm.bias"),
+            format!("interaction.{index}.residue_transition_norm.bias"),
             vec![model_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_in.weight"),
+            format!("interaction.{index}.residue_transition_in.weight"),
             vec![ff_dim, model_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_in.bias"),
+            format!("interaction.{index}.residue_transition_in.bias"),
             vec![ff_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_out.weight"),
+            format!("interaction.{index}.residue_transition_out.weight"),
             vec![model_dim, ff_dim],
         ),
         (
-            format!("interaction.{{index}}.residue_transition_out.bias"),
+            format!("interaction.{index}.residue_transition_out.bias"),
             vec![model_dim],
         ),
     ];
@@ -1457,8 +1457,8 @@ fn build_foundation_pair_interaction_graph_at(
         "residue_attention_norm",
         vec![
             "residue_hidden".into(),
-            format!("interaction.{{index}}.residue_attention_norm.weight").into(),
-            format!("interaction.{{index}}.residue_attention_norm.bias").into(),
+            format!("interaction.{index}.residue_attention_norm.weight").into(),
+            format!("interaction.{index}.residue_attention_norm.bias").into(),
         ],
         vec![
             Attribute::int("axis", -1),
@@ -1471,8 +1471,8 @@ fn build_foundation_pair_interaction_graph_at(
         "pair_attention_norm",
         vec![
             "pair_state".into(),
-            format!("interaction.{{index}}.pair_attention_norm.weight").into(),
-            format!("interaction.{{index}}.pair_attention_norm.bias").into(),
+            format!("interaction.{index}.pair_attention_norm.weight").into(),
+            format!("interaction.{index}.pair_attention_norm.bias").into(),
         ],
         vec![
             Attribute::int("axis", -1),
@@ -1494,7 +1494,7 @@ fn build_foundation_pair_interaction_graph_at(
             &format!("{prefix}_gemm"),
             vec![
                 format!("{prefix}_flat"),
-                format!(format!("interaction.{{index}}.attention.{weight}.weight")),
+                format!("interaction.{index}.attention.{weight}.weight"),
             ],
             vec![Attribute::int("transB", 1)],
         );
@@ -1540,9 +1540,7 @@ fn build_foundation_pair_interaction_graph_at(
             &format!("pair_bias_{head}_gemm"),
             vec![
                 format!("pair_bias_{head}_flat"),
-                format!(format!(
-                    "interaction.{{index}}.attention.pair_bias.{head}.weight"
-                )),
+                format!("interaction.{index}.attention.pair_bias.{head}.weight"),
             ],
             vec![Attribute::int("transB", 1)],
         );
@@ -1628,8 +1626,8 @@ fn build_foundation_pair_interaction_graph_at(
         "attention_output_gemm",
         vec![
             "attention_context_flat".into(),
-            format!("interaction.{{index}}.attention.output.weight").into(),
-            format!("interaction.{{index}}.attention.output.bias").into(),
+            format!("interaction.{index}.attention.output.weight").into(),
+            format!("interaction.{index}.attention.output.bias").into(),
         ],
     );
     add!(
@@ -1678,8 +1676,8 @@ fn build_foundation_pair_interaction_graph_at(
             norm,
             vec![
                 input.into(),
-                format!(format!("interaction.{{index}}.{norm}.weight")),
-                format!(format!("interaction.{{index}}.{norm}.bias")),
+                format!("interaction.{index}.{norm}.weight"),
+                format!("interaction.{index}.{norm}.bias"),
             ],
             vec![
                 Attribute::int("axis", -1),
@@ -1699,8 +1697,8 @@ fn build_foundation_pair_interaction_graph_at(
             &format!("pair_update_{side}_gemm"),
             vec![
                 format!("pair_update_{side}_flat"),
-                format!(format!("interaction.{{index}}.pair_update_{side}.weight")),
-                format!(format!("interaction.{{index}}.pair_update_{side}.bias")),
+                format!("interaction.{index}.pair_update_{side}.weight"),
+                format!("interaction.{index}.pair_update_{side}.bias"),
             ],
             vec![Attribute::int("transB", 1)],
         );
@@ -1753,8 +1751,8 @@ fn build_foundation_pair_interaction_graph_at(
         "pair_update_out_gemm",
         vec![
             "pair_update_out_flat".into(),
-            format!("interaction.{{index}}.pair_update_out.weight").into(),
-            format!("interaction.{{index}}.pair_update_out.bias").into(),
+            format!("interaction.{index}.pair_update_out.weight").into(),
+            format!("interaction.{index}.pair_update_out.bias").into(),
         ],
         vec![Attribute::int("transB", 1)],
     );
@@ -1784,8 +1782,8 @@ fn build_foundation_pair_interaction_graph_at(
         "pair_transition_in",
         vec![
             "pair_transition_flat".into(),
-            format!("interaction.{{index}}.pair_transition_in.weight").into(),
-            format!("interaction.{{index}}.pair_transition_in.bias").into(),
+            format!("interaction.{index}.pair_transition_in.weight").into(),
+            format!("interaction.{index}.pair_transition_in.bias").into(),
         ],
         vec![Attribute::int("transB", 1)],
     );
@@ -1800,8 +1798,8 @@ fn build_foundation_pair_interaction_graph_at(
         "pair_transition_out",
         vec![
             "pair_transition_relu".into(),
-            format!("interaction.{{index}}.pair_transition_out.weight").into(),
-            format!("interaction.{{index}}.pair_transition_out.bias").into(),
+            format!("interaction.{index}.pair_transition_out.weight").into(),
+            format!("interaction.{index}.pair_transition_out.bias").into(),
         ],
         vec![Attribute::int("transB", 1)],
     );
@@ -1837,8 +1835,8 @@ fn build_foundation_pair_interaction_graph_at(
         "residue_transition_in",
         vec![
             "residue_transition_flat".into(),
-            format!("interaction.{{index}}.residue_transition_in.weight").into(),
-            format!("interaction.{{index}}.residue_transition_in.bias").into(),
+            format!("interaction.{index}.residue_transition_in.weight").into(),
+            format!("interaction.{index}.residue_transition_in.bias").into(),
         ],
         vec![Attribute::int("transB", 1)],
     );
@@ -1853,8 +1851,8 @@ fn build_foundation_pair_interaction_graph_at(
         "residue_transition_out",
         vec![
             "residue_transition_relu".into(),
-            format!("interaction.{{index}}.residue_transition_out.weight").into(),
-            format!("interaction.{{index}}.residue_transition_out.bias").into(),
+            format!("interaction.{index}.residue_transition_out.weight").into(),
+            format!("interaction.{index}.residue_transition_out.bias").into(),
         ],
         vec![Attribute::int("transB", 1)],
     );
@@ -3068,11 +3066,11 @@ mod tests {
         assert!(graph_1
             .initializers()
             .iter()
-            .any(|initializer| initializer.name == "interaction.1.attention.query.weight"));
+            .any(|initializer| initializer.tensor.name == "interaction.1.attention.query.weight"));
         assert!(!graph_1
             .initializers()
             .iter()
-            .any(|initializer| initializer.name.contains("interaction.0.")));
+            .any(|initializer| initializer.tensor.name.contains("interaction.0.")));
         assert!(graph_1.nodes().iter().any(|node| {
             node.outputs
                 .iter()
