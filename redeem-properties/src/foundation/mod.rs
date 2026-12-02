@@ -132,7 +132,8 @@ pub use export::{
 #[cfg(feature = "onnx-export")]
 pub use export_onnx::{
     build_foundation_atom_input_gemm_graph, build_foundation_atom_mask_graph,
-    build_foundation_ccs_specialist_graph, build_foundation_contextual_task_tokens_graph,
+    build_foundation_ccs_composed_graph, build_foundation_ccs_specialist_graph,
+    build_foundation_contextual_task_tokens_graph,
     build_foundation_derived_pair_inputs_graph, build_foundation_forward_graph,
     build_foundation_graph_message_graph, build_foundation_graph_to_residue_pooling_graph,
     build_foundation_input_graph, build_foundation_masked_linear_residual_graph,

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::{FoundationCheckpointMetadata, FoundationExportManifest};
+use super::runtime::FoundationSpecialistConfig;
 
 /// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
 ///
@@ -2203,6 +2204,68 @@ pub fn build_foundation_rt_composed_graph(
             Dim::from(128usize),
         ]),
     ));
+    Ok(graph)
+}
+
+/// Compose the post-encoder boundary with the complete native mobility/CCS specialist path.
+pub fn build_foundation_ccs_composed_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
+    let specialist = build_foundation_ccs_specialist_graph(metadata, tensors)?;
+    let layers = FoundationSpecialistConfig::default().mobility_layers;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let d = metadata.model.peptide.model_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_ccs_composed");
+    for input in post_encoder.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    graph.add_input("ccs_context", TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(6usize)]));
+    compose_fragment(&mut graph, &post_encoder, "post_encoder",
+        HashMap::from([
+            ("contextual_task_tokens".into(), "contextual_task_tokens".into()),
+            ("residue_embeddings".into(), "residue_embeddings".into()),
+            ("relative_pair_chemistry".into(), "relative_pair_chemistry".into()),
+            ("relative_pair_features".into(), "relative_pair_features".into()),
+            ("token_mask".into(), "token_mask".into()),
+            ("pair_mask".into(), "pair_mask".into()),
+        ]), HashMap::from([
+            ("normalized_hidden".into(), "normalized_hidden".into()),
+            ("pair_state".into(), "pair_state".into()),
+        ]));
+    let hidden = Value::new("normalized_hidden", TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]));
+    let ccs_embedding = ops::slice_i64(&mut graph, hidden.clone(), &[1], &[2], Some(&[1]), None, "ccs_embedding_slice")?;
+    let ccs_embedding = ops::squeeze_axes(&mut graph, ccs_embedding, &[1], "ccs_embedding")?;
+    let global_embedding = ops::slice_i64(&mut graph, hidden.clone(), &[3], &[4], Some(&[1]), None, "global_embedding_slice")?;
+    let global_embedding = ops::squeeze_axes(&mut graph, global_embedding, &[1], "global_embedding")?;
+    let residue_embeddings = ops::slice_i64(&mut graph, hidden, &[4], &[tokens as i64], Some(&[1]), None, "residue_embeddings")?;
+    let token_mask = Value::new("token_mask", TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]));
+    let residue_mask = ops::slice_i64(&mut graph, token_mask, &[4], &[tokens as i64], Some(&[1]), None, "residue_mask")?;
+    let mut current = residue_embeddings;
+    for index in 0..layers {
+        let transformer = build_foundation_mobility_transformer_graph(metadata, tensors, index)?;
+        let output = format!("mobility_hidden_{index}");
+        compose_fragment(&mut graph, &transformer, &format!("mobility_transformer_{index}"),
+            HashMap::from([("hidden".into(), current.name.clone()), ("token_mask".into(), "residue_mask".into())]),
+            HashMap::from([("masked".into(), output.clone())]));
+        current = Value::new(output, TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]));
+    }
+    compose_fragment(&mut graph, &specialist, "ccs_specialist",
+        HashMap::from([
+            ("ccs_embedding".into(), ccs_embedding.name),
+            ("global_embedding".into(), global_embedding.name),
+            ("residue_embeddings".into(), current.name),
+            ("pair_embeddings".into(), "pair_state".into()),
+            ("residue_mask".into(), "residue_mask".into()),
+            ("ccs_context".into(), "ccs_context".into()),
+        ]), HashMap::from([("ccs".into(), "ccs".into())]));
+    graph.add_output(Value::new("ccs", TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)])));
     Ok(graph)
 }
 
