@@ -133,7 +133,8 @@ pub use export::{
 pub use export_onnx::{
     build_foundation_forward_graph, build_foundation_input_graph,
     build_foundation_masked_linear_residual_graph, build_foundation_rt_head_graph,
-    FoundationExportInitializers, FoundationTensorTable,
+    export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
+    FoundationTensorTable,
 };
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,

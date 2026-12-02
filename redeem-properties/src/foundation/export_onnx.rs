@@ -181,7 +181,33 @@ impl FoundationExportInitializers {
     }
 }
 
-/// Build the numerical RT regression head over an already computed peptide representation.
+/// Export context shared by explicit Foundation model hooks.
+///
+/// Keeping metadata and checkpoint-backed head values together makes the export boundary explicit
+/// without exposing the model's private Candle layers to runtime callers.
+#[derive(Debug, Clone)]
+pub struct FoundationExportContext<'a> {
+    pub metadata: &'a FoundationCheckpointMetadata,
+    pub initializers: &'a FoundationExportInitializers,
+}
+
+impl<'a> FoundationExportContext<'a> {
+    pub fn new(
+        metadata: &'a FoundationCheckpointMetadata,
+        initializers: &'a FoundationExportInitializers,
+    ) -> Self {
+        Self {
+            metadata,
+            initializers,
+        }
+    }
+
+    /// Build the stable Foundation graph contract from this export context.
+    pub fn build_forward_graph(&self) -> OnnxGraph {
+        build_foundation_forward_graph(self.metadata, self.initializers)
+    }
+}
+
 ///
 /// This is intentionally narrower than the full Foundation exporter: callers provide the
 /// `[batch, model_dim]` representation produced by the encoder, and this hook emits the actual
@@ -296,8 +322,14 @@ pub fn build_foundation_masked_linear_residual_graph(
     Ok(graph)
 }
 
+/// Build the stable Foundation graph through an explicit export context.
 ///
-/// This is the explicit export hook beside the private model internals. It emits the stable
+/// This is the opt-in hook intended for artifact packagers. Native training and inference do not
+/// call it, and model internals remain private.
+pub fn export_foundation_forward_graph(context: FoundationExportContext<'_>) -> OnnxGraph {
+    context.build_forward_graph()
+}
+
 /// inputs, checkpoint head initializers, and named output contract. The encoder body is retained
 /// as a single explicit boundary until the ONNX branch gains the pair-aware attention and graph
 /// message operation helpers required for numerical parity.
@@ -557,9 +589,14 @@ mod tests {
 
         assert_eq!(graph.inputs().len(), 2);
         assert_eq!(graph.outputs()[0].name, "masked_residual");
-        assert_eq!(graph.nodes().iter().map(|node| node.op_type.as_str()).collect::<Vec<_>>(), [
-            "Gemm", "Add", "Mul"
-        ]);
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .map(|node| node.op_type.as_str())
+                .collect::<Vec<_>>(),
+            ["Gemm", "Add", "Mul"]
+        );
         assert!(graph.has_initializer("layer.weight"));
         assert!(graph.has_initializer("layer.bias"));
     }
@@ -578,8 +615,9 @@ mod tests {
                 Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
             ),
         ]));
-        let error = build_foundation_masked_linear_residual_graph(&metadata, &tensors, "weight", "bias")
-            .unwrap_err();
+        let error =
+            build_foundation_masked_linear_residual_graph(&metadata, &tensors, "weight", "bias")
+                .unwrap_err();
         assert!(error.to_string().contains("expected"));
     }
     #[test]
@@ -611,6 +649,23 @@ mod tests {
         assert!(graph.has_initializer("heads.rt.weight"));
         assert!(graph.has_initializer("heads.ccs.weight"));
         assert!(graph.has_initializer("heads.ms2.weight"));
+    }
+
+    #[test]
+    fn explicit_export_context_delegates_to_forward_hook() {
+        let metadata = metadata();
+        let initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
+        let context = FoundationExportContext::new(&metadata, &initializers);
+        let graph = export_foundation_forward_graph(context);
+        assert_eq!(graph.name(), "redeem_foundation_forward");
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            ["rt", "ccs", "ms2"]
+        );
     }
 
     #[test]
