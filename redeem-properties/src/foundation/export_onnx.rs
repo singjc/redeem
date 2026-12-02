@@ -1951,15 +1951,28 @@ pub fn build_foundation_pair_interaction_chain_graph(
         ),
         (
             "residue_embeddings",
-            Shape::from_dims([Dim::from("batch"), Dim::from(metadata.model.peptide.max_sequence_len), Dim::from(model_dim)]),
+            Shape::from_dims([
+                Dim::from("batch"),
+                Dim::from(metadata.model.peptide.max_sequence_len),
+                Dim::from(model_dim),
+            ]),
         ),
         (
             "relative_pair_chemistry",
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(atom_features)]),
+            Shape::from_dims([
+                Dim::from("batch"),
+                Dim::from(tokens),
+                Dim::from(atom_features),
+            ]),
         ),
         (
             "relative_pair_features",
-            Shape::from_dims([Dim::from(1usize), Dim::from(tokens), Dim::from(tokens), Dim::from(6usize)]),
+            Shape::from_dims([
+                Dim::from(1usize),
+                Dim::from(tokens),
+                Dim::from(tokens),
+                Dim::from(6usize),
+            ]),
         ),
         (
             "token_mask",
@@ -1993,8 +2006,14 @@ pub fn build_foundation_pair_interaction_chain_graph(
             ("pair_mask".to_string(), "pair_mask".to_string()),
         ]),
         HashMap::from([
-            ("residue_transition_masked".to_string(), "residue_hidden_1".to_string()),
-            ("pair_transition_masked".to_string(), "pair_state_1".to_string()),
+            (
+                "residue_transition_masked".to_string(),
+                "residue_hidden_1".to_string(),
+            ),
+            (
+                "pair_transition_masked".to_string(),
+                "pair_state_1".to_string(),
+            ),
         ]),
     );
     compose_fragment(
@@ -2008,8 +2027,14 @@ pub fn build_foundation_pair_interaction_chain_graph(
             ("pair_mask".to_string(), "pair_mask".to_string()),
         ]),
         HashMap::from([
-            ("residue_transition_masked".to_string(), "residue_hidden".to_string()),
-            ("pair_transition_masked".to_string(), "pair_state".to_string()),
+            (
+                "residue_transition_masked".to_string(),
+                "residue_hidden".to_string(),
+            ),
+            (
+                "pair_transition_masked".to_string(),
+                "pair_state".to_string(),
+            ),
         ]),
     );
     graph.add_output(Value::new(
@@ -2020,7 +2045,86 @@ pub fn build_foundation_pair_interaction_chain_graph(
     graph.add_output(Value::new(
         "pair_state",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens), Dim::from(128usize)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(128usize),
+        ]),
+    ));
+    Ok(graph)
+}
+
+/// Compose the native pair interaction chain with final output normalization.
+///
+/// This is the smallest checkpoint-backed post-encoder slice. It preserves the chain's public
+/// task-plus-residue `pair_hidden` boundary, masks, and exact checkpoint initializers while
+/// exposing the normalized residue state and pair state together.
+pub fn build_foundation_post_encoder_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let pair_chain = build_foundation_pair_interaction_chain_graph(metadata, tensors)?;
+    let normalization = build_foundation_output_normalization_graph(metadata, tensors)?;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let model_dim = metadata.model.peptide.model_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_post_encoder");
+    for input in pair_chain.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    compose_fragment(
+        &mut graph,
+        &pair_chain,
+        "pair_chain",
+        HashMap::from([
+            (
+                "contextual_task_tokens".to_string(),
+                "contextual_task_tokens".to_string(),
+            ),
+            (
+                "residue_embeddings".to_string(),
+                "residue_embeddings".to_string(),
+            ),
+            (
+                "relative_pair_chemistry".to_string(),
+                "relative_pair_chemistry".to_string(),
+            ),
+            (
+                "relative_pair_features".to_string(),
+                "relative_pair_features".to_string(),
+            ),
+            ("token_mask".to_string(), "token_mask".to_string()),
+            ("pair_mask".to_string(), "pair_mask".to_string()),
+        ]),
+        HashMap::from([
+            ("residue_hidden".to_string(), "residue_hidden".to_string()),
+            ("pair_state".to_string(), "pair_state".to_string()),
+        ]),
+    );
+    compose_fragment(
+        &mut graph,
+        &normalization,
+        "output_normalization",
+        HashMap::from([
+            ("hidden".to_string(), "residue_hidden".to_string()),
+            ("token_mask".to_string(), "token_mask".to_string()),
+        ]),
+        HashMap::from([("output_hidden".to_string(), "normalized_hidden".to_string())]),
+    );
+    graph.add_output(Value::new(
+        "normalized_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    ));
+    graph.add_output(Value::new(
+        "pair_state",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(128usize),
+        ]),
     ));
     Ok(graph)
 }
@@ -4207,7 +4311,10 @@ mod tests {
             ("pair.input_norm.weight", vec![128]),
             ("pair.input_norm.bias", vec![128]),
         ] {
-            tensors.insert(name.to_string(), Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap());
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+            );
         }
         for index in 0..2 {
             for (suffix, shape) in [
@@ -4245,25 +4352,70 @@ mod tests {
                 ("residue_transition_out.weight", vec![model_dim, ff_dim]),
                 ("residue_transition_out.bias", vec![model_dim]),
             ] {
-                tensors.insert(format!("interaction.{index}.{suffix}"), Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap());
+                tensors.insert(
+                    format!("interaction.{index}.{suffix}"),
+                    Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+                );
             }
         }
-        let graph = build_foundation_pair_interaction_chain_graph(
-            &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
-        )
-        .unwrap();
-        assert_eq!(graph.inputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(), [
-            "contextual_task_tokens", "residue_embeddings", "relative_pair_chemistry",
-            "relative_pair_features", "token_mask", "pair_mask",
-        ]);
-        assert_eq!(graph.outputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(), ["residue_hidden", "pair_state"]);
-        assert!(graph.nodes().iter().any(|node| node.op_type == "Concat" && node.outputs == ["pair_hidden"]));
-        assert!(graph.nodes().iter().any(|node| node.inputs.contains(&"interaction.0.attention.query.weight".to_string())));
-        assert!(graph.nodes().iter().any(|node| node.inputs.contains(&"interaction.1.attention.query.weight".to_string())));
+        tensors.insert(
+            "output.residue_norm.weight".to_string(),
+            Tensor::ones(model_dim, DType::F32, &Device::Cpu).unwrap(),
+        );
+        tensors.insert(
+            "output.residue_norm.bias".to_string(),
+            Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
+        );
+        let table = FoundationTensorTable::from_tensors(tensors);
+        let graph = build_foundation_pair_interaction_chain_graph(&metadata, &table).unwrap();
+        assert_eq!(
+            graph
+                .inputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "contextual_task_tokens",
+                "residue_embeddings",
+                "relative_pair_chemistry",
+                "relative_pair_features",
+                "token_mask",
+                "pair_mask",
+            ]
+        );
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            ["residue_hidden", "pair_state"]
+        );
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "Concat" && node.outputs == ["pair_hidden"]));
+        assert!(graph.nodes().iter().any(|node| node
+            .inputs
+            .contains(&"interaction.0.attention.query.weight".to_string())));
+        assert!(graph.nodes().iter().any(|node| node
+            .inputs
+            .contains(&"interaction.1.attention.query.weight".to_string())));
         assert!(graph.nodes().iter().any(|node| {
             node.op_type == "Unsqueeze" && node.inputs.contains(&"token_mask".to_string())
         }));
+        let post_encoder = build_foundation_post_encoder_graph(&metadata, &table).unwrap();
+        assert_eq!(
+            post_encoder
+                .outputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            ["normalized_hidden", "pair_state"]
+        );
+        assert_eq!(post_encoder.outputs()[0].shape.dims.len(), 3);
+        assert_eq!(post_encoder.outputs()[1].shape.dims.len(), 4);
+        assert!(post_encoder.has_initializer("output.residue_norm.weight"));
     }
 
     #[test]
