@@ -5,7 +5,9 @@
 //! names inspectable in tests and downstream exporters.
 
 use candle_core::{DType, Device, Tensor};
-use candle_onnx_export::{Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value, ops};
+use candle_onnx_export::{
+    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1219,14 +1221,57 @@ pub fn build_foundation_pair_interaction_graph(
         }
         graph.add_initializer(init);
     }
+    for (name, values) in [
+        ("shape.hidden.flat", vec![-1, model_dim as i64]),
+        ("shape.hidden", vec![-1, tokens as i64, model_dim as i64]),
+        (
+            "shape.query",
+            vec![-1, tokens as i64, heads as i64, head_dim as i64],
+        ),
+        ("shape.pair.flat", vec![-1, pair_dim as i64]),
+        ("shape.pair.rows", vec![-1, tokens as i64, pair_dim as i64]),
+        (
+            "shape.pair",
+            vec![-1, tokens as i64, tokens as i64, pair_dim as i64],
+        ),
+        ("shape.pair.bias", vec![-1, tokens as i64, tokens as i64]),
+        ("shape.context.flat", vec![-1, model_dim as i64]),
+    ] {
+        graph.add_initializer(
+            TensorData::from_i64(name, &[values.len() as i64], &values)
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
+    for (name, value) in [
+        ("attention_scale", (head_dim as f32).sqrt()),
+        ("mask.one", 1.0),
+        ("mask.neg_inf", -10_000.0),
+    ] {
+        graph.add_initializer(
+            TensorData::from_f32(name, &[], &[value])
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
+    for (name, axes) in [
+        ("axes.unsqueeze.1", vec![1]),
+        ("axes.unsqueeze.2", vec![2]),
+        ("axes.unsqueeze.3", vec![3]),
+    ] {
+        graph.add_initializer(
+            TensorData::from_i64(name, &[1], &axes)
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
     // The exporter crate exposes the required standard ONNX operations, but its helpers borrow the graph
     // mutably for each call. Assemble this focused contract with raw nodes to keep every Gemm explicitly
     // rank-2 via flatten/reshape boundaries.
-    let mut add = |op: &str, name: &str, inputs: Vec<String>| {
-        let node_name = graph.unique_name(name);
-        graph.add_node(Node::new(node_name, op, inputs, vec![name.to_string()]));
-    };
-    add(
+    macro_rules! add {
+        ($op:expr, $name:expr, $inputs:expr $(,)?) => {
+            add_raw_node(&mut graph, $op, $name, $inputs, Vec::new());
+        };
+    }
+    add_raw_node(
+        &mut graph,
         "LayerNormalization",
         "residue_attention_norm",
         vec![
@@ -1234,8 +1279,13 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.residue_attention_norm.weight".into(),
             "interaction.0.residue_attention_norm.bias".into(),
         ],
+        vec![
+            Attribute::int("axis", -1),
+            Attribute::float("epsilon", 1e-5),
+        ],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "LayerNormalization",
         "pair_attention_norm",
         vec![
@@ -1243,9 +1293,13 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.pair_attention_norm.weight".into(),
             "interaction.0.pair_attention_norm.bias".into(),
         ],
+        vec![
+            Attribute::int("axis", -1),
+            Attribute::float("epsilon", 1e-5),
+        ],
     );
     for (prefix, weight) in [("query", "query"), ("key", "key"), ("value", "value")] {
-        add(
+        add!(
             "Reshape",
             &format!("{prefix}_flat"),
             vec![
@@ -1253,102 +1307,132 @@ pub fn build_foundation_pair_interaction_graph(
                 format!("shape.{prefix}.flat"),
             ],
         );
-        add(
+        add_raw_node(
+            &mut graph,
             "Gemm",
             &format!("{prefix}_gemm"),
             vec![
                 format!("{prefix}_flat"),
                 format!("interaction.0.attention.{weight}.weight"),
             ],
+            vec![Attribute::int("transB", 1)],
         );
-        add(
+        add!(
             "Reshape",
             &format!("{prefix}_reshaped"),
             vec![format!("{prefix}_gemm"), format!("shape.{prefix}")],
         );
-        add(
+        add_raw_node(
+            &mut graph,
             "Transpose",
             &format!("{prefix}_heads"),
             vec![format!("{prefix}_reshaped")],
+            vec![Attribute::ints("perm", vec![0, 2, 1, 3])],
         );
     }
-    add(
+    add_raw_node(
+        &mut graph,
+        "Transpose",
+        "key_heads_transposed",
+        vec!["key_heads".into()],
+        vec![Attribute::ints("perm", vec![0, 1, 3, 2])],
+    );
+    add!(
         "MatMul",
         "attention_logits",
-        vec!["query_heads".into(), "key_heads".into()],
+        vec!["query_heads".into(), "key_heads_transposed".into()],
     );
-    add(
+    add!(
         "Div",
         "scaled_attention_logits",
         vec!["attention_logits".into(), "attention_scale".into()],
     );
     for head in 0..heads {
-        add(
+        add!(
             "Reshape",
             &format!("pair_bias_{head}_flat"),
             vec!["pair_attention_norm".into(), "shape.pair.flat".into()],
         );
-        add(
+        add_raw_node(
+            &mut graph,
             "Gemm",
             &format!("pair_bias_{head}_gemm"),
             vec![
                 format!("pair_bias_{head}_flat"),
                 format!("interaction.0.attention.pair_bias.{head}.weight"),
             ],
+            vec![Attribute::int("transB", 1)],
         );
-        add(
+        add!(
             "Reshape",
             &format!("pair_bias_{head}"),
             vec![format!("pair_bias_{head}_gemm"), "shape.pair.bias".into()],
         );
-        add(
+        add_raw_node(
+            &mut graph,
             "Unsqueeze",
             &format!("pair_bias_{head}_head"),
-            vec![format!("pair_bias_{head}")],
+            vec![format!("pair_bias_{head}"), "axes.unsqueeze.1".into()],
+            Vec::new(),
         );
     }
-    add(
+    add_raw_node(
+        &mut graph,
         "Concat",
         "pair_bias_heads",
         (0..heads).map(|h| format!("pair_bias_{h}_head")).collect(),
+        vec![Attribute::int("axis", 1)],
     );
-    add(
+    add!(
         "Add",
         "pair_conditioned_logits",
         vec!["scaled_attention_logits".into(), "pair_bias_heads".into()],
     );
-    add("Unsqueeze", "key_mask", vec!["token_mask".into()]);
-    add(
+    add!(
+        "Unsqueeze",
+        "key_mask_1",
+        vec!["token_mask".into(), "axes.unsqueeze.1".into()],
+    );
+    add!(
+        "Unsqueeze",
+        "key_mask",
+        vec!["key_mask_1".into(), "axes.unsqueeze.1".into()],
+    );
+    add!(
         "Sub",
         "key_mask_inverted",
         vec!["mask.one".into(), "key_mask".into()],
     );
-    add(
+    add!(
         "Mul",
         "key_mask_bias",
         vec!["key_mask_inverted".into(), "mask.neg_inf".into()],
     );
-    add(
+    add!(
         "Add",
         "masked_attention_logits",
         vec!["pair_conditioned_logits".into(), "key_mask_bias".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Softmax",
         "attention_probabilities",
         vec!["masked_attention_logits".into()],
+        vec![Attribute::int("axis", -1)],
     );
-    add(
+    add!(
         "MatMul",
         "attention_context_heads",
         vec!["attention_probabilities".into(), "value_heads".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Transpose",
         "attention_context_tokens",
         vec!["attention_context_heads".into()],
+        vec![Attribute::ints("perm", vec![0, 2, 1, 3])],
     );
-    add(
+    add!(
         "Reshape",
         "attention_context_flat",
         vec![
@@ -1356,7 +1440,7 @@ pub fn build_foundation_pair_interaction_graph(
             "shape.context.flat".into(),
         ],
     );
-    add(
+    add!(
         "Gemm",
         "attention_output_gemm",
         vec![
@@ -1365,17 +1449,37 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.attention.output.bias".into(),
         ],
     );
-    add(
+    add!(
         "Reshape",
         "attention_output",
         vec!["attention_output_gemm".into(), "shape.hidden".into()],
     );
-    add(
+    add!(
+        "Unsqueeze",
+        "token_mask_expanded",
+        vec!["token_mask".into(), "axes.unsqueeze.2".into()],
+    );
+    add!(
+        "Unsqueeze",
+        "token_mask_expanded_2",
+        vec!["token_mask".into(), "axes.unsqueeze.2".into()],
+    );
+    add!(
+        "Unsqueeze",
+        "pair_mask_expanded",
+        vec!["pair_mask".into(), "axes.unsqueeze.3".into()],
+    );
+    add!(
+        "Unsqueeze",
+        "pair_mask_expanded_2",
+        vec!["pair_mask".into(), "axes.unsqueeze.3".into()],
+    );
+    add!(
         "Add",
         "attention_residual",
         vec!["residue_hidden".into(), "attention_output".into()],
     );
-    add(
+    add!(
         "Mul",
         "attention_masked",
         vec!["attention_residual".into(), "token_mask_expanded".into()],
@@ -1385,7 +1489,8 @@ pub fn build_foundation_pair_interaction_graph(
         ("pair_transition_norm", "pair_update_masked"),
         ("residue_transition_norm", "attention_masked"),
     ] {
-        add(
+        add_raw_node(
+            &mut graph,
             "LayerNormalization",
             norm,
             vec![
@@ -1393,15 +1498,20 @@ pub fn build_foundation_pair_interaction_graph(
                 format!("interaction.0.{norm}.weight"),
                 format!("interaction.0.{norm}.bias"),
             ],
+            vec![
+                Attribute::int("axis", -1),
+                Attribute::float("epsilon", 1e-5),
+            ],
         );
     }
     for side in ["left", "right"] {
-        add(
+        add!(
             "Reshape",
             &format!("pair_update_{side}_flat"),
             vec!["residue_to_pair_norm".into(), "shape.hidden.flat".into()],
         );
-        add(
+        add_raw_node(
+            &mut graph,
             "Gemm",
             &format!("pair_update_{side}_gemm"),
             vec![
@@ -1409,63 +1519,84 @@ pub fn build_foundation_pair_interaction_graph(
                 format!("interaction.0.pair_update_{side}.weight"),
                 format!("interaction.0.pair_update_{side}.bias"),
             ],
+            vec![Attribute::int("transB", 1)],
         );
-        add(
+        add!(
+            "Reshape",
+            &format!("pair_update_{side}_rows"),
+            vec![format!("pair_update_{side}_gemm"), "shape.pair.rows".into()],
+        );
+        add!(
             "Unsqueeze",
             &format!("pair_update_{side}"),
-            vec![format!("pair_update_{side}_gemm")],
+            vec![
+                format!("pair_update_{side}_rows"),
+                if side == "left" {
+                    "axes.unsqueeze.2".into()
+                } else {
+                    "axes.unsqueeze.1".into()
+                },
+            ],
         );
     }
-    add(
+    add!(
         "Add",
         "pair_update_sum",
         vec!["pair_update_left".into(), "pair_update_right".into()],
     );
-    add(
+    add!(
         "Mul",
         "pair_update_product",
         vec!["pair_update_left".into(), "pair_update_right".into()],
     );
-    add(
+    add!(
         "Add",
         "pair_update_combined",
         vec!["pair_update_sum".into(), "pair_update_product".into()],
     );
-    add(
+    add!(
         "Relu",
         "pair_update_relu",
         vec!["pair_update_combined".into()],
     );
-    add(
+    add!(
+        "Reshape",
+        "pair_update_out_flat",
+        vec!["pair_update_relu".into(), "shape.pair.flat".into()],
+    );
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "pair_update_out_gemm",
         vec![
-            "pair_update_relu".into(),
+            "pair_update_out_flat".into(),
             "interaction.0.pair_update_out.weight".into(),
             "interaction.0.pair_update_out.bias".into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
-    add(
+    add!(
         "Reshape",
         "pair_update",
         vec!["pair_update_out_gemm".into(), "shape.pair".into()],
     );
-    add(
+    add!(
         "Add",
         "pair_update_residual",
         vec!["pair_state".into(), "pair_update".into()],
     );
-    add(
+    add!(
         "Mul",
         "pair_update_masked",
         vec!["pair_update_residual".into(), "pair_mask_expanded".into()],
     );
-    add(
+    add!(
         "Reshape",
         "pair_transition_flat",
         vec!["pair_transition_norm".into(), "shape.pair.flat".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "pair_transition_in",
         vec![
@@ -1473,13 +1604,15 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.pair_transition_in.weight".into(),
             "interaction.0.pair_transition_in.bias".into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
-    add(
+    add!(
         "Relu",
         "pair_transition_relu",
         vec!["pair_transition_in".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "pair_transition_out",
         vec![
@@ -1487,13 +1620,22 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.pair_transition_out.weight".into(),
             "interaction.0.pair_transition_out.bias".into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
-    add(
+    add!(
+        "Reshape",
+        "pair_transition_out_reshaped",
+        vec!["pair_transition_out".into(), "shape.pair".into()],
+    );
+    add!(
         "Add",
         "pair_transition_residual",
-        vec!["pair_update_masked".into(), "pair_transition_out".into()],
+        vec![
+            "pair_update_masked".into(),
+            "pair_transition_out_reshaped".into(),
+        ],
     );
-    add(
+    add!(
         "Mul",
         "pair_transition_masked",
         vec![
@@ -1501,12 +1643,13 @@ pub fn build_foundation_pair_interaction_graph(
             "pair_mask_expanded_2".into(),
         ],
     );
-    add(
+    add!(
         "Reshape",
         "residue_transition_flat",
         vec!["residue_transition_norm".into(), "shape.hidden.flat".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "residue_transition_in",
         vec![
@@ -1514,13 +1657,15 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.residue_transition_in.weight".into(),
             "interaction.0.residue_transition_in.bias".into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
-    add(
+    add!(
         "Relu",
         "residue_transition_relu",
         vec!["residue_transition_in".into()],
     );
-    add(
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "residue_transition_out",
         vec![
@@ -1528,13 +1673,22 @@ pub fn build_foundation_pair_interaction_graph(
             "interaction.0.residue_transition_out.weight".into(),
             "interaction.0.residue_transition_out.bias".into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
-    add(
+    add!(
+        "Reshape",
+        "residue_transition_out_reshaped",
+        vec!["residue_transition_out".into(), "shape.hidden".into()],
+    );
+    add!(
         "Add",
         "residue_transition_residual",
-        vec!["attention_masked".into(), "residue_transition_out".into()],
+        vec![
+            "attention_masked".into(),
+            "residue_transition_out_reshaped".into(),
+        ],
     );
-    add(
+    add!(
         "Mul",
         "residue_transition_masked",
         vec![
@@ -1966,6 +2120,21 @@ fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize], values: &[
     }
 }
 
+fn add_raw_node(
+    graph: &mut OnnxGraph,
+    op_type: &str,
+    output_name: &str,
+    inputs: Vec<String>,
+    attributes: Vec<Attribute>,
+) {
+    let node_name = graph.unique_name(output_name);
+    let node = attributes.into_iter().fold(
+        Node::new(node_name, op_type, inputs, vec![output_name.to_string()]),
+        |node, attr| node.with_attr(attr),
+    );
+    graph.add_node(node);
+}
+
 fn add_identity(
     graph: &mut OnnxGraph,
     name: &str,
@@ -2039,11 +2208,9 @@ mod tests {
         let error = tensor_table()
             .initializer("heads.ccs.weight", "onnx.ccs.weight")
             .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("missing Foundation checkpoint tensor `heads.ccs.weight`")
-        );
+        assert!(error
+            .to_string()
+            .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
     }
 
     #[test]
@@ -2261,12 +2428,10 @@ mod tests {
         assert!(graph.has_initializer("sequence.position_embedding.weight"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Cast"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Gather"));
-        assert!(
-            graph
-                .nodes()
-                .iter()
-                .any(|node| node.op_type == "LayerNormalization")
-        );
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "LayerNormalization"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 
@@ -2378,10 +2543,9 @@ mod tests {
         assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
         assert_eq!(plan.initializers.len(), 25);
         assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
-        assert!(
-            plan.initializers
-                .contains(&"interaction.0.attention.pair_bias.3.weight")
-        );
+        assert!(plan
+            .initializers
+            .contains(&"interaction.0.attention.pair_bias.3.weight"));
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
