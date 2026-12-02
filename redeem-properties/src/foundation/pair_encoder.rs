@@ -1307,6 +1307,19 @@ pub(crate) struct PairTaskPeptideModel {
 }
 
 impl PairTaskPeptideModel {
+    pub(crate) fn encoder_export_boundary(&self) -> PairEncoderExportBoundary {
+        PairEncoderExportBoundary {
+            model_dim: self.config.model_dim,
+            graph_hidden_dim: self.config.graph_hidden_dim,
+            pair_dim: PAIR_DIM,
+            pair_ff_dim: PAIR_FF_DIM,
+            sequence_len: self.config.max_sequence_len,
+            graph_layers: self.encoder.graph_layers.len(),
+            interaction_layers: self.encoder.interaction_blocks.len(),
+            checkpoint_prefix: "",
+        }
+    }
+
     pub(crate) fn new(
         config: FoundationConfig,
         specialist_config: FoundationSpecialistConfig,
