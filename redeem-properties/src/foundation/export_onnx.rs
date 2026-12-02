@@ -230,6 +230,18 @@ impl<'a> FoundationExportContext<'a> {
     }
 }
 
+/// Model-owned boundary for exporting the complete forward contract.
+///
+/// The implementation lives with `FoundationModel`, which owns the native backbone and
+/// specialist configuration. The current implementation deliberately delegates to the checked
+/// composition gate instead of assembling disconnected graph slices or inventing parameters.
+pub trait FoundationModelExport {
+    fn export_forward(
+        &self,
+        context: FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<OnnxGraph>;
+}
+
 ///
 /// This is intentionally narrower than the full Foundation exporter: callers provide the
 /// `[batch, model_dim]` representation produced by the encoder, and this hook emits the actual

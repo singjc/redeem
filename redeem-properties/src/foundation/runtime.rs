@@ -20,6 +20,13 @@ use super::diffusion::{
     FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
     FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
+#[cfg(feature = "onnx-export")]
+use super::export::FoundationExportManifest;
+#[cfg(feature = "onnx-export")]
+use super::export_onnx::{
+    export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
+    FoundationModelExport,
+};
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
     FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
@@ -28,7 +35,7 @@ use super::normalization::FoundationTargetNormalizationConfig;
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
 use crate::models::model_interface::{
-    PredictionInput, PredictionModificationSite, PredictionModel, PredictionOutput,
+    PredictionInput, PredictionModel, PredictionModificationSite, PredictionOutput,
 };
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
@@ -473,6 +480,35 @@ impl FoundationModel {
         &self.instrument_names
     }
 
+    /// Return the deployment manifest owned by this model instance.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_manifest(&self) -> FoundationExportManifest {
+        FoundationExportManifest::for_model(&self.config)
+    }
+
+    /// Export the model-owned forward boundary using the canonical model metadata.
+    ///
+    /// This method is intentionally feature-gated and does not alter native Candle inference.
+    /// It validates the model configuration before delegating to the explicit composition gate.
+    /// Until every checkpoint-backed encoder and specialist path is composable, that gate returns
+    /// a checked error rather than producing a graph with fake identities or placeholder weights.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx(
+        &self,
+        initializers: &FoundationExportInitializers,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let metadata = FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        );
+        let manifest = self.export_manifest();
+        manifest
+            .validate_against(&metadata)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        self.export_forward(FoundationExportContext::new(&metadata, initializers))
+    }
+
     pub(crate) fn varmap(&self) -> &VarMap {
         &self.variables
     }
@@ -792,6 +828,30 @@ impl FoundationModel {
     }
 }
 
+#[cfg(feature = "onnx-export")]
+impl FoundationModelExport for FoundationModel {
+    fn export_forward(
+        &self,
+        context: FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        if self.config.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation ONNX export requires the pair-task-token peptide backbone".to_string(),
+            ));
+        }
+        if !self.config.specialists.enabled
+            || !self.config.specialists.rt
+            || !self.config.specialists.ms2
+            || !self.config.specialists.mobility_ccs
+        {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation ONNX export requires RT, CCS, and MS2 specialists".to_string(),
+            ));
+        }
+        export_foundation_forward_graph(context)
+    }
+}
+
 impl PredictionModel for FoundationModel {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
         let records = inputs
@@ -1095,6 +1155,47 @@ mod tests {
             ),
             (3, 2, 2, 640, 320)
         );
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn model_owned_export_manifest_matches_model_configuration() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let manifest = model.export_manifest();
+
+        assert_eq!(manifest.sequence_length, config.peptide.max_sequence_len);
+        assert_eq!(
+            manifest.instrument_vocabulary_size,
+            config.peptide.instrument_vocab_size
+        );
+        assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn model_owned_export_rejects_uncomposed_forward_graph_without_placeholders() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let error = model
+            .export_forward_onnx(&FoundationExportInitializers::with_zero_heads(&config))
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("Foundation forward composition is blocked"));
     }
 
     fn parameter_breakdown(config: FoundationModelConfig) -> BTreeMap<String, usize> {
