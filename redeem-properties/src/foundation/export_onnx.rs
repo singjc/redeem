@@ -1007,6 +1007,172 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
     graph
 }
 
+/// Build the checkpoint-backed contextual task-token slice over the native 13-input boundary.
+pub fn build_foundation_contextual_task_tokens_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    let instrument_vocab = metadata.model.peptide.instrument_vocab_size;
+    let instrument_dim = 16usize;
+    let mut graph = build_foundation_input_graph(metadata);
+    for (name, shape) in [
+        ("task.embedding", vec![4, model_dim]),
+        ("task.ccs_context", vec![model_dim, 6]),
+        (
+            "task.ms2_instrument_embedding",
+            vec![instrument_vocab, instrument_dim],
+        ),
+        ("task.ms2_context", vec![model_dim, instrument_dim + 5]),
+    ] {
+        let tensor = tensors
+            .tensor(name)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        let expected = shape.iter().map(|v| *v as usize).collect::<Vec<_>>();
+        if tensor.dims() != expected.as_slice() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {shape:?}",
+                tensor.dims()
+            )));
+        }
+        graph.add_initializer(
+            tensors
+                .initializer(name, name)
+                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+        );
+    }
+    graph.add_initializer(TensorData::from_u32("task.ids", &[4], &[0, 1, 2, 3])?);
+    for (name, value) in [
+        ("scale.charge", 6.0),
+        ("scale.mz", 1000.0),
+        ("scale.mass", 3000.0),
+        ("scale.nce", 100.0),
+    ] {
+        graph.add_initializer(TensorData::from_f32(name, &[], &[value])?);
+    }
+    let node = |graph: &mut OnnxGraph, op: &str, inputs: &[&str], output: &str| {
+        let node_name = graph.unique_name(op);
+        graph.add_node(Node::new(
+            node_name,
+            op,
+            inputs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>(),
+            vec![output.to_string()],
+        ));
+    };
+    node(
+        &mut graph,
+        "Gather",
+        &["task.embedding", "task.ids"],
+        "task_tokens",
+    );
+    node(
+        &mut graph,
+        "Mul",
+        &["charge", "charge_present"],
+        "known_charge",
+    );
+    node(
+        &mut graph,
+        "Mul",
+        &["precursor_mz", "precursor_mz_present"],
+        "known_mz",
+    );
+    node(
+        &mut graph,
+        "Mul",
+        &["charge_present", "precursor_mz_present"],
+        "physical_present",
+    );
+    node(
+        &mut graph,
+        "Mul",
+        &["known_charge", "known_mz"],
+        "charge_mz",
+    );
+    node(
+        &mut graph,
+        "Mul",
+        &["charge_mz", "physical_present"],
+        "neutral_mass",
+    );
+    node(
+        &mut graph,
+        "Div",
+        &["known_charge", "scale.charge"],
+        "charge_scaled",
+    );
+    node(&mut graph, "Div", &["known_mz", "scale.mz"], "mz_scaled");
+    node(
+        &mut graph,
+        "Div",
+        &["neutral_mass", "scale.mass"],
+        "mass_scaled",
+    );
+    node(
+        &mut graph,
+        "Concat",
+        &[
+            "charge_scaled",
+            "charge_present",
+            "mz_scaled",
+            "precursor_mz_present",
+            "mass_scaled",
+            "physical_present",
+        ],
+        "ccs_features",
+    );
+    node(
+        &mut graph,
+        "Gemm",
+        &["ccs_features", "task.ccs_context"],
+        "ccs_context",
+    );
+    node(
+        &mut graph,
+        "Cast",
+        &["instrument_ids"],
+        "instrument_ids_i64",
+    );
+    node(
+        &mut graph,
+        "Gather",
+        &["task.ms2_instrument_embedding", "instrument_ids_i64"],
+        "instrument_embedding",
+    );
+    node(&mut graph, "Div", &["nce", "scale.nce"], "nce_scaled");
+    node(
+        &mut graph,
+        "Concat",
+        &[
+            "instrument_embedding",
+            "charge_scaled",
+            "charge_present",
+            "nce_scaled",
+            "nce_present",
+            "instrument_present",
+        ],
+        "ms2_features",
+    );
+    node(
+        &mut graph,
+        "Gemm",
+        &["ms2_features", "task.ms2_context"],
+        "ms2_context",
+    );
+    node(
+        &mut graph,
+        "Concat",
+        &["task_tokens", "ccs_context", "ms2_context"],
+        "contextual_task_tokens",
+    );
+    graph.add_output(Value::new(
+        "contextual_task_tokens",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(4usize), Dim::from(model_dim)]),
+    ));
+    Ok(graph)
+}
+
 fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize], values: &[f32]) {
     let dims = dims.iter().map(|dim| *dim as i64).collect::<Vec<_>>();
     if let Ok(tensor) = TensorData::from_f32(name, &dims, values) {
@@ -1343,6 +1509,45 @@ mod tests {
         assert!(graph.has_initializer("heads.rt.weight"));
         assert!(graph.has_initializer("heads.ccs.weight"));
         assert!(graph.has_initializer("heads.ms2.weight"));
+    }
+
+    #[test]
+    fn contextual_task_tokens_preserve_contract_and_checkpoint_context() {
+        let metadata = metadata();
+        let model_dim = metadata.model.peptide.model_dim;
+        let vocab = metadata.model.peptide.instrument_vocab_size;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "task.embedding".to_string(),
+                Tensor::zeros((4, model_dim), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "task.ccs_context".to_string(),
+                Tensor::zeros((model_dim, 6), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "task.ms2_instrument_embedding".to_string(),
+                Tensor::zeros((vocab, 16), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "task.ms2_context".to_string(),
+                Tensor::zeros((model_dim, 21), DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let graph = build_foundation_contextual_task_tokens_graph(&metadata, &tensors).unwrap();
+        assert_eq!(graph.inputs().len(), 13);
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
+        assert_eq!(graph.outputs()[0].name, "contextual_task_tokens");
+        for name in [
+            "task.embedding",
+            "task.ccs_context",
+            "task.ms2_instrument_embedding",
+            "task.ms2_context",
+        ] {
+            assert!(graph.has_initializer(name));
+        }
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Div"));
     }
 
     #[test]
