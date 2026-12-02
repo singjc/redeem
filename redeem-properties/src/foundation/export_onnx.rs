@@ -870,6 +870,153 @@ pub fn build_foundation_residue_embedding_graph(
     Ok(graph)
 }
 
+/// Build the checkpoint-backed native pair-state initialization boundary.
+///
+/// The chemistry input is token-aligned `[B,T,A]`: task-token rows must already be zero, exactly
+/// as `initialize_pair_state` creates them before broadcasting the two chemistry projections. This
+/// keeps the operation slice executable without inventing a second public model input contract.
+pub fn build_foundation_pair_initialization_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let sequence = metadata.model.peptide.max_sequence_len;
+    let tokens = sequence + 4;
+    let model_dim = metadata.model.peptide.model_dim;
+    let atom_features = metadata.model.peptide.atom_feature_dim;
+    let pair_dim = 128usize;
+    let names = [
+        ("pair.init_left.weight", vec![pair_dim, model_dim]),
+        ("pair.init_left.bias", vec![pair_dim]),
+        ("pair.init_right.weight", vec![pair_dim, model_dim]),
+        ("pair.init_right.bias", vec![pair_dim]),
+        ("pair.chemistry_left.weight", vec![pair_dim, atom_features]),
+        ("pair.chemistry_left.bias", vec![pair_dim]),
+        ("pair.chemistry_right.weight", vec![pair_dim, atom_features]),
+        ("pair.chemistry_right.bias", vec![pair_dim]),
+        ("pair.relative_projection.weight", vec![pair_dim, 6]),
+        ("pair.relative_projection.bias", vec![pair_dim]),
+        ("pair.input_norm.weight", vec![pair_dim]),
+        ("pair.input_norm.bias", vec![pair_dim]),
+    ];
+    let mut graph = OnnxGraph::new("redeem_foundation_pair_initialization");
+    let hidden = graph.add_input(
+        "pair_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    );
+    let chemistry = graph.add_input(
+        "relative_pair_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(atom_features),
+        ]),
+    );
+    let relative = graph.add_input(
+        "relative_pair_features",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from(1usize),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(6usize),
+        ]),
+    );
+    let pair_mask = graph.add_input(
+        "pair_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+    );
+    for (name, expected) in names {
+        let initializer = tensors
+            .initializer(name, name)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if initializer.dims != expected.iter().map(|&dim| dim as i64).collect::<Vec<_>>() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "pair initializer `{name}` has shape {:?}, expected {expected:?}",
+                initializer.dims
+            )));
+        }
+        graph.add_initializer(initializer);
+    }
+    let left = ops::linear(
+        &mut graph,
+        hidden.clone(),
+        "pair.init_left.weight",
+        Some("pair.init_left.bias"),
+        "pair_init_left",
+    )?;
+    let left = ops::unsqueeze_axes(&mut graph, left, &[2], "pair_init_left_unsqueezed")?;
+    let right = ops::linear(
+        &mut graph,
+        hidden,
+        "pair.init_right.weight",
+        Some("pair.init_right.bias"),
+        "pair_init_right",
+    )?;
+    let right = ops::unsqueeze_axes(&mut graph, right, &[1], "pair_init_right_unsqueezed")?;
+    let chemistry_left = ops::linear(
+        &mut graph,
+        chemistry.clone(),
+        "pair.chemistry_left.weight",
+        Some("pair.chemistry_left.bias"),
+        "pair_chemistry_left",
+    )?;
+    let chemistry_left = ops::unsqueeze_axes(
+        &mut graph,
+        chemistry_left,
+        &[2],
+        "pair_chemistry_left_unsqueezed",
+    )?;
+    let chemistry_right = ops::linear(
+        &mut graph,
+        chemistry,
+        "pair.chemistry_right.weight",
+        Some("pair.chemistry_right.bias"),
+        "pair_chemistry_right",
+    )?;
+    let chemistry_right = ops::unsqueeze_axes(
+        &mut graph,
+        chemistry_right,
+        &[1],
+        "pair_chemistry_right_unsqueezed",
+    )?;
+    let relative = ops::linear(
+        &mut graph,
+        relative,
+        "pair.relative_projection.weight",
+        Some("pair.relative_projection.bias"),
+        "pair_relative_projection",
+    )?;
+    let pair = ops::add(&mut graph, left, right, "pair_init_sum")?;
+    let pair = ops::add(&mut graph, pair, chemistry_left, "pair_chemistry_left_sum")?;
+    let pair = ops::add(&mut graph, pair, chemistry_right, "pair_chemistry_sum")?;
+    let pair = ops::add(&mut graph, pair, relative, "pair_relative_sum")?;
+    let pair = ops::layer_normalization(
+        &mut graph,
+        pair,
+        "pair.input_norm.weight",
+        Some("pair.input_norm.bias"),
+        -1,
+        1e-5,
+        "pair_initialized",
+    )?;
+    let mask = ops::unsqueeze_axes(&mut graph, pair_mask, &[3], "pair_mask_expanded")?;
+    let output = ops::mul(&mut graph, pair, mask, "pair_state")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(tokens),
+            Dim::from(tokens),
+            Dim::from(pair_dim),
+        ]),
+    ));
+    Ok(graph)
+}
+
 /// Build the stable Foundation graph through an explicit export context.
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
