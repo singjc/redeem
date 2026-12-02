@@ -131,6 +131,7 @@ pub use export::{
 };
 #[cfg(feature = "onnx-export")]
 pub use export_onnx::{
+    build_foundation_ms2_specialist_head_graph,
     FoundationExportContext, FoundationExportInitializers, FoundationTensorTable,
     build_foundation_atom_input_gemm_graph, build_foundation_atom_mask_graph,
     build_foundation_ccs_specialist_graph, build_foundation_contextual_task_tokens_graph,

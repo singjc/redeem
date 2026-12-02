@@ -398,6 +398,119 @@ pub fn build_foundation_rt_specialist_graph(
     Ok(graph)
 }
 
+/// Build the safe post-context boundary of the native MS2 specialist.
+///
+/// Inputs are the residue states after the specialist context transformer and the shared MS2
+/// task representation. The specialist context/fragment transformer blocks, fragment-token
+/// branch, and residual blend are intentionally outside this graph because this exporter does
+/// not yet lower those blocks exactly. The emitted head is nevertheless numerical: it uses the
+/// checkpoint's fragment projection, presence/intensity heads, native sigmoid/factorization, and
+/// cleavage mask, returning `[batch, cleavage, channels]`.
+pub fn build_foundation_ms2_specialist_head_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let d = metadata.model.peptide.model_dim;
+    let channels = metadata.model.peptide.ms2_fragment_channels;
+    let specs = [
+        (
+            "specialists.ms2.fragment_projection.weight",
+            vec![d as i64, (3 * d) as i64],
+        ),
+        ("specialists.ms2.fragment_projection.bias", vec![d as i64]),
+        (
+            "specialists.ms2.presence.weight",
+            vec![channels as i64, d as i64],
+        ),
+        ("specialists.ms2.presence.bias", vec![channels as i64]),
+        (
+            "specialists.ms2.intensity.weight",
+            vec![channels as i64, d as i64],
+        ),
+        ("specialists.ms2.intensity.bias", vec![channels as i64]),
+    ];
+    let mut graph = OnnxGraph::new("redeem_foundation_ms2_specialist_head");
+    let residues = graph.add_input(
+        "contextual_residue_embeddings",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
+    );
+    let task = graph.add_input(
+        "ms2_embedding",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(d)]),
+    );
+    let cleavage_mask = graph.add_input(
+        "cleavage_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
+    );
+    for (name, expected) in specs {
+        let initializer = tensors
+            .initializer(name, name)
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+        if initializer.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {expected:?}",
+                initializer.dims
+            )));
+        }
+        graph.add_initializer(initializer);
+    }
+    let left = ops::slice_i64(
+        &mut graph,
+        residues.clone(),
+        &[1],
+        &[0],
+        Some(&[-1]),
+        None,
+        "left_residues",
+    )?;
+    let right = ops::slice_i64(
+        &mut graph,
+        residues,
+        &[1],
+        &[1],
+        Some(&[-1]),
+        None,
+        "right_residues",
+    )?;
+    let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
+    let features = ops::concat(&mut graph, &[left, right, task], 2, "fragment_features")?;
+    let features = ops::linear(
+        &mut graph,
+        features,
+        "specialists.ms2.fragment_projection.weight",
+        Some("specialists.ms2.fragment_projection.bias"),
+        "fragment_projection",
+    )?;
+    let presence_logits = ops::linear(
+        &mut graph,
+        features.clone(),
+        "specialists.ms2.presence.weight",
+        Some("specialists.ms2.presence.bias"),
+        "presence_logits",
+    )?;
+    let presence = ops::sigmoid(&mut graph, presence_logits, "presence")?;
+    let intensity_logits = ops::linear(
+        &mut graph,
+        features,
+        "specialists.ms2.intensity.weight",
+        Some("specialists.ms2.intensity.bias"),
+        "intensity_logits",
+    )?;
+    let intensity = ops::relu(&mut graph, intensity_logits, "intensity")?;
+    let prediction = ops::mul(&mut graph, presence, intensity, "factorized_ms2")?;
+    let mask = ops::unsqueeze_axes(&mut graph, cleavage_mask, &[2], "cleavage_mask_expanded")?;
+    let output = ops::mul(&mut graph, prediction, mask, "ms2")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]),
+    ));
+    Ok(graph)
+}
+
 /// Build the checkpoint-backed native pair-aware CCS specialist.
 ///
 /// This intentionally stops at the safe graph subset: pair summaries, directional CCS states,
@@ -3142,6 +3255,80 @@ mod tests {
         assert!(graph.has_initializer("heads.rt.weight"));
         assert!(graph.has_initializer("heads.ccs.weight"));
         assert!(graph.has_initializer("heads.ms2.weight"));
+    }
+
+    #[test]
+    fn ms2_specialist_head_has_post_context_contract_and_native_ops() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let channels = metadata.model.peptide.ms2_fragment_channels;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "specialists.ms2.fragment_projection.weight".to_string(),
+                Tensor::zeros((d, 3 * d), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.ms2.fragment_projection.bias".to_string(),
+                Tensor::zeros(d, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.ms2.presence.weight".to_string(),
+                Tensor::zeros((channels, d), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.ms2.presence.bias".to_string(),
+                Tensor::zeros(channels, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.ms2.intensity.weight".to_string(),
+                Tensor::zeros((channels, d), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "specialists.ms2.intensity.bias".to_string(),
+                Tensor::zeros(channels, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let graph = build_foundation_ms2_specialist_head_graph(&metadata, &tensors).unwrap();
+        assert_eq!(graph.inputs().len(), 3);
+        assert_eq!(graph.inputs()[0].name, "contextual_residue_embeddings");
+        assert_eq!(graph.inputs()[1].name, "ms2_embedding");
+        assert_eq!(graph.inputs()[2].name, "cleavage_mask");
+        assert_eq!(graph.outputs()[0].name, "ms2");
+        assert_eq!(graph.outputs()[0].shape.dims.len(), 3);
+        assert!(graph.has_initializer("specialists.ms2.fragment_projection.weight"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Sigmoid"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Relu"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
+    }
+
+    #[test]
+    fn ms2_specialist_head_rejects_wrong_checkpoint_shape() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let channels = metadata.model.peptide.ms2_fragment_channels;
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "specialists.ms2.fragment_projection.weight".to_string(),
+            Tensor::zeros((d, 3 * d - 1), DType::F32, &Device::Cpu).unwrap(),
+        );
+        for (name, shape) in [
+            ("fragment_projection.bias", vec![d]),
+            ("presence.weight", vec![channels, d]),
+            ("presence.bias", vec![channels]),
+            ("intensity.weight", vec![channels, d]),
+            ("intensity.bias", vec![channels]),
+        ] {
+            tensors.insert(
+                format!("specialists.ms2.{name}"),
+                Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
+        let error = build_foundation_ms2_specialist_head_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("fragment_projection.weight"));
     }
 
     #[test]
