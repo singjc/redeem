@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::runtime::FoundationSpecialistConfig;
+use super::config::FoundationMs2OutputActivation;
 use super::{FoundationCheckpointMetadata, FoundationExportManifest};
 
 /// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
@@ -497,6 +498,26 @@ pub fn build_foundation_ms2_specialist_head_graph(
         Some("specialists.ms2.fragment_projection.bias"),
         "fragment_projection",
     )?;
+    let mut features = features;
+    for index in 0..metadata.model.specialists.ms2_fragment_layers {
+        let block = build_foundation_ms2_transformer_graph(metadata, tensors, false, index)?;
+        let output_name = format!("fragment_transformer_{index}");
+        compose_fragment(
+            &mut graph,
+            &block,
+            &output_name,
+            HashMap::from([
+                ("hidden".into(), features.name),
+                ("token_mask".into(), cleavage_mask.name.clone()),
+            ]),
+            HashMap::from([("masked".into(), output_name.clone())]),
+        );
+        features = Value::new(
+            output_name,
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        );
+    }
     let presence_logits = ops::linear(
         &mut graph,
         features.clone(),
@@ -512,7 +533,61 @@ pub fn build_foundation_ms2_specialist_head_graph(
         Some("specialists.ms2.intensity.bias"),
         "intensity_logits",
     )?;
-    let intensity = ops::relu(&mut graph, intensity_logits, "intensity")?;
+    let intensity = match metadata.model.peptide.ms2_output_activation {
+        FoundationMs2OutputActivation::Relu => {
+            ops::relu(&mut graph, intensity_logits, "intensity")?
+        }
+        FoundationMs2OutputActivation::SoftplusV0138 => {
+            graph.add_initializer(
+                TensorData::from_f32("ms2_softplus_beta", &[], &[5.0])
+                    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            );
+            graph.add_initializer(
+                TensorData::from_f32("ms2_softplus_one", &[], &[1.0])
+                    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            );
+            add_raw_node(
+                &mut graph,
+                "Mul",
+                "intensity_scaled",
+                vec!["intensity_logits".into(), "ms2_softplus_beta".into()],
+                vec![],
+            );
+            add_raw_node(
+                &mut graph,
+                "Exp",
+                "intensity_exp",
+                vec!["intensity_scaled".into()],
+                vec![],
+            );
+            add_raw_node(
+                &mut graph,
+                "Add",
+                "intensity_exp_one",
+                vec!["intensity_exp".into(), "ms2_softplus_one".into()],
+                vec![],
+            );
+            add_raw_node(
+                &mut graph,
+                "Log",
+                "intensity_log",
+                vec!["intensity_exp_one".into()],
+                vec![],
+            );
+            add_raw_node(
+                &mut graph,
+                "Div",
+                "intensity",
+                vec!["intensity_log".into(), "ms2_softplus_beta".into()],
+                vec![],
+            );
+            Value::new(
+                "intensity",
+                TensorElementType::Float32,
+                Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]),
+            )
+        }
+    };
     let prediction = ops::mul(&mut graph, presence, intensity, "factorized_ms2")?;
     let mask = ops::unsqueeze_axes(&mut graph, cleavage_mask, &[2], "cleavage_mask_expanded")?;
     let output = ops::mul(&mut graph, prediction, mask, "ms2")?;
