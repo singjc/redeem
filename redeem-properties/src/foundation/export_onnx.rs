@@ -579,6 +579,153 @@ pub fn build_foundation_graph_message_graph(
     Ok(graph)
 }
 
+/// Build the native residue pooling slice used by `ProductionPairEncoder::encode_residues`.
+///
+/// The slice keeps the flattened `[batch_residues, atoms, graph_hidden]` boundary used after
+/// graph message passing. It performs masked mean pooling with the same minimum denominator as
+/// Candle, then adds the checkpoint-backed `chemistry.graph_to_residue` and
+/// `chemistry.raw_to_residue` projections. The public 13-input forward graph remains unchanged.
+pub fn build_foundation_graph_to_residue_pooling_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let atoms = metadata.model.peptide.max_atoms_per_residue;
+    let graph_hidden = metadata.model.peptide.graph_hidden_dim;
+    let features = metadata.model.peptide.atom_feature_dim;
+    let model_dim = metadata.model.peptide.model_dim;
+    let graph_weight = tensors
+        .initializer(
+            "chemistry.graph_to_residue.weight",
+            "chemistry.graph_to_residue.weight",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let graph_bias = tensors
+        .initializer(
+            "chemistry.graph_to_residue.bias",
+            "chemistry.graph_to_residue.bias",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let raw_weight = tensors
+        .initializer(
+            "chemistry.raw_to_residue.weight",
+            "chemistry.raw_to_residue.weight",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let raw_bias = tensors
+        .initializer(
+            "chemistry.raw_to_residue.bias",
+            "chemistry.raw_to_residue.bias",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    for (name, initializer, expected) in [
+        (
+            "chemistry.graph_to_residue.weight",
+            &graph_weight,
+            vec![model_dim as i64, graph_hidden as i64],
+        ),
+        (
+            "chemistry.graph_to_residue.bias",
+            &graph_bias,
+            vec![model_dim as i64],
+        ),
+        (
+            "chemistry.raw_to_residue.weight",
+            &raw_weight,
+            vec![model_dim as i64, features as i64],
+        ),
+        (
+            "chemistry.raw_to_residue.bias",
+            &raw_bias,
+            vec![model_dim as i64],
+        ),
+    ] {
+        if initializer.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "pooling tensor `{name}` has shape {:?}, expected {:?}",
+                initializer.dims, expected
+            )));
+        }
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_graph_to_residue_pooling");
+    let atom_hidden = graph.add_input(
+        "atom_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_residues"),
+            Dim::from(atoms),
+            Dim::from(graph_hidden),
+        ]),
+    );
+    let atom_mask = graph.add_input(
+        "atom_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_residues"), Dim::from(atoms)]),
+    );
+    let raw_chemistry = graph.add_input(
+        "raw_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_residues"), Dim::from(features)]),
+    );
+    graph.add_initializer(graph_weight);
+    graph.add_initializer(graph_bias);
+    graph.add_initializer(raw_weight);
+    graph.add_initializer(raw_bias);
+
+    let expanded_mask =
+        ops::unsqueeze_axes(&mut graph, atom_mask.clone(), &[2], "atom_mask_expanded")?;
+    let masked = ops::mul(&mut graph, atom_hidden, expanded_mask, "masked_atom_hidden")?;
+    let sum = ops::reduce_sum_axes(&mut graph, masked, &[1], false, "atom_sum")?;
+    let denominator = ops::reduce_sum_axes(&mut graph, atom_mask, &[1], true, "atom_count")?;
+    let epsilon = TensorData::from_f32("pool_epsilon", &[], &[1.0])
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    graph.add_initializer(epsilon);
+    let epsilon = Value::new(
+        "pool_epsilon",
+        TensorElementType::Float32,
+        Shape::from_dims(Vec::<Dim>::new()),
+    );
+    let safe_denominator = Value::new(
+        "safe_atom_count",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_residues"), Dim::from(1usize)]),
+    );
+    let clamp_node = graph.unique_name("pool_clamp");
+    graph.add_node(Node::new(
+        clamp_node,
+        "Max",
+        vec![denominator.name, epsilon.name],
+        vec![safe_denominator.name.clone()],
+    ));
+    let mean = ops::div(&mut graph, sum, safe_denominator, "graph_mean")?;
+    let graph_projection = ops::linear(
+        &mut graph,
+        mean,
+        "chemistry.graph_to_residue.weight",
+        Some("chemistry.graph_to_residue.bias"),
+        "graph_residue",
+    )?;
+    let raw_projection = ops::linear(
+        &mut graph,
+        raw_chemistry,
+        "chemistry.raw_to_residue.weight",
+        Some("chemistry.raw_to_residue.bias"),
+        "raw_residue",
+    )?;
+    let output = ops::add(
+        &mut graph,
+        graph_projection,
+        raw_projection,
+        "residue_hidden",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_residues"), Dim::from(model_dim)]),
+    ));
+    Ok(graph)
+}
+
 /// Build the stable Foundation graph through an explicit export context.
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
@@ -945,6 +1092,44 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("expected"));
     }
+
+    #[test]
+    fn graph_to_residue_pooling_is_checkpoint_backed() {
+        let metadata = metadata();
+        let graph_hidden = metadata.model.peptide.graph_hidden_dim;
+        let features = metadata.model.peptide.atom_feature_dim;
+        let model_dim = metadata.model.peptide.model_dim;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "chemistry.graph_to_residue.weight".to_string(),
+                Tensor::zeros((model_dim, graph_hidden), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "chemistry.graph_to_residue.bias".to_string(),
+                Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "chemistry.raw_to_residue.weight".to_string(),
+                Tensor::zeros((model_dim, features), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "chemistry.raw_to_residue.bias".to_string(),
+                Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+        let graph = build_foundation_graph_to_residue_pooling_graph(&metadata, &tensors).unwrap();
+
+        assert_eq!(graph.inputs().len(), 3);
+        assert_eq!(graph.inputs()[0].name, "atom_hidden");
+        assert_eq!(graph.inputs()[1].name, "atom_mask");
+        assert_eq!(graph.inputs()[2].name, "raw_chemistry");
+        assert_eq!(graph.outputs()[0].name, "residue_hidden");
+        assert!(graph.has_initializer("chemistry.graph_to_residue.weight"));
+        assert!(graph.has_initializer("chemistry.raw_to_residue.weight"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "ReduceSum"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Max"));
+    }
+
     #[test]
     fn forward_graph_has_contract_outputs_and_checkpoint_initializers() {
         let metadata = metadata();
