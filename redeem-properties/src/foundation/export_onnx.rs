@@ -60,9 +60,9 @@ pub fn build_foundation_forward_graph(
     add_initializer(&mut graph, "heads.ms2.weight", &[channels, metadata.model.peptide.model_dim * 2 + 21], &initializers.ms2_weight);
     add_initializer(&mut graph, "heads.ms2.bias", &[channels], &initializers.ms2_bias);
 
-    let rt = add_identity(&mut graph, "rt", "precursor_context", Shape::from_dims([batch.clone(), Dim::from(1usize)]), TensorElementType::Float32);
-    let ccs = add_identity(&mut graph, "ccs", "precursor_context", Shape::from_dims([batch.clone(), Dim::from(1usize)]), TensorElementType::Float32);
-    let ms2 = add_identity(&mut graph, "ms2", "modification_features", Shape::from_dims([batch, Dim::from(manifest.sequence_length - 1), Dim::from(channels)]), TensorElementType::Float32);
+    let rt = add_identity(&mut graph, "rt", "charge", Shape::from_dims([batch.clone(), Dim::from(1usize)]), TensorElementType::Float32);
+    let ccs = add_identity(&mut graph, "ccs", "charge", Shape::from_dims([batch.clone(), Dim::from(1usize)]), TensorElementType::Float32);
+    let ms2 = add_identity(&mut graph, "ms2", "atom_features", Shape::from_dims([batch, Dim::from(manifest.sequence_length - 1), Dim::from(channels)]), TensorElementType::Float32);
     graph.add_output(rt);
     graph.add_output(ccs);
     graph.add_output(ms2);
@@ -75,10 +75,18 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
     let mut graph = OnnxGraph::new("redeem_foundation_forward");
     let batch = Dim::from("batch");
     let sequence = Dim::from(manifest.sequence_length);
-    graph.add_input(&manifest.input_names[0], TensorElementType::Int64, Shape::from_dims([batch.clone(), sequence.clone()]));
-    graph.add_input(&manifest.input_names[1], TensorElementType::Float32, Shape::from_dims([batch.clone(), sequence.clone(), Dim::from(2usize)]));
-    graph.add_input(&manifest.input_names[2], TensorElementType::Float32, Shape::from_dims([batch.clone(), Dim::from(8usize)]));
-    graph.add_input(&manifest.input_names[3], TensorElementType::Float32, Shape::from_dims([batch, sequence]));
+    let atoms = Dim::from(manifest.atoms_per_residue);
+    let features = Dim::from(manifest.atom_feature_dim);
+    let scalar = Shape::from_dims([batch.clone()]);
+    graph.add_input(&manifest.input_names[0], TensorElementType::Float32, Shape::from_dims([batch.clone(), sequence.clone(), atoms.clone(), features]));
+    graph.add_input(&manifest.input_names[1], TensorElementType::Float32, Shape::from_dims([batch.clone(), sequence.clone(), atoms.clone(), atoms.clone()]));
+    graph.add_input(&manifest.input_names[2], TensorElementType::Float32, Shape::from_dims([batch.clone(), sequence.clone(), atoms]));
+    graph.add_input(&manifest.input_names[3], TensorElementType::Uint32, Shape::from_dims([batch.clone(), sequence.clone()]));
+    graph.add_input(&manifest.input_names[4], TensorElementType::Float32, Shape::from_dims([batch.clone(), sequence]));
+    for (index, name) in manifest.input_names[5..].iter().enumerate() {
+        let elem_type = if index == 6 { TensorElementType::Uint32 } else { TensorElementType::Float32 };
+        graph.add_input(name, elem_type, scalar.clone());
+    }
     graph
 }
 
@@ -107,6 +115,15 @@ mod tests {
     fn forward_graph_has_contract_outputs_and_checkpoint_initializers() {
         let metadata = metadata();
         let graph = build_foundation_forward_graph(&metadata, &FoundationExportInitializers::with_zero_heads(&metadata.model));
+        assert_eq!(graph.inputs().len(), 13);
+        assert_eq!(graph.inputs()[0].name, "atom_features");
+        assert_eq!(graph.inputs()[0].shape.dims.len(), 4);
+        assert_eq!(graph.inputs()[1].name, "adjacency");
+        assert_eq!(graph.inputs()[1].shape.dims.len(), 4);
+        assert_eq!(graph.inputs()[3].elem_type, TensorElementType::Uint32);
+        assert_eq!(graph.inputs()[11].elem_type, TensorElementType::Uint32);
+        assert_eq!(graph.inputs()[12].name, "instrument_present");
+
         assert_eq!(graph.outputs().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["rt", "ccs", "ms2"]);
         assert_eq!(graph.outputs()[0].shape.dims.len(), 2);
         assert_eq!(graph.outputs()[2].shape.dims.len(), 3);

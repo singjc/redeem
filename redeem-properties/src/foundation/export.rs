@@ -9,15 +9,24 @@ use serde::{Deserialize, Serialize};
 
 use super::{FoundationCheckpointMetadata, FoundationModelConfig};
 
-pub const FOUNDATION_EXPORT_SCHEMA_VERSION: u32 = 1;
+pub const FOUNDATION_EXPORT_SCHEMA_VERSION: u32 = 2;
 pub const FOUNDATION_EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
 pub const FOUNDATION_EXPORT_BACKEND: &str = "onnx";
 
-const INPUT_NAMES: [&str; 4] = [
-    "aa_ids",
-    "modification_features",
-    "precursor_context",
+const INPUT_NAMES: [&str; 13] = [
+    "atom_features",
+    "adjacency",
+    "atom_mask",
+    "residue_ids",
     "residue_mask",
+    "charge",
+    "charge_present",
+    "precursor_mz",
+    "precursor_mz_present",
+    "nce",
+    "nce_present",
+    "instrument_ids",
+    "instrument_present",
 ];
 const OUTPUT_NAMES: [&str; 3] = ["rt", "ccs", "ms2"];
 
@@ -28,6 +37,8 @@ pub struct FoundationExportManifest {
     pub model_family: String,
     pub backend: String,
     pub sequence_length: usize,
+    pub atoms_per_residue: usize,
+    pub atom_feature_dim: usize,
     pub instrument_vocabulary_size: usize,
     pub input_names: Vec<String>,
     pub output_names: Vec<String>,
@@ -40,6 +51,8 @@ impl FoundationExportManifest {
             model_family: FOUNDATION_EXPORT_MODEL_FAMILY.to_string(),
             backend: FOUNDATION_EXPORT_BACKEND.to_string(),
             sequence_length: config.peptide.max_sequence_len,
+            atoms_per_residue: config.peptide.max_atoms_per_residue,
+            atom_feature_dim: config.peptide.atom_feature_dim,
             instrument_vocabulary_size: config.peptide.instrument_vocab_size,
             input_names: INPUT_NAMES.iter().map(|name| (*name).to_string()).collect(),
             output_names: OUTPUT_NAMES.iter().map(|name| (*name).to_string()).collect(),
@@ -59,6 +72,9 @@ impl FoundationExportManifest {
         }
         if self.instrument_vocabulary_size != expected.instrument_vocabulary_size {
             bail!("foundation export instrument vocabulary size {} does not match checkpoint {}", self.instrument_vocabulary_size, expected.instrument_vocabulary_size);
+        }
+        if self.atoms_per_residue != expected.atoms_per_residue || self.atom_feature_dim != expected.atom_feature_dim {
+            bail!("foundation export atom tensor dimensions do not match checkpoint");
         }
         if self.input_names != expected.input_names || self.output_names != expected.output_names {
             bail!("foundation export tensor names do not match the forward contract");
@@ -99,6 +115,17 @@ mod tests {
         assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
     }
 
+    #[test]
+    fn manifest_uses_native_batch_and_context_input_contract() {
+        let manifest = FoundationExportManifest::for_model(&metadata().model);
+        assert_eq!(manifest.input_names, [
+            "atom_features", "adjacency", "atom_mask", "residue_ids", "residue_mask",
+            "charge", "charge_present", "precursor_mz", "precursor_mz_present", "nce",
+            "nce_present", "instrument_ids", "instrument_present",
+        ]);
+        assert_eq!(manifest.atoms_per_residue, metadata().model.peptide.max_atoms_per_residue);
+        assert_eq!(manifest.atom_feature_dim, metadata().model.peptide.atom_feature_dim);
+    }
     #[test]
     fn rejects_tensor_contract_changes() {
         let mut manifest = FoundationExportManifest::for_model(&metadata().model);
