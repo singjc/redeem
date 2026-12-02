@@ -4,9 +4,55 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
+use candle_core::{DType, Device, Tensor};
 use candle_onnx_export::{Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
+use std::collections::HashMap;
+use std::path::Path;
 
 use super::{FoundationCheckpointMetadata, FoundationExportManifest};
+
+/// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
+///
+/// Checkpoint names are kept opaque so each model revision can provide the names it needs without
+/// making the ONNX exporter enumerate or depend on `VarBuilder` internals.
+#[derive(Debug, Clone)]
+pub struct FoundationTensorTable {
+    tensors: HashMap<String, Tensor>,
+}
+
+impl FoundationTensorTable {
+    pub fn from_safetensors(path: impl AsRef<Path>, device: &Device) -> candle_core::Result<Self> {
+        Ok(Self::from_tensors(candle_core::safetensors::load(path, device)?))
+    }
+
+    pub fn from_tensors(tensors: HashMap<String, Tensor>) -> Self {
+        Self { tensors }
+    }
+
+    pub fn tensor(&self, name: &str) -> candle_core::Result<&Tensor> {
+        self.tensors.get(name).ok_or_else(|| {
+            candle_core::Error::Msg(format!("missing Foundation checkpoint tensor `{name}`"))
+        })
+    }
+
+    pub fn initializer(&self, checkpoint_name: &str, initializer_name: &str) -> candle_core::Result<TensorData> {
+        let tensor = self.tensor(checkpoint_name)?;
+        let dims = tensor.dims().iter().map(|&dim| dim as i64).collect::<Vec<_>>();
+        let result = match tensor.dtype() {
+            DType::F32 => TensorData::from_f32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::F64 => TensorData::from_f64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::U8 => TensorData::from_u8(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::U32 => TensorData::from_u32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::U64 => TensorData::from_u64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::I8 => TensorData::from_i8(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::I16 => TensorData::from_i16(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::I32 => TensorData::from_i32(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            DType::I64 => TensorData::from_i64(initializer_name, &dims, &tensor.flatten_all()?.to_vec1()?),
+            dtype => return Err(candle_core::Error::Msg(format!("unsupported Foundation initializer dtype {dtype:?}"))),
+        };
+        result.map_err(|error| candle_core::Error::Msg(error.to_string()))
+    }
+}
 
 /// Checkpoint tensors needed by the export head contract.
 ///
@@ -20,6 +66,58 @@ pub struct FoundationExportInitializers {
     pub ccs_bias: Vec<f32>,
     pub ms2_weight: Vec<f32>,
     pub ms2_bias: Vec<f32>,
+}
+
+/// Inspectable decomposition of the v3 pair-aware encoder slice.
+///
+/// This is deliberately metadata only. It does not emit executable ONNX nodes or claim
+/// numerical parity. The shape strings use `B` for batch and `L` for the fixed v3 token axis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairEncoderGraphDecomposition {
+    pub tensors: Vec<(&'static str, &'static str)>,
+    pub initializers: Vec<&'static str>,
+    pub layers: Vec<&'static str>,
+}
+
+/// Return the exact v3 graph-message, pair-state, and pair-conditioned-attention plan.
+pub fn v3_pair_encoder_decomposition() -> PairEncoderGraphDecomposition {
+    PairEncoderGraphDecomposition {
+        tensors: vec![
+            ("atom_hidden", "[B*L,20,64]"),
+            ("adjacency", "[B*L,20,20]"),
+            ("atom_mask", "[B*L,20]"),
+            ("residue_hidden", "[B,L,192]"),
+            ("pair_state", "[B,L,L,128]"),
+            ("qkv", "[B,4,L,48]"),
+            ("attention_scores", "[B,4,L,L]"),
+        ],
+        initializers: vec![
+            "chemistry.graph.0.self.weight", "chemistry.graph.0.self.bias",
+            "chemistry.graph.0.neighbor.weight", "chemistry.graph.0.neighbor.bias",
+            "chemistry.graph.0.output.weight", "chemistry.graph.0.output.bias",
+            "chemistry.graph.0.norm.weight", "chemistry.graph.0.norm.bias",
+            "chemistry.graph.1.self.weight", "chemistry.graph.1.self.bias",
+            "chemistry.graph.1.neighbor.weight", "chemistry.graph.1.neighbor.bias",
+            "chemistry.graph.1.output.weight", "chemistry.graph.1.output.bias",
+            "chemistry.graph.1.norm.weight", "chemistry.graph.1.norm.bias",
+            "interaction.0.attention.query.weight", "interaction.0.attention.key.weight",
+            "interaction.0.attention.value.weight", "interaction.0.attention.output.weight",
+            "interaction.0.attention.output.bias",
+            "interaction.0.attention.pair_bias.0.weight", "interaction.0.attention.pair_bias.1.weight",
+            "interaction.0.attention.pair_bias.2.weight", "interaction.0.attention.pair_bias.3.weight",
+        ],
+        layers: vec![
+            "for each of 2 graph layers: degree=reduce_sum(adjacency), neighbor=normalize(adjacency)*atom_hidden, self/neighbor projections, relu, output projection, residual LayerNorm, atom mask",
+            "pool masked atom states per residue to residue_hidden [B,L,192]",
+            "initialize pair_state [B,L,L,128] from residue features and relative features",
+            "pair block 0: LayerNorm residue and pair states",
+            "pair-conditioned attention: Q/K/V [B,4,L,48], scaled scores [B,4,L,L], add four learned pair bias projections, key mask, softmax, output projection, query mask",
+            "pair update: project residue state to left/right [B,L,128], broadcast to [B,L,L,128], (left + right + left*right), output projection, residual, pair mask",
+            "pair transition: LayerNorm, 128->512 relu, 512->128, residual, pair mask",
+            "residue transition: LayerNorm, 192->768 relu, 768->192, residual, token mask",
+            "repeat pair block 1 with the same shapes and per-block parameter prefix",
+        ],
+    }
 }
 
 impl FoundationExportInitializers {
@@ -228,5 +326,19 @@ mod tests {
         assert!(graph.has_initializer("heads.rt.weight"));
         assert!(graph.has_initializer("heads.ccs.weight"));
         assert!(graph.has_initializer("heads.ms2.weight"));
+    }
+
+    #[test]
+    fn v3_pair_decomposition_records_shapes_names_and_sequence() {
+        let plan = v3_pair_encoder_decomposition();
+        assert_eq!(plan.tensors[0], ("atom_hidden", "[B*L,20,64]"));
+        assert_eq!(plan.tensors[4], ("pair_state", "[B,L,L,128]"));
+        assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
+        assert_eq!(plan.initializers.len(), 25);
+        assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
+        assert!(plan.initializers.contains(&"interaction.0.attention.pair_bias.3.weight"));
+        assert_eq!(plan.layers.len(), 9);
+        assert!(plan.layers[4].contains("softmax"));
+        assert!(plan.layers[5].contains("left*right"));
     }
 }
