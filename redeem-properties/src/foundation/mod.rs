@@ -15,6 +15,7 @@ pub mod data;
 pub mod dataset;
 pub mod diffusion;
 pub mod experiment;
+pub mod export;
 pub mod featurize;
 pub mod fragment_likelihood;
 pub mod fragment_relation;
@@ -122,6 +123,10 @@ pub use experiment::{
     foundation_record_fingerprint,
 };
 
+pub use export::{
+    FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY, FOUNDATION_EXPORT_SCHEMA_VERSION,
+    FoundationExportManifest, prepare_foundation_forward_export,
+};
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,
     PeptidoformInput, exact_graph_modification_for,
