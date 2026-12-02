@@ -1928,6 +1928,143 @@ pub fn build_foundation_pair_interaction_1_graph(
     build_foundation_pair_interaction_graph_at(metadata, tensors, 1)
 }
 
+/// Compose pair initialization with the first two native pair interaction blocks.
+///
+/// The composition keeps the task-plus-residue `pair_hidden` boundary from pair initialization,
+/// carries the exact checkpoint initializer names through both interaction fragments, and exposes
+/// only the shared masks and source tensors as public inputs.
+pub fn build_foundation_pair_interaction_chain_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let initialization = build_foundation_pair_initialization_graph(metadata, tensors)?;
+    let interaction_0 = build_foundation_pair_interaction_graph(metadata, tensors)?;
+    let interaction_1 = build_foundation_pair_interaction_1_graph(metadata, tensors)?;
+    let model_dim = metadata.model.peptide.model_dim;
+    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let atom_features = metadata.model.peptide.atom_feature_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_pair_interaction_chain");
+    for (name, shape) in [
+        (
+            "contextual_task_tokens",
+            Shape::from_dims([Dim::from("batch"), Dim::from(4usize), Dim::from(model_dim)]),
+        ),
+        (
+            "residue_embeddings",
+            Shape::from_dims([Dim::from("batch"), Dim::from(metadata.model.peptide.max_sequence_len), Dim::from(model_dim)]),
+        ),
+        (
+            "relative_pair_chemistry",
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(atom_features)]),
+        ),
+        (
+            "relative_pair_features",
+            Shape::from_dims([Dim::from(1usize), Dim::from(tokens), Dim::from(tokens), Dim::from(6usize)]),
+        ),
+        (
+            "token_mask",
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        ),
+        (
+            "pair_mask",
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+        ),
+    ] {
+        graph.add_input(name, TensorElementType::Float32, shape);
+    }
+    compose_fragment(
+        &mut graph,
+        &initialization,
+        "init",
+        HashMap::from([
+            ("pair_hidden".to_string(), "pair_hidden".to_string()),
+            ("pair_state".to_string(), "pair_state_0".to_string()),
+        ]),
+        HashMap::new(),
+    );
+    compose_fragment(
+        &mut graph,
+        &interaction_0,
+        "interaction_0",
+        HashMap::from([
+            ("residue_hidden".to_string(), "pair_hidden".to_string()),
+            ("pair_state".to_string(), "pair_state_0".to_string()),
+            ("token_mask".to_string(), "token_mask".to_string()),
+            ("pair_mask".to_string(), "pair_mask".to_string()),
+        ]),
+        HashMap::from([
+            ("residue_transition_masked".to_string(), "residue_hidden_1".to_string()),
+            ("pair_transition_masked".to_string(), "pair_state_1".to_string()),
+        ]),
+    );
+    compose_fragment(
+        &mut graph,
+        &interaction_1,
+        "interaction_1",
+        HashMap::from([
+            ("residue_hidden".to_string(), "residue_hidden_1".to_string()),
+            ("pair_state".to_string(), "pair_state_1".to_string()),
+            ("token_mask".to_string(), "token_mask".to_string()),
+            ("pair_mask".to_string(), "pair_mask".to_string()),
+        ]),
+        HashMap::from([
+            ("residue_transition_masked".to_string(), "residue_hidden".to_string()),
+            ("pair_transition_masked".to_string(), "pair_state".to_string()),
+        ]),
+    );
+    graph.add_output(Value::new(
+        "residue_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+    ));
+    graph.add_output(Value::new(
+        "pair_state",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens), Dim::from(128usize)]),
+    ));
+    Ok(graph)
+}
+
+fn compose_fragment(
+    graph: &mut OnnxGraph,
+    fragment: &OnnxGraph,
+    prefix: &str,
+    input_map: HashMap<String, String>,
+    output_map: HashMap<String, String>,
+) {
+    let initializer_names = fragment
+        .initializers()
+        .iter()
+        .map(|initializer| initializer.tensor.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    for initializer in fragment.initializers() {
+        graph.add_initializer(initializer.tensor.clone());
+    }
+    let rename = |name: &str| {
+        input_map
+            .get(name)
+            .cloned()
+            .or_else(|| output_map.get(name).cloned())
+            .unwrap_or_else(|| {
+                if initializer_names.contains(name) {
+                    name.to_string()
+                } else {
+                    format!("{prefix}.{name}")
+                }
+            })
+    };
+    for node in fragment.nodes() {
+        graph.add_node(Node {
+            name: format!("{prefix}.{}", node.name),
+            op_type: node.op_type.clone(),
+            domain: node.domain.clone(),
+            inputs: node.inputs.iter().map(|name| rename(name)).collect(),
+            outputs: node.outputs.iter().map(|name| rename(name)).collect(),
+            attributes: node.attributes.clone(),
+        });
+    }
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
@@ -4046,6 +4183,86 @@ mod tests {
             node.outputs
                 .iter()
                 .any(|name| name == "pair_transition_masked")
+        }));
+    }
+
+    #[test]
+    fn pair_interaction_chain_contract_composes_masks_and_checkpoint_names() {
+        let metadata = metadata();
+        let model_dim = metadata.model.peptide.model_dim;
+        let ff_dim = metadata.model.peptide.transformer_ff_dim;
+        let atom_features = metadata.model.peptide.atom_feature_dim;
+        let mut tensors = HashMap::new();
+        for (name, shape) in [
+            ("pair.init_left.weight", vec![128, model_dim]),
+            ("pair.init_left.bias", vec![128]),
+            ("pair.init_right.weight", vec![128, model_dim]),
+            ("pair.init_right.bias", vec![128]),
+            ("pair.chemistry_left.weight", vec![128, atom_features]),
+            ("pair.chemistry_left.bias", vec![128]),
+            ("pair.chemistry_right.weight", vec![128, atom_features]),
+            ("pair.chemistry_right.bias", vec![128]),
+            ("pair.relative_projection.weight", vec![128, 6]),
+            ("pair.relative_projection.bias", vec![128]),
+            ("pair.input_norm.weight", vec![128]),
+            ("pair.input_norm.bias", vec![128]),
+        ] {
+            tensors.insert(name.to_string(), Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap());
+        }
+        for index in 0..2 {
+            for (suffix, shape) in [
+                ("residue_attention_norm.weight", vec![model_dim]),
+                ("residue_attention_norm.bias", vec![model_dim]),
+                ("pair_attention_norm.weight", vec![128]),
+                ("pair_attention_norm.bias", vec![128]),
+                ("attention.query.weight", vec![model_dim, model_dim]),
+                ("attention.key.weight", vec![model_dim, model_dim]),
+                ("attention.value.weight", vec![model_dim, model_dim]),
+                ("attention.output.weight", vec![model_dim, model_dim]),
+                ("attention.output.bias", vec![model_dim]),
+                ("attention.pair_bias.0.weight", vec![1, 128]),
+                ("attention.pair_bias.1.weight", vec![1, 128]),
+                ("attention.pair_bias.2.weight", vec![1, 128]),
+                ("attention.pair_bias.3.weight", vec![1, 128]),
+                ("residue_to_pair_norm.weight", vec![model_dim]),
+                ("residue_to_pair_norm.bias", vec![model_dim]),
+                ("pair_update_left.weight", vec![128, model_dim]),
+                ("pair_update_left.bias", vec![128]),
+                ("pair_update_right.weight", vec![128, model_dim]),
+                ("pair_update_right.bias", vec![128]),
+                ("pair_update_out.weight", vec![128, 128]),
+                ("pair_update_out.bias", vec![128]),
+                ("pair_transition_norm.weight", vec![128]),
+                ("pair_transition_norm.bias", vec![128]),
+                ("pair_transition_in.weight", vec![ff_dim, 128]),
+                ("pair_transition_in.bias", vec![ff_dim]),
+                ("pair_transition_out.weight", vec![128, ff_dim]),
+                ("pair_transition_out.bias", vec![128]),
+                ("residue_transition_norm.weight", vec![model_dim]),
+                ("residue_transition_norm.bias", vec![model_dim]),
+                ("residue_transition_in.weight", vec![ff_dim, model_dim]),
+                ("residue_transition_in.bias", vec![ff_dim]),
+                ("residue_transition_out.weight", vec![model_dim, ff_dim]),
+                ("residue_transition_out.bias", vec![model_dim]),
+            ] {
+                tensors.insert(format!("interaction.{index}.{suffix}"), Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap());
+            }
+        }
+        let graph = build_foundation_pair_interaction_chain_graph(
+            &metadata,
+            &FoundationTensorTable::from_tensors(tensors),
+        )
+        .unwrap();
+        assert_eq!(graph.inputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(), [
+            "contextual_task_tokens", "residue_embeddings", "relative_pair_chemistry",
+            "relative_pair_features", "token_mask", "pair_mask",
+        ]);
+        assert_eq!(graph.outputs().iter().map(|value| value.name.as_str()).collect::<Vec<_>>(), ["residue_hidden", "pair_state"]);
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Concat" && node.outputs == ["pair_hidden"]));
+        assert!(graph.nodes().iter().any(|node| node.inputs.contains(&"interaction.0.attention.query.weight".to_string())));
+        assert!(graph.nodes().iter().any(|node| node.inputs.contains(&"interaction.1.attention.query.weight".to_string())));
+        assert!(graph.nodes().iter().any(|node| {
+            node.op_type == "Unsqueeze" && node.inputs.contains(&"token_mask".to_string())
         }));
     }
 
