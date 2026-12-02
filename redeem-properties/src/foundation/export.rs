@@ -65,18 +65,32 @@ impl FoundationExportManifest {
     pub fn validate_against(&self, metadata: &FoundationCheckpointMetadata) -> Result<()> {
         let expected = Self::for_model(&metadata.model);
         if self.schema_version != expected.schema_version {
-            bail!("unsupported foundation export schema {}; expected {}", self.schema_version, expected.schema_version);
+            bail!(
+                "unsupported foundation export schema {}; expected {}",
+                self.schema_version,
+                expected.schema_version
+            );
         }
         if self.model_family != expected.model_family || self.backend != expected.backend {
             bail!("foundation export metadata does not describe the supported ONNX model family");
         }
         if self.sequence_length != expected.sequence_length {
-            bail!("foundation export sequence length {} does not match checkpoint {}", self.sequence_length, expected.sequence_length);
+            bail!(
+                "foundation export sequence length {} does not match checkpoint {}",
+                self.sequence_length,
+                expected.sequence_length
+            );
         }
         if self.instrument_vocabulary_size != expected.instrument_vocabulary_size {
-            bail!("foundation export instrument vocabulary size {} does not match checkpoint {}", self.instrument_vocabulary_size, expected.instrument_vocabulary_size);
+            bail!(
+                "foundation export instrument vocabulary size {} does not match checkpoint {}",
+                self.instrument_vocabulary_size,
+                expected.instrument_vocabulary_size
+            );
         }
-        if self.atoms_per_residue != expected.atoms_per_residue || self.atom_feature_dim != expected.atom_feature_dim {
+        if self.atoms_per_residue != expected.atoms_per_residue
+            || self.atom_feature_dim != expected.atom_feature_dim
+        {
             bail!("foundation export atom tensor dimensions do not match checkpoint");
         }
         if self.input_names != expected.input_names || self.output_names != expected.output_names {
@@ -101,7 +115,7 @@ pub fn prepare_foundation_forward_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{FoundationTargetNormalizationConfig, FoundationModelConfig};
+    use crate::foundation::{FoundationModelConfig, FoundationTargetNormalizationConfig};
 
     fn metadata() -> FoundationCheckpointMetadata {
         FoundationCheckpointMetadata::new(
@@ -121,13 +135,32 @@ mod tests {
     #[test]
     fn manifest_uses_native_batch_and_context_input_contract() {
         let manifest = FoundationExportManifest::for_model(&metadata().model);
-        assert_eq!(manifest.input_names, [
-            "atom_features", "adjacency", "atom_mask", "residue_ids", "residue_mask",
-            "charge", "charge_present", "precursor_mz", "precursor_mz_present", "nce",
-            "nce_present", "instrument_ids", "instrument_present",
-        ]);
-        assert_eq!(manifest.atoms_per_residue, metadata().model.peptide.max_atoms_per_residue);
-        assert_eq!(manifest.atom_feature_dim, metadata().model.peptide.atom_feature_dim);
+        assert_eq!(
+            manifest.input_names,
+            [
+                "atom_features",
+                "adjacency",
+                "atom_mask",
+                "residue_ids",
+                "residue_mask",
+                "charge",
+                "charge_present",
+                "precursor_mz",
+                "precursor_mz_present",
+                "nce",
+                "nce_present",
+                "instrument_ids",
+                "instrument_present",
+            ]
+        );
+        assert_eq!(
+            manifest.atoms_per_residue,
+            metadata().model.peptide.max_atoms_per_residue
+        );
+        assert_eq!(
+            manifest.atom_feature_dim,
+            metadata().model.peptide.atom_feature_dim
+        );
     }
     #[test]
     fn rejects_tensor_contract_changes() {
