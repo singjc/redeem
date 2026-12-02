@@ -206,6 +206,14 @@ impl<'a> FoundationExportContext<'a> {
     pub fn build_forward_graph(&self) -> OnnxGraph {
         build_foundation_forward_graph(self.metadata, self.initializers)
     }
+
+    /// Build only the named atom and context input boundary.
+    ///
+    /// This hook is plumbing for exporters that assemble the numerical encoder in a later stage.
+    /// It intentionally does not add model nodes, outputs, or placeholder initializers.
+    pub fn build_atom_input_graph(&self) -> OnnxGraph {
+        build_foundation_input_graph(self.metadata)
+    }
 }
 
 ///
@@ -328,6 +336,15 @@ pub fn build_foundation_masked_linear_residual_graph(
 /// call it, and model internals remain private.
 pub fn export_foundation_forward_graph(context: FoundationExportContext<'_>) -> OnnxGraph {
     context.build_forward_graph()
+}
+
+/// Export the explicit Foundation atom/context input boundary.
+///
+/// The returned graph contains only the stable input contract. Numerical slices such as the RT
+/// Gemm and masked residual primitive remain separate hooks, so this function cannot imply
+/// numerical parity by inserting zero-valued model parameters.
+pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) -> OnnxGraph {
+    context.build_atom_input_graph()
 }
 
 /// inputs, checkpoint head initializers, and named output contract. The encoder body is retained
@@ -666,6 +683,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rt", "ccs", "ms2"]
         );
+    }
+
+    #[test]
+    fn explicit_export_context_delegates_to_atom_input_hook() {
+        let metadata = metadata();
+        let initializers = FoundationExportInitializers::default();
+        let context = FoundationExportContext::new(&metadata, &initializers);
+        let graph = export_foundation_atom_input_graph(context);
+
+        assert_eq!(graph.name(), "redeem_foundation_forward");
+        assert_eq!(graph.inputs().len(), 13);
+        assert!(graph.outputs().is_empty());
+        assert!(graph.nodes().is_empty());
     }
 
     #[test]
