@@ -556,6 +556,26 @@ impl FoundationModel {
         })
     }
 
+    /// Ask the native production encoder to append only exact checkpoint-backed nodes.
+    ///
+    /// The hook is intentionally model-owned. Until the private encoder layers have a complete
+    /// lowering, it returns a checked error without mutating the destination graph. The complete
+    /// forward exporter remains separately gated by `InvalidGraph`.
+    #[cfg(feature = "onnx-export")]
+    pub fn emit_encoder_onnx(
+        &self,
+        graph: &mut candle_onnx_export::OnnxGraph,
+        context: &FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<()> {
+        let _ = self.encoder_export_boundary(context)?;
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
+            ));
+        };
+        model.emit_encoder_graph(graph, context)
+    }
+
     pub(crate) fn varmap(&self) -> &VarMap {
         &self.variables
     }
@@ -1243,6 +1263,38 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Foundation forward composition is blocked"));
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn encoder_graph_hook_is_model_owned_and_fails_closed_without_mutation() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let metadata = FoundationCheckpointMetadata::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+        );
+        let initializers = FoundationExportInitializers::default();
+        let context = FoundationExportContext::new(&metadata, &initializers);
+        let mut graph = context.build_atom_input_graph();
+        let input_count = graph.inputs().len();
+        let node_count = graph.nodes().len();
+
+        let error = model.emit_encoder_onnx(&mut graph, &context).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("Foundation encoder graph emission is blocked"));
+        assert_eq!(graph.inputs().len(), input_count);
+        assert_eq!(graph.nodes().len(), node_count);
+        assert!(graph.initializers().is_empty());
     }
 
     fn parameter_breakdown(config: FoundationModelConfig) -> BTreeMap<String, usize> {

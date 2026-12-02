@@ -19,6 +19,11 @@ use super::runtime::FoundationSpecialistConfig;
 use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 
+#[cfg(feature = "onnx-export")]
+use super::export_onnx::FoundationExportContext;
+#[cfg(feature = "onnx-export")]
+use candle_onnx_export::OnnxGraph;
+
 const TASK_COUNT: usize = 4;
 const TASK_RT: usize = 0;
 const TASK_CCS: usize = 1;
@@ -1318,6 +1323,23 @@ impl PairTaskPeptideModel {
             interaction_layers: self.encoder.interaction_blocks.len(),
             checkpoint_prefix: "",
         }
+    }
+
+    /// Model-owned insertion point for the exact checkpoint-backed encoder lowering.
+    ///
+    /// The destination graph and export context are deliberately accepted here, where the native
+    /// Candle layers and their checkpoint namespaces are owned. No nodes are emitted until a
+    /// complete lowering for those private layers exists. Keeping the rejection here prevents the
+    /// exporter from duplicating this model logic or substituting fake parameters.
+    #[cfg(feature = "onnx-export")]
+    pub(crate) fn emit_encoder_graph(
+        &self,
+        _graph: &mut OnnxGraph,
+        _context: &FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<()> {
+        Err(candle_onnx_export::Error::InvalidGraph(
+            "Foundation encoder graph emission is blocked: the private GraphMessageLayer and PeptideTransformerBlock chain has no exact candle-onnx-export lowering yet; add the complete checkpoint-backed lowering here before emitting nodes".into(),
+        ))
     }
 
     pub(crate) fn new(
