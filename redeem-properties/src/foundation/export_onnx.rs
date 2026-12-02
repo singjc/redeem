@@ -726,6 +726,150 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
     Ok(graph)
 }
 
+/// Build the residue embedding boundary used by the pair-aware encoder.
+///
+/// Inputs are the pooled chemistry representation `[B,L,D]`, residue ids `[B,L]`, and
+/// residue mask `[B,L]`. Position ids are intentionally fixed to `0..L` because the
+/// production encoder creates them internally. The slice ends after `sequence.input_norm`
+/// and masking, before task tokens, pair blocks, and specialist heads. Those later components
+/// are not exported here, so this function must not be read as full model parity.
+pub fn build_foundation_residue_embedding_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let sequence = metadata.model.peptide.max_sequence_len;
+    let model_dim = metadata.model.peptide.model_dim;
+    let residue_weight = tensors
+        .initializer(
+            "sequence.residue_embedding.weight",
+            "sequence.residue_embedding.weight",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let position_weight = tensors
+        .initializer(
+            "sequence.position_embedding.weight",
+            "sequence.position_embedding.weight",
+        )
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let norm_weight = tensors
+        .initializer("sequence.input_norm.weight", "sequence.input_norm.weight")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let norm_bias = tensors
+        .initializer("sequence.input_norm.bias", "sequence.input_norm.bias")
+        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    for (name, initializer, expected) in [
+        (
+            "sequence.residue_embedding.weight",
+            &residue_weight,
+            vec![21, model_dim as i64],
+        ),
+        (
+            "sequence.position_embedding.weight",
+            &position_weight,
+            vec![sequence as i64, model_dim as i64],
+        ),
+        (
+            "sequence.input_norm.weight",
+            &norm_weight,
+            vec![model_dim as i64],
+        ),
+        (
+            "sequence.input_norm.bias",
+            &norm_bias,
+            vec![model_dim as i64],
+        ),
+    ] {
+        if initializer.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "residue embedding tensor `{name}` has shape {:?}, expected {:?}",
+                initializer.dims, expected
+            )));
+        }
+    }
+
+    let mut graph = OnnxGraph::new("redeem_foundation_residue_embedding");
+    let chemistry = graph.add_input(
+        "residue_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(sequence),
+            Dim::from(model_dim),
+        ]),
+    );
+    let residue_ids = graph.add_input(
+        "residue_ids",
+        TensorElementType::Uint32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]),
+    );
+    let residue_mask = graph.add_input(
+        "residue_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]),
+    );
+    graph.add_initializer(residue_weight);
+    graph.add_initializer(position_weight);
+    graph.add_initializer(norm_weight);
+    graph.add_initializer(norm_bias);
+    // ONNX Gather accepts INT32/INT64 indices, while the native Foundation input contract uses
+    // UINT32 residue ids. Keep the public input dtype unchanged and cast only at the graph edge.
+    let residue_indices = ops::cast(
+        &mut graph,
+        residue_ids,
+        TensorElementType::Int64,
+        "residue_indices_i64",
+    )?;
+    let sequence_embedding = ops::gather(
+        &mut graph,
+        "sequence.residue_embedding.weight",
+        residue_indices,
+        0,
+        "sequence_embedding",
+    )?;
+    let position_ids = TensorData::from_i64(
+        "position_ids",
+        &[sequence as i64],
+        &(0..sequence as i64).collect::<Vec<_>>(),
+    )
+    .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    let position_ids = ops::constant(&mut graph, position_ids, "position_ids")?;
+    let position_embedding = ops::gather(
+        &mut graph,
+        "sequence.position_embedding.weight",
+        position_ids,
+        0,
+        "position_embedding",
+    )?;
+    let summed = ops::add(&mut graph, chemistry, sequence_embedding, "residue_input")?;
+    let summed = ops::add(
+        &mut graph,
+        summed,
+        position_embedding,
+        "residue_input_with_position",
+    )?;
+    let normalized = ops::layer_normalization(
+        &mut graph,
+        summed,
+        "sequence.input_norm.weight",
+        Some("sequence.input_norm.bias"),
+        -1,
+        1e-5,
+        "normalized_residues",
+    )?;
+    let mask = ops::unsqueeze_axes(&mut graph, residue_mask, &[2], "residue_mask_expanded")?;
+    let output = ops::mul(&mut graph, normalized, mask, "residue_embeddings")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(sequence),
+            Dim::from(model_dim),
+        ]),
+    ));
+    Ok(graph)
+}
+
 /// Build the stable Foundation graph through an explicit export context.
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
@@ -1128,6 +1272,46 @@ mod tests {
         assert!(graph.has_initializer("chemistry.raw_to_residue.weight"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "ReduceSum"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Max"));
+    }
+
+    #[test]
+    fn residue_embedding_uses_checkpoint_gathers_norm_and_native_mask() {
+        let metadata = metadata();
+        let sequence = metadata.model.peptide.max_sequence_len;
+        let model_dim = metadata.model.peptide.model_dim;
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (
+                "sequence.residue_embedding.weight".to_string(),
+                Tensor::zeros((21, model_dim), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "sequence.position_embedding.weight".to_string(),
+                Tensor::zeros((sequence, model_dim), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "sequence.input_norm.weight".to_string(),
+                Tensor::ones(model_dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "sequence.input_norm.bias".to_string(),
+                Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+        ]));
+
+        let graph = build_foundation_residue_embedding_graph(&metadata, &tensors).unwrap();
+
+        assert_eq!(graph.inputs().len(), 3);
+        assert_eq!(graph.inputs()[1].elem_type, TensorElementType::Uint32);
+        assert_eq!(graph.outputs()[0].name, "residue_embeddings");
+        assert!(graph.has_initializer("sequence.residue_embedding.weight"));
+        assert!(graph.has_initializer("sequence.position_embedding.weight"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Cast"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Gather"));
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 
     #[test]
