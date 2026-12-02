@@ -133,13 +133,13 @@ pub use export::{
 pub use export_onnx::{
     FoundationExportContext, FoundationExportInitializers, FoundationTensorTable,
     build_foundation_atom_input_gemm_graph, build_foundation_atom_mask_graph,
-    build_foundation_contextual_task_tokens_graph, build_foundation_forward_graph,
-    build_foundation_graph_message_graph, build_foundation_graph_to_residue_pooling_graph,
-    build_foundation_input_graph, build_foundation_masked_linear_residual_graph,
-    build_foundation_output_normalization_graph, build_foundation_pair_initialization_graph,
-    build_foundation_residue_embedding_graph, build_foundation_rt_head_graph,
-    build_foundation_rt_specialist_graph, export_foundation_atom_input_graph,
-    export_foundation_forward_graph,
+    build_foundation_ccs_specialist_graph, build_foundation_contextual_task_tokens_graph,
+    build_foundation_forward_graph, build_foundation_graph_message_graph,
+    build_foundation_graph_to_residue_pooling_graph, build_foundation_input_graph,
+    build_foundation_masked_linear_residual_graph, build_foundation_output_normalization_graph,
+    build_foundation_pair_initialization_graph, build_foundation_residue_embedding_graph,
+    build_foundation_rt_head_graph, build_foundation_rt_specialist_graph,
+    export_foundation_atom_input_graph, export_foundation_forward_graph,
 };
 pub use featurize::{
     FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,

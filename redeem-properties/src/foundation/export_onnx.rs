@@ -6,7 +6,7 @@
 
 use candle_core::{DType, Device, Tensor};
 use candle_onnx_export::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
+    Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value, ops,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -389,6 +389,315 @@ pub fn build_foundation_rt_specialist_graph(
         "specialists.rt.output.weight",
         Some("specialists.rt.output.bias"),
         "rt",
+    )?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize)]),
+    ));
+    Ok(graph)
+}
+
+/// Build the checkpoint-backed native pair-aware CCS specialist.
+///
+/// This intentionally stops at the safe graph subset: pair summaries, directional CCS states,
+/// context gate, residue/pair pooling, and the configured CCS MLP. Mobility transformer blocks
+/// are not emitted here because their checkpoint namespace and attention helper contract are not
+/// yet exposed by the ONNX branch.
+pub fn build_foundation_ccs_specialist_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let d = metadata.model.peptide.model_dim;
+    let h = metadata.model.specialists.mlp_hidden_dim;
+    let b = metadata.model.specialists.mlp_bottleneck_dim;
+    let specs = [
+        (
+            "specialists.mobility_ccs.physics_projection.weight",
+            vec![d as i64, 6],
+        ),
+        (
+            "specialists.mobility_ccs.physics_projection.bias",
+            vec![d as i64],
+        ),
+        (
+            "specialists.mobility_ccs.physics_pair_gate.weight",
+            vec![128, 6],
+        ),
+        ("specialists.mobility_ccs.physics_pair_gate.bias", vec![128]),
+        (
+            "specialists.mobility_ccs.mobility_to_residue.weight",
+            vec![d as i64, 128],
+        ),
+        (
+            "specialists.mobility_ccs.mobility_to_residue.bias",
+            vec![d as i64],
+        ),
+        (
+            "specialists.mobility_ccs.residue_to_mobility.weight",
+            vec![d as i64, 128],
+        ),
+        (
+            "specialists.mobility_ccs.residue_to_mobility.bias",
+            vec![d as i64],
+        ),
+        (
+            "specialists.mobility_ccs.residue_pair.weight",
+            vec![d as i64, 128],
+        ),
+        ("specialists.mobility_ccs.residue_pair.bias", vec![d as i64]),
+        (
+            "specialists.mobility_ccs.pair_global.weight",
+            vec![d as i64, 128],
+        ),
+        ("specialists.mobility_ccs.pair_global.bias", vec![d as i64]),
+        ("specialists.mobility_ccs.input_norm.weight", vec![d as i64]),
+        ("specialists.mobility_ccs.input_norm.bias", vec![d as i64]),
+        (
+            "specialists.mobility_ccs.hidden.weight",
+            vec![h as i64, (4 * d + 6) as i64],
+        ),
+        ("specialists.mobility_ccs.hidden.bias", vec![h as i64]),
+        (
+            "specialists.mobility_ccs.bottleneck.weight",
+            vec![b as i64, h as i64],
+        ),
+        ("specialists.mobility_ccs.bottleneck.bias", vec![b as i64]),
+        ("specialists.mobility_ccs.output.weight", vec![1, b as i64]),
+        ("specialists.mobility_ccs.output.bias", vec![1]),
+    ];
+    let mut graph = OnnxGraph::new("redeem_foundation_ccs_specialist");
+    let ccs_embedding = graph.add_input(
+        "ccs_embedding",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(d)]),
+    );
+    let global_embedding = graph.add_input(
+        "global_embedding",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(d)]),
+    );
+    let residues = graph.add_input(
+        "residue_embeddings",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
+    );
+    let pair = graph.add_input(
+        "pair_embeddings",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("task_and_sequence"),
+            Dim::from("task_and_sequence"),
+            Dim::from(128usize),
+        ]),
+    );
+    let residue_mask = graph.add_input(
+        "residue_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
+    );
+    let context = graph.add_input(
+        "ccs_context",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(6usize)]),
+    );
+    for (name, expected) in specs {
+        let init = tensors
+            .initializer(name, name)
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+        if init.dims != expected {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "{name} has shape {:?}, expected {expected:?}",
+                init.dims
+            )));
+        }
+        graph.add_initializer(init);
+    }
+    let mobility_out = ops::slice_i64(
+        &mut graph,
+        pair.clone(),
+        &[1, 2],
+        &[2, 3],
+        Some(&[1, 2]),
+        None,
+        "mobility_to_residue",
+    )?;
+    let mobility_out = ops::squeeze_axes(
+        &mut graph,
+        mobility_out,
+        &[1],
+        "mobility_to_residue_squeezed",
+    )?;
+    let mobility_in = ops::slice_i64(
+        &mut graph,
+        pair.clone(),
+        &[2, 1],
+        &[3, 2],
+        Some(&[1, 2]),
+        None,
+        "residue_to_mobility",
+    )?;
+    let mobility_in = ops::squeeze_axes(
+        &mut graph,
+        mobility_in,
+        &[2],
+        "residue_to_mobility_squeezed",
+    )?;
+    let residue_pair = ops::slice_i64(
+        &mut graph,
+        pair,
+        &[2, 2],
+        &[3, 3],
+        Some(&[1, 2]),
+        None,
+        "residue_pair",
+    )?;
+    let pair_sum = ops::reduce_sum_axes(&mut graph, residue_pair, &[2], false, "pair_sum")?;
+    let count = ops::reduce_sum_axes(
+        &mut graph,
+        residue_mask.clone(),
+        &[1],
+        false,
+        "residue_count",
+    )?;
+    let count = ops::unsqueeze_axes(&mut graph, count, &[1, 2], "residue_count_expanded")?;
+    let pair_summary = ops::div(&mut graph, pair_sum, count.clone(), "pair_summary_mean")?;
+    let mask3 = ops::unsqueeze_axes(
+        &mut graph,
+        residue_mask.clone(),
+        &[2],
+        "residue_mask_expanded",
+    )?;
+    let pair_summary = ops::mul(
+        &mut graph,
+        pair_summary,
+        mask3.clone(),
+        "pair_summary_masked",
+    )?;
+    let gate_logits = ops::linear(
+        &mut graph,
+        context.clone(),
+        "specialists.mobility_ccs.physics_pair_gate.weight",
+        Some("specialists.mobility_ccs.physics_pair_gate.bias"),
+        "pair_gate",
+    )?;
+    let gate = ops::sigmoid(&mut graph, gate_logits, "pair_gate_sigmoid")?;
+    let gate = ops::unsqueeze_axes(&mut graph, gate, &[1], "pair_gate_expanded")?;
+    let pair_summary = ops::mul(&mut graph, pair_summary, gate.clone(), "gated_pair_summary")?;
+    let gated_mobility_out =
+        ops::mul(&mut graph, mobility_out, gate.clone(), "gated_mobility_out")?;
+    let mobility_out = ops::linear(
+        &mut graph,
+        gated_mobility_out,
+        "specialists.mobility_ccs.mobility_to_residue.weight",
+        Some("specialists.mobility_ccs.mobility_to_residue.bias"),
+        "mobility_out_projected",
+    )?;
+    let gated_mobility_in = ops::mul(&mut graph, mobility_in, gate, "gated_mobility_in")?;
+    let mobility_in = ops::linear(
+        &mut graph,
+        gated_mobility_in,
+        "specialists.mobility_ccs.residue_to_mobility.weight",
+        Some("specialists.mobility_ccs.residue_to_mobility.bias"),
+        "mobility_in_projected",
+    )?;
+    let pair_residue = ops::linear(
+        &mut graph,
+        pair_summary.clone(),
+        "specialists.mobility_ccs.residue_pair.weight",
+        Some("specialists.mobility_ccs.residue_pair.bias"),
+        "pair_residue",
+    )?;
+    let physics = ops::linear(
+        &mut graph,
+        context,
+        "specialists.mobility_ccs.physics_projection.weight",
+        Some("specialists.mobility_ccs.physics_projection.bias"),
+        "physics",
+    )?;
+    let physics = ops::unsqueeze_axes(&mut graph, physics, &[1], "physics_expanded")?;
+    let hidden = ops::add(&mut graph, residues, pair_residue, "ccs_residue_pair_added")?;
+    let hidden = ops::add(
+        &mut graph,
+        hidden,
+        mobility_out,
+        "ccs_directional_out_added",
+    )?;
+    let hidden = ops::add(&mut graph, hidden, mobility_in, "ccs_directional_in_added")?;
+    let hidden = ops::add(&mut graph, hidden, physics, "ccs_physics_added")?;
+    add_raw_node(
+        &mut graph,
+        "LayerNormalization",
+        "ccs_input_norm",
+        vec![
+            hidden.name,
+            "specialists.mobility_ccs.input_norm.weight".into(),
+            "specialists.mobility_ccs.input_norm.bias".into(),
+        ],
+        vec![
+            Attribute::int("axis", -1),
+            Attribute::float("epsilon", 1e-5),
+        ],
+    );
+    let hidden = Value::new(
+        "ccs_input_norm",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
+    );
+    let hidden = ops::mul(&mut graph, hidden, mask3, "ccs_masked_hidden")?;
+    let pooled_sum = ops::reduce_sum_axes(&mut graph, hidden, &[1], false, "ccs_residue_sum")?;
+    let count_2d = ops::unsqueeze_axes(&mut graph, count.clone(), &[1], "ccs_count_2d")?;
+    let pooled = ops::div(&mut graph, pooled_sum, count_2d, "ccs_residue_mean")?;
+    let pair_global = ops::reduce_sum_axes(&mut graph, pair_summary, &[1], false, "ccs_pair_sum")?;
+    let pair_count_2d = ops::unsqueeze_axes(&mut graph, count, &[1], "ccs_pair_count_2d")?;
+    let pair_global = ops::div(&mut graph, pair_global, pair_count_2d, "ccs_pair_mean")?;
+    let pair_global = ops::linear(
+        &mut graph,
+        pair_global,
+        "specialists.mobility_ccs.pair_global.weight",
+        Some("specialists.mobility_ccs.pair_global.bias"),
+        "ccs_pair_global",
+    )?;
+    let context_features = Value::new(
+        "ccs_context",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(6usize)]),
+    );
+    let features = ops::concat(
+        &mut graph,
+        &[
+            ccs_embedding,
+            global_embedding,
+            pooled,
+            pair_global,
+            context_features,
+        ],
+        1,
+        "ccs_features",
+    )?;
+    let ccs_hidden_linear = ops::linear(
+        &mut graph,
+        features,
+        "specialists.mobility_ccs.hidden.weight",
+        Some("specialists.mobility_ccs.hidden.bias"),
+        "ccs_hidden",
+    )?;
+    let hidden = ops::relu(&mut graph, ccs_hidden_linear, "ccs_hidden_relu")?;
+    let ccs_bottleneck_linear = ops::linear(
+        &mut graph,
+        hidden,
+        "specialists.mobility_ccs.bottleneck.weight",
+        Some("specialists.mobility_ccs.bottleneck.bias"),
+        "ccs_bottleneck",
+    )?;
+    let hidden = ops::relu(&mut graph, ccs_bottleneck_linear, "ccs_bottleneck_relu")?;
+    let output = ops::linear(
+        &mut graph,
+        hidden,
+        "specialists.mobility_ccs.output.weight",
+        Some("specialists.mobility_ccs.output.bias"),
+        "ccs",
     )?;
     graph.add_output(Value::new(
         output.name,
@@ -2474,9 +2783,11 @@ mod tests {
         let error = tensor_table()
             .initializer("heads.ccs.weight", "onnx.ccs.weight")
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("missing Foundation checkpoint tensor `heads.ccs.weight`"));
+        assert!(
+            error
+                .to_string()
+                .contains("missing Foundation checkpoint tensor `heads.ccs.weight`")
+        );
     }
 
     #[test]
@@ -2793,10 +3104,12 @@ mod tests {
         assert!(graph.has_initializer("sequence.position_embedding.weight"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Cast"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Gather"));
-        assert!(graph
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .any(|node| node.op_type == "LayerNormalization")
+        );
         assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 
@@ -2908,9 +3221,10 @@ mod tests {
         assert_eq!(plan.tensors[5], ("qkv", "[B,4,L,48]"));
         assert_eq!(plan.initializers.len(), 25);
         assert!(plan.initializers.contains(&"chemistry.graph.1.norm.bias"));
-        assert!(plan
-            .initializers
-            .contains(&"interaction.0.attention.pair_bias.3.weight"));
+        assert!(
+            plan.initializers
+                .contains(&"interaction.0.attention.pair_bias.3.weight")
+        );
         assert_eq!(plan.layers.len(), 9);
         assert!(plan.layers[4].contains("softmax"));
         assert!(plan.layers[5].contains("left*right"));
@@ -3063,14 +3377,17 @@ mod tests {
                 .iter()
                 .any(|name| name == "residue_transition_masked")
         }));
-        assert!(graph_1
-            .initializers()
-            .iter()
-            .any(|initializer| initializer.tensor.name == "interaction.1.attention.query.weight"));
-        assert!(!graph_1
-            .initializers()
-            .iter()
-            .any(|initializer| initializer.tensor.name.contains("interaction.0.")));
+        assert!(
+            graph_1.initializers().iter().any(
+                |initializer| initializer.tensor.name == "interaction.1.attention.query.weight"
+            )
+        );
+        assert!(
+            !graph_1
+                .initializers()
+                .iter()
+                .any(|initializer| initializer.tensor.name.contains("interaction.0."))
+        );
         assert!(graph_1.nodes().iter().any(|node| {
             node.outputs
                 .iter()
