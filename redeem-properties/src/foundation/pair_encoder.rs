@@ -31,6 +31,23 @@ const CCS_TASK_CONTEXT_DIM: usize = 6;
 const MS2_TASK_INSTRUMENT_DIM: usize = 32;
 const MS2_TASK_CONTEXT_SCALAR_DIM: usize = 5;
 
+/// Native ownership boundary for exporting the production pair encoder.
+///
+/// The encoder remains responsible for declaring its exact tensor contract and native
+/// checkpoint namespaces. The ONNX exporter may use this contract to lower standard nodes, but
+/// it must not reconstruct private Candle layers from guessed dimensions or aliases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairEncoderExportBoundary {
+    pub(crate) model_dim: usize,
+    pub(crate) graph_hidden_dim: usize,
+    pub(crate) pair_dim: usize,
+    pub(crate) pair_ff_dim: usize,
+    pub(crate) sequence_len: usize,
+    pub(crate) graph_layers: usize,
+    pub(crate) interaction_layers: usize,
+    pub(crate) checkpoint_prefix: &'static str,
+}
+
 #[derive(Debug, Clone)]
 struct PairRepresentation {
     foundation: FoundationOutput,
