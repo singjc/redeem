@@ -2402,6 +2402,90 @@ pub fn build_foundation_output_normalization_graph(
     Ok(graph)
 }
 
+/// Build the inference-time feed-forward sublayer of one native specialist Transformer block.
+///
+/// This is deliberately a bounded composition slice. It implements the exact pre-norm
+/// residual/feed-forward/mask equation used by `PeptideTransformerBlock`, while leaving the
+/// attention sublayer as an explicit graph boundary until its complete specialist context is
+/// available. `namespace` must be a native checkpoint prefix such as
+/// `specialists.ms2.context_transformer.0` or `specialists.ms2.fragment_transformer.0`.
+pub fn build_foundation_transformer_feed_forward_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    namespace: &str,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let model_dim = metadata.model.peptide.model_dim;
+    let ff_dim = metadata.model.peptide.transformer_ff_dim;
+    let names = [
+        (format!("{namespace}.ff_norm.weight"), vec![model_dim]),
+        (format!("{namespace}.ff_norm.bias"), vec![model_dim]),
+        (format!("{namespace}.ff_in.weight"), vec![ff_dim, model_dim]),
+        (format!("{namespace}.ff_in.bias"), vec![ff_dim]),
+        (format!("{namespace}.ff_out.weight"), vec![model_dim, ff_dim]),
+        (format!("{namespace}.ff_out.bias"), vec![model_dim]),
+    ];
+    let mut graph = OnnxGraph::new("redeem_foundation_transformer_feed_forward");
+    let hidden = graph.add_input(
+        "hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(model_dim)]),
+    );
+    let mask = graph.add_input(
+        "mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
+    );
+    for (name, expected) in names {
+        let initializer = tensors
+            .initializer(&name, &name)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if initializer.dims != expected.iter().map(|&dim| dim as i64).collect::<Vec<_>>() {
+            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+                "Transformer tensor `{name}` has shape {:?}, expected {expected:?}",
+                initializer.dims
+            )));
+        }
+        graph.add_initializer(initializer);
+    }
+    let normalized = ops::layer_normalization(
+        &mut graph,
+        hidden.clone(),
+        format!("{namespace}.ff_norm.weight"),
+        Some(format!("{namespace}.ff_norm.bias")),
+        -1,
+        1e-5,
+        "ff_normalized",
+    )?;
+    let ff_in_weight = format!("{namespace}.ff_in.weight");
+    let ff_in_bias = format!("{namespace}.ff_in.bias");
+    let ff = ops::linear(
+        &mut graph,
+        normalized,
+        &ff_in_weight,
+        Some(&ff_in_bias),
+        "ff_in",
+    )?;
+    let ff = ops::relu(&mut graph, ff, "ff_relu")?;
+    let ff_out_weight = format!("{namespace}.ff_out.weight");
+    let ff_out_bias = format!("{namespace}.ff_out.bias");
+    let ff = ops::linear(
+        &mut graph,
+        ff,
+        &ff_out_weight,
+        Some(&ff_out_bias),
+        "ff_out",
+    )?;
+    let residual = ops::add(&mut graph, hidden, ff, "ff_residual")?;
+    let mask = ops::unsqueeze_axes(&mut graph, mask, &[2], "mask_expanded")?;
+    let output = ops::mul(&mut graph, residual, mask, "masked_hidden")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(model_dim)]),
+    ));
+    Ok(graph)
+}
+
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
 /// call it, and model internals remain private.
@@ -3542,5 +3626,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("output.residue_norm.weight"));
+    }
+
+    #[test]
+    fn specialist_transformer_feed_forward_is_checkpoint_backed_and_masked() {
+        let metadata = metadata();
+        let d = metadata.model.peptide.model_dim;
+        let ff = metadata.model.peptide.transformer_ff_dim;
+        let namespace = "specialists.ms2.context_transformer.0";
+        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+            (format!("{namespace}.ff_norm.weight"), Tensor::ones(d, DType::F32, &Device::Cpu).unwrap()),
+            (format!("{namespace}.ff_norm.bias"), Tensor::zeros(d, DType::F32, &Device::Cpu).unwrap()),
+            (format!("{namespace}.ff_in.weight"), Tensor::zeros((ff, d), DType::F32, &Device::Cpu).unwrap()),
+            (format!("{namespace}.ff_in.bias"), Tensor::zeros(ff, DType::F32, &Device::Cpu).unwrap()),
+            (format!("{namespace}.ff_out.weight"), Tensor::zeros((d, ff), DType::F32, &Device::Cpu).unwrap()),
+            (format!("{namespace}.ff_out.bias"), Tensor::zeros(d, DType::F32, &Device::Cpu).unwrap()),
+        ]));
+        let graph = build_foundation_transformer_feed_forward_graph(&metadata, &tensors, namespace).unwrap();
+        assert_eq!(graph.inputs().len(), 2);
+        assert_eq!(graph.outputs()[0].name, "masked_hidden");
+        assert!(graph.has_initializer(&format!("{namespace}.ff_in.weight")));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "LayerNormalization"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Relu"));
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Mul"));
     }
 }
