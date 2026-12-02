@@ -509,7 +509,22 @@ pub fn build_foundation_graph_message_graph(
         TensorElementType::Float32,
         Shape::from_dims(Vec::<Dim>::new()),
     );
-    let safe_degrees = ops::add(&mut graph, degrees, epsilon, "safe_degrees")?;
+    let safe_degrees = Value::new(
+        "safe_degrees",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_atoms"),
+            Dim::from(atoms),
+            Dim::from(1usize),
+        ]),
+    );
+    let max_degree_name = graph.unique_name("max_degree");
+    graph.add_node(Node::new(
+        max_degree_name,
+        "Max",
+        vec![degrees.name, epsilon.name],
+        vec![safe_degrees.name.clone()],
+    ));
     let normalized = ops::div(&mut graph, adjacency, safe_degrees, "normalized_adjacency")?;
     let neighbor_state = ops::matmul(
         &mut graph,
@@ -1052,7 +1067,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "ReduceSum",
-                "Add",
+                "Max",
                 "Div",
                 "MatMul",
                 "Gemm",
