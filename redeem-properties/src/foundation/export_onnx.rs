@@ -29,6 +29,11 @@ pub struct FoundationTensorTable {
 /// This is deliberately a boundary, not a second implementation of the encoder. The model fills
 /// it from its native encoder configuration so an exporter can splice a future lowering at the
 /// exact 13-input boundary without guessing dimensions or checkpoint namespaces.
+///
+/// This metadata boundary is not graph emission. The smallest safe follow-up hook is a method
+/// owned by the native encoder that emits its checkpoint-backed nodes and returns the resulting
+/// tensor handles to the exporter. Until that hook exists, the exporter must reject composition
+/// rather than duplicate the private Candle layers or substitute identity/zero tensors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundationEncoderExportBoundary {
     pub input_names: [String; 13],
@@ -4589,6 +4594,8 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Foundation forward composition is blocked"));
+        assert!(error.to_string().contains("private Candle GraphMessageLayer"));
+        assert!(error.to_string().contains("graph-splice API"));
     }
 
     #[test]
