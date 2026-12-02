@@ -293,13 +293,29 @@ fn handle_identifier(matches: &ArgMatches) -> Result<()> {
     let status = std::process::Command::new(&program)
         .arg("identify-stream")
         .arg("--catalog")
-        .arg(matches.get_one::<PathBuf>("catalog").expect("required by clap"))
+        .arg(
+            matches
+                .get_one::<PathBuf>("catalog")
+                .expect("required by clap"),
+        )
         .arg("--spectra")
-        .arg(matches.get_one::<PathBuf>("spectra").expect("required by clap"))
+        .arg(
+            matches
+                .get_one::<PathBuf>("spectra")
+                .expect("required by clap"),
+        )
         .arg("--output-hits")
-        .arg(matches.get_one::<PathBuf>("output_hits").expect("required by clap"))
+        .arg(
+            matches
+                .get_one::<PathBuf>("output_hits")
+                .expect("required by clap"),
+        )
         .arg("--output-summary")
-        .arg(matches.get_one::<PathBuf>("output_summary").expect("required by clap"))
+        .arg(
+            matches
+                .get_one::<PathBuf>("output_summary")
+                .expect("required by clap"),
+        )
         .status()
         .with_context(|| format!("execute {}", program.display()))?;
     if !status.success() {

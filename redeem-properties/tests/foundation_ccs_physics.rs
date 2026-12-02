@@ -236,9 +236,9 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
 fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normalization() {
     use candle_core::Device;
     use redeem_properties::foundation::{
-        FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationRegressionNormalization,
+        FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationModel,
+        FoundationModelConfig, FoundationRegressionNormalization,
         FoundationRegressionNormalizationStrategy, FoundationTargetNormalizationConfig,
-        FoundationModel, FoundationModelConfig,
     };
 
     let model = FoundationConfig {

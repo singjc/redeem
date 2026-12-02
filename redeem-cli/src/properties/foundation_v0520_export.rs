@@ -192,13 +192,19 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
 fn validate_reference_fingerprints(metadata: &str, manifest_fingerprint: u64) -> Result<()> {
     let corpus = metadata_scalar(metadata, "corpus_fingerprint")
         .context("missing historical reference corpus fingerprint")?;
-    let corpus_hash = corpus.strip_prefix("fnv1a64:")
+    let corpus_hash = corpus
+        .strip_prefix("fnv1a64:")
         .context("invalid historical reference corpus fingerprint")?;
-    ensure!(corpus_hash.len() == 16 && u64::from_str_radix(corpus_hash, 16).is_ok(),
-        "invalid historical reference corpus fingerprint");
+    ensure!(
+        corpus_hash.len() == 16 && u64::from_str_radix(corpus_hash, 16).is_ok(),
+        "invalid historical reference corpus fingerprint"
+    );
     let benchmark_hash = format!("fnv1a64:{manifest_fingerprint:016x}");
-    ensure!(metadata_scalar(metadata, "benchmark_manifest_fingerprint") == Some(benchmark_hash.as_str()),
-        "reference benchmark fingerprint mismatch");
+    ensure!(
+        metadata_scalar(metadata, "benchmark_manifest_fingerprint")
+            == Some(benchmark_hash.as_str()),
+        "reference benchmark fingerprint mismatch"
+    );
     Ok(())
 }
 

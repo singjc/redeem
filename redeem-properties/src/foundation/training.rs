@@ -232,14 +232,10 @@ impl FoundationTrainingConfig {
             );
         }
         if self.early_stopping_min_epochs > self.epochs {
-            anyhow::bail!(
-                "foundation early_stopping_min_epochs must not exceed epochs"
-            );
+            anyhow::bail!("foundation early_stopping_min_epochs must not exceed epochs");
         }
         if !(self.early_stopping_min_delta >= 0.0 && self.early_stopping_min_delta.is_finite()) {
-            anyhow::bail!(
-                "foundation early_stopping_min_delta must be finite and non-negative"
-            );
+            anyhow::bail!("foundation early_stopping_min_delta must be finite and non-negative");
         }
         if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
             anyhow::bail!("foundation learning_rate must be positive and finite");
@@ -295,7 +291,9 @@ impl FoundationTrainingConfig {
                 || self.model.peptide_backbone
                     != super::runtime::FoundationPeptideBackbone::ResiduePairTaskTokens)
         {
-            anyhow::bail!("research auxiliary losses require a residue-pair backbone with auxiliary supervision heads");
+            anyhow::bail!(
+                "research auxiliary losses require a residue-pair backbone with auxiliary supervision heads"
+            );
         }
         if self.strategy == FoundationTrainingStrategy::ResearchCurriculum
             && self.conformation_proxy_weight > 0.0
@@ -650,7 +648,9 @@ pub fn train_foundation_model(
     {
         let eligible = finite_mobility_ccs_indices(&corpus.records, &train_indices);
         if eligible.is_empty() {
-            anyhow::bail!("TRAIN contains no valid mobility/charge/mz records for curriculum mobility consensus");
+            anyhow::bail!(
+                "TRAIN contains no valid mobility/charge/mz records for curriculum mobility consensus"
+            );
         }
         let fitted =
             build_train_consensus_supervision(&corpus.records, &corpus.provenance, &eligible)?;
@@ -702,7 +702,9 @@ pub fn train_foundation_model(
     }
     .min(training.max_train_batches_per_epoch.unwrap_or(usize::MAX));
     if train_batches_per_epoch == 0 {
-        anyhow::bail!("TRAIN is too small for one research curriculum cycle with the configured property_batch_size");
+        anyhow::bail!(
+            "TRAIN is too small for one research curriculum cycle with the configured property_batch_size"
+        );
     }
     let updates_per_cycle = match training.strategy {
         FoundationTrainingStrategy::Joint => 1usize,
@@ -743,7 +745,10 @@ pub fn train_foundation_model(
     let history = output_dir.join("training_history.tsv");
     let exposure_path = output_dir.join("training_exposure.tsv");
     if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
-        fs::write(&exposure_path, "epoch\tcycles\tproperty_updates\tproperty_batch_size\tproperty_records\tnew_property_records\tcumulative_unique_property_records\ttrain_records\trt_labelled\tms2_labelled\tccs_labelled\tinverse_spectrum_records\n")?;
+        fs::write(
+            &exposure_path,
+            "epoch\tcycles\tproperty_updates\tproperty_batch_size\tproperty_records\tnew_property_records\tcumulative_unique_property_records\ttrain_records\trt_labelled\tms2_labelled\tccs_labelled\tinverse_spectrum_records\n",
+        )?;
     }
     let validation_metrics_path = output_dir.join("validation_metrics.tsv");
     fs::write(
@@ -936,8 +941,8 @@ pub fn train_foundation_model(
             optional_metric(validation_metrics.generation_sequence_exact_rate),
         );
 
-        let validation_improved = validation_losses.total + training.early_stopping_min_delta
-            < best_validation_loss;
+        let validation_improved =
+            validation_losses.total + training.early_stopping_min_delta < best_validation_loss;
         if validation_improved {
             best_validation_loss = validation_losses.total;
             epochs_without_improvement = 0;
@@ -1142,8 +1147,11 @@ fn write_research_exposure(
     }
     let cumulative_unique = seen.iter().filter(|&&value| value).count();
     let property_batch_size = config.property_batch_size.unwrap_or(config.batch_size);
-    let line = format!("{epoch}\t{cycles}\t{}\t{property_batch_size}\t{selected}\t{fresh}\t{cumulative_unique}\t{}\t{rt}\t{ms2}\t{ccs}\t{inverse}\n",
-        cycles * 2, train_records);
+    let line = format!(
+        "{epoch}\t{cycles}\t{}\t{property_batch_size}\t{selected}\t{fresh}\t{cumulative_unique}\t{}\t{rt}\t{ms2}\t{ccs}\t{inverse}\n",
+        cycles * 2,
+        train_records
+    );
     OpenOptions::new()
         .append(true)
         .open(path)?
@@ -1298,9 +1306,14 @@ fn run_epoch_research_curriculum(
         anyhow::bail!("foundation research-curriculum epoch produced no updates");
     }
     let n = cycles as f64;
-    println!("foundation_stage_losses\tproperty_a={:.6}\tproperty_b={:.6}\trepresentation={:.6}\tmobility={:.6}\tinverse={:.6}",
-        stage_loss_sums[0] / n, stage_loss_sums[1] / n,
-        stage_loss_sums[2] / n, stage_loss_sums[3] / n, stage_loss_sums[4] / n);
+    println!(
+        "foundation_stage_losses\tproperty_a={:.6}\tproperty_b={:.6}\trepresentation={:.6}\tmobility={:.6}\tinverse={:.6}",
+        stage_loss_sums[0] / n,
+        stage_loss_sums[1] / n,
+        stage_loss_sums[2] / n,
+        stage_loss_sums[3] / n,
+        stage_loss_sums[4] / n
+    );
     let mut line = String::from("foundation_stage_gradients");
     for (name, (sum, max, clipped)) in [
         "property_a",
@@ -1462,7 +1475,9 @@ fn write_mobility_consensus_provenance(
     output_dir: &Path,
     supervision: &MobilityConsensusSupervision,
 ) -> Result<()> {
-    let mut detail = String::from("source\traw_records\tshared_identities\taffine_intercept\taffine_slope\tresidual_mae\treliability\n");
+    let mut detail = String::from(
+        "source\traw_records\tshared_identities\taffine_intercept\taffine_slope\tresidual_mae\treliability\n",
+    );
     for (source, entry) in &supervision.source_supervision {
         use std::fmt::Write as _;
         let (intercept, slope) = entry.affine_parameters();
@@ -1479,13 +1494,19 @@ fn write_mobility_consensus_provenance(
         )?;
     }
     fs::write(output_dir.join("mobility_source_reliability.tsv"), detail)?;
-    fs::write(output_dir.join("mobility_consensus_summary.tsv"), format!(
-        "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
-        supervision.raw_records, supervision.examples.len(),
-        supervision.multisource_examples, supervision.singleton_examples,
-        supervision.mean_weight, supervision.mean_abs_adjusted_delta_to_consensus,
-        supervision.fingerprint,
-    ))?;
+    fs::write(
+        output_dir.join("mobility_consensus_summary.tsv"),
+        format!(
+            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
+            supervision.raw_records,
+            supervision.examples.len(),
+            supervision.multisource_examples,
+            supervision.singleton_examples,
+            supervision.mean_weight,
+            supervision.mean_abs_adjusted_delta_to_consensus,
+            supervision.fingerprint,
+        ),
+    )?;
     Ok(())
 }
 

@@ -7,11 +7,11 @@ use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::multimodal_v0350::FoundationFragmentContextBatchV0350;
 use super::multimodal_v0360::FoundationScalarPhysicsBatchV0360;
 use super::multimodal_v0520::{
-    FOUNDATION_MULTIMODAL_ARCHITECTURE_V0520, PeptideFoundationV0520Config,
-    PeptideFoundationV0520Model,
+    PeptideFoundationV0520Config, PeptideFoundationV0520Model,
+    FOUNDATION_MULTIMODAL_ARCHITECTURE_V0520,
 };
 use super::normalization::FoundationTargetNormalizationConfig;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use candle_core::{DType, Device};
 use candle_nn::{VarBuilder, VarMap};
 use serde::Deserialize;

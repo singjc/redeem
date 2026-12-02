@@ -1284,6 +1284,16 @@ mod tests {
         let initializers = FoundationExportInitializers::default();
         let context = FoundationExportContext::new(&metadata, &initializers);
         let mut graph = context.build_atom_input_graph();
+        let expected_inputs = model.export_manifest().input_names;
+        assert_eq!(
+            graph
+                .inputs()
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect::<Vec<_>>(),
+            expected_inputs.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(graph.inputs().len(), 13);
         let input_count = graph.inputs().len();
         let node_count = graph.nodes().len();
 
