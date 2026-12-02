@@ -982,11 +982,23 @@ pub fn build_foundation_pair_initialization_graph(
         &[1],
         "pair_chemistry_right_unsqueezed",
     )?;
+    let relative = ops::reshape_to(
+        &mut graph,
+        relative,
+        &[(tokens * tokens) as i64, 6],
+        "relative_pair_features_flat",
+    )?;
     let relative = ops::linear(
         &mut graph,
         relative,
         "pair.relative_projection.weight",
         Some("pair.relative_projection.bias"),
+        "pair_relative_projection_flat",
+    )?;
+    let relative = ops::reshape_to(
+        &mut graph,
+        relative,
+        &[1, tokens as i64, tokens as i64, pair_dim as i64],
         "pair_relative_projection",
     )?;
     let pair = ops::add(&mut graph, left, right, "pair_init_sum")?;
