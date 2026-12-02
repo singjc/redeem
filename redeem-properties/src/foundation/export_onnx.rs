@@ -217,7 +217,7 @@ impl<'a> FoundationExportContext<'a> {
     }
 
     /// Build the stable Foundation graph contract from this export context.
-    pub fn build_forward_graph(&self) -> OnnxGraph {
+    pub fn build_forward_graph(&self) -> candle_onnx_export::Result<OnnxGraph> {
         build_foundation_forward_graph(self.metadata, self.initializers)
     }
 
@@ -2405,7 +2405,9 @@ pub fn build_foundation_output_normalization_graph(
 ///
 /// This is the opt-in hook intended for artifact packagers. Native training and inference do not
 /// call it, and model internals remain private.
-pub fn export_foundation_forward_graph(context: FoundationExportContext<'_>) -> OnnxGraph {
+pub fn export_foundation_forward_graph(
+    context: FoundationExportContext<'_>,
+) -> candle_onnx_export::Result<OnnxGraph> {
     context.build_forward_graph()
 }
 
@@ -2422,70 +2424,12 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 /// as a single explicit boundary until the ONNX branch gains the pair-aware attention and graph
 /// message operation helpers required for numerical parity.
 pub fn build_foundation_forward_graph(
-    metadata: &FoundationCheckpointMetadata,
-    initializers: &FoundationExportInitializers,
-) -> OnnxGraph {
-    let manifest = FoundationExportManifest::for_model(&metadata.model);
-    let mut graph = build_foundation_input_graph(metadata);
-    let batch = Dim::from("batch");
-    let channels = metadata.model.peptide.ms2_fragment_channels;
-
-    add_initializer(
-        &mut graph,
-        "heads.rt.weight",
-        &[1, metadata.model.peptide.model_dim],
-        &initializers.rt_weight,
-    );
-    add_initializer(&mut graph, "heads.rt.bias", &[1], &initializers.rt_bias);
-    add_initializer(
-        &mut graph,
-        "heads.ccs.weight",
-        &[1, metadata.model.peptide.model_dim + 2],
-        &initializers.ccs_weight,
-    );
-    add_initializer(&mut graph, "heads.ccs.bias", &[1], &initializers.ccs_bias);
-    add_initializer(
-        &mut graph,
-        "heads.ms2.weight",
-        &[channels, metadata.model.peptide.model_dim * 2 + 21],
-        &initializers.ms2_weight,
-    );
-    add_initializer(
-        &mut graph,
-        "heads.ms2.bias",
-        &[channels],
-        &initializers.ms2_bias,
-    );
-
-    let rt = add_identity(
-        &mut graph,
-        "rt",
-        "charge",
-        Shape::from_dims([batch.clone(), Dim::from(1usize)]),
-        TensorElementType::Float32,
-    );
-    let ccs = add_identity(
-        &mut graph,
-        "ccs",
-        "charge",
-        Shape::from_dims([batch.clone(), Dim::from(1usize)]),
-        TensorElementType::Float32,
-    );
-    let ms2 = add_identity(
-        &mut graph,
-        "ms2",
-        "atom_features",
-        Shape::from_dims([
-            batch,
-            Dim::from(manifest.sequence_length - 1),
-            Dim::from(channels),
-        ]),
-        TensorElementType::Float32,
-    );
-    graph.add_output(rt);
-    graph.add_output(ccs);
-    graph.add_output(ms2);
-    graph
+    _metadata: &FoundationCheckpointMetadata,
+    _initializers: &FoundationExportInitializers,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    Err(candle_onnx_export::Error::InvalidGraph(
+        "Foundation forward composition is not available: the checkpoint-backed graph-message, pair-aware attention, mobility, and MS2 Transformer paths are not yet composable into one graph".to_string(),
+    ))
 }
 
 /// Builds the named input boundary for the Foundation forward graph.
@@ -2821,24 +2765,6 @@ fn add_raw_node(
         |node, attr| node.with_attr(attr),
     );
     graph.add_node(node);
-}
-
-fn add_identity(
-    graph: &mut OnnxGraph,
-    name: &str,
-    input: &str,
-    shape: Shape,
-    elem_type: TensorElementType,
-) -> Value {
-    let output = Value::new(name, elem_type, shape);
-    let node_name = graph.unique_name("export");
-    graph.add_node(Node::new(
-        node_name,
-        "Identity",
-        vec![input.to_string()],
-        vec![name.to_string()],
-    ));
-    output
 }
 
 #[cfg(test)]
@@ -3227,34 +3153,28 @@ mod tests {
     }
 
     #[test]
-    fn forward_graph_has_contract_outputs_and_checkpoint_initializers() {
+    fn forward_boundary_contract_is_exact_and_uncomposed_until_supported() {
         let metadata = metadata();
-        let graph = build_foundation_forward_graph(
-            &metadata,
-            &FoundationExportInitializers::with_zero_heads(&metadata.model),
-        );
+        let manifest = FoundationExportManifest::for_model(&metadata.model);
+        let graph = build_foundation_input_graph(&metadata);
         assert_eq!(graph.inputs().len(), 13);
-        assert_eq!(graph.inputs()[0].name, "atom_features");
-        assert_eq!(graph.inputs()[0].shape.dims.len(), 4);
-        assert_eq!(graph.inputs()[1].name, "adjacency");
-        assert_eq!(graph.inputs()[1].shape.dims.len(), 4);
-        assert_eq!(graph.inputs()[3].elem_type, TensorElementType::Uint32);
-        assert_eq!(graph.inputs()[11].elem_type, TensorElementType::Uint32);
-        assert_eq!(graph.inputs()[12].name, "instrument_present");
-
         assert_eq!(
             graph
-                .outputs()
+                .inputs()
                 .iter()
-                .map(|v| v.name.as_str())
+                .map(|value| value.name.as_str())
                 .collect::<Vec<_>>(),
-            ["rt", "ccs", "ms2"]
+            manifest.input_names
         );
-        assert_eq!(graph.outputs()[0].shape.dims.len(), 2);
-        assert_eq!(graph.outputs()[2].shape.dims.len(), 3);
-        assert!(graph.has_initializer("heads.rt.weight"));
-        assert!(graph.has_initializer("heads.ccs.weight"));
-        assert!(graph.has_initializer("heads.ms2.weight"));
+        assert!(graph.outputs().is_empty());
+        assert!(graph.initializers().is_empty());
+
+        let error = build_foundation_forward_graph(
+            &metadata,
+            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not yet composable"));
     }
 
     #[test]
@@ -3375,16 +3295,8 @@ mod tests {
         let metadata = metadata();
         let initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
         let context = FoundationExportContext::new(&metadata, &initializers);
-        let graph = export_foundation_forward_graph(context);
-        assert_eq!(graph.name(), "redeem_foundation_forward");
-        assert_eq!(
-            graph
-                .outputs()
-                .iter()
-                .map(|value| value.name.as_str())
-                .collect::<Vec<_>>(),
-            ["rt", "ccs", "ms2"]
-        );
+        let error = export_foundation_forward_graph(context).unwrap_err();
+        assert!(error.to_string().contains("not yet composable"));
     }
 
     #[test]
