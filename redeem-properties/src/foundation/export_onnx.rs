@@ -3613,9 +3613,13 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
     context.build_atom_input_graph()
 }
 
-/// inputs, checkpoint head initializers, and named output contract. The encoder body is retained
-/// as a single explicit boundary until the ONNX branch gains the pair-aware attention and graph
-/// message operation helpers required for numerical parity.
+/// The complete chain is currently blocked at the native 13-input boundary: public atom/context
+/// inputs -> chemistry atom projection and graph message passing -> residue pooling and sequence
+/// embeddings -> pair initialization and pair-conditioned attention blocks -> RT/CCS/MS2 task
+/// representations -> mobility/CCS transformer -> MS2 context and fragment transformers -> the
+/// three specialist heads. The lowered MS2 residual/base-blend is no longer part of this blocker,
+/// but the remaining exact checkpoint-backed slices are required before an artifact can be returned.
+/// No identity, zero-weight, or placeholder substitution is permitted here.
 pub fn build_foundation_forward_graph(
     metadata: &FoundationCheckpointMetadata,
     _initializers: &FoundationExportInitializers,
@@ -3635,7 +3639,7 @@ pub fn build_foundation_forward_graph(
         )));
     }
     Err(candle_onnx_export::Error::InvalidGraph(
-        "Foundation forward composition is blocked: candle-onnx-export exposes only primitive add_node/add_initializer APIs, and the validated slices do not form a complete chain from the native 13-input boundary to RT, CCS, and MS2. The missing exact checkpoint-backed encoder, pair-aware attention, mobility-transformer, and MS2 context-transformer slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
+        "Foundation forward composition is blocked: the exact chain from the native 13-input boundary is not yet lowered: atom/context inputs -> chemistry atom projection and graph message passing -> residue pooling and sequence embeddings -> pair initialization and pair-conditioned attention -> RT/CCS/MS2 task representations -> mobility/CCS transformer -> MS2 context and fragment transformers -> RT, CCS, and MS2 heads. The lowered MS2 residual/base-blend is not the blocker; these checkpoint-backed encoder and specialist slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
     ))
 }
 
