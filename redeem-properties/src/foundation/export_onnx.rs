@@ -3620,6 +3620,14 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 /// three specialist heads. The lowered MS2 residual/base-blend is no longer part of this blocker,
 /// but the remaining exact checkpoint-backed slices are required before an artifact can be returned.
 /// No identity, zero-weight, or placeholder substitution is permitted here.
+///
+/// Precise ownership/API blocker: `FoundationModel.peptide` owns the production backbone behind the
+/// private `FoundationPeptideModel` enum, while `PairTaskPeptideModel.encoder` and its Candle
+/// `GraphMessageLayer`/`PeptideTransformerBlock` fields are private. The existing specialist
+/// builders accept already-produced tensors and checkpoint tables, not those native Candle layers,
+/// and `candle_onnx_export` has no native Candle-module lowering or graph splice API. Connecting
+/// them here without changing that ownership boundary would require reimplementing the encoder and
+/// risking namespace, mask, shape, or operation-order drift, so the checked rejection is retained.
 pub fn build_foundation_forward_graph(
     metadata: &FoundationCheckpointMetadata,
     _initializers: &FoundationExportInitializers,
@@ -3639,7 +3647,7 @@ pub fn build_foundation_forward_graph(
         )));
     }
     Err(candle_onnx_export::Error::InvalidGraph(
-        "Foundation forward composition is blocked: the exact chain from the native 13-input boundary is not yet lowered: atom/context inputs -> chemistry atom projection and graph message passing -> residue pooling and sequence embeddings -> pair initialization and pair-conditioned attention -> RT/CCS/MS2 task representations -> mobility/CCS transformer -> MS2 context and fragment transformers -> RT, CCS, and MS2 heads. The lowered MS2 residual/base-blend is not the blocker; these checkpoint-backed encoder and specialist slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
+        "Foundation forward composition is blocked: the exact chain from the native 13-input boundary is not yet lowered: atom/context inputs -> chemistry atom projection and graph message passing -> residue pooling and sequence embeddings -> pair initialization and pair-conditioned attention -> RT/CCS/MS2 task representations -> mobility/CCS transformer -> MS2 context and fragment transformers -> RT, CCS, and MS2 heads. Private-layer/API blocker: FoundationModel.peptide owns a private FoundationPeptideModel, PairTaskPeptideModel.encoder owns private Candle GraphMessageLayer and PeptideTransformerBlock values, existing specialist builders accept only produced tensors, and candle_onnx_export has no native Candle-module lowering or graph-splice API. The lowered MS2 residual/base-blend is not the blocker; these checkpoint-backed encoder and specialist slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
     ))
 }
 
