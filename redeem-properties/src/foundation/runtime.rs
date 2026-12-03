@@ -306,7 +306,57 @@ pub struct FoundationRecordPrediction {
     pub generated_peptidoform: Option<PeptidoformInput>,
 }
 
-/// One trainable end-to-end model.
+/// Intermediate native representation used to diagnose ONNX parity for the production pair encoder.
+#[cfg(feature = "onnx-export")]
+#[doc(hidden)]
+pub struct FoundationEncoderParitySnapshot {
+    /// Canonical v3 input tensors. Keeping these in the snapshot makes fixtures
+    /// self-describing and prevents missing context from being confused with zero.
+    pub atom_features: Tensor,
+    pub adjacency: Tensor,
+    pub atom_mask: Tensor,
+    pub residue_ids: Tensor,
+    pub residue_mask: Tensor,
+    pub charge: Tensor,
+    pub charge_present: Tensor,
+    pub precursor_mz: Tensor,
+    pub precursor_mz_present: Tensor,
+    pub nce: Tensor,
+    pub nce_present: Tensor,
+    pub instrument_ids: Tensor,
+    pub instrument_present: Tensor,
+    pub chemistry_targets: Tensor,
+    pub graph_residue: Tensor,
+    pub raw_residue: Tensor,
+    pub residue_pre_norm: Tensor,
+    pub residue_inputs: Tensor,
+    pub contextual_task_tokens: Tensor,
+    pub pair_initial: Tensor,
+    pub pair_left_rows: Tensor,
+    pub pair_right_rows: Tensor,
+    pub chemistry_left_rows: Tensor,
+    pub chemistry_right_rows: Tensor,
+    pub relative_projection: Tensor,
+    pub hidden_after_interaction_0: Tensor,
+    pub pair_after_interaction_0: Tensor,
+    pub hidden_after_interaction_1: Tensor,
+    pub pair_after_interaction_1: Tensor,
+    pub attention_0: Tensor,
+    pub hidden_after_attention_0: Tensor,
+    pub pair_after_update_0: Tensor,
+    pub pair_after_transition_0: Tensor,
+    pub hidden_after_residue_transition_0: Tensor,
+    pub normalized_hidden_0: Tensor,
+    pub normalized_pair_0: Tensor,
+    pub normalized_hidden: Tensor,
+    pub rt_embedding: Tensor,
+    pub ccs_embedding: Tensor,
+    pub ms2_embedding: Tensor,
+    pub global_embedding: Tensor,
+    pub residue_embeddings: Tensor,
+    pub pair_embeddings: Tensor,
+}
+
 ///
 /// The peptide and spectrum branches do not share raw weights; they share a
 /// learned representation space through the alignment projection/loss. This is
@@ -833,7 +883,99 @@ impl FoundationModel {
         &self.peptide_collator
     }
 
-    /// Forward prediction for materialized foundation records.
+    /// Return the native production pair-encoder representation for parity diagnostics.
+    #[cfg(feature = "onnx-export")]
+    #[doc(hidden)]
+    pub fn encoder_parity_snapshot(
+        &self,
+        records: &[FoundationTrainingRecord],
+    ) -> Result<FoundationEncoderParitySnapshot> {
+        if records.is_empty() {
+            anyhow::bail!("foundation parity snapshot requires at least one record");
+        }
+        let batch = self.peptide_collator.collate(records, &self.device, 0)?;
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            anyhow::bail!("foundation parity snapshot requires the production pair/task-token backbone");
+        };
+        let (
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residue_inputs,
+            contextual_task_tokens,
+            pair_initial,
+            normalized_hidden,
+            pair_embeddings,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+        ) = model.forward_parity_intermediates_t(&batch.input, &batch.context, false)?;
+        let rt_embedding = normalized_hidden.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?;
+        let ccs_embedding = normalized_hidden.narrow(1, 1, 1)?.squeeze(1)?.contiguous()?;
+        let ms2_embedding = normalized_hidden.narrow(1, 2, 1)?.squeeze(1)?.contiguous()?;
+        let global_embedding = normalized_hidden.narrow(1, 3, 1)?.squeeze(1)?.contiguous()?;
+        let residue_embeddings = normalized_hidden.narrow(1, 4, normalized_hidden.dims3()?.1 - 4)?.contiguous()?;
+        Ok(FoundationEncoderParitySnapshot {
+            atom_features: batch.input.atom_features,
+            adjacency: batch.input.adjacency,
+            atom_mask: batch.input.atom_mask,
+            residue_ids: batch.input.residue_ids,
+            residue_mask: batch.input.residue_mask,
+            charge: batch.context.charge,
+            charge_present: batch.context.charge_present,
+            precursor_mz: batch.context.precursor_mz,
+            precursor_mz_present: batch.context.precursor_mz_present,
+            nce: batch.context.nce,
+            nce_present: batch.context.nce_present,
+            instrument_ids: batch.context.instrument_ids,
+            instrument_present: batch.context.instrument_present,
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residue_inputs,
+            contextual_task_tokens,
+            pair_initial,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+            normalized_hidden,
+            rt_embedding,
+            ccs_embedding,
+            ms2_embedding,
+            global_embedding,
+            residue_embeddings,
+            pair_embeddings,
+        })
+    }
+
     pub fn predict_records(
         &self,
         records: &[FoundationTrainingRecord],
@@ -1591,6 +1733,19 @@ mod tests {
         assert!(
             v3.get("peptide.encoder").copied().unwrap_or(0)
                 < v2.get("peptide.encoder").copied().unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn compact_v3_fixture_uses_canonical_64x24x12_input_shape() {
+        let config = compact_v3_config();
+        assert_eq!(
+            [
+                config.peptide.max_sequence_len,
+                config.peptide.max_atoms_per_residue,
+                config.peptide.atom_feature_dim,
+            ],
+            crate::foundation::FOUNDATION_V3_FIXTURE_SHAPE
         );
     }
 

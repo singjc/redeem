@@ -315,6 +315,72 @@ impl ResiduePairInteractionBlock {
 
         Ok((hidden, pair))
     }
+
+    #[cfg(feature = "onnx-export")]
+    fn forward_parity_t(
+        &self,
+        hidden: &Tensor,
+        pair: &Tensor,
+        token_mask: &Tensor,
+        pair_mask: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let (batch, tokens, model_dim) = hidden.dims3()?;
+        let attention_norm_hidden = self.residue_attention_norm.forward(hidden)?;
+        let attention_norm_pair = self.pair_attention_norm.forward(pair)?;
+        let attention = self
+            .attention
+            .forward(&attention_norm_hidden, &attention_norm_pair, token_mask)?;
+        let mut hidden_after_attention = (hidden + &attention)?;
+        hidden_after_attention = mask_token_state(&hidden_after_attention, token_mask)?;
+
+        let normalized_hidden = self.residue_to_pair_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let left = self
+            .pair_update_left
+            .forward(&normalized_hidden)?
+            .unsqueeze(2)?
+            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+        let right = self
+            .pair_update_right
+            .forward(&normalized_hidden)?
+            .unsqueeze(1)?
+            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+        let residue_pair = ((&left + &right)? + left.broadcast_mul(&right)?)?.relu()?;
+        let pair_update = self
+            .pair_update_out
+            .forward(&residue_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+        let pair_after_update = mask_pair_state(&(pair + &pair_update)?, pair_mask)?;
+
+        let normalized_pair = self.pair_transition_norm.forward(&pair_after_update)?;
+        let pair_transition = self
+            .pair_transition_in
+            .forward(&normalized_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .relu()?;
+        let pair_transition = self
+            .pair_transition_out
+            .forward(&pair_transition)?
+            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+        let pair_after_transition = mask_pair_state(&(pair_after_update.clone() + pair_transition)?, pair_mask)?;
+
+        let normalized_hidden = self.residue_transition_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let residue_transition = self
+            .residue_transition_in
+            .forward(&normalized_hidden)?
+            .relu()?;
+        let residue_transition = self.residue_transition_out.forward(&residue_transition)?;
+        let hidden_after_residue_transition =
+            mask_token_state(&(&hidden_after_attention + residue_transition)?, token_mask)?;
+
+        Ok((
+            attention_norm_hidden,
+            attention_norm_pair,
+            attention,
+            hidden_after_attention,
+            pair_after_update,
+            pair_after_transition,
+            hidden_after_residue_transition,
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -1446,6 +1512,211 @@ impl PairTaskPeptideModel {
         })
     }
 
+    pub(crate) fn forward_parity_intermediates_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        train: bool,
+    ) -> candle_core::Result<(
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    )> {
+        let chemistry_targets = mean_raw_chemistry(batch)?;
+        let (batch_size, sequence_len, atom_count, feature_dim) = batch.atom_features.dims4()?;
+        let graph_count = batch_size * sequence_len;
+        let atoms = batch
+            .atom_features
+            .reshape((graph_count, atom_count, feature_dim))?;
+        let adjacency = batch
+            .adjacency
+            .reshape((graph_count, atom_count, atom_count))?;
+        let atom_mask = batch.atom_mask.reshape((graph_count, atom_count))?;
+        let mut atom_hidden = self.encoder.atom_input.forward(&atoms)?;
+        atom_hidden = atom_hidden.broadcast_mul(&atom_mask.unsqueeze(2)?.broadcast_as((
+            graph_count,
+            atom_count,
+            self.config.graph_hidden_dim,
+        ))?)?;
+        for layer in &self.encoder.graph_layers {
+            atom_hidden = layer.forward(&atom_hidden, &adjacency, &atom_mask)?;
+        }
+        let atom_sum = atom_hidden.sum(1)?;
+        let atom_denominator = atom_mask.sum(1)?.clamp(1.0, f64::INFINITY)?.unsqueeze(1)?;
+        let graph_residue = self
+            .encoder
+            .graph_to_residue
+            .forward(&atom_sum.broadcast_div(&atom_denominator)?)?
+            .reshape((batch_size, sequence_len, self.config.model_dim))?;
+        let raw_residue = self.encoder.chemistry_to_residue.forward(&chemistry_targets)?;
+        let identity = self.encoder.residue_embedding.forward(&batch.residue_ids)?;
+        let positions: Vec<u32> = (0..sequence_len as u32).collect();
+        let position_ids = Tensor::from_vec(positions, sequence_len, batch.residue_ids.device())?
+            .to_dtype(DType::U32)?;
+        let position = self
+            .encoder
+            .position_embedding
+            .forward(&position_ids)?
+            .unsqueeze(0)?
+            .broadcast_as((batch_size, sequence_len, self.config.model_dim))?;
+        let residue_pre_norm = (((graph_residue.clone() + &raw_residue)? + &identity)? + &position)?;
+        let mut residues = self.encoder.residue_input_norm.forward(&residue_pre_norm)?;
+        residues = mask_token_state(&residues, &batch.residue_mask)?;
+        let task_tokens = self
+            .encoder
+            .contextual_task_tokens(batch.atom_features.dims4()?.0, context)?;
+        let hidden = Tensor::cat(&[&task_tokens, &residues], 1)?.contiguous()?;
+        let task_mask = Tensor::ones((hidden.dims3()?.0, TASK_COUNT), DType::F32, hidden.device())?;
+        let token_mask = Tensor::cat(&[&task_mask, &batch.residue_mask], 1)?;
+        let pair_mask = token_mask
+            .unsqueeze(2)?
+            .broadcast_mul(&token_mask.unsqueeze(1)?)?;
+
+        // Keep the native pair-initialization components available for parity diagnostics.
+        // These deliberately mirror initialize_pair_state rather than reusing exporter names.
+        let (batch_size, tokens, _) = hidden.dims3()?;
+        let hidden_contiguous = hidden.contiguous()?;
+        let pair_left_rows = self.encoder.pair_left.forward(&hidden_contiguous)?;
+        let pair_right_rows = self.encoder.pair_right.forward(&hidden_contiguous)?;
+        let chemistry_left_rows = self.encoder.pair_chemistry_left.forward(&chemistry_targets)?;
+        let chemistry_right_rows = self.encoder.pair_chemistry_right.forward(&chemistry_targets)?;
+        let task_zeros = Tensor::zeros(
+            (batch_size, TASK_COUNT, PAIR_DIM),
+            DType::F32,
+            hidden.device(),
+        )?;
+        let chemistry_left_rows = Tensor::cat(&[&task_zeros, &chemistry_left_rows], 1)?;
+        let chemistry_right_rows = Tensor::cat(&[&task_zeros, &chemistry_right_rows], 1)?;
+        let relative_features = relative_pair_features(self.config.max_sequence_len, hidden.device())?;
+        let relative_projection = self
+            .encoder
+            .pair_relative_projection
+            .forward(
+                &relative_features
+                    .reshape((tokens * tokens, RELATIVE_FEATURE_DIM))?
+                    .contiguous()?,
+            )?
+            .reshape((1, tokens, tokens, PAIR_DIM))?;
+        let mut pair = self
+            .encoder
+            .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
+        let pair_initial = pair.clone();
+        let mut hidden = hidden;
+        let mut hidden_after_interaction_0 = hidden.clone();
+        let mut pair_after_interaction_0 = pair.clone();
+        let mut hidden_after_interaction_1 = hidden.clone();
+        let mut pair_after_interaction_1 = pair.clone();
+        let mut attention_0 = hidden.clone();
+        let mut hidden_after_attention_0 = hidden.clone();
+        let mut pair_after_update_0 = pair.clone();
+        let mut pair_after_transition_0 = pair.clone();
+        let mut hidden_after_residue_transition_0 = hidden.clone();
+        let mut normalized_hidden_0 = hidden.clone();
+        let mut normalized_pair_0 = pair.clone();
+        for (index, block) in self.encoder.interaction_blocks.iter().enumerate() {
+            if index == 0 && !train {
+                (
+                    normalized_hidden_0,
+                    normalized_pair_0,
+                    attention_0,
+                    hidden_after_attention_0,
+                    pair_after_update_0,
+                    pair_after_transition_0,
+                    hidden_after_residue_transition_0,
+                ) = block.forward_parity_t(&hidden, &pair, &token_mask, &pair_mask)?;
+                hidden = hidden_after_residue_transition_0.clone();
+                pair = pair_after_transition_0.clone();
+            } else {
+                (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+            }
+            match index {
+                0 => {
+                    hidden_after_interaction_0 = hidden.clone();
+                    pair_after_interaction_0 = pair.clone();
+                }
+                1 => {
+                    hidden_after_interaction_1 = hidden.clone();
+                    pair_after_interaction_1 = pair.clone();
+                }
+                _ => {}
+            }
+        }
+        hidden = self.encoder.residue_output_norm.forward(&hidden)?;
+        hidden = mask_token_state(&hidden, &token_mask)?;
+        Ok((
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residues,
+            task_tokens,
+            pair_initial,
+            hidden,
+            pair,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+        ))
+    }
+    pub(crate) fn forward_representation_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        train: bool,
+    ) -> candle_core::Result<(
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    )> {
+        let representation = self.encoder.forward_t(batch, context, train)?;
+        Ok((
+            representation.rt_embedding,
+            representation.ccs_embedding,
+            representation.ms2_embedding,
+            representation.foundation.peptide_embedding,
+            representation.foundation.residue_embeddings,
+            representation.pair_embeddings,
+        ))
+    }
+
     pub(crate) fn forward_t(
         &self,
         batch: &FoundationBatch,
@@ -1455,7 +1726,6 @@ impl PairTaskPeptideModel {
         self.forward_impl(batch, context, train, false)
             .map(|(main, _)| main)
     }
-
     pub(crate) fn forward_with_auxiliaries_t(
         &self,
         batch: &FoundationBatch,

@@ -73,6 +73,7 @@ pub use chemistry::{
 pub use config::{
     FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
     FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
+    FOUNDATION_V3_FIXTURE_SHAPE,
 };
 
 pub use collate::{
