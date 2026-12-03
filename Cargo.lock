@@ -3164,6 +3164,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "redeem-foundation-featurizer"
+version = "0.1.0"
+dependencies = [
+ "candle-core 0.8.4",
+ "serde",
+]
+
+[[package]]
 name = "redeem-openms-ffi"
 version = "0.1.2"
 dependencies = [
@@ -3191,6 +3199,7 @@ dependencies = [
  "log",
  "once_cell",
  "rayon",
+ "redeem-foundation-featurizer",
  "regex",
  "reqwest",
  "rustyms",
