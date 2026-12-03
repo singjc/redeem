@@ -20,7 +20,9 @@ use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 
 #[cfg(feature = "onnx-export")]
-use super::export_onnx::{FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable};
+use super::export_onnx::{
+    FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable,
+};
 #[cfg(feature = "onnx-export")]
 use candle_onnx_export::OnnxGraph;
 
@@ -48,6 +50,7 @@ pub(crate) struct PairEncoderExportBoundary {
     pub(crate) graph_hidden_dim: usize,
     pub(crate) pair_dim: usize,
     pub(crate) pair_ff_dim: usize,
+    pub(crate) residue_ff_dim: usize,
     pub(crate) sequence_len: usize,
     pub(crate) graph_layers: usize,
     pub(crate) interaction_layers: usize,
@@ -1117,7 +1120,8 @@ impl PairAwareMobilitySpecialist {
                         "length_mass.weight",
                         nn::Init::Const(0.0),
                     )?;
-                    let bias = vb.get_with_hints(hidden, "length_mass.bias", nn::Init::Const(0.0))?;
+                    let bias =
+                        vb.get_with_hints(hidden, "length_mass.bias", nn::Init::Const(0.0))?;
                     Ok::<_, candle_core::Error>(Linear::new(weight, Some(bias)))
                 })
                 .transpose()?,
@@ -1320,6 +1324,7 @@ impl PairTaskPeptideModel {
             graph_hidden_dim: self.config.graph_hidden_dim,
             pair_dim: PAIR_DIM,
             pair_ff_dim: PAIR_FF_DIM,
+            residue_ff_dim: self.config.transformer_ff_dim,
             sequence_len: self.config.max_sequence_len,
             graph_layers: self.encoder.graph_layers.len(),
             interaction_layers: self.encoder.interaction_blocks.len(),
@@ -1933,21 +1938,28 @@ mod tests {
             false,
             vb.clone(),
         )?;
-        let base = PairTaskPeptideModel::new(config, FoundationSpecialistConfig::default(), false, vb)?;
+        let base =
+            PairTaskPeptideModel::new(config, FoundationSpecialistConfig::default(), false, vb)?;
         let out = prior.forward_t(&batch, &context, false)?;
         let reference = base.forward_t(&batch, &context, false)?;
         let difference = (&out.ccs - &reference.ccs)?
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert!(difference <= 1.0e-6, "length/mass prior must start exactly at the old CCS");
+        assert!(
+            difference <= 1.0e-6,
+            "length/mass prior must start exactly at the old CCS"
+        );
         let gradients = out.ccs.sum_all()?.backward()?;
         let vars = varmap.data().lock().unwrap();
         let weight = vars
             .get("specialists.mobility_ccs.length_mass.weight")
             .expect("prior weight exists when enabled");
         let g = gradients.get(weight).expect("prior gradient");
-        assert!(g.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0, "prior must receive gradient");
+        assert!(
+            g.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0,
+            "prior must receive gradient"
+        );
         Ok(())
     }
 
@@ -1962,9 +1974,17 @@ mod tests {
         let device = Device::Cpu;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        PairTaskPeptideModel::new(smoke_config(), FoundationSpecialistConfig::default(), false, vb)?;
+        PairTaskPeptideModel::new(
+            smoke_config(),
+            FoundationSpecialistConfig::default(),
+            false,
+            vb,
+        )?;
         let vars = varmap.data().lock().unwrap();
-        assert!(!vars.keys().any(|k| k.contains("length_mass")), "default creates no new variables");
+        assert!(
+            !vars.keys().any(|k| k.contains("length_mass")),
+            "default creates no new variables"
+        );
         Ok(())
     }
 

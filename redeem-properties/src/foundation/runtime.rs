@@ -24,7 +24,8 @@ use super::diffusion::{
 use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
-    export_foundation_forward_graph, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs, FoundationExportContext,
+    build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
+    FoundationEncoderExportBoundary, FoundationEncoderExportOutputs, FoundationExportContext,
     FoundationExportInitializers, FoundationModelExport, FoundationTensorTable,
 };
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
@@ -40,8 +41,10 @@ use crate::models::model_interface::{
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
+#[cfg(feature = "onnx-export")]
+use candle_onnx_export::ExportOptions;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -509,7 +512,71 @@ impl FoundationModel {
         self.export_forward(FoundationExportContext::new(&metadata, initializers))
     }
 
-    /// Expose the native encoder contract without reimplementing its private Candle layers.
+    /// Export RT, CCS, and MS2 from an explicit checkpoint tensor table.
+    ///
+    /// Unlike the legacy initializer-only hook, this path owns the complete checkpoint-backed
+    /// graph contract. It is the deployment entry point for callers that load safetensors
+    /// independently of the native VarMap.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx_with_tensors(
+        &self,
+        tensors: &FoundationTensorTable,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let metadata = FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        );
+        self.export_manifest()
+            .validate_against(&metadata)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        build_foundation_forward_graph_from_tensors(&metadata, tensors)
+    }
+
+    /// Export directly from the weights already owned by this model instance.
+    ///
+    /// Native VarMap names carry the model-owned `peptide` and `encoder` scopes. The exporter
+    /// receives the same tensors under the checkpoint namespaces used by its graph builders,
+    /// with no aliases or synthetic values introduced.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx_from_weights(
+        &self,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let data = self.variables.data().lock().map_err(|_| {
+            candle_onnx_export::Error::InvalidGraph("foundation VarMap lock poisoned".into())
+        })?;
+        let tensors = data
+            .iter()
+            .filter_map(|(name, variable)| {
+                let export_name = name
+                    .strip_prefix("peptide.encoder.")
+                    .or_else(|| name.strip_prefix("peptide."))?;
+                let export_name = if export_name.starts_with("task.")
+                    || export_name == "specialists.ms2.instrument_embedding.weight"
+                {
+                    export_name
+                        .strip_suffix(".weight")
+                        .unwrap_or(export_name)
+                        .to_owned()
+                } else {
+                    export_name.to_owned()
+                };
+                Some((export_name, variable.as_tensor().clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        self.export_forward_onnx_with_tensors(&FoundationTensorTable::from_tensors(tensors))
+    }
+
+    /// Save the checkpoint-backed RT, CCS, and MS2 graph as an embedded-weight ONNX artifact.
+    #[cfg(feature = "onnx-export")]
+    pub fn save_forward_onnx_from_weights<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> candle_onnx_export::Result<()> {
+        let graph = self.export_forward_onnx_from_weights()?;
+        graph.save(path, ExportOptions::default())
+    }
+
     ///
     /// This validates that the requested export context describes this exact model instance. The
     /// full forward exporter still retains its explicit InvalidGraph gate until a graph-splice
@@ -535,20 +602,23 @@ impl FoundationModel {
         };
         let boundary = model.encoder_export_boundary();
         let manifest = self.export_manifest();
-        let input_names: [String; 13] = manifest.input_names.try_into().map_err(
-            |names: Vec<String>| {
+        let input_names: [String; 13] =
+            manifest
+                .input_names
+                .try_into()
+                .map_err(|names: Vec<String>| {
                 candle_onnx_export::Error::InvalidGraph(format!(
                     "Foundation export manifest has {} inputs, expected 13",
                     names.len()
                 ))
-            },
-        )?;
+                })?;
         Ok(FoundationEncoderExportBoundary {
             input_names,
             model_dim: boundary.model_dim,
             graph_hidden_dim: boundary.graph_hidden_dim,
             pair_dim: boundary.pair_dim,
             pair_ff_dim: boundary.pair_ff_dim,
+            residue_ff_dim: boundary.residue_ff_dim,
             sequence_len: boundary.sequence_len,
             graph_layers: boundary.graph_layers,
             interaction_layers: boundary.interaction_layers,
@@ -1268,6 +1338,75 @@ mod tests {
 
     #[cfg(feature = "onnx-export")]
     #[test]
+    fn model_owned_weight_export_builds_rt_ccs_ms2_graph() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let graph = model
+            .export_forward_onnx_from_weights()
+            .expect("model-owned checkpoint tensors should build the full graph");
+
+        assert_eq!(
+            graph
+                .inputs()
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect::<Vec<_>>(),
+            model
+                .export_manifest()
+                .input_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|output| output.name.as_str())
+                .collect::<Vec<_>>(),
+            ["rt", "ccs", "ms2"]
+        );
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(graph.has_initializer("chemistry.atom_input.weight"));
+        assert!(graph.has_initializer("specialists.rt.output.weight"));
+        assert!(graph.has_initializer("specialists.mobility_ccs.output.weight"));
+        assert!(graph.has_initializer("specialists.ms2.presence.weight"));
+
+        let model_proto = graph.to_model_proto(&ExportOptions::default());
+        let graph_proto = model_proto
+            .graph
+            .expect("serialized ONNX model should contain a graph");
+        assert_eq!(graph_proto.input.len(), 13);
+        assert_eq!(graph_proto.output.len(), 3);
+        assert!(!graph_proto.node.is_empty());
+        assert!(!graph_proto.initializer.is_empty());
+
+        let artifact_path = std::env::temp_dir().join(format!(
+            "redeem-foundation-forward-{}.onnx",
+            std::process::id()
+        ));
+        model
+            .save_forward_onnx_from_weights(&artifact_path)
+            .expect("model-owned graph should save as an ONNX artifact");
+        let artifact_size = std::fs::metadata(&artifact_path)
+            .expect("saved ONNX artifact should exist")
+            .len();
+        assert!(artifact_size > 0);
+        std::fs::remove_file(artifact_path).expect("test artifact cleanup should succeed");
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
     fn encoder_graph_hook_is_model_owned_and_fails_closed_without_mutation() {
         let config = compact_v4_config();
         let model = FoundationModel::new(
@@ -1292,7 +1431,10 @@ mod tests {
                 .iter()
                 .map(|input| input.name.as_str())
                 .collect::<Vec<_>>(),
-            expected_inputs.iter().map(String::as_str).collect::<Vec<_>>()
+            expected_inputs
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
         );
         assert_eq!(graph.inputs().len(), 13);
         let input_count = graph.inputs().len();
@@ -1437,13 +1579,19 @@ mod tests {
             v2.get("peptide.encoder").copied().unwrap_or(0),
             v3.get("peptide.encoder").copied().unwrap_or(0)
         );
-        assert_eq!(compact_v3_config().peptide.model_dim, compact_v2_config().peptide.model_dim);
+        assert_eq!(
+            compact_v3_config().peptide.model_dim,
+            compact_v2_config().peptide.model_dim
+        );
         assert_eq!(
             compact_v3_config().peptide.transformer_ff_dim,
             compact_v2_config().peptide.transformer_ff_dim
         );
         assert!(v3_total < v2_total);
-        assert!(v3.get("peptide.encoder").copied().unwrap_or(0) < v2.get("peptide.encoder").copied().unwrap_or(0));
+        assert!(
+            v3.get("peptide.encoder").copied().unwrap_or(0)
+                < v2.get("peptide.encoder").copied().unwrap_or(0)
+        );
     }
 
     #[test]
