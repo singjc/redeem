@@ -1032,6 +1032,47 @@ impl FoundationModel {
         outputs_to_predictions(&output, self.normalization, records.len())
     }
 
+    /// Run the property heads directly on canonical v3 featurizer tensors, bypassing the
+    /// record collator. Returns `(normalized rt, normalized ccs, ms2, denormalized predictions)`,
+    /// where the normalized values are exactly what the exported ONNX graph emits.
+    #[doc(hidden)]
+    pub fn predict_tensor_batch(
+        &self,
+        batch: &redeem_foundation_featurizer::FoundationTensorBatch,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<PredictionOutput>)> {
+        batch.validate()?;
+        let (b, l, a, f) = (
+            batch.batch_size,
+            batch.max_sequence_len,
+            batch.max_atoms_per_residue,
+            batch.atom_feature_dim,
+        );
+        let d = &self.device;
+        let v = |x: &Vec<f32>, s: &[usize]| Tensor::from_vec(x.clone(), s, d);
+        let input = super::featurize::FoundationBatch {
+            atom_features: v(&batch.atom_features, &[b, l, a, f])?,
+            adjacency: v(&batch.adjacency, &[b, l, a, a])?,
+            atom_mask: v(&batch.atom_mask, &[b, l, a])?,
+            residue_ids: Tensor::from_vec(batch.residue_ids.clone(), (b, l), d)?,
+            residue_mask: v(&batch.residue_mask, &[b, l])?,
+        };
+        let context = PrecursorContextBatch {
+            charge: v(&batch.charge, &[b])?,
+            charge_present: v(&batch.charge_present, &[b])?,
+            precursor_mz: v(&batch.precursor_mz, &[b])?,
+            precursor_mz_present: v(&batch.precursor_mz_present, &[b])?,
+            nce: v(&batch.nce, &[b])?,
+            nce_present: v(&batch.nce_present, &[b])?,
+            instrument_ids: Tensor::from_vec(batch.instrument_ids.clone(), b, d)?,
+            instrument_present: v(&batch.instrument_present, &[b])?,
+        };
+        let output = self.forward_properties_t(&input, &context, false)?;
+        let rt = output.rt.squeeze(1)?.to_vec1::<f32>()?;
+        let ccs = output.ccs.squeeze(1)?.to_vec1::<f32>()?;
+        let preds = outputs_to_predictions(&output, self.normalization, b)?;
+        Ok((rt, ccs, preds))
+    }
+
     /// Forward + inverse inference for materialized records.
     pub fn infer_records(
         &self,
