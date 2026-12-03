@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use maud::{PreEscaped, html};
+use maud::{html, PreEscaped};
 use redeem_properties::models::model_interface::ModelInterface;
 use redeem_properties::models::{
     ccs_cnn_lstm_model::CCSCNNLSTMModel, ccs_cnn_tf_model::CCSCNNTFModel,
@@ -9,7 +9,7 @@ use redeem_properties::models::{
 use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
 use redeem_properties::utils::peptdeep_utils::load_modifications;
 use redeem_properties::utils::utils::get_device;
-use report_builder::{Report, ReportSection, plots::plot_scatter};
+use report_builder::{plots::plot_scatter, Report, ReportSection};
 
 use crate::properties::load_data;
 use crate::properties::train::plot::{plot_losses, plot_training_metric};

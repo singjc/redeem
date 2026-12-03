@@ -1,9 +1,7 @@
 //! YAML subprocess bridge. See foundation_batch_predict.md for the contract.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::{
-    batch_prediction::BatchPredictionRequest, FoundationModel, ResearchV0520Mobility,
-};
+use redeem_properties::foundation::{batch_prediction::BatchPredictionRequest, FoundationModel};
 use redeem_properties::models::model_interface::PredictionModel;
 use std::{
     collections::HashMap,
@@ -23,7 +21,7 @@ fn run() -> Result<()> {
     let mut options = HashMap::new();
     while let Some(key) = args.next() {
         if key == "--help" {
-            eprintln!("foundation_batch_predict [--rt-ms2-checkpoint DIR --ccs-checkpoint DIR] [--inverse-checkpoint DIR] [--request PATH|-] [--response PATH|-] [--batch-size 32] [--fast-math]\nSupply the property checkpoint pair, inverse checkpoint, or both.\n--fast-math: fused LayerNorm kernel, faster but float-reordered (~1e-6 relative) vs default.");
+            eprintln!("foundation_batch_predict [--checkpoint DIR] [--inverse-checkpoint DIR] [--request PATH|-] [--response PATH|-] [--batch-size 32] [--fast-math]\nSupply a FoundationModel property checkpoint, inverse checkpoint, or both.\n--fast-math: fused LayerNorm kernel, faster but float-reordered (~1e-6 relative) vs default.");
             return Ok(());
         }
         if key == "--fast-math" {
@@ -34,8 +32,7 @@ fn run() -> Result<()> {
             [
                 "--request",
                 "--response",
-                "--rt-ms2-checkpoint",
-                "--ccs-checkpoint",
+                "--checkpoint",
                 "--inverse-checkpoint",
                 "--batch-size"
             ]
@@ -78,22 +75,15 @@ fn run() -> Result<()> {
     request.validate()?;
     let batch_size: usize = options.get("--batch-size").map_or(Ok(32), |v| v.parse())?;
     ensure!(batch_size > 0, "batch-size must be positive");
-    let predictor = match (
-        options.get("--rt-ms2-checkpoint"),
-        options.get("--ccs-checkpoint"),
-    ) {
-        // A checkpoint pair is the original v0.52 student + v0.35 teacher.
-        (Some(rt), Some(ccs)) => Some(Box::new(
-            ResearchV0520Mobility::load(rt.as_ref(), ccs.as_ref(), Device::Cpu)
-                .context("load v0.52 RT/MS2 + v0.35 CCS research checkpoint pair")?,
-        ) as Box<dyn PredictionModel + Sync>),
-        // A single FoundationModel checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
-        (Some(rt), None) => Some(Box::new(FoundationModel::load(rt, Device::Cpu).context(
-            "--rt-ms2-checkpoint without --ccs-checkpoint must be a FoundationModel checkpoint",
-        )?) as Box<dyn PredictionModel + Sync>),
-        (None, None) => None,
-        _ => bail!("--ccs-checkpoint requires --rt-ms2-checkpoint"),
-    };
+    // A single FoundationModel checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
+    let predictor = options
+        .get("--checkpoint")
+        .map(|p| {
+            FoundationModel::load(p, Device::Cpu)
+                .map(|m| Box::new(m) as Box<dyn PredictionModel + Sync>)
+                .context("--checkpoint must be a FoundationModel checkpoint")
+        })
+        .transpose()?;
     let inverse = options
         .get("--inverse-checkpoint")
         .map(|p| FoundationModel::load(p, Device::Cpu))

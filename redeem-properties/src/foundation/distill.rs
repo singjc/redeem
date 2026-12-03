@@ -1,12 +1,12 @@
 //! Distil a slow foundation teacher into a small, fast `FoundationModel` student.
 //!
-//! The teacher is any [`PredictionModel`] (for example the original v0.52 research stack,
-//! [`super::ResearchV0520Mobility`]). Its RT/CCS/MS2 predictions become the training labels,
+//! The teacher is any [`PredictionModel`] (for example a larger unified
+//! [`super::FoundationModel`]). Its RT/CCS/MS2 predictions become the training labels,
 //! so no measured data is needed: any peptide list from the application domain works. The
 //! student is an ordinary [`FoundationModel`] checkpoint, loadable anywhere the production
-//! loader is used (`FoundationModel::load`, the batch bridge's `--rt-ms2-checkpoint`).
+//! loader is used (`FoundationModel::load`, the batch bridge's `--checkpoint`).
 //!
-//! RT is learned in the teacher's own coordinate (for v0.52: the harmonized TRAIN scale) and
+//! RT is learned in the teacher's own coordinate (for example the harmonized TRAIN scale) and
 //! standardized with statistics fitted on the teacher labels of the TRAIN split only.
 
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};

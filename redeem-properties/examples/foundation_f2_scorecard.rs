@@ -1,5 +1,5 @@
 //! F2-A unified scorecard: fixed, source-stratified Validation cohort with per-record
-//! RT / CCS / MS2 predictions for unified and frozen v0.52 checkpoints.
+//! RT / CCS / MS2 predictions for unified FoundationModel checkpoints.
 //!
 //! The cohort excludes the first 2,048 Validation ordinals (used by F1 and unified selection).
 //! Per source and per task, up to PER_TASK labelled records are drawn with a fixed seed.
@@ -12,11 +12,10 @@
 //!
 //! usage:
 //!   foundation_f2_scorecard select RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV SEED PER_TASK > cohort.tsv
-//!   foundation_f2_scorecard score  RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv V035_TEACHER LABEL=CKPT...
+//!   foundation_f2_scorecard score  RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv LABEL=CKPT...
 //!   foundation_f2_scorecard --self-test
 //!
-//! `score` writes one row per (checkpoint, record, task). A checkpoint whose metadata has
-//! `version: 520` is read with the frozen v0.52 readers (CCS needs the v0.35 teacher).
+//! `score` writes one row per (checkpoint, record, task).
 //! RT is reported in the harmonized coordinate (source-native models are mapped with the
 //! TRAIN-fit per-source transform). MS2 cosine uses annotated channels 0..4 only.
 
@@ -25,7 +24,7 @@ use candle_core::Device;
 use redeem_properties::foundation::{
     load_foundation_corpus, FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel,
     FoundationPartition, FoundationRtHarmonizationTransform, FoundationTrainingRecord,
-    ResearchV0520Forward, ResearchV0520Mobility, RetentionTimeObjective,
+    RetentionTimeObjective,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,12 +51,6 @@ fn cohort_partition() -> (FoundationPartition, usize, &'static str) {
 struct Run {
     corpus: FoundationCorpusConfig,
     benchmark_manifest: PathBuf,
-}
-
-#[derive(Deserialize)]
-struct V0520Header {
-    version: u32,
-    rt_objective: RetentionTimeObjective,
 }
 
 /// SplitMix64: small, dependency-free, deterministic.
@@ -232,15 +225,10 @@ fn select(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-enum Scored {
-    Unified(FoundationModel),
-    V0520(ResearchV0520Forward, Option<ResearchV0520Mobility>),
-}
-
 fn score(args: &[String]) -> Result<()> {
     anyhow::ensure!(
-        args.len() >= 7,
-        "score needs RUN SHA CORPUS BENCH COHORT V035 LABEL=CKPT..."
+        args.len() >= 6,
+        "score needs RUN SHA CORPUS BENCH COHORT LABEL=CKPT..."
     );
     let l = load(args)?;
     let cohort_sha = sha256_file(&args[4])?;
@@ -290,31 +278,10 @@ fn score(args: &[String]) -> Result<()> {
         );
         tasks.entry(task).or_default().push(i);
     }
-    let teacher = Path::new(&args[5]);
     println!("label\ttask\tsource\tcorpus_record_index\ttarget\tprediction\tn_fragments");
-    for spec in &args[6..] {
+    for spec in &args[5..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
-        let meta = std::fs::read_to_string(Path::new(ckpt).join("metadata.yaml"))?;
-        let header = serde_yaml::from_str::<V0520Header>(&meta)
-            .ok()
-            .filter(|h| h.version == 520);
-        let (model, objective) = if let Some(h) = header {
-            let fwd = ResearchV0520Forward::load(Path::new(ckpt), Device::Cpu)?;
-            fwd.verify_fingerprints(
-                l.corpus.corpus_fingerprint,
-                l.benchmark.manifest_fingerprint(),
-            )?;
-            let mob = if tasks.contains_key("ccs") {
-                Some(ResearchV0520Mobility::load(
-                    Path::new(ckpt),
-                    teacher,
-                    Device::Cpu,
-                )?)
-            } else {
-                None
-            };
-            (Scored::V0520(fwd, mob), h.rt_objective)
-        } else {
+        let (model, objective) = {
             let load_start = std::time::Instant::now();
             let m = FoundationModel::load(ckpt, Device::Cpu)?;
             let o = m.config().rt_objective;
@@ -324,7 +291,7 @@ fn score(args: &[String]) -> Result<()> {
                     load_start.elapsed().as_secs_f64()
                 );
             }
-            (Scored::Unified(m), o)
+            (m, o)
         };
         println!("#checkpoint\t{label}\t{ckpt}\t{objective:?}");
         let mut predict_seconds = 0.0f64;
@@ -334,30 +301,11 @@ fn score(args: &[String]) -> Result<()> {
                 let records: Vec<_> = chunk.iter().map(|&i| l.corpus.records[i].clone()).collect();
                 let predict_start = std::time::Instant::now();
                 // (rt, ccs, ms2) per record
-                let preds: Vec<(Option<f32>, Option<f32>, Option<Vec<Vec<f32>>>)> = match &model {
-                    Scored::Unified(m) => m
-                        .predict_records(&records)?
-                        .into_iter()
-                        .map(|p| (p.rt, p.ccs, p.ms2))
-                        .collect(),
-                    Scored::V0520(fwd, mob) => {
-                        let f = fwd.infer(&records)?;
-                        let c = if *task == "ccs" {
-                            mob.as_ref()
-                                .context("no v0.35 teacher")?
-                                .infer(&records)?
-                                .into_iter()
-                                .map(|p| Some(p.ccs))
-                                .collect()
-                        } else {
-                            vec![None; records.len()]
-                        };
-                        f.into_iter()
-                            .zip(c)
-                            .map(|(p, c)| (Some(p.rt), c, Some(p.ms2)))
-                            .collect()
-                    }
-                };
+                let preds: Vec<(Option<f32>, Option<f32>, Option<Vec<Vec<f32>>>)> = model
+                    .predict_records(&records)?
+                    .into_iter()
+                    .map(|p| (p.rt, p.ccs, p.ms2))
+                    .collect();
                 predict_seconds += predict_start.elapsed().as_secs_f64();
                 predicted_records += records.len();
                 for ((&i, r), (rt, ccs, ms2)) in chunk.iter().zip(&records).zip(preds) {
