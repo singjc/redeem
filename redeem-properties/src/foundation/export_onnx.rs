@@ -3439,6 +3439,50 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
     Ok(graph)
 }
 
+/// Compose public residue encoding with the contextual task and pair backbone.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn build_foundation_attached_encoder_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let residue = build_foundation_public_residue_encoder_graph(metadata, tensors)?;
+    let backbone = build_foundation_encoder_backbone_graph(metadata, tensors)?;
+    let mut graph = OnnxGraph::new("redeem_foundation_attached_encoder");
+    for input in residue.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    for input in backbone.inputs() {
+        if input.name != "residue_embeddings" {
+            graph.add_input(&input.name, input.elem_type, input.shape.clone());
+        }
+    }
+    splice_encoder_graph(
+        &mut graph,
+        &residue,
+        "public_residue",
+        HashMap::from([
+            ("atom_features_flat".into(), "atom_features_flat".into()),
+            ("adjacency".into(), "adjacency".into()),
+            ("atom_mask".into(), "atom_mask".into()),
+            ("raw_chemistry".into(), "raw_chemistry".into()),
+            ("residue_ids".into(), "residue_ids".into()),
+            ("residue_mask".into(), "residue_mask".into()),
+        ]),
+        HashMap::from([("residue_embeddings".into(), "residue_embeddings".into())]),
+    );
+    splice_encoder_graph(
+        &mut graph,
+        &backbone,
+        "encoder_backbone",
+        HashMap::from([("residue_embeddings".into(), "residue_embeddings".into())]),
+        HashMap::from([
+            ("normalized_hidden".into(), "normalized_hidden".into()),
+            ("pair_state".into(), "pair_state".into()),
+        ]),
+    );
+    Ok(graph)
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
