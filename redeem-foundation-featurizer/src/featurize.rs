@@ -175,7 +175,45 @@ pub struct FoundationTensorBatch {
     pub instrument_present: Vec<f32>,
 }
 
+/// Optional precursor/acquisition context for one peptide. `None` means unknown and is
+/// encoded as value 0 with presence 0; nothing is inferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrecursorContext {
+    pub charge: Option<i32>,
+    pub precursor_mz: Option<f32>,
+    pub nce: Option<f32>,
+    /// Instrument vocabulary id. Id 0 is the learned unknown category, so `Some(0)`
+    /// is encoded exactly like `None` (presence 0), matching the training collator.
+    pub instrument_id: Option<u32>,
+}
+
 impl FoundationTensorBatch {
+    /// Fill the context tensors from one [`PrecursorContext`] per peptide, using the
+    /// same encoding as the Redeem training collator.
+    pub fn set_context(&mut self, contexts: &[PrecursorContext]) -> Result<()> {
+        if contexts.len() != self.batch_size {
+            bail!(
+                "expected {} precursor contexts, got {}",
+                self.batch_size,
+                contexts.len()
+            );
+        }
+        let flag = |present: bool| f32::from(u8::from(present));
+        let c = contexts;
+        self.charge = c.iter().map(|x| x.charge.unwrap_or(0) as f32).collect();
+        self.charge_present = c.iter().map(|x| flag(x.charge.is_some())).collect();
+        self.precursor_mz = c.iter().map(|x| x.precursor_mz.unwrap_or(0.0)).collect();
+        self.precursor_mz_present = c.iter().map(|x| flag(x.precursor_mz.is_some())).collect();
+        self.nce = c.iter().map(|x| x.nce.unwrap_or(0.0)).collect();
+        self.nce_present = c.iter().map(|x| flag(x.nce.is_some())).collect();
+        self.instrument_ids = c.iter().map(|x| x.instrument_id.unwrap_or(0)).collect();
+        self.instrument_present = c
+            .iter()
+            .map(|x| flag(x.instrument_id.is_some_and(|id| id > 0)))
+            .collect();
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         let overflow = || {
             FeaturizerError(format!(
@@ -489,6 +527,35 @@ mod tests {
         assert!(featurizer.featurize_data(&[peptide(1)]).is_ok());
         let error = featurizer.featurize_data(&[peptide(2)]).unwrap_err();
         assert!(error.to_string().contains("outside peptide"));
+    }
+
+    #[test]
+    fn set_context_matches_training_collator_encoding() {
+        let featurizer =
+            PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
+        let peptides = ["PEPTIDE", "PEPTIDE", "PEPTIDE"].map(PeptidoformInput::unmodified);
+        let mut batch = featurizer.featurize_data(&peptides).unwrap();
+        let known = PrecursorContext {
+            charge: Some(2),
+            precursor_mz: Some(500.0),
+            nce: Some(30.0),
+            instrument_id: Some(3),
+        };
+        let zero_instrument = PrecursorContext {
+            instrument_id: Some(0),
+            ..Default::default()
+        };
+        batch
+            .set_context(&[known, zero_instrument, PrecursorContext::default()])
+            .unwrap();
+        batch.validate().unwrap();
+        assert_eq!(batch.charge, vec![2.0, 0.0, 0.0]);
+        assert_eq!(batch.charge_present, vec![1.0, 0.0, 0.0]);
+        assert_eq!(batch.precursor_mz, vec![500.0, 0.0, 0.0]);
+        assert_eq!(batch.nce_present, vec![1.0, 0.0, 0.0]);
+        assert_eq!(batch.instrument_ids, vec![3, 0, 0]);
+        assert_eq!(batch.instrument_present, vec![1.0, 0.0, 0.0]);
+        assert!(batch.set_context(&[known]).is_err());
     }
 
     #[test]
