@@ -2986,6 +2986,36 @@ pub(crate) fn append_sequence_embedding(
     Ok(())
 }
 
+/// Append exact checkpoint-backed pair-state initialization and its explicit mask inputs.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_pair_initialization(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    task_tokens: &str,
+    residue_embeddings: &str,
+    chemistry: &str,
+    relative_features: &str,
+    pair_mask: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_pair_initialization_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "pair_initialization",
+        HashMap::from([
+            ("contextual_task_tokens".to_string(), task_tokens.to_string()),
+            ("residue_embeddings".to_string(), residue_embeddings.to_string()),
+            ("relative_pair_chemistry".to_string(), chemistry.to_string()),
+            ("relative_pair_features".to_string(), relative_features.to_string()),
+            ("pair_mask".to_string(), pair_mask.to_string()),
+        ]),
+        HashMap::from([("pair_state".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
