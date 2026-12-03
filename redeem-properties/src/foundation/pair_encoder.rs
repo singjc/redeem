@@ -4,8 +4,8 @@
 //! proved useful during the foundation-model research: local chemistry is encoded
 //! per residue, four learned task tokens join the residue sequence, and an explicit
 //! O(L^2) pair state both biases attention and is updated from residue interactions.
-//! Historical checkpoint compatibility remains quarantined in `checkpoint_compat`;
-//! this module owns only the current production implementation.
+//! Historical checkpoint implementations remain private in the historical-checkpoint
+//! modules; this module owns only the current production implementation.
 
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{FoundationCcsContextMode, FoundationConfig};
@@ -19,6 +19,13 @@ use super::runtime::FoundationSpecialistConfig;
 use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 
+#[cfg(feature = "onnx-export")]
+use super::export_onnx::{
+    FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable,
+};
+#[cfg(feature = "onnx-export")]
+use candle_onnx_export::OnnxGraph;
+
 const TASK_COUNT: usize = 4;
 const TASK_RT: usize = 0;
 const TASK_CCS: usize = 1;
@@ -30,6 +37,25 @@ const RELATIVE_FEATURE_DIM: usize = 6;
 const CCS_TASK_CONTEXT_DIM: usize = 6;
 const MS2_TASK_INSTRUMENT_DIM: usize = 32;
 const MS2_TASK_CONTEXT_SCALAR_DIM: usize = 5;
+
+/// Native ownership boundary for exporting the production pair encoder.
+///
+/// The encoder remains responsible for declaring its exact tensor contract and native
+/// checkpoint namespaces. The ONNX exporter may use this contract to lower standard nodes, but
+/// it must not reconstruct private Candle layers from guessed dimensions or aliases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairEncoderExportBoundary {
+    pub(crate) model_dim: usize,
+    pub(crate) attention_heads: usize,
+    pub(crate) graph_hidden_dim: usize,
+    pub(crate) pair_dim: usize,
+    pub(crate) pair_ff_dim: usize,
+    pub(crate) residue_ff_dim: usize,
+    pub(crate) sequence_len: usize,
+    pub(crate) graph_layers: usize,
+    pub(crate) interaction_layers: usize,
+    pub(crate) checkpoint_prefix: &'static str,
+}
 
 #[derive(Debug, Clone)]
 struct PairRepresentation {
@@ -289,9 +315,84 @@ impl ResiduePairInteractionBlock {
 
         Ok((hidden, pair))
     }
+
+    #[cfg(feature = "onnx-export")]
+    fn forward_parity_t(
+        &self,
+        hidden: &Tensor,
+        pair: &Tensor,
+        token_mask: &Tensor,
+        pair_mask: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let (batch, tokens, model_dim) = hidden.dims3()?;
+        let attention_norm_hidden = self.residue_attention_norm.forward(hidden)?;
+        let attention_norm_pair = self.pair_attention_norm.forward(pair)?;
+        let attention = self
+            .attention
+            .forward(&attention_norm_hidden, &attention_norm_pair, token_mask)?;
+        let mut hidden_after_attention = (hidden + &attention)?;
+        hidden_after_attention = mask_token_state(&hidden_after_attention, token_mask)?;
+
+        let normalized_hidden = self.residue_to_pair_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let left = self
+            .pair_update_left
+            .forward(&normalized_hidden)?
+            .unsqueeze(2)?
+            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+        let right = self
+            .pair_update_right
+            .forward(&normalized_hidden)?
+            .unsqueeze(1)?
+            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+        let residue_pair = ((&left + &right)? + left.broadcast_mul(&right)?)?.relu()?;
+        let pair_update = self
+            .pair_update_out
+            .forward(&residue_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+        let pair_after_update = mask_pair_state(&(pair + &pair_update)?, pair_mask)?;
+
+        let normalized_pair = self.pair_transition_norm.forward(&pair_after_update)?;
+        let pair_transition = self
+            .pair_transition_in
+            .forward(&normalized_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .relu()?;
+        let pair_transition = self
+            .pair_transition_out
+            .forward(&pair_transition)?
+            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+        let pair_after_transition = mask_pair_state(&(pair_after_update.clone() + pair_transition)?, pair_mask)?;
+
+        let normalized_hidden = self.residue_transition_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let residue_transition = self
+            .residue_transition_in
+            .forward(&normalized_hidden)?
+            .relu()?;
+        let residue_transition = self.residue_transition_out.forward(&residue_transition)?;
+        let hidden_after_residue_transition =
+            mask_token_state(&(&hidden_after_attention + residue_transition)?, token_mask)?;
+
+        Ok((
+            attention_norm_hidden,
+            attention_norm_pair,
+            attention,
+            hidden_after_attention,
+            pair_after_update,
+            pair_after_transition,
+            hidden_after_residue_transition,
+        ))
+    }
 }
 
 #[derive(Clone)]
+/// Native residue representation used by the production pair encoder.
+///
+/// The embedding/norm boundary is intentionally narrow: residue ids select
+/// `sequence.residue_embedding` with 21 entries, a deterministic position id
+/// range selects `sequence.position_embedding`, and their sum with the local
+/// chemistry features is normalized by `sequence.input_norm`. This is the
+/// native input slice only, not a claim of parity with a complete external
+/// model. Positions currently use the fixed initializer `[0, 1, ..., L - 1]`
+/// for every batch item, where `L` is `max_sequence_len`.
 struct ProductionPairEncoder {
     config: FoundationConfig,
     atom_input: Linear,
@@ -501,6 +602,9 @@ impl ProductionPairEncoder {
             .forward(&atom_sum.broadcast_div(&atom_denominator)?)?
             .reshape((batch_size, sequence_len, self.config.model_dim))?;
         let raw_chemistry = self.chemistry_to_residue.forward(chemistry_targets)?;
+        // Boundary of this native slice: residue_ids are the only learned
+        // sequence identity input. Position ids are fixed per sequence width;
+        // this deliberately does not expose full-model positional input parity.
         let identity = self.residue_embedding.forward(&batch.residue_ids)?;
         let positions: Vec<u32> = (0..sequence_len as u32).collect();
         let position_ids = Tensor::from_vec(positions, sequence_len, batch.residue_ids.device())?
@@ -642,11 +746,11 @@ struct NativeRtSpecialist {
 }
 
 impl NativeRtSpecialist {
-    fn new(model_dim: usize, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(model_dim: usize, hidden: usize, bottleneck: usize, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
-            hidden: nn::linear(2 * model_dim + 6, 640, vb.pp("hidden"))?,
-            bottleneck: nn::linear(640, 320, vb.pp("bottleneck"))?,
-            output: nn::linear(320, 1, vb.pp("output"))?,
+            hidden: nn::linear(2 * model_dim + 6, hidden, vb.pp("hidden"))?,
+            bottleneck: nn::linear(hidden, bottleneck, vb.pp("bottleneck"))?,
+            output: nn::linear(bottleneck, 1, vb.pp("output"))?,
         })
     }
 
@@ -809,9 +913,11 @@ impl NativeMs2Specialist {
         config: &FoundationConfig,
         residual_blend: bool,
         fragment_tokens: bool,
+        context_layers: usize,
+        fragment_layers: usize,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
-        let context_blocks = (0..3)
+        let context_blocks = (0..context_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -822,7 +928,7 @@ impl NativeMs2Specialist {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let fragment_blocks = (0..2)
+        let fragment_blocks = (0..fragment_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -1034,9 +1140,11 @@ impl PairAwareMobilitySpecialist {
         config: &FoundationConfig,
         auxiliary_heads: bool,
         length_mass: bool,
+        sizes: &FoundationSpecialistConfig,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
-        let blocks = (0..2)
+        let (hidden, bottleneck) = (sizes.mlp_hidden_dim, sizes.mlp_bottleneck_dim);
+        let blocks = (0..sizes.mobility_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
                     config.model_dim,
@@ -1064,21 +1172,22 @@ impl PairAwareMobilitySpecialist {
             pair_global_projection: nn::linear(PAIR_DIM, config.model_dim, vb.pp("pair_global"))?,
             input_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(4 * config.model_dim + 6, 640, vb.pp("hidden"))?,
-            bottleneck: nn::linear(640, 320, vb.pp("bottleneck"))?,
-            output: nn::linear(320, 1, vb.pp("output"))?,
+            hidden: nn::linear(4 * config.model_dim + 6, hidden, vb.pp("hidden"))?,
+            bottleneck: nn::linear(hidden, bottleneck, vb.pp("bottleneck"))?,
+            output: nn::linear(bottleneck, 1, vb.pp("output"))?,
             conformation_proxy: auxiliary_heads
-                .then(|| nn::linear(320, 14, vb.pp("conformation_proxy")))
+                .then(|| nn::linear(bottleneck, 14, vb.pp("conformation_proxy")))
                 .transpose()?,
             length_mass: length_mass
                 .then(|| {
                     // Exactly zero at initialization: the specialist starts as the historical one.
                     let weight = vb.get_with_hints(
-                        (640, MOBILITY_LENGTH_MASS_FEATURES),
+                        (hidden, MOBILITY_LENGTH_MASS_FEATURES),
                         "length_mass.weight",
                         nn::Init::Const(0.0),
                     )?;
-                    let bias = vb.get_with_hints(640, "length_mass.bias", nn::Init::Const(0.0))?;
+                    let bias =
+                        vb.get_with_hints(hidden, "length_mass.bias", nn::Init::Const(0.0))?;
                     Ok::<_, candle_core::Error>(Linear::new(weight, Some(bias)))
                 })
                 .transpose()?,
@@ -1274,6 +1383,47 @@ pub(crate) struct PairTaskPeptideModel {
 }
 
 impl PairTaskPeptideModel {
+    pub(crate) fn encoder_export_boundary(&self) -> PairEncoderExportBoundary {
+        PairEncoderExportBoundary {
+            model_dim: self.config.model_dim,
+            attention_heads: self.config.num_attention_heads,
+            graph_hidden_dim: self.config.graph_hidden_dim,
+            pair_dim: PAIR_DIM,
+            pair_ff_dim: PAIR_FF_DIM,
+            residue_ff_dim: self.config.transformer_ff_dim,
+            sequence_len: self.config.max_sequence_len,
+            graph_layers: self.encoder.graph_layers.len(),
+            interaction_layers: self.encoder.interaction_blocks.len(),
+            checkpoint_prefix: "",
+        }
+    }
+
+    /// Model-owned insertion point for the exact checkpoint-backed encoder lowering.
+    ///
+    /// The destination graph and export context are deliberately accepted here, where the native
+    /// Candle layers and their checkpoint namespaces are owned. No nodes are emitted until a
+    /// complete lowering for those private layers exists. Keeping the rejection here prevents the
+    /// exporter from duplicating this model logic or substituting fake parameters.
+    #[cfg(feature = "onnx-export")]
+    pub(crate) fn emit_encoder_graph(
+        &self,
+        _graph: &mut OnnxGraph,
+        _context: &FoundationExportContext<'_>,
+        tensors: &FoundationTensorTable,
+    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
+        // Validate the checkpoint handle before touching the destination graph.  The native
+        // encoder lowering is not implemented yet, but accepting an unvalidated table here would
+        // make a future partial lowering capable of silently producing a graph with missing or
+        // mismatched parameters.
+        let boundary = self.encoder_export_boundary();
+        tensors
+            .validate_encoder_namespace(&boundary)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        Err(candle_onnx_export::Error::InvalidGraph(
+            "Foundation encoder graph emission is blocked: the private GraphMessageLayer and PeptideTransformerBlock chain has no exact candle-onnx-export lowering yet; add the complete checkpoint-backed lowering here before emitting nodes".into(),
+        ))
+    }
+
     pub(crate) fn new(
         config: FoundationConfig,
         specialist_config: FoundationSpecialistConfig,
@@ -1324,7 +1474,14 @@ impl PairTaskPeptideModel {
                 .then(|| nn::linear(config.model_dim, 8, vb.pp("heads.chemistry_summary")))
                 .transpose()?,
             rt_specialist: (specialist_config.enabled && specialist_config.rt)
-                .then(|| NativeRtSpecialist::new(config.model_dim, vb.pp("specialists.rt")))
+                .then(|| {
+                    NativeRtSpecialist::new(
+                        config.model_dim,
+                        specialist_config.mlp_hidden_dim,
+                        specialist_config.mlp_bottleneck_dim,
+                        vb.pp("specialists.rt"),
+                    )
+                })
                 .transpose()?,
             ms2_specialist: (specialist_config.enabled && specialist_config.ms2)
                 .then(|| {
@@ -1332,6 +1489,8 @@ impl PairTaskPeptideModel {
                         &config,
                         specialist_config.ms2_residual_blend,
                         specialist_config.ms2_fragment_tokens,
+                        specialist_config.ms2_context_layers,
+                        specialist_config.ms2_fragment_layers,
                         vb.pp("specialists.ms2"),
                     )
                 })
@@ -1342,6 +1501,7 @@ impl PairTaskPeptideModel {
                         &config,
                         auxiliary_heads,
                         specialist_config.mobility_length_mass,
+                        &specialist_config,
                         vb.pp("specialists.mobility_ccs"),
                     )
                 })
@@ -1350,6 +1510,212 @@ impl PairTaskPeptideModel {
             encoder,
             config,
         })
+    }
+
+    #[cfg(feature = "onnx-export")]
+    pub(crate) fn forward_parity_intermediates_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        train: bool,
+    ) -> candle_core::Result<(
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    )> {
+        let chemistry_targets = mean_raw_chemistry(batch)?;
+        let (batch_size, sequence_len, atom_count, feature_dim) = batch.atom_features.dims4()?;
+        let graph_count = batch_size * sequence_len;
+        let atoms = batch
+            .atom_features
+            .reshape((graph_count, atom_count, feature_dim))?;
+        let adjacency = batch
+            .adjacency
+            .reshape((graph_count, atom_count, atom_count))?;
+        let atom_mask = batch.atom_mask.reshape((graph_count, atom_count))?;
+        let mut atom_hidden = self.encoder.atom_input.forward(&atoms)?;
+        atom_hidden = atom_hidden.broadcast_mul(&atom_mask.unsqueeze(2)?.broadcast_as((
+            graph_count,
+            atom_count,
+            self.config.graph_hidden_dim,
+        ))?)?;
+        for layer in &self.encoder.graph_layers {
+            atom_hidden = layer.forward(&atom_hidden, &adjacency, &atom_mask)?;
+        }
+        let atom_sum = atom_hidden.sum(1)?;
+        let atom_denominator = atom_mask.sum(1)?.clamp(1.0, f64::INFINITY)?.unsqueeze(1)?;
+        let graph_residue = self
+            .encoder
+            .graph_to_residue
+            .forward(&atom_sum.broadcast_div(&atom_denominator)?)?
+            .reshape((batch_size, sequence_len, self.config.model_dim))?;
+        let raw_residue = self.encoder.chemistry_to_residue.forward(&chemistry_targets)?;
+        let identity = self.encoder.residue_embedding.forward(&batch.residue_ids)?;
+        let positions: Vec<u32> = (0..sequence_len as u32).collect();
+        let position_ids = Tensor::from_vec(positions, sequence_len, batch.residue_ids.device())?
+            .to_dtype(DType::U32)?;
+        let position = self
+            .encoder
+            .position_embedding
+            .forward(&position_ids)?
+            .unsqueeze(0)?
+            .broadcast_as((batch_size, sequence_len, self.config.model_dim))?;
+        let residue_pre_norm = (((graph_residue.clone() + &raw_residue)? + &identity)? + &position)?;
+        let mut residues = self.encoder.residue_input_norm.forward(&residue_pre_norm)?;
+        residues = mask_token_state(&residues, &batch.residue_mask)?;
+        let task_tokens = self
+            .encoder
+            .contextual_task_tokens(batch.atom_features.dims4()?.0, context)?;
+        let hidden = Tensor::cat(&[&task_tokens, &residues], 1)?.contiguous()?;
+        let task_mask = Tensor::ones((hidden.dims3()?.0, TASK_COUNT), DType::F32, hidden.device())?;
+        let token_mask = Tensor::cat(&[&task_mask, &batch.residue_mask], 1)?;
+        let pair_mask = token_mask
+            .unsqueeze(2)?
+            .broadcast_mul(&token_mask.unsqueeze(1)?)?;
+
+        // Keep the native pair-initialization components available for parity diagnostics.
+        // These deliberately mirror initialize_pair_state rather than reusing exporter names.
+        let (batch_size, tokens, _) = hidden.dims3()?;
+        let hidden_contiguous = hidden.contiguous()?;
+        let pair_left_rows = self.encoder.pair_left.forward(&hidden_contiguous)?;
+        let pair_right_rows = self.encoder.pair_right.forward(&hidden_contiguous)?;
+        let chemistry_left_rows = self.encoder.pair_chemistry_left.forward(&chemistry_targets)?;
+        let chemistry_right_rows = self.encoder.pair_chemistry_right.forward(&chemistry_targets)?;
+        let task_zeros = Tensor::zeros(
+            (batch_size, TASK_COUNT, PAIR_DIM),
+            DType::F32,
+            hidden.device(),
+        )?;
+        let chemistry_left_rows = Tensor::cat(&[&task_zeros, &chemistry_left_rows], 1)?;
+        let chemistry_right_rows = Tensor::cat(&[&task_zeros, &chemistry_right_rows], 1)?;
+        let relative_features = relative_pair_features(self.config.max_sequence_len, hidden.device())?;
+        let relative_projection = self
+            .encoder
+            .pair_relative_projection
+            .forward(
+                &relative_features
+                    .reshape((tokens * tokens, RELATIVE_FEATURE_DIM))?
+                    .contiguous()?,
+            )?
+            .reshape((1, tokens, tokens, PAIR_DIM))?;
+        let mut pair = self
+            .encoder
+            .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
+        let pair_initial = pair.clone();
+        let mut hidden = hidden;
+        let mut hidden_after_interaction_0 = hidden.clone();
+        let mut pair_after_interaction_0 = pair.clone();
+        let mut hidden_after_interaction_1 = hidden.clone();
+        let mut pair_after_interaction_1 = pair.clone();
+        let mut attention_0 = hidden.clone();
+        let mut hidden_after_attention_0 = hidden.clone();
+        let mut pair_after_update_0 = pair.clone();
+        let mut pair_after_transition_0 = pair.clone();
+        let mut hidden_after_residue_transition_0 = hidden.clone();
+        let mut normalized_hidden_0 = hidden.clone();
+        let mut normalized_pair_0 = pair.clone();
+        for (index, block) in self.encoder.interaction_blocks.iter().enumerate() {
+            if index == 0 && !train {
+                (
+                    normalized_hidden_0,
+                    normalized_pair_0,
+                    attention_0,
+                    hidden_after_attention_0,
+                    pair_after_update_0,
+                    pair_after_transition_0,
+                    hidden_after_residue_transition_0,
+                ) = block.forward_parity_t(&hidden, &pair, &token_mask, &pair_mask)?;
+                hidden = hidden_after_residue_transition_0.clone();
+                pair = pair_after_transition_0.clone();
+            } else {
+                (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+            }
+            match index {
+                0 => {
+                    hidden_after_interaction_0 = hidden.clone();
+                    pair_after_interaction_0 = pair.clone();
+                }
+                1 => {
+                    hidden_after_interaction_1 = hidden.clone();
+                    pair_after_interaction_1 = pair.clone();
+                }
+                _ => {}
+            }
+        }
+        hidden = self.encoder.residue_output_norm.forward(&hidden)?;
+        hidden = mask_token_state(&hidden, &token_mask)?;
+        Ok((
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residues,
+            task_tokens,
+            pair_initial,
+            hidden,
+            pair,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+        ))
+    }
+    pub(crate) fn forward_representation_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        train: bool,
+    ) -> candle_core::Result<(
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    )> {
+        let representation = self.encoder.forward_t(batch, context, train)?;
+        Ok((
+            representation.rt_embedding,
+            representation.ccs_embedding,
+            representation.ms2_embedding,
+            representation.foundation.peptide_embedding,
+            representation.foundation.residue_embeddings,
+            representation.pair_embeddings,
+        ))
     }
 
     pub(crate) fn forward_t(
@@ -1361,7 +1727,6 @@ impl PairTaskPeptideModel {
         self.forward_impl(batch, context, train, false)
             .map(|(main, _)| main)
     }
-
     pub(crate) fn forward_with_auxiliaries_t(
         &self,
         batch: &FoundationBatch,
@@ -1650,6 +2015,42 @@ mod tests {
     }
 
     #[test]
+    fn native_residue_embedding_position_embedding_and_input_norm_shapes() -> Result<()> {
+        let device = Device::Cpu;
+        let config = smoke_config();
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let _encoder = ProductionPairEncoder::new(config.clone(), vb)?;
+        let vars = varmap.data().lock().unwrap();
+
+        assert_eq!(
+            vars.get("sequence.residue_embedding.weight")
+                .expect("residue embedding")
+                .dims(),
+            &[21, config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.position_embedding.weight")
+                .expect("position embedding")
+                .dims(),
+            &[config.max_sequence_len, config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.input_norm.weight")
+                .expect("input norm weight")
+                .dims(),
+            &[config.model_dim]
+        );
+        assert_eq!(
+            vars.get("sequence.input_norm.bias")
+                .expect("input norm bias")
+                .dims(),
+            &[config.model_dim]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ms2_residual_gate_preserves_pair_head_at_step_zero_and_has_gradients() -> Result<()> {
         let device = Device::Cpu;
         let varmap = VarMap::new();
@@ -1808,21 +2209,28 @@ mod tests {
             false,
             vb.clone(),
         )?;
-        let base = PairTaskPeptideModel::new(config, FoundationSpecialistConfig::default(), false, vb)?;
+        let base =
+            PairTaskPeptideModel::new(config, FoundationSpecialistConfig::default(), false, vb)?;
         let out = prior.forward_t(&batch, &context, false)?;
         let reference = base.forward_t(&batch, &context, false)?;
         let difference = (&out.ccs - &reference.ccs)?
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert!(difference <= 1.0e-6, "length/mass prior must start exactly at the old CCS");
+        assert!(
+            difference <= 1.0e-6,
+            "length/mass prior must start exactly at the old CCS"
+        );
         let gradients = out.ccs.sum_all()?.backward()?;
         let vars = varmap.data().lock().unwrap();
         let weight = vars
             .get("specialists.mobility_ccs.length_mass.weight")
             .expect("prior weight exists when enabled");
         let g = gradients.get(weight).expect("prior gradient");
-        assert!(g.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0, "prior must receive gradient");
+        assert!(
+            g.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0,
+            "prior must receive gradient"
+        );
         Ok(())
     }
 
@@ -1837,9 +2245,17 @@ mod tests {
         let device = Device::Cpu;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        PairTaskPeptideModel::new(smoke_config(), FoundationSpecialistConfig::default(), false, vb)?;
+        PairTaskPeptideModel::new(
+            smoke_config(),
+            FoundationSpecialistConfig::default(),
+            false,
+            vb,
+        )?;
         let vars = varmap.data().lock().unwrap();
-        assert!(!vars.keys().any(|k| k.contains("length_mass")), "default creates no new variables");
+        assert!(
+            !vars.keys().any(|k| k.contains("length_mass")),
+            "default creates no new variables"
+        );
         Ok(())
     }
 

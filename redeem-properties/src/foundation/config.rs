@@ -44,6 +44,9 @@ impl std::str::FromStr for FoundationMs2OutputActivation {
 /// Fixed Softplus beta used by the v0.13.8 controlled activation rescue.
 pub const FOUNDATION_MS2_SOFTPLUS_BETA_V0138: f64 = 5.0;
 
+/// Canonical compact-v3 fixture shape: sequence length, atoms per residue, atom features.
+pub const FOUNDATION_V3_FIXTURE_SHAPE: [usize; 3] = [64, 24, 12];
+
 /// Scalar context supplied to the CCS prediction head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

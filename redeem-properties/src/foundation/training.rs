@@ -97,6 +97,12 @@ pub struct FoundationTrainingConfig {
     pub conformation_proxy_weight: f64,
     pub epochs: usize,
     pub early_stopping_patience: usize,
+    /// Do not early-stop before this many completed epochs. Historical configs use zero.
+    #[serde(default)]
+    pub early_stopping_min_epochs: usize,
+    /// Minimum validation-loss improvement required to reset patience. Historical configs use zero.
+    #[serde(default)]
+    pub early_stopping_min_delta: f64,
     pub seed: u64,
     /// Opt-in CUDA device RNG seed, set once before model creation. It changes weight
     /// initialization and all later device-side random draws. `None` keeps Candle's
@@ -177,6 +183,8 @@ impl Default for FoundationTrainingConfig {
             conformation_proxy_weight: 0.10,
             epochs: 20,
             early_stopping_patience: 4,
+            early_stopping_min_epochs: 0,
+            early_stopping_min_delta: 0.0,
             seed: 20_261_006,
             init_seed: None,
             save_epoch_checkpoints: false,
@@ -222,6 +230,12 @@ impl FoundationTrainingConfig {
             anyhow::bail!(
                 "foundation batch_size, epochs, and early_stopping_patience must be positive"
             );
+        }
+        if self.early_stopping_min_epochs > self.epochs {
+            anyhow::bail!("foundation early_stopping_min_epochs must not exceed epochs");
+        }
+        if !(self.early_stopping_min_delta >= 0.0 && self.early_stopping_min_delta.is_finite()) {
+            anyhow::bail!("foundation early_stopping_min_delta must be finite and non-negative");
         }
         if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
             anyhow::bail!("foundation learning_rate must be positive and finite");
@@ -277,7 +291,9 @@ impl FoundationTrainingConfig {
                 || self.model.peptide_backbone
                     != super::runtime::FoundationPeptideBackbone::ResiduePairTaskTokens)
         {
-            anyhow::bail!("research auxiliary losses require a residue-pair backbone with auxiliary supervision heads");
+            anyhow::bail!(
+                "research auxiliary losses require a residue-pair backbone with auxiliary supervision heads"
+            );
         }
         if self.strategy == FoundationTrainingStrategy::ResearchCurriculum
             && self.conformation_proxy_weight > 0.0
@@ -632,7 +648,9 @@ pub fn train_foundation_model(
     {
         let eligible = finite_mobility_ccs_indices(&corpus.records, &train_indices);
         if eligible.is_empty() {
-            anyhow::bail!("TRAIN contains no valid mobility/charge/mz records for curriculum mobility consensus");
+            anyhow::bail!(
+                "TRAIN contains no valid mobility/charge/mz records for curriculum mobility consensus"
+            );
         }
         let fitted =
             build_train_consensus_supervision(&corpus.records, &corpus.provenance, &eligible)?;
@@ -684,7 +702,9 @@ pub fn train_foundation_model(
     }
     .min(training.max_train_batches_per_epoch.unwrap_or(usize::MAX));
     if train_batches_per_epoch == 0 {
-        anyhow::bail!("TRAIN is too small for one research curriculum cycle with the configured property_batch_size");
+        anyhow::bail!(
+            "TRAIN is too small for one research curriculum cycle with the configured property_batch_size"
+        );
     }
     let updates_per_cycle = match training.strategy {
         FoundationTrainingStrategy::Joint => 1usize,
@@ -725,7 +745,10 @@ pub fn train_foundation_model(
     let history = output_dir.join("training_history.tsv");
     let exposure_path = output_dir.join("training_exposure.tsv");
     if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
-        fs::write(&exposure_path, "epoch\tcycles\tproperty_updates\tproperty_batch_size\tproperty_records\tnew_property_records\tcumulative_unique_property_records\ttrain_records\trt_labelled\tms2_labelled\tccs_labelled\tinverse_spectrum_records\n")?;
+        fs::write(
+            &exposure_path,
+            "epoch\tcycles\tproperty_updates\tproperty_batch_size\tproperty_records\tnew_property_records\tcumulative_unique_property_records\ttrain_records\trt_labelled\tms2_labelled\tccs_labelled\tinverse_spectrum_records\n",
+        )?;
     }
     let validation_metrics_path = output_dir.join("validation_metrics.tsv");
     fs::write(
@@ -738,6 +761,7 @@ pub fn train_foundation_model(
     )?;
 
     let mut best_validation_loss = f64::INFINITY;
+    let mut patience_reference_loss = f64::INFINITY;
     let mut best_forward_score = f64::INFINITY;
     let mut best_inverse_nll = f64::INFINITY;
     let mut epochs_without_improvement = 0usize;
@@ -918,9 +942,18 @@ pub fn train_foundation_model(
             optional_metric(validation_metrics.generation_sequence_exact_rate),
         );
 
-        if validation_losses.total < best_validation_loss {
-            best_validation_loss = validation_losses.total;
+        let step = early_stopping_step(
+            validation_losses.total,
+            training.early_stopping_min_delta,
+            &mut best_validation_loss,
+            &mut patience_reference_loss,
+        );
+        if step.significant {
             epochs_without_improvement = 0;
+        } else if completed_epochs >= training.early_stopping_min_epochs {
+            epochs_without_improvement += 1;
+        }
+        if step.new_best {
             let metadata = checkpoint_metadata(
                 model_config.clone(),
                 normalization,
@@ -930,11 +963,9 @@ pub fn train_foundation_model(
                 best_validation_loss,
             );
             model.save_checkpoint(output_dir, &metadata)?;
-        } else {
-            epochs_without_improvement += 1;
-            if epochs_without_improvement >= training.early_stopping_patience {
-                break;
-            }
+        }
+        if !step.significant && epochs_without_improvement >= training.early_stopping_patience {
+            break;
         }
     }
 
@@ -944,6 +975,35 @@ pub fn train_foundation_model(
         checkpoint: output_dir.to_path_buf(),
         validation_metrics: validation_metrics_path,
     })
+}
+
+struct EarlyStoppingStep {
+    /// Strictly lower than every earlier loss: save the primary checkpoint.
+    new_best: bool,
+    /// Beat the patience reference by more than `min_delta`: reset patience.
+    significant: bool,
+}
+
+/// Checkpoint selection tracks every strict improvement; patience uses a separate
+/// reference that only moves on improvements larger than `min_delta`.
+fn early_stopping_step(
+    loss: f64,
+    min_delta: f64,
+    best_loss: &mut f64,
+    patience_reference: &mut f64,
+) -> EarlyStoppingStep {
+    let new_best = loss < *best_loss;
+    if new_best {
+        *best_loss = loss;
+    }
+    let significant = loss + min_delta < *patience_reference;
+    if significant {
+        *patience_reference = loss;
+    }
+    EarlyStoppingStep {
+        new_best,
+        significant,
+    }
 }
 
 fn checkpoint_metadata(
@@ -1122,8 +1182,11 @@ fn write_research_exposure(
     }
     let cumulative_unique = seen.iter().filter(|&&value| value).count();
     let property_batch_size = config.property_batch_size.unwrap_or(config.batch_size);
-    let line = format!("{epoch}\t{cycles}\t{}\t{property_batch_size}\t{selected}\t{fresh}\t{cumulative_unique}\t{}\t{rt}\t{ms2}\t{ccs}\t{inverse}\n",
-        cycles * 2, train_records);
+    let line = format!(
+        "{epoch}\t{cycles}\t{}\t{property_batch_size}\t{selected}\t{fresh}\t{cumulative_unique}\t{}\t{rt}\t{ms2}\t{ccs}\t{inverse}\n",
+        cycles * 2,
+        train_records
+    );
     OpenOptions::new()
         .append(true)
         .open(path)?
@@ -1278,9 +1341,14 @@ fn run_epoch_research_curriculum(
         anyhow::bail!("foundation research-curriculum epoch produced no updates");
     }
     let n = cycles as f64;
-    println!("foundation_stage_losses\tproperty_a={:.6}\tproperty_b={:.6}\trepresentation={:.6}\tmobility={:.6}\tinverse={:.6}",
-        stage_loss_sums[0] / n, stage_loss_sums[1] / n,
-        stage_loss_sums[2] / n, stage_loss_sums[3] / n, stage_loss_sums[4] / n);
+    println!(
+        "foundation_stage_losses\tproperty_a={:.6}\tproperty_b={:.6}\trepresentation={:.6}\tmobility={:.6}\tinverse={:.6}",
+        stage_loss_sums[0] / n,
+        stage_loss_sums[1] / n,
+        stage_loss_sums[2] / n,
+        stage_loss_sums[3] / n,
+        stage_loss_sums[4] / n
+    );
     let mut line = String::from("foundation_stage_gradients");
     for (name, (sum, max, clipped)) in [
         "property_a",
@@ -1442,7 +1510,9 @@ fn write_mobility_consensus_provenance(
     output_dir: &Path,
     supervision: &MobilityConsensusSupervision,
 ) -> Result<()> {
-    let mut detail = String::from("source\traw_records\tshared_identities\taffine_intercept\taffine_slope\tresidual_mae\treliability\n");
+    let mut detail = String::from(
+        "source\traw_records\tshared_identities\taffine_intercept\taffine_slope\tresidual_mae\treliability\n",
+    );
     for (source, entry) in &supervision.source_supervision {
         use std::fmt::Write as _;
         let (intercept, slope) = entry.affine_parameters();
@@ -1459,13 +1529,19 @@ fn write_mobility_consensus_provenance(
         )?;
     }
     fs::write(output_dir.join("mobility_source_reliability.tsv"), detail)?;
-    fs::write(output_dir.join("mobility_consensus_summary.tsv"), format!(
-        "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
-        supervision.raw_records, supervision.examples.len(),
-        supervision.multisource_examples, supervision.singleton_examples,
-        supervision.mean_weight, supervision.mean_abs_adjusted_delta_to_consensus,
-        supervision.fingerprint,
-    ))?;
+    fs::write(
+        output_dir.join("mobility_consensus_summary.tsv"),
+        format!(
+            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
+            supervision.raw_records,
+            supervision.examples.len(),
+            supervision.multisource_examples,
+            supervision.singleton_examples,
+            supervision.mean_weight,
+            supervision.mean_abs_adjusted_delta_to_consensus,
+            supervision.fingerprint,
+        ),
+    )?;
     Ok(())
 }
 
@@ -2336,6 +2412,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn early_stopping_saves_best_checkpoint_below_min_delta() {
+        // min_delta 0.25, patience 2: 0.875 and 0.75 are not significant but are new bests.
+        let (mut best, mut reference, mut stale, mut saved) =
+            (f64::INFINITY, f64::INFINITY, 0usize, None);
+        for loss in [1.0, 0.875, 0.75] {
+            let step = early_stopping_step(loss, 0.25, &mut best, &mut reference);
+            if step.significant {
+                stale = 0;
+            } else {
+                stale += 1;
+            }
+            if step.new_best {
+                saved = Some(loss);
+            }
+            if stale >= 2 {
+                break;
+            }
+        }
+        assert_eq!(stale, 2);
+        assert_eq!(best, 0.75);
+        assert_eq!(saved, Some(0.75));
+        assert_eq!(reference, 1.0);
+    }
+
+    #[test]
     fn default_training_config_enables_forward_inverse_and_alignment() {
         let config = FoundationTrainingConfig::default();
         config.validate().unwrap();
@@ -2551,6 +2652,40 @@ mod tests {
         assert_eq!(restored.init_seed, None);
         assert!(!restored.save_epoch_checkpoints);
         assert_eq!(restored.term_gradient_probe_every, None);
+    }
+
+    #[test]
+    fn early_stopping_guards_preserve_legacy_defaults_and_reject_invalid_values() {
+        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .remove(&serde_yaml::Value::String(
+                "early_stopping_min_epochs".into(),
+            ));
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .remove(&serde_yaml::Value::String(
+                "early_stopping_min_delta".into(),
+            ));
+        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(restored.early_stopping_min_epochs, 0);
+        assert_eq!(restored.early_stopping_min_delta, 0.0);
+
+        let mut config = FoundationTrainingConfig::default();
+        config.epochs = 60;
+        config.early_stopping_min_epochs = 30;
+        config.early_stopping_min_delta = 1.0e-4;
+        config.validate().unwrap();
+
+        config.early_stopping_min_epochs = 61;
+        assert!(config.validate().is_err());
+        config.early_stopping_min_epochs = 30;
+        config.early_stopping_min_delta = -1.0;
+        assert!(config.validate().is_err());
+        config.early_stopping_min_delta = f64::NAN;
+        assert!(config.validate().is_err());
     }
 
     #[test]

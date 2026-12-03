@@ -10,31 +10,47 @@ use super::causal::{
 };
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::config::{FoundationCcsContextMode, FoundationConfig, FoundationMs2OutputActivation};
-use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
+use super::data::{
+    FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
+};
 use super::diffusion::{
-    foundation_diffusion_token_residue, FoundationDiffusionConfig, FoundationDiffusionVocabulary,
-    FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
+    foundation_diffusion_token_residue, foundation_peptidoform_neutral_mass,
+    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS,
+    FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
     FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
     FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
-use super::featurize::PeptidoformInput;
+#[cfg(feature = "onnx-export")]
+use super::export::FoundationExportManifest;
+#[cfg(feature = "onnx-export")]
+use super::export_onnx::{
+    build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
+    native_checkpoint_export_name, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs,
+    FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
+    FoundationTensorTable,
+};
+use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
     FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
 };
 use super::normalization::FoundationTargetNormalizationConfig;
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
-use super::predictor::prediction_record;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
-use crate::models::model_interface::{PredictionInput, PredictionModel, PredictionOutput};
+use crate::models::model_interface::{
+    PredictionInput, PredictionModel, PredictionModificationSite, PredictionOutput,
+};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
+#[cfg(feature = "onnx-export")]
+use candle_onnx_export::ExportOptions;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 const CHECKPOINT_SCHEMA: &str = "redeem.foundation.model";
+const PROTON_MASS_DA: f64 = 1.007_276_466_77;
 
 /// Production peptide representation used by the end-to-end foundation model.
 ///
@@ -79,6 +95,37 @@ pub struct FoundationSpecialistConfig {
     /// the historical specialist with no new variables.
     #[serde(default)]
     pub mobility_length_mass: bool,
+    /// MS2 specialist context Transformer blocks. Default 3 (historical).
+    #[serde(default = "default_ms2_context_layers")]
+    pub ms2_context_layers: usize,
+    /// MS2 specialist fragment Transformer blocks. Default 2 (historical).
+    #[serde(default = "default_ms2_fragment_layers")]
+    pub ms2_fragment_layers: usize,
+    /// Mobility/CCS specialist Transformer blocks. Default 2 (historical).
+    #[serde(default = "default_mobility_layers")]
+    pub mobility_layers: usize,
+    /// Hidden width of the RT and mobility MLP heads. Default 640 (historical).
+    #[serde(default = "default_specialist_mlp_hidden")]
+    pub mlp_hidden_dim: usize,
+    /// Bottleneck width of the RT and mobility MLP heads. Default 320 (historical).
+    #[serde(default = "default_specialist_mlp_bottleneck")]
+    pub mlp_bottleneck_dim: usize,
+}
+
+fn default_ms2_context_layers() -> usize {
+    3
+}
+fn default_ms2_fragment_layers() -> usize {
+    2
+}
+fn default_mobility_layers() -> usize {
+    2
+}
+fn default_specialist_mlp_hidden() -> usize {
+    640
+}
+fn default_specialist_mlp_bottleneck() -> usize {
+    320
 }
 
 impl Default for FoundationSpecialistConfig {
@@ -91,6 +138,11 @@ impl Default for FoundationSpecialistConfig {
             ms2_residual_blend: true,
             ms2_fragment_tokens: false,
             mobility_length_mass: false,
+            ms2_context_layers: default_ms2_context_layers(),
+            ms2_fragment_layers: default_ms2_fragment_layers(),
+            mobility_layers: default_mobility_layers(),
+            mlp_hidden_dim: default_specialist_mlp_hidden(),
+            mlp_bottleneck_dim: default_specialist_mlp_bottleneck(),
         }
     }
 }
@@ -104,6 +156,7 @@ fn legacy_foundation_specialists() -> FoundationSpecialistConfig {
         ms2_residual_blend: false,
         ms2_fragment_tokens: false,
         mobility_length_mass: false,
+        ..FoundationSpecialistConfig::default()
     }
 }
 
@@ -254,7 +307,57 @@ pub struct FoundationRecordPrediction {
     pub generated_peptidoform: Option<PeptidoformInput>,
 }
 
-/// One trainable end-to-end model.
+/// Intermediate native representation used to diagnose ONNX parity for the production pair encoder.
+#[cfg(feature = "onnx-export")]
+#[doc(hidden)]
+pub struct FoundationEncoderParitySnapshot {
+    /// Canonical v3 input tensors. Keeping these in the snapshot makes fixtures
+    /// self-describing and prevents missing context from being confused with zero.
+    pub atom_features: Tensor,
+    pub adjacency: Tensor,
+    pub atom_mask: Tensor,
+    pub residue_ids: Tensor,
+    pub residue_mask: Tensor,
+    pub charge: Tensor,
+    pub charge_present: Tensor,
+    pub precursor_mz: Tensor,
+    pub precursor_mz_present: Tensor,
+    pub nce: Tensor,
+    pub nce_present: Tensor,
+    pub instrument_ids: Tensor,
+    pub instrument_present: Tensor,
+    pub chemistry_targets: Tensor,
+    pub graph_residue: Tensor,
+    pub raw_residue: Tensor,
+    pub residue_pre_norm: Tensor,
+    pub residue_inputs: Tensor,
+    pub contextual_task_tokens: Tensor,
+    pub pair_initial: Tensor,
+    pub pair_left_rows: Tensor,
+    pub pair_right_rows: Tensor,
+    pub chemistry_left_rows: Tensor,
+    pub chemistry_right_rows: Tensor,
+    pub relative_projection: Tensor,
+    pub hidden_after_interaction_0: Tensor,
+    pub pair_after_interaction_0: Tensor,
+    pub hidden_after_interaction_1: Tensor,
+    pub pair_after_interaction_1: Tensor,
+    pub attention_0: Tensor,
+    pub hidden_after_attention_0: Tensor,
+    pub pair_after_update_0: Tensor,
+    pub pair_after_transition_0: Tensor,
+    pub hidden_after_residue_transition_0: Tensor,
+    pub normalized_hidden_0: Tensor,
+    pub normalized_pair_0: Tensor,
+    pub normalized_hidden: Tensor,
+    pub rt_embedding: Tensor,
+    pub ccs_embedding: Tensor,
+    pub ms2_embedding: Tensor,
+    pub global_embedding: Tensor,
+    pub residue_embeddings: Tensor,
+    pub pair_embeddings: Tensor,
+}
+
 ///
 /// The peptide and spectrum branches do not share raw weights; they share a
 /// learned representation space through the alignment projection/loss. This is
@@ -429,6 +532,167 @@ impl FoundationModel {
 
     pub fn instrument_names(&self) -> &[String] {
         &self.instrument_names
+    }
+
+    /// Return the deployment manifest owned by this model instance.
+    ///
+    /// The manifest records that `rt`/`ccs` are emitted train-standardized and carries the
+    /// checkpoint's RT/CCS mean and standard deviation. Fails closed when either is missing.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_manifest(&self) -> Result<FoundationExportManifest> {
+        FoundationExportManifest::for_checkpoint(&FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        ))
+    }
+
+    /// Export the model-owned forward boundary using the canonical model metadata.
+    ///
+    /// This method is intentionally feature-gated and does not alter native Candle inference.
+    /// It validates the model configuration before delegating to the explicit composition gate.
+    /// Until every checkpoint-backed encoder and specialist path is composable, that gate returns
+    /// a checked error rather than producing a graph with fake identities or placeholder weights.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx(
+        &self,
+        initializers: &FoundationExportInitializers,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let metadata = FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        );
+        let manifest = FoundationExportManifest::for_model(&self.config);
+        manifest
+            .validate_against(&metadata)
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        self.export_forward(FoundationExportContext::new(&metadata, initializers))
+    }
+
+    /// Export RT, CCS, and MS2 from an explicit checkpoint tensor table.
+    ///
+    /// Unlike the legacy initializer-only hook, this path owns the complete checkpoint-backed
+    /// graph contract. It is the deployment entry point for callers that load safetensors
+    /// independently of the native VarMap.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx_with_tensors(
+        &self,
+        tensors: &FoundationTensorTable,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let metadata = FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        );
+        self.export_manifest()
+            .and_then(|manifest| manifest.validate_against(&metadata))
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        build_foundation_forward_graph_from_tensors(&metadata, tensors)
+    }
+
+    /// Export directly from the weights already owned by this model instance.
+    ///
+    /// Native VarMap names carry the model-owned `peptide` and `encoder` scopes. The exporter
+    /// receives the same tensors under the checkpoint namespaces used by its graph builders,
+    /// with no aliases or synthetic values introduced.
+    #[cfg(feature = "onnx-export")]
+    pub fn export_forward_onnx_from_weights(
+        &self,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        let data = self.variables.data().lock().map_err(|_| {
+            candle_onnx_export::Error::InvalidGraph("foundation VarMap lock poisoned".into())
+        })?;
+        let tensors = data
+            .iter()
+            .filter_map(|(name, variable)| {
+                Some((
+                    native_checkpoint_export_name(name)?,
+                    variable.as_tensor().clone(),
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        self.export_forward_onnx_with_tensors(&FoundationTensorTable::from_tensors(tensors))
+    }
+
+    /// Save the checkpoint-backed RT, CCS, and MS2 graph as an embedded-weight ONNX artifact.
+    #[cfg(feature = "onnx-export")]
+    pub fn save_forward_onnx_from_weights<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> candle_onnx_export::Result<()> {
+        let graph = self.export_forward_onnx_from_weights()?;
+        graph.save(path, ExportOptions::default())
+    }
+
+    ///
+    /// This validates that the requested export context describes this exact model instance. The
+    /// full forward exporter still retains its explicit InvalidGraph gate until a graph-splice
+    /// implementation can consume this boundary and lower the checkpoint-backed encoder.
+    #[cfg(feature = "onnx-export")]
+    pub fn encoder_export_boundary(
+        &self,
+        context: &FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<FoundationEncoderExportBoundary> {
+        let metadata = context.metadata;
+        if metadata.model != self.config
+            || metadata.target_normalization != self.normalization
+            || metadata.instrument_names != self.instrument_names
+        {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder export context does not match the model instance".into(),
+            ));
+        }
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder export boundary requires the production pair/task-token backbone".into(),
+            ));
+        };
+        let boundary = model.encoder_export_boundary();
+        let manifest = FoundationExportManifest::for_model(&self.config);
+        let input_names: [String; 13] =
+            manifest
+                .input_names
+                .try_into()
+                .map_err(|names: Vec<String>| {
+                    candle_onnx_export::Error::InvalidGraph(format!(
+                        "Foundation export manifest has {} inputs, expected 13",
+                        names.len()
+                    ))
+                })?;
+        Ok(FoundationEncoderExportBoundary {
+            input_names,
+            model_dim: boundary.model_dim,
+            graph_hidden_dim: boundary.graph_hidden_dim,
+            pair_dim: boundary.pair_dim,
+            pair_ff_dim: boundary.pair_ff_dim,
+            residue_ff_dim: boundary.residue_ff_dim,
+            sequence_len: boundary.sequence_len,
+            graph_layers: boundary.graph_layers,
+            interaction_layers: boundary.interaction_layers,
+            checkpoint_prefix: boundary.checkpoint_prefix.to_owned(),
+        })
+    }
+
+    /// Ask the native production encoder to append only exact checkpoint-backed nodes.
+    ///
+    /// The hook is intentionally model-owned. Until the private encoder layers have a complete
+    /// lowering, it returns a checked error without mutating the destination graph. The complete
+    /// forward exporter remains separately gated by `InvalidGraph`.
+    #[cfg(feature = "onnx-export")]
+    pub fn emit_encoder_onnx(
+        &self,
+        graph: &mut candle_onnx_export::OnnxGraph,
+        context: &FoundationExportContext<'_>,
+        tensors: &FoundationTensorTable,
+    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
+        let _ = self.encoder_export_boundary(context)?;
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
+            ));
+        };
+        model.emit_encoder_graph(graph, context, tensors)
     }
 
     pub(crate) fn varmap(&self) -> &VarMap {
@@ -617,7 +881,115 @@ impl FoundationModel {
         &self.peptide_collator
     }
 
-    /// Forward prediction for materialized foundation records.
+    /// Return the native production pair-encoder representation for parity diagnostics.
+    #[cfg(feature = "onnx-export")]
+    #[doc(hidden)]
+    pub fn encoder_parity_snapshot(
+        &self,
+        records: &[FoundationTrainingRecord],
+    ) -> Result<FoundationEncoderParitySnapshot> {
+        if records.is_empty() {
+            anyhow::bail!("foundation parity snapshot requires at least one record");
+        }
+        let batch = self.peptide_collator.collate(records, &self.device, 0)?;
+        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+            anyhow::bail!(
+                "foundation parity snapshot requires the production pair/task-token backbone"
+            );
+        };
+        let (
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residue_inputs,
+            contextual_task_tokens,
+            pair_initial,
+            normalized_hidden,
+            pair_embeddings,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+        ) = model.forward_parity_intermediates_t(&batch.input, &batch.context, false)?;
+        let rt_embedding = normalized_hidden
+            .narrow(1, 0, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let ccs_embedding = normalized_hidden
+            .narrow(1, 1, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let ms2_embedding = normalized_hidden
+            .narrow(1, 2, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let global_embedding = normalized_hidden
+            .narrow(1, 3, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let residue_embeddings = normalized_hidden
+            .narrow(1, 4, normalized_hidden.dims3()?.1 - 4)?
+            .contiguous()?;
+        Ok(FoundationEncoderParitySnapshot {
+            atom_features: batch.input.atom_features,
+            adjacency: batch.input.adjacency,
+            atom_mask: batch.input.atom_mask,
+            residue_ids: batch.input.residue_ids,
+            residue_mask: batch.input.residue_mask,
+            charge: batch.context.charge,
+            charge_present: batch.context.charge_present,
+            precursor_mz: batch.context.precursor_mz,
+            precursor_mz_present: batch.context.precursor_mz_present,
+            nce: batch.context.nce,
+            nce_present: batch.context.nce_present,
+            instrument_ids: batch.context.instrument_ids,
+            instrument_present: batch.context.instrument_present,
+            chemistry_targets,
+            graph_residue,
+            raw_residue,
+            residue_pre_norm,
+            residue_inputs,
+            contextual_task_tokens,
+            pair_initial,
+            pair_left_rows,
+            pair_right_rows,
+            chemistry_left_rows,
+            chemistry_right_rows,
+            relative_projection,
+            hidden_after_interaction_0,
+            pair_after_interaction_0,
+            hidden_after_interaction_1,
+            pair_after_interaction_1,
+            attention_0,
+            hidden_after_attention_0,
+            pair_after_update_0,
+            pair_after_transition_0,
+            hidden_after_residue_transition_0,
+            normalized_hidden_0,
+            normalized_pair_0,
+            normalized_hidden,
+            rt_embedding,
+            ccs_embedding,
+            ms2_embedding,
+            global_embedding,
+            residue_embeddings,
+            pair_embeddings,
+        })
+    }
+
     pub fn predict_records(
         &self,
         records: &[FoundationTrainingRecord],
@@ -747,6 +1119,30 @@ impl FoundationModel {
             masses.push(mass);
         }
         anyhow::bail!("foundation inverse generation reached max_tokens without EOS")
+    }
+}
+
+#[cfg(feature = "onnx-export")]
+impl FoundationModelExport for FoundationModel {
+    fn export_forward(
+        &self,
+        context: FoundationExportContext<'_>,
+    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+        if self.config.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation ONNX export requires the pair-task-token peptide backbone".to_string(),
+            ));
+        }
+        if !self.config.specialists.enabled
+            || !self.config.specialists.rt
+            || !self.config.specialists.ms2
+            || !self.config.specialists.mobility_ccs
+        {
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation ONNX export requires RT, CCS, and MS2 specialists".to_string(),
+            ));
+        }
+        export_foundation_forward_graph(context)
     }
 }
 
@@ -903,9 +1299,109 @@ fn no_corruption() -> FoundationCorruptionConfig {
     }
 }
 
+pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
+    if input.sequence.is_empty() {
+        anyhow::bail!("foundation prediction sequence cannot be empty");
+    }
+    let charge = input.charge.filter(|charge| *charge > 0).ok_or_else(|| {
+        anyhow::anyhow!("foundation RT/CCS/MS2 prediction requires positive charge")
+    })?;
+    let peptide_len = input.sequence.chars().count();
+    let modifications = input
+        .modifications
+        .iter()
+        .map(|modification| {
+            let (site, residue_index) = match modification.site {
+                PredictionModificationSite::Residue(index) => {
+                    if index >= peptide_len {
+                        anyhow::bail!(
+                            "foundation prediction modification residue index {index} is outside peptide length {peptide_len}"
+                        );
+                    }
+                    (FoundationModificationSite::Residue(index), index)
+                }
+                PredictionModificationSite::NTerm => (FoundationModificationSite::NTerm, 0),
+                PredictionModificationSite::CTerm => (
+                    FoundationModificationSite::CTerm,
+                    peptide_len.saturating_sub(1),
+                ),
+            };
+            Ok(match modification.unimod_id {
+                Some(unimod_id) => FoundationModification::unimod(
+                    site,
+                    residue_index,
+                    unimod_id,
+                    modification.mass_delta,
+                ),
+                None => FoundationModification::mass_delta_at_site(
+                    site,
+                    residue_index,
+                    modification.mass_delta,
+                ),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let peptidoform = PeptidoformInput {
+        sequence: input.sequence.clone(),
+        modifications,
+    };
+
+    let precursor_mz = match input.precursor_mz {
+        Some(mz) if mz.is_finite() && mz > 0.0 => mz,
+        Some(mz) => anyhow::bail!(
+            "foundation prediction precursor m/z must be positive and finite, got {mz}"
+        ),
+        None => {
+            let neutral_mass =
+                foundation_peptidoform_neutral_mass(&peptidoform).map_err(anyhow::Error::msg)?;
+            ((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32
+        }
+    };
+
+    Ok(FoundationTrainingRecord {
+        peptidoform,
+        retention_time: RetentionTimeLabels::default(),
+        ccs: None,
+        fragments: Vec::new(),
+        observed_spectrum_peaks: Vec::new(),
+        context: TrainingContext {
+            charge: Some(charge),
+            precursor_mz: Some(precursor_mz),
+            nce: input.nce.filter(|value| value.is_finite()),
+            instrument_id: input.instrument_id,
+            instrument_name: input.instrument_name.clone(),
+            ion_mobility: None,
+            gradient_seconds: None,
+        },
+        run_id: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn production_input_maps_terminal_and_residue_modifications() {
+        let mut input = PredictionInput::unmodified("PEPTIDE");
+        input.charge = Some(2);
+        input.modifications = vec![
+            crate::models::model_interface::PredictionModification {
+                site: PredictionModificationSite::Residue(2),
+                mass_delta: 15.994_915,
+                unimod_id: Some(35),
+            },
+            crate::models::model_interface::PredictionModification {
+                site: PredictionModificationSite::NTerm,
+                mass_delta: 42.010_567,
+                unimod_id: Some(1),
+            },
+        ];
+        let record = prediction_record(&input).unwrap();
+        assert_eq!(record.peptidoform.modifications.len(), 2);
+        assert!(record.context.precursor_mz.unwrap() > 0.0);
+    }
 
     #[test]
     fn warm_start_requires_identical_rt_and_ccs_target_space() {
@@ -936,6 +1432,365 @@ mod tests {
         let mut changed_policy = saved;
         changed_policy.rt.strategy = FoundationRegressionNormalizationStrategy::None;
         assert!(ensure_warm_start_target_space(saved, changed_policy).is_err());
+    }
+
+    #[test]
+    fn specialist_size_fields_default_to_historical_values() {
+        let legacy = "enabled: true\nrt: true\nms2: true\nmobility_ccs: true\nms2_residual_blend: true\nms2_fragment_tokens: false\nmobility_length_mass: false\n";
+        let parsed: FoundationSpecialistConfig = serde_yaml::from_str(legacy).unwrap();
+        assert_eq!(parsed, FoundationSpecialistConfig::default());
+        assert_eq!(
+            (
+                parsed.ms2_context_layers,
+                parsed.ms2_fragment_layers,
+                parsed.mobility_layers,
+                parsed.mlp_hidden_dim,
+                parsed.mlp_bottleneck_dim
+            ),
+            (3, 2, 2, 640, 320)
+        );
+    }
+
+    #[cfg(feature = "onnx-export")]
+    fn standardized_export_normalization() -> FoundationTargetNormalizationConfig {
+        let mut normalization = FoundationTargetNormalizationConfig::default();
+        for (target, mean, sd) in [
+            (&mut normalization.rt, 50.0, 20.0),
+            (&mut normalization.ccs, 450.0, 100.0),
+        ] {
+            target.strategy =
+                super::super::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
+            target.mean = Some(mean);
+            target.standard_deviation = Some(sd);
+            target.label_count = 1;
+        }
+        normalization
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn model_owned_export_manifest_matches_model_configuration() {
+        let config = compact_v4_config();
+        let unresolved = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        assert!(unresolved.export_manifest().is_err());
+        assert!(unresolved.export_forward_onnx_from_weights().is_err());
+        let model = FoundationModel::new(
+            config.clone(),
+            standardized_export_normalization(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let manifest = model.export_manifest().unwrap();
+        let recorded = manifest.target_normalization.unwrap();
+        assert_eq!(recorded.rt.mean, 50.0);
+        assert_eq!(recorded.ccs.standard_deviation, 100.0);
+        assert_eq!(manifest.regression_output_space, "train-standardized");
+
+        assert_eq!(manifest.sequence_length, config.peptide.max_sequence_len);
+        assert_eq!(
+            manifest.instrument_vocabulary_size,
+            config.peptide.instrument_vocab_size
+        );
+        assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn model_owned_export_rejects_uncomposed_forward_graph_without_placeholders() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let error = model
+            .export_forward_onnx(&FoundationExportInitializers::with_zero_heads(&config))
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("Foundation forward composition is blocked"));
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn model_owned_weight_export_builds_rt_ccs_ms2_graph() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config,
+            standardized_export_normalization(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let graph = model
+            .export_forward_onnx_from_weights()
+            .expect("model-owned checkpoint tensors should build the full graph");
+
+        assert_eq!(
+            graph
+                .inputs()
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect::<Vec<_>>(),
+            model
+                .export_manifest()
+                .unwrap()
+                .input_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|output| output.name.as_str())
+                .collect::<Vec<_>>(),
+            ["rt", "ccs", "ms2"]
+        );
+        assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "LayerNormalization"));
+        assert!(graph.has_initializer("chemistry.atom_input.weight"));
+        assert!(graph.has_initializer("specialists.rt.output.weight"));
+        assert!(graph.has_initializer("specialists.mobility_ccs.output.weight"));
+        assert!(graph.has_initializer("specialists.ms2.presence.weight"));
+
+        let model_proto = graph.to_model_proto(&ExportOptions::default());
+        let graph_proto = model_proto
+            .graph
+            .expect("serialized ONNX model should contain a graph");
+        assert_eq!(graph_proto.input.len(), 13);
+        assert_eq!(graph_proto.output.len(), 3);
+        assert!(!graph_proto.node.is_empty());
+        assert!(!graph_proto.initializer.is_empty());
+
+        let artifact_path = std::env::temp_dir().join(format!(
+            "redeem-foundation-forward-{}.onnx",
+            std::process::id()
+        ));
+        model
+            .save_forward_onnx_from_weights(&artifact_path)
+            .expect("model-owned graph should save as an ONNX artifact");
+        let artifact_size = std::fs::metadata(&artifact_path)
+            .expect("saved ONNX artifact should exist")
+            .len();
+        assert!(artifact_size > 0);
+        std::fs::remove_file(artifact_path).expect("test artifact cleanup should succeed");
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn encoder_graph_hook_is_model_owned_and_fails_closed_without_mutation() {
+        let config = compact_v4_config();
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let metadata = FoundationCheckpointMetadata::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+        );
+        let initializers = FoundationExportInitializers::default();
+        let context = FoundationExportContext::new(&metadata, &initializers);
+        let mut graph = context.build_atom_input_graph();
+        let expected_inputs = FoundationExportManifest::for_model(model.config()).input_names;
+        assert_eq!(
+            graph
+                .inputs()
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect::<Vec<_>>(),
+            expected_inputs
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(graph.inputs().len(), 13);
+        let input_count = graph.inputs().len();
+        let node_count = graph.nodes().len();
+
+        let tensors = FoundationTensorTable::from_tensors(HashMap::new());
+        let error = model
+            .emit_encoder_onnx(&mut graph, &context, &tensors)
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("missing Foundation encoder checkpoint namespace"));
+        assert_eq!(graph.inputs().len(), input_count);
+        assert_eq!(graph.nodes().len(), node_count);
+        assert!(graph.initializers().is_empty());
+    }
+
+    fn parameter_breakdown(config: FoundationModelConfig) -> BTreeMap<String, usize> {
+        let model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let mut groups = BTreeMap::new();
+        for (name, var) in model.varmap().data().lock().unwrap().iter() {
+            let group = if name.contains("specialists.") {
+                let rest = &name[name.find("specialists.").unwrap() + 12..];
+                format!("specialists.{}", rest.split('.').next().unwrap())
+            } else {
+                name.split('.').take(2).collect::<Vec<_>>().join(".")
+            };
+            *groups.entry(group).or_insert(0) += var.elem_count();
+        }
+        groups
+    }
+
+    /// v2 compact student: half the specialist blocks and half the inverse layers.
+    /// Layer-count reductions keep every remaining tensor shape-compatible with the teacher.
+    pub(crate) fn compact_v2_config() -> FoundationModelConfig {
+        let mut config = FoundationModelConfig::default();
+        config.peptide.graph_layers = 3;
+        config.peptide.transformer_layers = 4;
+        config.specialists.ms2_context_layers = 1;
+        config.specialists.ms2_fragment_layers = 1;
+        config.specialists.mobility_layers = 1;
+        config.inverse.spectrum_layers = 3;
+        config.inverse.decoder_layers = 3;
+        config
+    }
+
+    #[test]
+    fn compact_specialists_and_inverse_shrink_parameter_count() {
+        let teacher = parameter_breakdown(FoundationModelConfig::default());
+        let mut v1 = FoundationModelConfig::default();
+        v1.peptide.graph_layers = 3;
+        v1.peptide.transformer_layers = 4;
+        let v1 = parameter_breakdown(v1);
+        let v2 = parameter_breakdown(compact_v2_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        let specialists = |g: &BTreeMap<String, usize>| {
+            g.iter()
+                .filter(|(k, _)| k.starts_with("specialists."))
+                .map(|(_, v)| v)
+                .sum::<usize>()
+        };
+        for (group, count) in &v2 {
+            println!(
+                "PARAMS\t{group}\tteacher={}\tv1={}\tv2={count}",
+                teacher.get(group).copied().unwrap_or(0),
+                v1.get(group).copied().unwrap_or(0)
+            );
+        }
+        println!(
+            "PARAMS\tTOTAL\tteacher={}\tv1={}\tv2={}",
+            total(&teacher),
+            total(&v1),
+            total(&v2)
+        );
+        assert!(specialists(&v2) * 2 <= specialists(&v1) + 1_000_000);
+        assert!(total(&v2) < total(&v1));
+    }
+
+    /// v3 feasibility candidate: halve the remaining peptide interaction depth while
+    /// retaining every width and all v2 specialist/inverse settings.
+    pub(crate) fn compact_v3_config() -> FoundationModelConfig {
+        let mut config = compact_v2_config();
+        config.peptide.graph_layers = 2;
+        config.peptide.transformer_layers = 2;
+        config
+    }
+
+    /// v4 compact candidate: retain both forward and inverse paths while using
+    /// the requested narrow inverse width/depth. The peptide path stays at v3
+    /// widths so forward-head and encoder warm starts remain shape-compatible.
+    pub(crate) fn compact_v4_config() -> FoundationModelConfig {
+        let mut config = compact_v3_config();
+        config.inverse.model_dim = 128;
+        config.inverse.num_attention_heads = 8;
+        config.inverse.feed_forward_dim = 512;
+        config.inverse.spectrum_layers = 2;
+        config.inverse.decoder_layers = 2;
+        config
+    }
+
+    #[test]
+    fn compact_v4_requested_inverse_shape_and_parameter_count() {
+        let v3 = parameter_breakdown(compact_v3_config());
+        let v4 = parameter_breakdown(compact_v4_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        for (group, count) in &v4 {
+            println!(
+                "PARAMS\\tV4_GROUP\\t{group}\\tv3={}\\tv4={count}",
+                v3.get(group).copied().unwrap_or(0)
+            );
+        }
+        println!(
+            "PARAMS\\tV4_CANDIDATE\\ttotal_v3={}\\ttotal_v4={}",
+            total(&v3),
+            total(&v4)
+        );
+        assert_eq!(compact_v4_config().inverse.model_dim, 128);
+        assert_eq!(compact_v4_config().inverse.feed_forward_dim, 512);
+        assert_eq!(compact_v4_config().inverse.spectrum_layers, 2);
+        assert_eq!(compact_v4_config().inverse.decoder_layers, 2);
+        assert!(total(&v4) < total(&v3));
+    }
+
+    #[test]
+    fn compact_v3_encoder_reduction_has_shape_compatible_widths() {
+        let v2 = parameter_breakdown(compact_v2_config());
+        let v3 = parameter_breakdown(compact_v3_config());
+        let total = |g: &BTreeMap<String, usize>| g.values().sum::<usize>();
+        let v2_total = total(&v2);
+        let v3_total = total(&v3);
+        println!(
+            "PARAMS\\tV3_CANDIDATE\\ttotal_v2={}\\ttotal_v3={}\\tencoder_v2={}\\tencoder_v3={}",
+            v2_total,
+            v3_total,
+            v2.get("peptide.encoder").copied().unwrap_or(0),
+            v3.get("peptide.encoder").copied().unwrap_or(0)
+        );
+        assert_eq!(
+            compact_v3_config().peptide.model_dim,
+            compact_v2_config().peptide.model_dim
+        );
+        assert_eq!(
+            compact_v3_config().peptide.transformer_ff_dim,
+            compact_v2_config().peptide.transformer_ff_dim
+        );
+        assert!(v3_total < v2_total);
+        assert!(
+            v3.get("peptide.encoder").copied().unwrap_or(0)
+                < v2.get("peptide.encoder").copied().unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn compact_v3_fixture_uses_canonical_64x24x12_input_shape() {
+        let config = compact_v3_config();
+        assert_eq!(
+            [
+                config.peptide.max_sequence_len,
+                config.peptide.max_atoms_per_residue,
+                config.peptide.atom_feature_dim,
+            ],
+            crate::foundation::FOUNDATION_V3_FIXTURE_SHAPE
+        );
     }
 
     #[test]
@@ -1138,7 +1993,10 @@ mod tests {
 
         let device = Device::Cpu;
         let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
-        let spectrum = model.spectrum_collator.collate(&[spectrum], &device).unwrap();
+        let spectrum = model
+            .spectrum_collator
+            .collate(&[spectrum], &device)
+            .unwrap();
         let peptide = model
             .peptide_collator
             .collate(std::slice::from_ref(&record), &device, 0)
