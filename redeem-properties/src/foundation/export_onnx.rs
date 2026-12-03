@@ -4549,8 +4549,21 @@ pub fn build_foundation_derived_pair_inputs_graph(
     let atom_mask = input("atom_mask", &graph);
     let residue_mask = input("residue_mask", &graph);
 
-    let chemistry_sum =
-        ops::reduce_sum_axes(&mut graph, atom_features, &[2], false, "chemistry_sum")?;
+    let atom_mask_expanded =
+        ops::unsqueeze_axes(&mut graph, atom_mask.clone(), &[3], "atom_mask_expanded")?;
+    let masked_atom_features = ops::mul(
+        &mut graph,
+        atom_features,
+        atom_mask_expanded,
+        "masked_atom_features",
+    )?;
+    let chemistry_sum = ops::reduce_sum_axes(
+        &mut graph,
+        masked_atom_features,
+        &[2],
+        false,
+        "chemistry_sum",
+    )?;
     let denominator = ops::reduce_sum_axes(&mut graph, atom_mask, &[2], false, "chemistry_count")?;
     let one = graph.add_initializer_value(
         TensorData::from_f32("derived_one", &[], &[1.0])
@@ -6254,5 +6267,8 @@ mod tests {
         let signed = f32::from_le_bytes(tensor.raw_data[offset..offset + 4].try_into().unwrap());
         assert_eq!(signed, 1.0 / sequence as f32);
         assert!(graph.nodes().iter().any(|node| node.op_type == "ReduceSum"));
+        assert!(graph.nodes().iter().any(|node| {
+            node.op_type == "Mul" && node.outputs == ["masked_atom_features"]
+        }));
     }
 }
