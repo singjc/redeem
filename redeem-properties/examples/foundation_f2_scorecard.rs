@@ -3,7 +3,8 @@
 //!
 //! The cohort excludes the first 2,048 Validation ordinals (used by F1 and unified selection).
 //! Per source and per task, up to PER_TASK labelled records are drawn with a fixed seed.
-//! Never reads TEST or any other partition.
+//! Never scores TEST or any other partition. Note: the full corpus is loaded, so harmonized
+//! RT labels of Test-assigned records are read into memory (reported as `test_labels_read`).
 //!
 //! F2-D: env `F2_PARTITION=train` switches `select` and the `score` guard to the TRAIN
 //! partition (no prefix exclusion). Default and any other value stay Validation. The
@@ -168,7 +169,7 @@ fn load(args: &[String]) -> Result<Loaded> {
     let b = format!("fnv1a64:{:016x}", benchmark.manifest_fingerprint());
     anyhow::ensure!(c == args[2], "corpus fingerprint {c}");
     anyhow::ensure!(b == args[3], "benchmark fingerprint {b}");
-    println!("#run_yaml_sha256\t{observed}\n#corpus_fingerprint\t{c}\n#benchmark_fingerprint\t{b}\n#test_labels_read\tNO");
+    println!("#run_yaml_sha256\t{observed}\n#corpus_fingerprint\t{c}\n#benchmark_fingerprint\t{b}\n#test_labels_read\tLOADED_NOT_SCORED");
     Ok(Loaded {
         corpus,
         benchmark,
@@ -244,7 +245,7 @@ fn score(args: &[String]) -> Result<()> {
     let l = load(args)?;
     let cohort_sha = sha256_file(&args[4])?;
     println!("#cohort_sha256\t{cohort_sha}");
-    let (partition, _, partition_name) = cohort_partition();
+    let (partition, prefix, partition_name) = cohort_partition();
     if partition_name != "validation" {
         println!("#partition\t{partition_name}");
     }
@@ -252,6 +253,7 @@ fn score(args: &[String]) -> Result<()> {
         .benchmark
         .partition_indices(partition)
         .into_iter()
+        .skip(prefix)
         .collect();
     let mut tasks: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
     let text = std::fs::read_to_string(&args[4])?;
@@ -276,6 +278,16 @@ fn score(args: &[String]) -> Result<()> {
             "ms2" => "ms2",
             other => anyhow::bail!("unknown task {other}"),
         };
+        let r = &l.corpus.records[i];
+        let eligible = match task {
+            "rt" => has_rt(r) && l.transforms.contains_key(f[1]),
+            "ccs" => has_ccs(r),
+            _ => has_ms2(r),
+        };
+        anyhow::ensure!(
+            eligible,
+            "cohort record {i} lacks {task} prerequisites (label/transform)"
+        );
         tasks.entry(task).or_default().push(i);
     }
     let teacher = Path::new(&args[5]);
@@ -292,8 +304,16 @@ fn score(args: &[String]) -> Result<()> {
                 l.corpus.corpus_fingerprint,
                 l.benchmark.manifest_fingerprint(),
             )?;
-            let mob = ResearchV0520Mobility::load(Path::new(ckpt), teacher, Device::Cpu)?;
-            (Scored::V0520(fwd, Some(mob)), h.rt_objective)
+            let mob = if tasks.contains_key("ccs") {
+                Some(ResearchV0520Mobility::load(
+                    Path::new(ckpt),
+                    teacher,
+                    Device::Cpu,
+                )?)
+            } else {
+                None
+            };
+            (Scored::V0520(fwd, mob), h.rt_objective)
         } else {
             let load_start = std::time::Instant::now();
             let m = FoundationModel::load(ckpt, Device::Cpu)?;
