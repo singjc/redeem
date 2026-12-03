@@ -4641,7 +4641,16 @@ pub fn build_foundation_derived_pair_inputs_graph(
         "token_aligned_chemistry",
     )?;
 
-    let task_one_row = ops::mul(&mut graph, residue_row, one, "task_one_row")?;
+    // Native pair encoding uses an all-ones mask for the four task rows. Use the residue row only
+    // for its batch-shaped carrier, then erase its values before adding a scalar one so a padded
+    // first residue cannot disable every specialist task token.
+    let task_zero_row = ops::mul(
+        &mut graph,
+        residue_row,
+        zero.clone(),
+        "task_zero_row",
+    )?;
+    let task_one_row = ops::add(&mut graph, task_zero_row, one, "task_one_row")?;
     let token_mask = ops::concat(
         &mut graph,
         &[
