@@ -44,6 +44,7 @@ const MS2_TASK_CONTEXT_SCALAR_DIM: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairEncoderExportBoundary {
     pub(crate) model_dim: usize,
+    pub(crate) attention_heads: usize,
     pub(crate) graph_hidden_dim: usize,
     pub(crate) pair_dim: usize,
     pub(crate) pair_ff_dim: usize,
@@ -1315,6 +1316,7 @@ impl PairTaskPeptideModel {
     pub(crate) fn encoder_export_boundary(&self) -> PairEncoderExportBoundary {
         PairEncoderExportBoundary {
             model_dim: self.config.model_dim,
+            attention_heads: self.config.num_attention_heads,
             graph_hidden_dim: self.config.graph_hidden_dim,
             pair_dim: PAIR_DIM,
             pair_ff_dim: PAIR_FF_DIM,

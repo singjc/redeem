@@ -185,6 +185,28 @@ impl FoundationTensorTable {
                 ("attention.value.weight", vec![d, d]),
                 ("attention.output.weight", vec![d, d]),
                 ("attention.output.bias", vec![d]),
+            ] {
+                let name = format!("{prefix}.{suffix}");
+                let tensor = self.tensor(&name)?;
+                if tensor.dims() != expected.as_slice() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "Foundation encoder tensor `{name}` has shape {:?}, expected {expected:?}",
+                        tensor.dims()
+                    )));
+                }
+            }
+            for head in 0..boundary.attention_heads {
+                let name = format!("{prefix}.attention.pair_bias.{head}.weight");
+                let tensor = self.tensor(&name)?;
+                let expected = vec![pair, 1];
+                if tensor.dims() != expected.as_slice() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "Foundation encoder tensor `{name}` has shape {:?}, expected {expected:?}",
+                        tensor.dims()
+                    )));
+                }
+            }
+            for (suffix, expected) in [
                 ("residue_to_pair_norm.weight", vec![d]),
                 ("residue_to_pair_norm.bias", vec![d]),
                 ("pair_update_left.weight", vec![pair, d]),
