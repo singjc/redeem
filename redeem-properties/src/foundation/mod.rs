@@ -141,7 +141,8 @@ pub use export_onnx::{
     build_foundation_pair_initialization_graph, build_foundation_pair_interaction_chain_graph,
     build_foundation_post_encoder_graph, build_foundation_residue_embedding_graph,
     build_foundation_rt_composed_graph, build_foundation_rt_head_graph,
-    build_foundation_rt_specialist_graph, export_foundation_atom_input_graph,
+    build_foundation_rt_specialist_graph, build_foundation_specialist_context_graph,
+    export_foundation_atom_input_graph,
     export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
     FoundationModelExport, FoundationTensorTable,
 };

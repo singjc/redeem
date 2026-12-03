@@ -4716,6 +4716,135 @@ pub fn build_foundation_derived_pair_inputs_graph(
     Ok(graph)
 }
 
+/// Build the checkpoint-free public-input context bridge used by the three specialist paths.
+///
+/// The native specialists share the six-element scalar context in the order
+/// `[charge / 6, charge_present, precursor_mz / 2000, precursor_mz_present,
+/// nce / 50, nce_present]`. MS2 additionally consumes the separately gathered instrument
+/// embedding, so this graph exposes the same six scalar values for that path rather than
+/// inventing a second context convention. Cleavage validity is derived from adjacent residue
+/// mask rows, matching the native `L - 1` cleavage contract.
+pub fn build_foundation_specialist_context_graph(
+    metadata: &FoundationCheckpointMetadata,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let sequence = metadata.model.peptide.max_sequence_len;
+    if sequence < 2 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "specialist context bridge requires at least two residues".into(),
+        ));
+    }
+
+    let mut graph = build_foundation_input_graph(metadata);
+    let input = |name: &str, graph: &OnnxGraph| {
+        graph
+            .inputs()
+            .iter()
+            .find(|value| value.name == name)
+            .cloned()
+            .expect("public input exists")
+    };
+    let charge = input("charge", &graph);
+    let charge_present = input("charge_present", &graph);
+    let precursor_mz = input("precursor_mz", &graph);
+    let precursor_mz_present = input("precursor_mz_present", &graph);
+    let nce = input("nce", &graph);
+    let nce_present = input("nce_present", &graph);
+    let residue_mask = input("residue_mask", &graph);
+
+    for (name, value) in [("context_scale_charge", 6.0), ("context_scale_mz", 2000.0), ("context_scale_nce", 50.0)] {
+        graph.add_initializer(
+            TensorData::from_f32(name, &[], &[value])
+                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+        );
+    }
+
+    let charge = ops::div(&mut graph, charge, "context_scale_charge", "context_charge_scaled")?;
+    let mz = ops::div(&mut graph, precursor_mz, "context_scale_mz", "context_mz_scaled")?;
+    let nce = ops::div(&mut graph, nce, "context_scale_nce", "context_nce_scaled")?;
+    let charge = ops::unsqueeze_axes(&mut graph, charge, &[1], "context_charge_2d")?;
+    let charge_present = ops::unsqueeze_axes(
+        &mut graph,
+        charge_present,
+        &[1],
+        "context_charge_present_2d",
+    )?;
+    let mz = ops::unsqueeze_axes(&mut graph, mz, &[1], "context_mz_2d")?;
+    let mz_present = ops::unsqueeze_axes(
+        &mut graph,
+        precursor_mz_present,
+        &[1],
+        "context_mz_present_2d",
+    )?;
+    let nce = ops::unsqueeze_axes(&mut graph, nce, &[1], "context_nce_2d")?;
+    let nce_present = ops::unsqueeze_axes(
+        &mut graph,
+        nce_present,
+        &[1],
+        "context_nce_present_2d",
+    )?;
+    let context = ops::concat(
+        &mut graph,
+        &[charge, charge_present, mz, mz_present, nce, nce_present],
+        1,
+        "specialist_scalar_context",
+    )?;
+
+    let left_mask = ops::slice_i64(
+        &mut graph,
+        residue_mask.clone(),
+        &[1],
+        &[0],
+        Some(&[(sequence - 1) as i64]),
+        None,
+        "cleavage_left_mask",
+    )?;
+    let right_mask = ops::slice_i64(
+        &mut graph,
+        residue_mask,
+        &[1],
+        &[1],
+        Some(&[sequence as i64]),
+        None,
+        "cleavage_right_mask",
+    )?;
+    let cleavage_mask = ops::mul(&mut graph, left_mask, right_mask, "cleavage_mask")?;
+
+    for name in ["rt_context", "ccs_context", "ms2_scalar_context"] {
+        graph.add_output(Value::new(
+            name,
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from(6usize)]),
+        ));
+    }
+    graph.add_output(Value::new(
+        cleavage_mask.name,
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(sequence - 1)]),
+    ));
+    let ccs_alias_node = graph.unique_name("context_alias_ccs");
+    graph.add_node(Node::new(
+        ccs_alias_node,
+        "Identity",
+        vec![context.name.clone()],
+        vec!["ccs_context".into()],
+    ));
+    let ms2_alias_node = graph.unique_name("context_alias_ms2");
+    graph.add_node(Node::new(
+        ms2_alias_node,
+        "Identity",
+        vec![context.name.clone()],
+        vec!["ms2_scalar_context".into()],
+    ));
+    let rt_alias_node = graph.unique_name("context_alias_rt");
+    graph.add_node(Node::new(
+        rt_alias_node,
+        "Identity",
+        vec!["specialist_scalar_context".into()],
+        vec!["rt_context".into()],
+    ));
+    Ok(graph)
+}
+
 /// Build the checkpoint-backed contextual task-token slice over the native 13-input boundary.
 pub fn build_foundation_contextual_task_tokens_graph(
     metadata: &FoundationCheckpointMetadata,
@@ -6270,5 +6399,66 @@ mod tests {
         assert!(graph.nodes().iter().any(|node| {
             node.op_type == "Mul" && node.outputs == ["masked_atom_features"]
         }));
+    }
+
+    #[test]
+    fn specialist_context_bridge_derives_native_scalars_and_cleavage_mask() {
+        let metadata = metadata();
+        let sequence = metadata.model.peptide.max_sequence_len;
+        let graph = build_foundation_specialist_context_graph(&metadata).unwrap();
+
+        assert_eq!(graph.inputs().len(), 13);
+        assert_eq!(
+            graph
+                .outputs()
+                .iter()
+                .map(|value| value.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "rt_context",
+                "ccs_context",
+                "ms2_scalar_context",
+                "cleavage_mask"
+            ]
+        );
+        assert_eq!(
+            graph.outputs()[0].shape.dims,
+            vec![Dim::from("batch"), Dim::from(6usize)]
+        );
+        assert_eq!(
+            graph.outputs()[3].shape.dims,
+            vec![Dim::from("batch"), Dim::from(sequence - 1)]
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|node| node.op_type == "Div")
+                .count(),
+            3
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|node| node.op_type == "Slice")
+                .count(),
+            2
+        );
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "Mul" && node.outputs == ["cleavage_mask"]));
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|node| node.op_type == "Identity")
+                .count(),
+            3
+        );
+        assert!(graph.has_initializer("context_scale_charge"));
+        assert!(graph.has_initializer("context_scale_mz"));
+        assert!(graph.has_initializer("context_scale_nce"));
     }
 }
