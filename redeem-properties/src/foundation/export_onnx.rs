@@ -3085,6 +3085,97 @@ pub(crate) fn append_contextual_task_tokens(
     Ok(())
 }
 
+/// Compose the validated contextual-task and pair-interaction fragments at their shared encoder
+/// boundary. Residue chemistry lowering remains an explicit input until the atom-to-residue bridge
+/// is wired into the owning model graph.
+pub(crate) fn build_foundation_encoder_backbone_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let task = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
+    let post = build_foundation_post_encoder_graph(metadata, tensors)?;
+    let mut graph = OnnxGraph::new("redeem_foundation_encoder_backbone");
+    for input in task.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    graph.add_input(
+        "residue_embeddings",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from(metadata.model.peptide.model_dim),
+        ]),
+    );
+    graph.add_input(
+        "relative_pair_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from(metadata.model.peptide.atom_feature_dim),
+        ]),
+    );
+    graph.add_input(
+        "relative_pair_features",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from(1usize),
+            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from(6usize),
+        ]),
+    );
+    graph.add_input(
+        "token_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(metadata.model.peptide.max_sequence_len + 4)]),
+    );
+    graph.add_input(
+        "pair_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+        ]),
+    );
+    splice_encoder_graph(
+        &mut graph,
+        &task,
+        "contextual_task_tokens",
+        HashMap::from([
+            ("charge".into(), "charge".into()),
+            ("charge_present".into(), "charge_present".into()),
+            ("precursor_mz".into(), "precursor_mz".into()),
+            ("precursor_mz_present".into(), "precursor_mz_present".into()),
+            ("nce".into(), "nce".into()),
+            ("nce_present".into(), "nce_present".into()),
+            ("instrument_ids".into(), "instrument_ids".into()),
+            ("instrument_present".into(), "instrument_present".into()),
+        ]),
+        HashMap::from([("contextual_task_tokens".into(), "contextual_task_tokens".into())]),
+    );
+    splice_encoder_graph(
+        &mut graph,
+        &post,
+        "post_encoder",
+        HashMap::from([
+            ("contextual_task_tokens".into(), "contextual_task_tokens".into()),
+            ("residue_embeddings".into(), "residue_embeddings".into()),
+            ("relative_pair_chemistry".into(), "relative_pair_chemistry".into()),
+            ("relative_pair_features".into(), "relative_pair_features".into()),
+            ("token_mask".into(), "token_mask".into()),
+            ("pair_mask".into(), "pair_mask".into()),
+        ]),
+        HashMap::from([
+            ("normalized_hidden".into(), "normalized_hidden".into()),
+            ("pair_state".into(), "pair_state".into()),
+        ]),
+    );
+    Ok(graph)
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
