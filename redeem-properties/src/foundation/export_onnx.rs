@@ -5733,6 +5733,43 @@ mod tests {
         ] {
             assert!(graph.has_initializer(name));
         }
+        assert_eq!(
+            graph
+                .initializers()
+                .iter()
+                .find(|initializer| initializer.tensor.name == "task.ms2_instrument_embedding")
+                .unwrap()
+                .tensor
+                .dims,
+            vec![vocab as i64, 32]
+        );
+        assert_eq!(
+            graph
+                .initializers()
+                .iter()
+                .find(|initializer| initializer.tensor.name == "task.ms2_context")
+                .unwrap()
+                .tensor
+                .dims,
+            vec![model_dim as i64, 37]
+        );
+        for (name, expected) in [
+            ("scale.charge", 6.0f32),
+            ("scale.mz", 1000.0f32),
+            ("scale.mass", 3000.0f32),
+            ("scale.nce", 100.0f32),
+        ] {
+            let initializer = graph
+                .initializers()
+                .iter()
+                .find(|initializer| initializer.tensor.name == name)
+                .unwrap();
+            assert_eq!(initializer.tensor.dims, Vec::<i64>::new());
+            assert_eq!(
+                f32::from_le_bytes(initializer.tensor.raw_data[..4].try_into().unwrap()),
+                expected
+            );
+        }
         assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
         assert!(graph.nodes().iter().any(|node| node.op_type == "Div"));
     }
@@ -6469,5 +6506,21 @@ mod tests {
         assert!(graph.has_initializer("context_scale_charge"));
         assert!(graph.has_initializer("context_scale_mz"));
         assert!(graph.has_initializer("context_scale_nce"));
+        for (name, expected) in [
+            ("context_scale_charge", 6.0f32),
+            ("context_scale_mz", 2000.0f32),
+            ("context_scale_nce", 50.0f32),
+        ] {
+            let initializer = graph
+                .initializers()
+                .iter()
+                .find(|initializer| initializer.tensor.name == name)
+                .unwrap();
+            assert_eq!(initializer.tensor.dims, Vec::<i64>::new());
+            assert_eq!(
+                f32::from_le_bytes(initializer.tensor.raw_data[..4].try_into().unwrap()),
+                expected
+            );
+        }
     }
 }
