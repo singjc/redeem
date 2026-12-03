@@ -72,8 +72,7 @@ pub use chemistry::{
 
 pub use config::{
     FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
-    FOUNDATION_V3_FIXTURE_SHAPE,
+    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138, FOUNDATION_V3_FIXTURE_SHAPE,
 };
 
 pub use collate::{
@@ -127,8 +126,10 @@ pub use experiment::{
 };
 
 pub use export::{
-    prepare_foundation_forward_export, FoundationExportManifest, FOUNDATION_EXPORT_BACKEND,
-    FOUNDATION_EXPORT_MODEL_FAMILY, FOUNDATION_EXPORT_SCHEMA_VERSION,
+    prepare_foundation_forward_export, FoundationExportManifest,
+    FoundationExportTargetNormalization, FoundationExportTargetStandardization,
+    FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY,
+    FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE, FOUNDATION_EXPORT_SCHEMA_VERSION,
 };
 #[cfg(feature = "onnx-export")]
 pub use export_onnx::{

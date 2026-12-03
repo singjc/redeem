@@ -25,8 +25,9 @@ use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
     build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
-    FoundationEncoderExportBoundary, FoundationEncoderExportOutputs, FoundationExportContext,
-    FoundationExportInitializers, FoundationModelExport, FoundationTensorTable,
+    native_checkpoint_export_name, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs,
+    FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
+    FoundationTensorTable,
 };
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
@@ -534,9 +535,16 @@ impl FoundationModel {
     }
 
     /// Return the deployment manifest owned by this model instance.
+    ///
+    /// The manifest records that `rt`/`ccs` are emitted train-standardized and carries the
+    /// checkpoint's RT/CCS mean and standard deviation. Fails closed when either is missing.
     #[cfg(feature = "onnx-export")]
-    pub fn export_manifest(&self) -> FoundationExportManifest {
-        FoundationExportManifest::for_model(&self.config)
+    pub fn export_manifest(&self) -> Result<FoundationExportManifest> {
+        FoundationExportManifest::for_checkpoint(&FoundationCheckpointMetadata::new(
+            self.config.clone(),
+            self.normalization,
+            self.instrument_names.clone(),
+        ))
     }
 
     /// Export the model-owned forward boundary using the canonical model metadata.
@@ -555,7 +563,7 @@ impl FoundationModel {
             self.normalization,
             self.instrument_names.clone(),
         );
-        let manifest = self.export_manifest();
+        let manifest = FoundationExportManifest::for_model(&self.config);
         manifest
             .validate_against(&metadata)
             .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
@@ -578,7 +586,7 @@ impl FoundationModel {
             self.instrument_names.clone(),
         );
         self.export_manifest()
-            .validate_against(&metadata)
+            .and_then(|manifest| manifest.validate_against(&metadata))
             .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
         build_foundation_forward_graph_from_tensors(&metadata, tensors)
     }
@@ -598,20 +606,10 @@ impl FoundationModel {
         let tensors = data
             .iter()
             .filter_map(|(name, variable)| {
-                let export_name = name
-                    .strip_prefix("peptide.encoder.")
-                    .or_else(|| name.strip_prefix("peptide."))?;
-                let export_name = if export_name.starts_with("task.")
-                    || export_name == "specialists.ms2.instrument_embedding.weight"
-                {
-                    export_name
-                        .strip_suffix(".weight")
-                        .unwrap_or(export_name)
-                        .to_owned()
-                } else {
-                    export_name.to_owned()
-                };
-                Some((export_name, variable.as_tensor().clone()))
+                Some((
+                    native_checkpoint_export_name(name)?,
+                    variable.as_tensor().clone(),
+                ))
             })
             .collect::<HashMap<_, _>>();
         self.export_forward_onnx_with_tensors(&FoundationTensorTable::from_tensors(tensors))
@@ -651,16 +649,16 @@ impl FoundationModel {
             ));
         };
         let boundary = model.encoder_export_boundary();
-        let manifest = self.export_manifest();
+        let manifest = FoundationExportManifest::for_model(&self.config);
         let input_names: [String; 13] =
             manifest
                 .input_names
                 .try_into()
                 .map_err(|names: Vec<String>| {
-                candle_onnx_export::Error::InvalidGraph(format!(
-                    "Foundation export manifest has {} inputs, expected 13",
-                    names.len()
-                ))
+                    candle_onnx_export::Error::InvalidGraph(format!(
+                        "Foundation export manifest has {} inputs, expected 13",
+                        names.len()
+                    ))
                 })?;
         Ok(FoundationEncoderExportBoundary {
             input_names,
@@ -895,7 +893,9 @@ impl FoundationModel {
         }
         let batch = self.peptide_collator.collate(records, &self.device, 0)?;
         let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
-            anyhow::bail!("foundation parity snapshot requires the production pair/task-token backbone");
+            anyhow::bail!(
+                "foundation parity snapshot requires the production pair/task-token backbone"
+            );
         };
         let (
             chemistry_targets,
@@ -924,11 +924,25 @@ impl FoundationModel {
             normalized_hidden_0,
             normalized_pair_0,
         ) = model.forward_parity_intermediates_t(&batch.input, &batch.context, false)?;
-        let rt_embedding = normalized_hidden.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?;
-        let ccs_embedding = normalized_hidden.narrow(1, 1, 1)?.squeeze(1)?.contiguous()?;
-        let ms2_embedding = normalized_hidden.narrow(1, 2, 1)?.squeeze(1)?.contiguous()?;
-        let global_embedding = normalized_hidden.narrow(1, 3, 1)?.squeeze(1)?.contiguous()?;
-        let residue_embeddings = normalized_hidden.narrow(1, 4, normalized_hidden.dims3()?.1 - 4)?.contiguous()?;
+        let rt_embedding = normalized_hidden
+            .narrow(1, 0, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let ccs_embedding = normalized_hidden
+            .narrow(1, 1, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let ms2_embedding = normalized_hidden
+            .narrow(1, 2, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let global_embedding = normalized_hidden
+            .narrow(1, 3, 1)?
+            .squeeze(1)?
+            .contiguous()?;
+        let residue_embeddings = normalized_hidden
+            .narrow(1, 4, normalized_hidden.dims3()?.1 - 4)?
+            .contiguous()?;
         Ok(FoundationEncoderParitySnapshot {
             atom_features: batch.input.atom_features,
             adjacency: batch.input.adjacency,
@@ -1438,17 +1452,46 @@ mod tests {
     }
 
     #[cfg(feature = "onnx-export")]
+    fn standardized_export_normalization() -> FoundationTargetNormalizationConfig {
+        let mut normalization = FoundationTargetNormalizationConfig::default();
+        for (target, mean, sd) in [
+            (&mut normalization.rt, 50.0, 20.0),
+            (&mut normalization.ccs, 450.0, 100.0),
+        ] {
+            target.strategy =
+                super::super::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
+            target.mean = Some(mean);
+            target.standard_deviation = Some(sd);
+            target.label_count = 1;
+        }
+        normalization
+    }
+
+    #[cfg(feature = "onnx-export")]
     #[test]
     fn model_owned_export_manifest_matches_model_configuration() {
         let config = compact_v4_config();
-        let model = FoundationModel::new(
+        let unresolved = FoundationModel::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
         .unwrap();
-        let manifest = model.export_manifest();
+        assert!(unresolved.export_manifest().is_err());
+        assert!(unresolved.export_forward_onnx_from_weights().is_err());
+        let model = FoundationModel::new(
+            config.clone(),
+            standardized_export_normalization(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let manifest = model.export_manifest().unwrap();
+        let recorded = manifest.target_normalization.unwrap();
+        assert_eq!(recorded.rt.mean, 50.0);
+        assert_eq!(recorded.ccs.standard_deviation, 100.0);
+        assert_eq!(manifest.regression_output_space, "train-standardized");
 
         assert_eq!(manifest.sequence_length, config.peptide.max_sequence_len);
         assert_eq!(
@@ -1484,7 +1527,7 @@ mod tests {
         let config = compact_v4_config();
         let model = FoundationModel::new(
             config,
-            FoundationTargetNormalizationConfig::default(),
+            standardized_export_normalization(),
             vec!["unknown".into()],
             Device::Cpu,
         )
@@ -1501,6 +1544,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             model
                 .export_manifest()
+                .unwrap()
                 .input_names
                 .iter()
                 .map(String::as_str)
@@ -1566,7 +1610,7 @@ mod tests {
         let initializers = FoundationExportInitializers::default();
         let context = FoundationExportContext::new(&metadata, &initializers);
         let mut graph = context.build_atom_input_graph();
-        let expected_inputs = model.export_manifest().input_names;
+        let expected_inputs = FoundationExportManifest::for_model(model.config()).input_names;
         assert_eq!(
             graph
                 .inputs()
@@ -1949,7 +1993,10 @@ mod tests {
 
         let device = Device::Cpu;
         let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
-        let spectrum = model.spectrum_collator.collate(&[spectrum], &device).unwrap();
+        let spectrum = model
+            .spectrum_collator
+            .collate(&[spectrum], &device)
+            .unwrap();
         let peptide = model
             .peptide_collator
             .collate(std::slice::from_ref(&record), &device, 0)
