@@ -82,7 +82,9 @@ impl AndesPeptideForm {
         batch.nce = vec![context.nce.unwrap_or_default()];
         batch.nce_present = vec![context.nce.is_some() as u8 as f32];
         batch.instrument_ids = vec![context.instrument_id.unwrap_or_default()];
-        batch.instrument_present = vec![context.instrument_id.is_some() as u8 as f32];
+        // Matches the training collator: id 0 is the learned unknown category.
+        batch.instrument_present =
+            vec![context.instrument_id.is_some_and(|id| id > 0) as u8 as f32];
         batch.validate().map_err(anyhow::Error::msg)?;
         Ok(batch)
     }
@@ -162,6 +164,27 @@ mod tests {
         assert_eq!(batch.precursor_mz_present, vec![0.0]);
         assert_eq!(batch.nce_present, vec![0.0]);
         assert_eq!(batch.instrument_present, vec![0.0]);
+    }
+
+    #[test]
+    fn instrument_id_zero_is_the_unknown_category() {
+        let form = |instrument_id| AndesPeptideForm {
+            sequence: Some("PEPTIDE".into()),
+            context: TrainingContext {
+                instrument_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = FoundationConfig::default();
+        let unknown = form(Some(0))
+            .into_foundation_tensors(config.clone())
+            .unwrap();
+        assert_eq!(unknown.instrument_ids, vec![0]);
+        assert_eq!(unknown.instrument_present, vec![0.0]);
+        let known = form(Some(2)).into_foundation_tensors(config).unwrap();
+        assert_eq!(known.instrument_ids, vec![2]);
+        assert_eq!(known.instrument_present, vec![1.0]);
     }
 
     #[test]
