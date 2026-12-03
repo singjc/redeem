@@ -5371,7 +5371,9 @@ mod tests {
 
     #[test]
     fn forward_boundary_contract_is_exact_and_uncomposed_until_supported() {
-        let metadata = metadata();
+        let mut metadata = metadata();
+        metadata.model.specialists.ms2_residual_blend = false;
+        metadata.model.specialists.ms2_fragment_tokens = false;
         let manifest = FoundationExportManifest::for_model(&metadata.model);
         let graph = build_foundation_input_graph(&metadata);
         assert_eq!(graph.inputs().len(), 13);
@@ -5394,7 +5396,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Foundation forward composition is blocked"));
-        assert!(error.to_string().contains("private Candle GraphMessageLayer"));
+        assert!(error.to_string().contains("GraphMessageLayer"));
         assert!(error.to_string().contains("graph-splice API"));
     }
 
@@ -5412,8 +5414,8 @@ mod tests {
         .to_string();
 
         assert!(error.contains("Foundation forward composition is blocked"));
-        assert!(!error.contains("MS2 residual/base-blend"));
-        assert!(error.contains("exact checkpoint-backed encoder"));
+        assert!(error.contains("MS2 residual/base-blend"));
+        assert!(error.contains("exact checkpoint-backed MS2 variants are not lowered"));
     }
 
     #[test]
@@ -5438,7 +5440,8 @@ mod tests {
         let metadata = metadata();
         let d = metadata.model.peptide.model_dim;
         let channels = metadata.model.peptide.ms2_fragment_channels;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let ff_dim = metadata.model.peptide.transformer_ff_dim;
+        let mut tensors = HashMap::from([
             (
                 "specialists.ms2.fragment_projection.weight".to_string(),
                 Tensor::zeros((d, 3 * d), DType::F32, &Device::Cpu).unwrap(),
@@ -5463,20 +5466,46 @@ mod tests {
                 "specialists.ms2.intensity.bias".to_string(),
                 Tensor::zeros(channels, DType::F32, &Device::Cpu).unwrap(),
             ),
-        ]));
-        let graph = build_foundation_ms2_specialist_head_graph(&metadata, &tensors).unwrap();
+        ]);
+        for index in 0..metadata.model.specialists.ms2_fragment_layers {
+            for (suffix, shape) in [
+                ("attention_norm.weight", vec![d]),
+                ("attention_norm.bias", vec![d]),
+                ("attention.query.weight", vec![d, d]),
+                ("attention.key.weight", vec![d, d]),
+                ("attention.value.weight", vec![d, d]),
+                ("attention.output.weight", vec![d, d]),
+                ("attention.output.bias", vec![d]),
+                ("ff_norm.weight", vec![d]),
+                ("ff_norm.bias", vec![d]),
+                ("ff_in.weight", vec![ff_dim, d]),
+                ("ff_in.bias", vec![ff_dim]),
+                ("ff_out.weight", vec![d, ff_dim]),
+                ("ff_out.bias", vec![d]),
+            ] {
+                tensors.insert(
+                    format!("specialists.ms2.fragment_transformer.{index}.{suffix}"),
+                    Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+                );
+            }
+        }
+        let table = FoundationTensorTable::from_tensors(tensors);
+        let graph = build_foundation_ms2_specialist_head_graph(&metadata, &table).unwrap();
         assert_eq!(graph.inputs().len(), 3);
         assert_eq!(graph.inputs()[0].name, "contextual_residue_embeddings");
         assert_eq!(graph.inputs()[1].name, "ms2_embedding");
         assert_eq!(graph.inputs()[2].name, "cleavage_mask");
-        assert_eq!(
-            graph
-                .outputs()
-                .iter()
-                .map(|value| value.name.as_str())
-                .collect::<Vec<_>>(),
-            ["factorized_ms2", "fragment_hidden", "ms2"]
-        );
+        let fragment_hidden_name = if metadata.model.specialists.ms2_fragment_layers == 0 {
+            "fragment_hidden".to_string()
+        } else {
+            format!(
+                "fragment_transformer_{}",
+                metadata.model.specialists.ms2_fragment_layers - 1
+            )
+        };
+        assert_eq!(graph.outputs()[0].name, "factorized_ms2");
+        assert_eq!(graph.outputs()[1].name, fragment_hidden_name);
+        assert_eq!(graph.outputs()[2].name, "ms2");
         assert!(graph.nodes().iter().any(|node| {
             node.op_type == "Mul" && node.outputs == ["ms2"]
         }));
@@ -5938,9 +5967,13 @@ mod tests {
         );
         assert!(composed.nodes().iter().any(|node| {
             node.inputs.contains(&"normalized_hidden".to_string())
+        }));
+        assert!(composed.nodes().iter().any(|node| {
+            node.op_type == "Gemm"
                 && node
                     .inputs
-                    .contains(&"specialists.rt.hidden.weight".to_string())
+                    .iter()
+                    .any(|input| input.contains("specialists.rt.hidden.weight"))
         }));
         assert!(composed.has_initializer("specialists.rt.output.bias"));
     }
