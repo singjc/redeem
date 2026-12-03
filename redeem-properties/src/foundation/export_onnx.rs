@@ -3384,6 +3384,61 @@ pub(crate) fn append_residue_sequence_reshape(
     Ok(())
 }
 
+/// Compose the atom-residue chemistry path with sequence identity and masking.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn build_foundation_public_residue_encoder_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let chemistry = build_foundation_atom_residue_graph(metadata, tensors)?;
+    let sequence = build_foundation_residue_embedding_graph(metadata, tensors)?;
+    let mut graph = OnnxGraph::new("redeem_foundation_public_residue_encoder");
+    for input in chemistry.inputs() {
+        graph.add_input(&input.name, input.elem_type, input.shape.clone());
+    }
+    graph.add_input(
+        "residue_ids",
+        TensorElementType::Uint32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len),
+        ]),
+    );
+    graph.add_input(
+        "residue_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len),
+        ]),
+    );
+    splice_encoder_graph(
+        &mut graph,
+        &chemistry,
+        "atom_residue",
+        HashMap::from([
+            ("atom_features_flat".into(), "atom_features_flat".into()),
+            ("adjacency".into(), "adjacency".into()),
+            ("atom_mask".into(), "atom_mask".into()),
+            ("raw_chemistry".into(), "raw_chemistry".into()),
+        ]),
+        HashMap::from([("residue_chemistry".into(), "residue_chemistry_flat".into())]),
+    );
+    append_residue_sequence_reshape(&mut graph, metadata, "residue_chemistry_flat", "residue_chemistry")?;
+    splice_encoder_graph(
+        &mut graph,
+        &sequence,
+        "sequence_embedding",
+        HashMap::from([
+            ("residue_chemistry".into(), "residue_chemistry".into()),
+            ("residue_ids".into(), "residue_ids".into()),
+            ("residue_mask".into(), "residue_mask".into()),
+        ]),
+        HashMap::from([("residue_embeddings".into(), "residue_embeddings".into())]),
+    );
+    Ok(graph)
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
