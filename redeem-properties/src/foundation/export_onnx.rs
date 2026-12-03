@@ -3507,6 +3507,38 @@ pub(crate) fn append_rt_specialist_output(
     Ok(())
 }
 
+/// Append the checkpoint-backed mobility/CCS specialist at its native representation boundary.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_ccs_specialist_output(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    ccs_embedding: &str,
+    global_embedding: &str,
+    residue_embeddings: &str,
+    pair_embeddings: &str,
+    residue_mask: &str,
+    ccs_context: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_ccs_specialist_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "ccs_specialist",
+        HashMap::from([
+            ("ccs_embedding".into(), ccs_embedding.into()),
+            ("global_embedding".into(), global_embedding.into()),
+            ("residue_embeddings".into(), residue_embeddings.into()),
+            ("pair_embeddings".into(), pair_embeddings.into()),
+            ("residue_mask".into(), residue_mask.into()),
+            ("ccs_context".into(), ccs_context.into()),
+        ]),
+        HashMap::from([("ccs".into(), output.into())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
