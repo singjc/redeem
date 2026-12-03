@@ -3358,6 +3358,32 @@ pub(crate) fn build_foundation_atom_residue_graph(
     Ok(graph)
 }
 
+/// Reshape flattened residue chemistry `[B*L,D]` into the sequence contract `[B,L,D]`.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_residue_sequence_reshape(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    input: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let shape_name = "residue_sequence_shape";
+    let shape = TensorData::from_i64(
+        shape_name,
+        &[3],
+        &[-1, metadata.model.peptide.max_sequence_len as i64, metadata.model.peptide.model_dim as i64],
+    )
+    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+    graph.add_initializer(shape);
+    add_raw_node(
+        graph,
+        "Reshape",
+        output,
+        vec![input.to_string(), shape_name.to_string()],
+        vec![],
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
