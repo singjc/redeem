@@ -20,7 +20,7 @@ use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 
 #[cfg(feature = "onnx-export")]
-use super::export_onnx::{FoundationExportContext, FoundationTensorTable};
+use super::export_onnx::{FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable};
 #[cfg(feature = "onnx-export")]
 use candle_onnx_export::OnnxGraph;
 
@@ -1339,7 +1339,7 @@ impl PairTaskPeptideModel {
         _graph: &mut OnnxGraph,
         _context: &FoundationExportContext<'_>,
         tensors: &FoundationTensorTable,
-    ) -> candle_onnx_export::Result<()> {
+    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
         // Validate the checkpoint handle before touching the destination graph.  The native
         // encoder lowering is not implemented yet, but accepting an unvalidated table here would
         // make a future partial lowering capable of silently producing a graph with missing or

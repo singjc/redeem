@@ -24,7 +24,7 @@ use super::diffusion::{
 use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
-    export_foundation_forward_graph, FoundationEncoderExportBoundary, FoundationExportContext,
+    export_foundation_forward_graph, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs, FoundationExportContext,
     FoundationExportInitializers, FoundationModelExport, FoundationTensorTable,
 };
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
@@ -567,7 +567,7 @@ impl FoundationModel {
         graph: &mut candle_onnx_export::OnnxGraph,
         context: &FoundationExportContext<'_>,
         tensors: &FoundationTensorTable,
-    ) -> candle_onnx_export::Result<()> {
+    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
         let _ = self.encoder_export_boundary(context)?;
         let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
             return Err(candle_onnx_export::Error::InvalidGraph(

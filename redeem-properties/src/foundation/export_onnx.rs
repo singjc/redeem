@@ -47,6 +47,18 @@ pub struct FoundationEncoderExportBoundary {
     pub checkpoint_prefix: String,
 }
 
+/// Named values returned by the model-owned encoder lowering.
+///
+/// Keeping these handles explicit prevents callers from guessing intermediate names when the
+/// private encoder is spliced into the 13-input forward graph.
+#[cfg(feature = "onnx-export")]
+#[derive(Debug, Clone)]
+pub(crate) struct FoundationEncoderExportOutputs {
+    pub(crate) normalized_hidden: Value,
+    pub(crate) pair_state: Value,
+    pub(crate) token_mask: Value,
+}
+
 impl FoundationTensorTable {
     pub fn from_safetensors(path: impl AsRef<Path>, device: &Device) -> candle_core::Result<Self> {
         Ok(Self::from_tensors(candle_core::safetensors::load(
