@@ -25,7 +25,7 @@ impl Default for FoundationFeaturizerConfig {
     fn default() -> Self {
         Self {
             max_sequence_len: 64,
-            max_atoms_per_residue: 20,
+            max_atoms_per_residue: 24,
             atom_feature_dim: 12,
         }
     }
