@@ -8,8 +8,14 @@ license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
-candle-core = { version = "0.8.4", default-features = false }
+candle-core = { version = "0.8.4", default-features = false, optional = true }
 serde = { version = "1.0", features = ["derive"] }
+
+[features]
+default = ["candle"]
+# Candle tensor output (`PeptideGraphFeaturizer::featurize`). Disable for a dependency-light
+# featurizer that only produces plain `Vec` payloads (`featurize_data`), e.g. for ONNX hosts.
+candle = ["dep:candle-core"]
 
 [lib]
 path = "src/lib.rs"

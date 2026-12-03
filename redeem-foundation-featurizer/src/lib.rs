@@ -9,9 +9,11 @@ pub use chemistry::{
     ExactGraphModification, FoundationModificationDefinition, ModificationAttachmentSite,
 };
 pub use featurize::{
-    exact_graph_modification_for, residue_token_id, FoundationBatch, FoundationModification,
+    exact_graph_modification_for, residue_token_id, FeaturizerError, FoundationModification,
     FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
 };
+#[cfg(feature = "candle")]
+pub use featurize::FoundationBatch;
 
 /// Shape-only configuration required by the graph featurizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

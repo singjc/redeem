@@ -5,7 +5,33 @@ use super::chemistry::{
     ATOM_FEATURE_DIM,
 };
 use crate::FoundationFeaturizerConfig;
-use candle_core::{DType, Device, Result, Tensor};
+#[cfg(feature = "candle")]
+use candle_core::{DType, Device, Tensor};
+
+/// Error raised by the featurizer (invalid configuration or unencodable peptide).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaturizerError(pub String);
+
+impl std::fmt::Display for FeaturizerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FeaturizerError {}
+
+#[cfg(feature = "candle")]
+impl From<FeaturizerError> for candle_core::Error {
+    fn from(e: FeaturizerError) -> Self {
+        candle_core::Error::Msg(e.0)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, FeaturizerError>;
+
+macro_rules! bail {
+    ($($t:tt)*) => { return Err(FeaturizerError(format!($($t)*))) };
+}
 use serde::{Deserialize, Serialize};
 
 /// Chemical scope of a peptide modification.
@@ -152,7 +178,7 @@ pub struct FoundationTensorBatch {
 impl FoundationTensorBatch {
     pub fn validate(&self) -> Result<()> {
         let overflow = || {
-            candle_core::Error::Msg(format!(
+            FeaturizerError(format!(
                 "Foundation tensor declared shape overflows usize: batch {} x seq {} x atoms {} x features {}",
                 self.batch_size,
                 self.max_sequence_len,
@@ -202,7 +228,7 @@ impl FoundationTensorBatch {
             self.instrument_present.len(),
         ];
         if expected != actual {
-            candle_core::bail!(
+            bail!(
                 "Foundation tensor payload lengths do not match declared shapes: expected {:?}, got {:?}",
                 expected,
                 actual
@@ -213,6 +239,7 @@ impl FoundationTensorBatch {
 }
 
 /// Tensorized peptide batch used by [`crate::foundation::PeptideFoundationEncoder`].
+#[cfg(feature = "candle")]
 #[derive(Debug, Clone)]
 pub struct FoundationBatch {
     /// Atom descriptors with shape `[batch, residues, atoms, atom_features]`.
@@ -227,6 +254,14 @@ pub struct FoundationBatch {
     pub residue_mask: Tensor,
 }
 
+struct Dense {
+    atom_features: Vec<f32>,
+    adjacency: Vec<f32>,
+    atom_mask: Vec<f32>,
+    residue_ids: Vec<u32>,
+    residue_mask: Vec<f32>,
+}
+
 /// CPU-side featurizer for canonical residue chemistry.
 #[derive(Debug, Clone)]
 pub struct PeptideGraphFeaturizer {
@@ -236,16 +271,35 @@ pub struct PeptideGraphFeaturizer {
 impl PeptideGraphFeaturizer {
     /// Create a featurizer and validate the model configuration.
     pub fn new(config: FoundationFeaturizerConfig) -> Result<Self> {
-        config.validate().map_err(candle_core::Error::Msg)?;
+        config.validate().map_err(FeaturizerError)?;
         Ok(Self { config })
     }
 
     /// Convert a peptide batch into dense graph tensors on `device`.
+    #[cfg(feature = "candle")]
     pub fn featurize(
         &self,
         peptides: &[PeptidoformInput],
         device: &Device,
-    ) -> Result<FoundationBatch> {
+    ) -> candle_core::Result<FoundationBatch> {
+        let (b, l, a, f) = (
+            peptides.len(),
+            self.config.max_sequence_len,
+            self.config.max_atoms_per_residue,
+            self.config.atom_feature_dim,
+        );
+        let d = self.dense(peptides)?;
+        Ok(FoundationBatch {
+            atom_features: Tensor::from_vec(d.atom_features, (b, l, a, f), device)?,
+            adjacency: Tensor::from_vec(d.adjacency, (b, l, a, a), device)?,
+            atom_mask: Tensor::from_vec(d.atom_mask, (b, l, a), device)?,
+            residue_ids: Tensor::from_vec(d.residue_ids, (b, l), device)?.to_dtype(DType::U32)?,
+            residue_mask: Tensor::from_vec(d.residue_mask, (b, l), device)?,
+        })
+    }
+
+    /// Dense row-major graph arrays of a peptide batch.
+    fn dense(&self, peptides: &[PeptidoformInput]) -> Result<Dense> {
         let b = peptides.len();
         let l = self.config.max_sequence_len;
         let a = self.config.max_atoms_per_residue;
@@ -260,7 +314,7 @@ impl PeptideGraphFeaturizer {
         for (batch_idx, peptide) in peptides.iter().enumerate() {
             let residues: Vec<char> = peptide.sequence.chars().collect();
             if residues.len() > l {
-                candle_core::bail!(
+                bail!(
                     "peptide length {} exceeds configured maximum {} for {}",
                     residues.len(),
                     l,
@@ -273,7 +327,7 @@ impl PeptideGraphFeaturizer {
                 .iter()
                 .find(|m| m.residue_index >= residues.len())
             {
-                candle_core::bail!(
+                bail!(
                     "modification residue index {} is outside peptide {} (length {})",
                     m.residue_index,
                     peptide.sequence,
@@ -283,7 +337,7 @@ impl PeptideGraphFeaturizer {
 
             for (residue_idx, residue) in residues.iter().copied().enumerate() {
                 let mut graph = residue_graph(residue).ok_or_else(|| {
-                    candle_core::Error::Msg(format!("unsupported amino acid '{residue}'"))
+                    FeaturizerError(format!("unsupported amino acid '{residue}'"))
                 })?;
                 for modification in peptide
                     .modifications
@@ -297,7 +351,7 @@ impl PeptideGraphFeaturizer {
                     }
                 }
                 if graph.atoms.len() > a {
-                    candle_core::bail!(
+                    bail!(
                         "residue {} at index {} needs {} atom slots, configured maximum is {}",
                         residue,
                         residue_idx,
@@ -332,27 +386,27 @@ impl PeptideGraphFeaturizer {
             }
         }
 
-        Ok(FoundationBatch {
-            atom_features: Tensor::from_vec(atom_features, (b, l, a, f), device)?,
-            adjacency: Tensor::from_vec(adjacency, (b, l, a, a), device)?,
-            atom_mask: Tensor::from_vec(atom_mask, (b, l, a), device)?,
-            residue_ids: Tensor::from_vec(residue_ids, (b, l), device)?.to_dtype(DType::U32)?,
-            residue_mask: Tensor::from_vec(residue_mask, (b, l), device)?,
+        Ok(Dense {
+            atom_features,
+            adjacency,
+            atom_mask,
+            residue_ids,
+            residue_mask,
         })
     }
 
     pub fn featurize_data(&self, peptides: &[PeptidoformInput]) -> Result<FoundationTensorBatch> {
-        let batch = self.featurize(peptides, &Device::Cpu)?;
+        let batch = self.dense(peptides)?;
         let data = FoundationTensorBatch {
             batch_size: peptides.len(),
             max_sequence_len: self.config.max_sequence_len,
             max_atoms_per_residue: self.config.max_atoms_per_residue,
             atom_feature_dim: self.config.atom_feature_dim,
-            atom_features: batch.atom_features.flatten_all()?.to_vec1()?,
-            adjacency: batch.adjacency.flatten_all()?.to_vec1()?,
-            atom_mask: batch.atom_mask.flatten_all()?.to_vec1()?,
-            residue_ids: batch.residue_ids.flatten_all()?.to_vec1()?,
-            residue_mask: batch.residue_mask.flatten_all()?.to_vec1()?,
+            atom_features: batch.atom_features,
+            adjacency: batch.adjacency,
+            atom_mask: batch.atom_mask,
+            residue_ids: batch.residue_ids,
+            residue_mask: batch.residue_mask,
             instrument_ids: vec![0; peptides.len()],
             charge: vec![0.0; peptides.len()],
             charge_present: vec![0.0; peptides.len()],
