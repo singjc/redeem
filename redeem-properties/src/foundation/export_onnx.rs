@@ -3176,6 +3176,26 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
     Ok(graph)
 }
 
+/// Append the checkpoint-backed atom feature projection at the start of the chemistry bridge.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_atom_input_projection(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    atom_features_flat: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_atom_input_gemm_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "atom_input",
+        HashMap::from([("atom_features_flat".to_string(), atom_features_flat.to_string())]),
+        HashMap::from([("atom_hidden".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
