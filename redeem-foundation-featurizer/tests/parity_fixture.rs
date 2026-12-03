@@ -1,6 +1,6 @@
 use redeem_foundation_featurizer::{
     FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
-    PeptideGraphFeaturizer, PeptidoformInput,
+    FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
 };
 
 const CASES: &str = include_str!("../fixtures/cases.tsv");
@@ -84,4 +84,103 @@ fn foundation_v3_fixture_cases_preserve_the_shared_contract() {
     }
 
     assert_eq!(seen, 4);
+}
+
+const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/golden_tensors.tsv");
+
+fn fixture_batch(featurizer: &PeptideGraphFeaturizer, fields: &[&str]) -> FoundationTensorBatch {
+    let modifications = if fields[2].is_empty() {
+        Vec::new()
+    } else {
+        fields[2].split(';').map(parse_modification).collect()
+    };
+    let peptide = PeptidoformInput {
+        sequence: fields[1].to_owned(),
+        modifications,
+    };
+    let mut batch = featurizer.featurize_data(&[peptide]).unwrap();
+    batch.charge[0] = fields[3].parse().unwrap();
+    batch.charge_present[0] = fields[4].parse().unwrap();
+    batch.precursor_mz[0] = fields[5].parse().unwrap();
+    batch.precursor_mz_present[0] = fields[6].parse().unwrap();
+    batch.nce[0] = fields[7].parse().unwrap();
+    batch.nce_present[0] = fields[8].parse().unwrap();
+    batch.instrument_ids[0] = fields[9].parse().unwrap();
+    batch.instrument_present[0] = fields[10].parse().unwrap();
+    batch
+}
+
+/// Sparse golden dump: one `case_id\ttensor\tsize\tindex=value,...` line per tensor.
+/// Only non-zero flat indices are listed; `size` is the full flat length.
+fn golden_dump() -> String {
+    let featurizer = PeptideGraphFeaturizer::new(FoundationFeaturizerConfig {
+        max_sequence_len: 64,
+        max_atoms_per_residue: 24,
+        atom_feature_dim: 12,
+    })
+    .unwrap();
+    let mut out = String::from("case_id\ttensor\tsize\tnonzero_index_value_pairs\n");
+    for row in CASES.lines().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let b = fixture_batch(&featurizer, &fields);
+        let floats: [(&str, &Vec<f32>); 11] = [
+            ("atom_features", &b.atom_features),
+            ("adjacency", &b.adjacency),
+            ("atom_mask", &b.atom_mask),
+            ("residue_mask", &b.residue_mask),
+            ("charge", &b.charge),
+            ("charge_present", &b.charge_present),
+            ("precursor_mz", &b.precursor_mz),
+            ("precursor_mz_present", &b.precursor_mz_present),
+            ("nce", &b.nce),
+            ("nce_present", &b.nce_present),
+            ("instrument_present", &b.instrument_present),
+        ];
+        let mut line = |name: &str, vals: Vec<String>, size: usize| {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                fields[0],
+                name,
+                size,
+                vals.join(",")
+            ));
+        };
+        for (name, v) in [
+            ("residue_ids", &b.residue_ids),
+            ("instrument_ids", &b.instrument_ids),
+        ] {
+            let nz = v
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x != 0)
+                .map(|(i, x)| format!("{i}={x}"))
+                .collect();
+            line(name, nz, v.len());
+        }
+        for (name, v) in floats {
+            let nz = v
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x != 0.0)
+                .map(|(i, x)| format!("{i}={x:e}"))
+                .collect();
+            line(name, nz, v.len());
+        }
+    }
+    out
+}
+
+/// Regenerate with `REDEEM_BLESS_GOLDEN=1 cargo test -p redeem-foundation-featurizer`.
+#[test]
+fn foundation_v3_fixture_golden_tensors_are_stable() {
+    let dump = golden_dump();
+    if std::env::var_os("REDEEM_BLESS_GOLDEN").is_some() {
+        std::fs::write(GOLDEN_PATH, &dump).unwrap();
+    }
+    let golden = std::fs::read_to_string(GOLDEN_PATH)
+        .expect("missing golden; run with REDEEM_BLESS_GOLDEN=1");
+    assert!(
+        golden == dump,
+        "golden tensors drifted; rerun with REDEEM_BLESS_GOLDEN=1 and review"
+    );
 }
