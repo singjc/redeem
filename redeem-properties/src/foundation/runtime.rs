@@ -25,7 +25,7 @@ use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
     export_foundation_forward_graph, FoundationEncoderExportBoundary, FoundationExportContext,
-    FoundationExportInitializers, FoundationModelExport,
+    FoundationExportInitializers, FoundationModelExport, FoundationTensorTable,
 };
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::model::{
@@ -566,6 +566,7 @@ impl FoundationModel {
         &self,
         graph: &mut candle_onnx_export::OnnxGraph,
         context: &FoundationExportContext<'_>,
+        tensors: &FoundationTensorTable,
     ) -> candle_onnx_export::Result<()> {
         let _ = self.encoder_export_boundary(context)?;
         let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
@@ -573,7 +574,7 @@ impl FoundationModel {
                 "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
             ));
         };
-        model.emit_encoder_graph(graph, context)
+        model.emit_encoder_graph(graph, context, tensors)
     }
 
     pub(crate) fn varmap(&self) -> &VarMap {
@@ -1153,7 +1154,7 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     #[test]
     fn production_input_maps_terminal_and_residue_modifications() {
@@ -1297,11 +1298,14 @@ mod tests {
         let input_count = graph.inputs().len();
         let node_count = graph.nodes().len();
 
-        let error = model.emit_encoder_onnx(&mut graph, &context).unwrap_err();
+        let tensors = FoundationTensorTable::from_tensors(HashMap::new());
+        let error = model
+            .emit_encoder_onnx(&mut graph, &context, &tensors)
+            .unwrap_err();
 
         assert!(error
             .to_string()
-            .contains("Foundation encoder graph emission is blocked"));
+            .contains("missing Foundation encoder checkpoint namespace"));
         assert_eq!(graph.inputs().len(), input_count);
         assert_eq!(graph.nodes().len(), node_count);
         assert!(graph.initializers().is_empty());
