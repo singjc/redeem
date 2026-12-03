@@ -71,6 +71,13 @@ fn foundation_v3_fixture_cases_preserve_the_shared_contract() {
         batch.instrument_ids[0] = fields[9].parse().unwrap();
         batch.instrument_present[0] = fields[10].parse().unwrap();
         batch.validate().unwrap();
+        // Training semantics: instrument id 0 is the learned unknown category.
+        assert_eq!(
+            batch.instrument_present[0],
+            f32::from(u8::from(batch.instrument_ids[0] > 0)),
+            "{}: instrument_present must equal (instrument_id > 0)",
+            fields[0]
+        );
         assert_eq!(batch.max_sequence_len, 64);
         assert_eq!(batch.max_atoms_per_residue, 24);
         assert_eq!(batch.atom_feature_dim, 12);
