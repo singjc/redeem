@@ -24,7 +24,7 @@ pub enum FoundationModificationSite {
 /// `unimod_id` preserves canonical modification identity when the source table
 /// provides it.  `mass_delta` is retained for numerical compatibility and as a
 /// fallback for open/unknown mass-shift annotations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundationModification {
     /// Zero-based residue index used by the current residue-local graph.
     ///
@@ -106,7 +106,7 @@ pub fn exact_graph_modification_for(
 }
 
 /// Input peptidoform consumed by the foundation featurizer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeptidoformInput {
     /// Unmodified amino-acid sequence.
     pub sequence: String,
@@ -124,6 +124,53 @@ impl PeptidoformInput {
     }
 }
 
+/// CPU-owned, explicitly typed representation of the Foundation input tensors.
+///
+/// This is the language-neutral boundary for adapters. Shapes are fixed by the
+/// featurizer configuration and values are emitted without inferred charge,
+/// instrument, retention-time, or other context. `residue_ids` is the only
+/// integer tensor; all other tensors are `f32`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationTensorBatch {
+    pub batch_size: usize,
+    pub max_sequence_len: usize,
+    pub max_atoms_per_residue: usize,
+    pub atom_feature_dim: usize,
+    pub atom_features: Vec<f32>,
+    pub adjacency: Vec<f32>,
+    pub atom_mask: Vec<f32>,
+    pub residue_ids: Vec<u32>,
+    pub residue_mask: Vec<f32>,
+}
+
+impl FoundationTensorBatch {
+    pub fn validate(&self) -> Result<()> {
+        let expected = [
+            self.batch_size
+                * self.max_sequence_len
+                * self.max_atoms_per_residue
+                * self.atom_feature_dim,
+            self.batch_size
+                * self.max_sequence_len
+                * self.max_atoms_per_residue
+                * self.max_atoms_per_residue,
+            self.batch_size * self.max_sequence_len * self.max_atoms_per_residue,
+            self.batch_size * self.max_sequence_len,
+            self.batch_size * self.max_sequence_len,
+        ];
+        let actual = [
+            self.atom_features.len(),
+            self.adjacency.len(),
+            self.atom_mask.len(),
+            self.residue_ids.len(),
+            self.residue_mask.len(),
+        ];
+        if expected != actual {
+            candle_core::bail!("Foundation tensor payload lengths do not match declared shapes: expected {:?}, got {:?}", expected, actual);
+        }
+        Ok(())
+    }
+}
 /// Tensorized peptide batch used by [`crate::foundation::PeptideFoundationEncoder`].
 #[derive(Debug, Clone)]
 pub struct FoundationBatch {
@@ -239,6 +286,23 @@ impl PeptideGraphFeaturizer {
             residue_mask: Tensor::from_vec(residue_mask, (b, l), device)?,
         })
     }
+
+    pub fn featurize_data(&self, peptides: &[PeptidoformInput]) -> Result<FoundationTensorBatch> {
+        let batch = self.featurize(peptides, &Device::Cpu)?;
+        let data = FoundationTensorBatch {
+            batch_size: peptides.len(),
+            max_sequence_len: self.config.max_sequence_len,
+            max_atoms_per_residue: self.config.max_atoms_per_residue,
+            atom_feature_dim: self.config.atom_feature_dim,
+            atom_features: batch.atom_features.flatten_all()?.to_vec1()?,
+            adjacency: batch.adjacency.flatten_all()?.to_vec1()?,
+            atom_mask: batch.atom_mask.flatten_all()?.to_vec1()?,
+            residue_ids: batch.residue_ids.flatten_all()?.to_vec1()?,
+            residue_mask: batch.residue_mask.flatten_all()?.to_vec1()?,
+        };
+        data.validate()?;
+        Ok(data)
+    }
 }
 
 /// Stable residue vocabulary used by the learned sequence embedding.
@@ -265,5 +329,42 @@ pub fn residue_token_id(residue: char) -> usize {
         'W' => 19,
         'Y' => 20,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_batch_is_serializable_and_preserves_exact_tensor_payload() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
+        let input = PeptidoformInput::unmodified("ACDK");
+        let batch = featurizer
+            .featurize_data(std::slice::from_ref(&input))
+            .unwrap();
+        batch.validate().unwrap();
+
+        let encoded = serde_yaml::to_string(&batch).unwrap();
+        let decoded: FoundationTensorBatch = serde_yaml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, batch);
+        assert_eq!(decoded.batch_size, 1);
+        assert_eq!(decoded.residue_ids[..4], [1, 2, 3, 9]);
+    }
+
+    #[test]
+    fn typed_batch_rejects_wrong_payload_lengths() {
+        let batch = FoundationTensorBatch {
+            batch_size: 1,
+            max_sequence_len: 1,
+            max_atoms_per_residue: 1,
+            atom_feature_dim: 1,
+            atom_features: vec![],
+            adjacency: vec![0.0],
+            atom_mask: vec![1.0],
+            residue_ids: vec![1],
+            residue_mask: vec![1.0],
+        };
+        assert!(batch.validate().is_err());
     }
 }

@@ -125,7 +125,7 @@ pub use experiment::{
 };
 
 pub use featurize::{
-    FoundationBatch, FoundationModification, FoundationModificationSite, PeptideGraphFeaturizer,
+    FoundationBatch, FoundationModification, FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer,
     PeptidoformInput, exact_graph_modification_for,
 };
 
