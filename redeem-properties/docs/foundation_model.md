@@ -8,7 +8,7 @@ The foundation model predicts three peptide properties:
 - collision cross section (CCS)
 - MS2 fragment intensities
 
-The model trains from scratch. It does not use teacher distillation.
+The full model trains from scratch. A compact student can optionally use the full model as a frozen teacher for RT, CCS, and MS2 distillation. The default training recipe keeps distillation disabled.
 
 ## Architecture
 

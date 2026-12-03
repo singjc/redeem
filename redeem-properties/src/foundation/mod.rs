@@ -187,9 +187,10 @@ pub use identifier_core::{
 };
 
 pub use loss::{
-    FoundationLossWeights, FoundationLosses, FoundationMs2LossConfig, FoundationMs2Losses,
-    FoundationTargets, contrastive_info_nce_loss, foundation_ms2_loss, multi_task_loss,
-    multi_task_loss_with_ms2_config,
+    FoundationDistillationConfig, FoundationDistillationLosses, FoundationLossWeights,
+    FoundationLosses, FoundationMs2LossConfig, FoundationMs2Losses, FoundationTargets,
+    FoundationTeacherOutputs, contrastive_info_nce_loss, foundation_ms2_loss, multi_task_loss,
+    multi_task_loss_with_distillation, multi_task_loss_with_ms2_config,
 };
 
 pub use metadata::{
