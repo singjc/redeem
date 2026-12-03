@@ -3483,6 +3483,30 @@ pub(crate) fn build_foundation_attached_encoder_graph(
     Ok(graph)
 }
 
+/// Append the checkpoint-backed RT specialist to the normalized encoder task-token state.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_rt_specialist_output(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    normalized_hidden: &str,
+    rt_context: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_rt_specialist_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "rt_specialist",
+        HashMap::from([
+            ("hidden".into(), normalized_hidden.into()),
+            ("rt_context".into(), rt_context.into()),
+        ]),
+        HashMap::from([("rt".into(), output.into())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
