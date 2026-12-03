@@ -298,7 +298,7 @@ impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
     ) -> Result<Vec<crate::models::model_interface::PredictionOutput>> {
         let records = inputs
             .iter()
-            .map(super::predictor::prediction_record)
+            .map(super::runtime::prediction_record)
             .collect::<Result<Vec<_>>>()?;
         if records.is_empty() {
             return Ok(Vec::new());

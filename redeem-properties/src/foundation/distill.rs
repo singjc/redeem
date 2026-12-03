@@ -19,9 +19,8 @@ use super::normalization::{
     FoundationTargetNormalizationConfig,
 };
 use super::optimizer::{FoundationAdamW, FoundationAdamWConfig};
-use super::predictor::prediction_record;
 use super::runtime::{
-    FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
+    prediction_record, FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
     FoundationPeptideBackbone, FoundationSpecialistConfig,
 };
 use crate::models::model_interface::{PredictionInput, PredictionModel, PredictionOutput};
@@ -54,6 +53,7 @@ pub fn small_student_config() -> FoundationModelConfig {
         ms2: false,
         mobility_ccs: false,
         ms2_residual_blend: false,
+        ..FoundationSpecialistConfig::default()
     };
     config.auxiliary_supervision_heads = false;
     // The inverse lane is not distilled; keep it minimal so the checkpoint stays small.

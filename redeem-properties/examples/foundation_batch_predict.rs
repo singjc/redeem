@@ -2,8 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::{
-    batch_prediction::BatchPredictionRequest, FoundationModel, FoundationPredictor,
-    FoundationPredictorConfig, ResearchV0520Mobility,
+    batch_prediction::BatchPredictionRequest, FoundationModel, ResearchV0520Mobility,
 };
 use redeem_properties::models::model_interface::PredictionModel;
 use std::{
@@ -83,18 +82,11 @@ fn run() -> Result<()> {
         options.get("--rt-ms2-checkpoint"),
         options.get("--ccs-checkpoint"),
     ) {
-        // Production checkpoints first; else the original v0.52 student + v0.35 teacher.
-        (Some(rt), Some(ccs)) => Some(
-            match FoundationPredictor::load(FoundationPredictorConfig::new(rt, ccs), Device::Cpu) {
-                Ok(p) => Box::new(p) as Box<dyn PredictionModel + Sync>,
-                Err(production) => Box::new(
-                    ResearchV0520Mobility::load(rt.as_ref(), ccs.as_ref(), Device::Cpu)
-                        .with_context(|| {
-                            format!("not a production checkpoint pair either: {production:#}")
-                        })?,
-                ),
-            },
-        ),
+        // A checkpoint pair is the original v0.52 student + v0.35 teacher.
+        (Some(rt), Some(ccs)) => Some(Box::new(
+            ResearchV0520Mobility::load(rt.as_ref(), ccs.as_ref(), Device::Cpu)
+                .context("load v0.52 RT/MS2 + v0.35 CCS research checkpoint pair")?,
+        ) as Box<dyn PredictionModel + Sync>),
         // A single FoundationModel checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
         (Some(rt), None) => Some(Box::new(FoundationModel::load(rt, Device::Cpu).context(
             "--rt-ms2-checkpoint without --ccs-checkpoint must be a FoundationModel checkpoint",

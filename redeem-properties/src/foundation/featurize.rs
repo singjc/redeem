@@ -170,6 +170,7 @@ impl FoundationTensorBatch {
             self.batch_size,
             self.batch_size,
             self.batch_size,
+            self.batch_size,
         ];
         let actual = [
             self.atom_features.len(),

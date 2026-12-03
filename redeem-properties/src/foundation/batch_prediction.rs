@@ -1,5 +1,5 @@
 //! Versioned YAML boundary for subprocess callers. No transport dependencies.
-use super::{predictor::prediction_record, FoundationModel, ObservedSpectrumPeak};
+use super::{runtime::prediction_record, FoundationModel, ObservedSpectrumPeak};
 use crate::models::model_interface::{
     PredictionInput, PredictionModel, PredictionModification, PredictionModificationSite,
     PredictionOutput,
