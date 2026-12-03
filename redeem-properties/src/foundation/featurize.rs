@@ -124,6 +124,59 @@ impl PeptidoformInput {
     }
 }
 
+/// CPU-owned, explicitly typed Foundation input tensors for language-neutral adapters.
+///
+/// Integer model inputs are represented as `u32` because the production Foundation
+/// artifacts consume ONNX `UINT32` for residue and instrument ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationTensorBatch {
+    pub batch_size: usize,
+    pub max_sequence_len: usize,
+    pub max_atoms_per_residue: usize,
+    pub atom_feature_dim: usize,
+    pub atom_features: Vec<f32>,
+    pub adjacency: Vec<f32>,
+    pub atom_mask: Vec<f32>,
+    pub residue_ids: Vec<u32>,
+    pub residue_mask: Vec<f32>,
+    pub instrument_ids: Vec<u32>,
+}
+
+impl FoundationTensorBatch {
+    pub fn validate(&self) -> Result<()> {
+        let expected = [
+            self.batch_size
+                * self.max_sequence_len
+                * self.max_atoms_per_residue
+                * self.atom_feature_dim,
+            self.batch_size
+                * self.max_sequence_len
+                * self.max_atoms_per_residue
+                * self.max_atoms_per_residue,
+            self.batch_size * self.max_sequence_len * self.max_atoms_per_residue,
+            self.batch_size * self.max_sequence_len,
+            self.batch_size * self.max_sequence_len,
+            self.batch_size,
+        ];
+        let actual = [
+            self.atom_features.len(),
+            self.adjacency.len(),
+            self.atom_mask.len(),
+            self.residue_ids.len(),
+            self.residue_mask.len(),
+            self.instrument_ids.len(),
+        ];
+        if expected != actual {
+            candle_core::bail!(
+                "Foundation tensor payload lengths do not match declared shapes: expected {:?}, got {:?}",
+                expected,
+                actual
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Tensorized peptide batch used by [`crate::foundation::PeptideFoundationEncoder`].
 #[derive(Debug, Clone)]
 pub struct FoundationBatch {
@@ -238,6 +291,24 @@ impl PeptideGraphFeaturizer {
             residue_ids: Tensor::from_vec(residue_ids, (b, l), device)?.to_dtype(DType::U32)?,
             residue_mask: Tensor::from_vec(residue_mask, (b, l), device)?,
         })
+    }
+
+    pub fn featurize_data(&self, peptides: &[PeptidoformInput]) -> Result<FoundationTensorBatch> {
+        let batch = self.featurize(peptides, &Device::Cpu)?;
+        let data = FoundationTensorBatch {
+            batch_size: peptides.len(),
+            max_sequence_len: self.config.max_sequence_len,
+            max_atoms_per_residue: self.config.max_atoms_per_residue,
+            atom_feature_dim: self.config.atom_feature_dim,
+            atom_features: batch.atom_features.flatten_all()?.to_vec1()?,
+            adjacency: batch.adjacency.flatten_all()?.to_vec1()?,
+            atom_mask: batch.atom_mask.flatten_all()?.to_vec1()?,
+            residue_ids: batch.residue_ids.flatten_all()?.to_vec1()?,
+            residue_mask: batch.residue_mask.flatten_all()?.to_vec1()?,
+            instrument_ids: vec![0; peptides.len()],
+        };
+        data.validate()?;
+        Ok(data)
     }
 }
 

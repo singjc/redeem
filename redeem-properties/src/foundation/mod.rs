@@ -155,7 +155,7 @@ pub use export_onnx::{
 };
 pub use featurize::{
     exact_graph_modification_for, FoundationBatch, FoundationModification,
-    FoundationModificationSite, PeptideGraphFeaturizer, PeptidoformInput,
+    FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
 };
 
 pub use fragment_likelihood::{
