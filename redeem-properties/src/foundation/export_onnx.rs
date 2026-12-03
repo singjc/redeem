@@ -3196,6 +3196,29 @@ pub(crate) fn append_atom_input_projection(
     Ok(())
 }
 
+/// Append the native atom-mask broadcast over a four-dimensional atom-hidden tensor.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_atom_mask(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    atom_hidden: &str,
+    atom_mask: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_atom_mask_graph(metadata)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "atom_mask",
+        HashMap::from([
+            ("atom_hidden".to_string(), atom_hidden.to_string()),
+            ("atom_mask".to_string(), atom_mask.to_string()),
+        ]),
+        HashMap::from([("masked_atom_hidden".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
