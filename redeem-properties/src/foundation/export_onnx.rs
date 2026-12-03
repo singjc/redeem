@@ -3016,6 +3016,42 @@ pub(crate) fn append_pair_initialization(
     Ok(())
 }
 
+/// Append the exact pair interaction chain and final residue output normalization.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_pair_interaction_chain(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    task_tokens: &str,
+    residue_embeddings: &str,
+    chemistry: &str,
+    relative_features: &str,
+    token_mask: &str,
+    pair_mask: &str,
+    normalized_hidden: &str,
+    pair_state: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_post_encoder_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "post_encoder",
+        HashMap::from([
+            ("contextual_task_tokens".to_string(), task_tokens.to_string()),
+            ("residue_embeddings".to_string(), residue_embeddings.to_string()),
+            ("relative_pair_chemistry".to_string(), chemistry.to_string()),
+            ("relative_pair_features".to_string(), relative_features.to_string()),
+            ("token_mask".to_string(), token_mask.to_string()),
+            ("pair_mask".to_string(), pair_mask.to_string()),
+        ]),
+        HashMap::from([
+            ("normalized_hidden".to_string(), normalized_hidden.to_string()),
+            ("pair_state".to_string(), pair_state.to_string()),
+        ]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
