@@ -225,6 +225,17 @@ impl Default for FoundationModelConfig {
 }
 
 impl FoundationModelConfig {
+    /// Whether weights saved under `saved` may warm-start a model built from `self`.
+    ///
+    /// The architectures must match exactly, except for `peptide.charge_invariant_rt`: that
+    /// flag only changes the attention mask and the RT specialist context, not any parameter,
+    /// so a historical checkpoint can warm-start a charge-invariant retrain.
+    pub fn warm_start_compatible_with(&self, saved: &Self) -> bool {
+        let mut saved = saved.clone();
+        saved.peptide.charge_invariant_rt = self.peptide.charge_invariant_rt;
+        saved == *self
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.peptide.validate().map_err(anyhow::Error::msg)?;
         self.inverse.validate().map_err(anyhow::Error::msg)?;
@@ -739,8 +750,14 @@ impl FoundationModel {
             );
         }
         let metadata = read_metadata(checkpoint)?;
-        if metadata.model != self.config {
+        if !self.config.warm_start_compatible_with(&metadata.model) {
             anyhow::bail!("foundation warm-start architecture does not match the current model");
+        }
+        if metadata.model.peptide.charge_invariant_rt != self.config.peptide.charge_invariant_rt {
+            eprintln!(
+                "foundation_warm_start charge_invariant_rt checkpoint={} model={}: parameters are shared, forward semantics differ until retrained",
+                metadata.model.peptide.charge_invariant_rt, self.config.peptide.charge_invariant_rt
+            );
         }
         if metadata.instrument_names != self.instrument_names {
             anyhow::bail!(
@@ -1546,6 +1563,64 @@ mod tests {
         // Rows are independent: a charge-less row predicted alone gives the same RT.
         let alone = model.predict_batch(&charge_variant_inputs()[..1]).unwrap();
         assert_eq!(alone[0].rt.unwrap().to_bits(), rt.to_bits());
+    }
+
+    #[test]
+    fn legacy_checkpoint_warm_starts_charge_invariant_model() {
+        let root = std::env::temp_dir().join(format!(
+            "redeem-charge-invariant-warm-start-{}",
+            std::process::id()
+        ));
+        let legacy = deterministic_pair_model(false);
+        let metadata = FoundationCheckpointMetadata::new(
+            legacy.config().clone(),
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+        );
+        legacy.save_checkpoint(&root, &metadata).unwrap();
+        let saved = std::fs::read_to_string(root.join("metadata.yaml")).unwrap();
+        assert!(!saved.contains("charge_invariant_rt"));
+
+        let mut config = legacy.config().clone();
+        config.peptide.charge_invariant_rt = true;
+        let mut invariant = FoundationModel::new(
+            config.clone(),
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+            Device::Cpu,
+        )
+        .unwrap();
+        invariant.load_weights(&root).unwrap();
+        let weights = |model: &FoundationModel| {
+            let data = model.varmap().data().lock().unwrap();
+            let mut names = data.keys().cloned().collect::<Vec<_>>();
+            names.sort();
+            names
+                .iter()
+                .map(|name| {
+                    data[name]
+                        .as_tensor()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(weights(&invariant), weights(&legacy));
+
+        // Any real architecture difference is still rejected.
+        config.peptide.transformer_layers += 1;
+        let mut different = FoundationModel::new(
+            config,
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+            Device::Cpu,
+        )
+        .unwrap();
+        let error = different.load_weights(&root).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(error.to_string().contains("architecture does not match"));
     }
 
     #[test]
