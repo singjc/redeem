@@ -761,6 +761,7 @@ pub fn train_foundation_model(
     )?;
 
     let mut best_validation_loss = f64::INFINITY;
+    let mut patience_reference_loss = f64::INFINITY;
     let mut best_forward_score = f64::INFINITY;
     let mut best_inverse_nll = f64::INFINITY;
     let mut epochs_without_improvement = 0usize;
@@ -941,11 +942,18 @@ pub fn train_foundation_model(
             optional_metric(validation_metrics.generation_sequence_exact_rate),
         );
 
-        let validation_improved =
-            validation_losses.total + training.early_stopping_min_delta < best_validation_loss;
-        if validation_improved {
-            best_validation_loss = validation_losses.total;
+        let step = early_stopping_step(
+            validation_losses.total,
+            training.early_stopping_min_delta,
+            &mut best_validation_loss,
+            &mut patience_reference_loss,
+        );
+        if step.significant {
             epochs_without_improvement = 0;
+        } else if completed_epochs >= training.early_stopping_min_epochs {
+            epochs_without_improvement += 1;
+        }
+        if step.new_best {
             let metadata = checkpoint_metadata(
                 model_config.clone(),
                 normalization,
@@ -955,11 +963,9 @@ pub fn train_foundation_model(
                 best_validation_loss,
             );
             model.save_checkpoint(output_dir, &metadata)?;
-        } else if completed_epochs >= training.early_stopping_min_epochs {
-            epochs_without_improvement += 1;
-            if epochs_without_improvement >= training.early_stopping_patience {
-                break;
-            }
+        }
+        if !step.significant && epochs_without_improvement >= training.early_stopping_patience {
+            break;
         }
     }
 
@@ -969,6 +975,35 @@ pub fn train_foundation_model(
         checkpoint: output_dir.to_path_buf(),
         validation_metrics: validation_metrics_path,
     })
+}
+
+struct EarlyStoppingStep {
+    /// Strictly lower than every earlier loss: save the primary checkpoint.
+    new_best: bool,
+    /// Beat the patience reference by more than `min_delta`: reset patience.
+    significant: bool,
+}
+
+/// Checkpoint selection tracks every strict improvement; patience uses a separate
+/// reference that only moves on improvements larger than `min_delta`.
+fn early_stopping_step(
+    loss: f64,
+    min_delta: f64,
+    best_loss: &mut f64,
+    patience_reference: &mut f64,
+) -> EarlyStoppingStep {
+    let new_best = loss < *best_loss;
+    if new_best {
+        *best_loss = loss;
+    }
+    let significant = loss + min_delta < *patience_reference;
+    if significant {
+        *patience_reference = loss;
+    }
+    EarlyStoppingStep {
+        new_best,
+        significant,
+    }
 }
 
 fn checkpoint_metadata(
@@ -2375,6 +2410,31 @@ fn append_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_stopping_saves_best_checkpoint_below_min_delta() {
+        // min_delta 0.25, patience 2: 0.875 and 0.75 are not significant but are new bests.
+        let (mut best, mut reference, mut stale, mut saved) =
+            (f64::INFINITY, f64::INFINITY, 0usize, None);
+        for loss in [1.0, 0.875, 0.75] {
+            let step = early_stopping_step(loss, 0.25, &mut best, &mut reference);
+            if step.significant {
+                stale = 0;
+            } else {
+                stale += 1;
+            }
+            if step.new_best {
+                saved = Some(loss);
+            }
+            if stale >= 2 {
+                break;
+            }
+        }
+        assert_eq!(stale, 2);
+        assert_eq!(best, 0.75);
+        assert_eq!(saved, Some(0.75));
+        assert_eq!(reference, 1.0);
+    }
 
     #[test]
     fn default_training_config_enables_forward_inverse_and_alignment() {
