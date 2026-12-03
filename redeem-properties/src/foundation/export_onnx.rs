@@ -2907,6 +2907,33 @@ pub(crate) fn splice_encoder_graph(
     compose_fragment(graph, fragment, prefix, input_map, output_map);
 }
 
+/// Append one exact checkpoint-backed graph-message layer to an owning encoder graph.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_graph_message_layer(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    layer: usize,
+    hidden: &str,
+    adjacency: &str,
+    atom_mask: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_graph_message_graph(metadata, tensors, layer)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        &format!("graph_message_{layer}"),
+        HashMap::from([
+            ("atom_hidden".to_string(), hidden.to_string()),
+            ("adjacency".to_string(), adjacency.to_string()),
+            ("atom_mask".to_string(), atom_mask.to_string()),
+        ]),
+        HashMap::from([("masked_atom_hidden".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
