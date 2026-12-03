@@ -102,7 +102,13 @@ impl PairConditionedSelfAttention {
         })
     }
 
-    fn forward(&self, hidden: &Tensor, pair: &Tensor, token_mask: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden: &Tensor,
+        pair: &Tensor,
+        token_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
         let (pair_batch, pair_i, pair_j, pair_dim) = pair.dims4()?;
         if pair_batch != batch || pair_i != tokens || pair_j != tokens || pair_dim != PAIR_DIM {
@@ -154,7 +160,11 @@ impl PairConditionedSelfAttention {
             .unsqueeze(1)?
             .unsqueeze(1)?
             .broadcast_as((batch, self.num_heads, tokens, tokens))?;
-        let probabilities = ops::softmax(&(scores + key_mask)?, D::Minus1)?;
+        let mut scores = (scores + key_mask)?;
+        if let Some(bias) = isolation_bias {
+            scores = scores.broadcast_add(bias)?;
+        }
+        let probabilities = ops::softmax(&scores, D::Minus1)?;
         let context = probabilities
             .matmul(&v)?
             .transpose(1, 2)?
@@ -246,6 +256,7 @@ impl ResiduePairInteractionBlock {
         pair: &Tensor,
         token_mask: &Tensor,
         pair_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
         train: bool,
     ) -> Result<(Tensor, Tensor)> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
@@ -261,7 +272,7 @@ impl ResiduePairInteractionBlock {
         let normalized_pair = self.pair_attention_norm.forward(pair)?;
         let attention = self
             .attention
-            .forward(&normalized_hidden, &normalized_pair, token_mask)?;
+            .forward(&normalized_hidden, &normalized_pair, token_mask, isolation_bias)?;
         let mut hidden = (hidden + self.dropout.forward_t(&attention, train)?)?;
         hidden = mask_token_state(&hidden, token_mask)?;
 
@@ -323,13 +334,19 @@ impl ResiduePairInteractionBlock {
         pair: &Tensor,
         token_mask: &Tensor,
         pair_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
         let attention_norm_hidden = self.residue_attention_norm.forward(hidden)?;
         let attention_norm_pair = self.pair_attention_norm.forward(pair)?;
         let attention = self
             .attention
-            .forward(&attention_norm_hidden, &attention_norm_pair, token_mask)?;
+            .forward(
+                &attention_norm_hidden,
+                &attention_norm_pair,
+                token_mask,
+                isolation_bias,
+            )?;
         let mut hidden_after_attention = (hidden + &attention)?;
         hidden_after_attention = mask_token_state(&hidden_after_attention, token_mask)?;
 
@@ -544,8 +561,16 @@ impl ProductionPairEncoder {
             .unsqueeze(2)?
             .broadcast_mul(&token_mask.unsqueeze(1)?)?;
         let mut pair = self.initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
+        let isolation_bias = self.context_isolation_bias(hidden.device())?;
         for block in &self.interaction_blocks {
-            (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+            (hidden, pair) = block.forward_t(
+                &hidden,
+                &pair,
+                &token_mask,
+                &pair_mask,
+                isolation_bias.as_ref(),
+                train,
+            )?;
         }
         hidden = self.residue_output_norm.forward(&hidden)?;
         hidden = mask_token_state(&hidden, &token_mask)?;
@@ -570,6 +595,19 @@ impl ProductionPairEncoder {
             ms2_embedding,
             pair_embeddings: pair,
         })
+    }
+
+    /// Additive `[T, T]` attention bias that keeps precursor context out of the shared trunk.
+    ///
+    /// Returns `None` unless `charge_invariant_rt` is set. Otherwise every query except the
+    /// CCS and MS2 task tokens gets `-10000` on the CCS and MS2 keys. Pair updates are
+    /// strictly per `(i, j)`, so this mask alone keeps the RT token, global token, residue
+    /// tokens and their pair rows free of charge, m/z, NCE and instrument.
+    fn context_isolation_bias(&self, device: &candle_core::Device) -> Result<Option<Tensor>> {
+        if !self.config.charge_invariant_rt {
+            return Ok(None);
+        }
+        context_isolation_bias(TASK_COUNT + self.config.max_sequence_len, device).map(Some)
     }
 
     fn encode_residues(
@@ -758,8 +796,15 @@ impl NativeRtSpecialist {
         &self,
         representation: &PairRepresentation,
         context: &PrecursorContextBatch,
+        charge_invariant: bool,
     ) -> Result<Tensor> {
         let scalar = specialist_scalar_context(context)?;
+        // Charge-invariant RT sees the all-absent context: zero values and zero presence flags.
+        let scalar = if charge_invariant {
+            scalar.zeros_like()?
+        } else {
+            scalar
+        };
         let features = Tensor::cat(
             &[
                 &representation.rt_embedding,
@@ -1332,6 +1377,24 @@ impl PairAwareMobilitySpecialist {
     }
 }
 
+/// Additive attention bias that blocks every non-context query from the CCS and MS2 task keys.
+pub(crate) fn context_isolation_bias(tokens: usize, device: &candle_core::Device) -> Result<Tensor> {
+    Tensor::from_vec(context_isolation_bias_values(tokens), (tokens, tokens), device)
+}
+
+/// Row-major `[tokens, tokens]` values for [`context_isolation_bias`]; shared with ONNX export.
+pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
+    let mut values = vec![0.0f32; tokens * tokens];
+    for query in 0..tokens {
+        if query == TASK_CCS || query == TASK_MS2 {
+            continue;
+        }
+        values[query * tokens + TASK_CCS] = -10_000.0;
+        values[query * tokens + TASK_MS2] = -10_000.0;
+    }
+    values
+}
+
 fn specialist_scalar_context(context: &PrecursorContextBatch) -> Result<Tensor> {
     let scaled_charge = context.charge.affine(1.0 / 6.0, 0.0)?.unsqueeze(1)?;
     let scaled_mz = context
@@ -1624,6 +1687,7 @@ impl PairTaskPeptideModel {
             .encoder
             .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
         let pair_initial = pair.clone();
+        let isolation_bias = self.encoder.context_isolation_bias(hidden.device())?;
         let mut hidden = hidden;
         let mut hidden_after_interaction_0 = hidden.clone();
         let mut pair_after_interaction_0 = pair.clone();
@@ -1646,11 +1710,24 @@ impl PairTaskPeptideModel {
                     pair_after_update_0,
                     pair_after_transition_0,
                     hidden_after_residue_transition_0,
-                ) = block.forward_parity_t(&hidden, &pair, &token_mask, &pair_mask)?;
+                ) = block.forward_parity_t(
+                    &hidden,
+                    &pair,
+                    &token_mask,
+                    &pair_mask,
+                    isolation_bias.as_ref(),
+                )?;
                 hidden = hidden_after_residue_transition_0.clone();
                 pair = pair_after_transition_0.clone();
             } else {
-                (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+                (hidden, pair) = block.forward_t(
+                    &hidden,
+                    &pair,
+                    &token_mask,
+                    &pair_mask,
+                    isolation_bias.as_ref(),
+                    train,
+                )?;
             }
             match index {
                 0 => {
@@ -1751,7 +1828,7 @@ impl PairTaskPeptideModel {
     )> {
         let representation = self.encoder.forward_t(batch, context, train)?;
         let rt = if let Some(specialist) = &self.rt_specialist {
-            specialist.forward(&representation, context)?
+            specialist.forward(&representation, context, self.config.charge_invariant_rt)?
         } else {
             self.rt_head_output.forward(
                 &self
@@ -2283,6 +2360,88 @@ mod tests {
         let tokens = Tensor::zeros((1, 2, 3), DType::F32, &device)?;
         assert!(blend_native_ms2_with_base(&base, &wrong, &tokens, &gate).is_err());
         Ok(())
+    }
+
+    /// Max |RT| and |CCS| change between an absent context and a full charge-3 context.
+    fn context_sensitivity(
+        charge_invariant_rt: bool,
+        specialists: FoundationSpecialistConfig,
+    ) -> Result<(f32, f32)> {
+        let device = Device::Cpu;
+        let mut config = smoke_config();
+        config.charge_invariant_rt = charge_invariant_rt;
+        let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
+        let peptides = [
+            PeptidoformInput::unmodified("PEPTIDEK"),
+            PeptidoformInput::unmodified("ACDKLMNPQR"),
+        ];
+        let batch = featurizer.featurize(&peptides, &device)?;
+        let absent = PrecursorContextBatch::unknown(2, &device)?;
+        let mut known = PrecursorContextBatch::unknown(2, &device)?;
+        known.charge = Tensor::new(&[3.0f32, 3.0], &device)?;
+        known.charge_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.precursor_mz = Tensor::new(&[310.0f32, 390.0], &device)?;
+        known.precursor_mz_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.nce = Tensor::new(&[28.0f32, 30.0], &device)?;
+        known.nce_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.instrument_ids = Tensor::new(&[3u32, 5], &device)?;
+        known.instrument_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let model = PairTaskPeptideModel::new(config, specialists, false, vb)?;
+        let without = model.forward_t(&batch, &absent, false)?;
+        let with = model.forward_t(&batch, &known, false)?;
+        let max_abs = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+        };
+        Ok((max_abs(&without.rt, &with.rt)?, max_abs(&without.ccs, &with.ccs)?))
+    }
+
+    #[test]
+    fn charge_invariant_rt_ignores_precursor_context_but_ccs_does_not() -> Result<()> {
+        for specialists in [
+            FoundationSpecialistConfig::default(),
+            FoundationSpecialistConfig {
+                enabled: false,
+                ..FoundationSpecialistConfig::default()
+            },
+        ] {
+            let (rt, ccs) = context_sensitivity(true, specialists.clone())?;
+            assert!(rt <= 1.0e-6, "charge-invariant RT moved by {rt}");
+            assert!(ccs > 1.0e-5, "CCS must still see precursor context, moved {ccs}");
+            let (leaky_rt, _) = context_sensitivity(false, specialists)?;
+            assert!(
+                leaky_rt > 1.0e-5,
+                "default model is expected to leak context into RT (moved {leaky_rt})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_isolation_bias_blocks_only_context_keys() {
+        let tokens = TASK_COUNT + 3;
+        let values = context_isolation_bias_values(tokens);
+        for query in 0..tokens {
+            for key in 0..tokens {
+                let blocked = (key == TASK_CCS || key == TASK_MS2)
+                    && query != TASK_CCS
+                    && query != TASK_MS2;
+                let expected = if blocked { -10_000.0 } else { 0.0 };
+                assert_eq!(values[query * tokens + key], expected, "q={query} k={key}");
+            }
+        }
+    }
+
+    #[test]
+    fn charge_invariant_rt_is_parameter_compatible_and_defaults_off() {
+        let base = smoke_config();
+        assert!(!base.charge_invariant_rt);
+        let mut invariant = base.clone();
+        invariant.charge_invariant_rt = true;
+        assert!(base.parameter_compatible_with(&invariant));
+        let legacy: FoundationConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(!legacy.charge_invariant_rt);
     }
 
     #[test]

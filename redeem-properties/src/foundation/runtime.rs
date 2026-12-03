@@ -1178,6 +1178,7 @@ impl FoundationModelExport for FoundationModel {
 
 impl PredictionModel for FoundationModel {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
+        let rt_only_without_charge = self.config.peptide.charge_invariant_rt;
         let records = inputs
             .iter()
             .map(|input| {
@@ -1191,10 +1192,18 @@ impl PredictionModel for FoundationModel {
                             .map(|index| index as u32);
                     }
                 }
-                prediction_record(&resolved)
+                prediction_record_with_charge_policy(&resolved, rt_only_without_charge)
             })
             .collect::<Result<Vec<_>>>()?;
-        self.predict_records(&records)
+        let mut outputs = self.predict_records(&records)?;
+        // Without a charge only the charge-invariant RT is defined; CCS/MS2 need a precursor.
+        for (record, output) in records.iter().zip(outputs.iter_mut()) {
+            if record.context.charge.is_none() {
+                output.ccs = None;
+                output.ms2 = None;
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -1330,12 +1339,25 @@ fn no_corruption() -> FoundationCorruptionConfig {
 }
 
 pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
+    prediction_record_with_charge_policy(input, false)
+}
+
+/// Build a prediction record, optionally accepting a missing charge.
+///
+/// `allow_absent_charge` is only valid for `charge_invariant_rt` models: the record then
+/// carries no charge (and no derived m/z), so only its RT output is meaningful.
+pub(crate) fn prediction_record_with_charge_policy(
+    input: &PredictionInput,
+    allow_absent_charge: bool,
+) -> Result<FoundationTrainingRecord> {
     if input.sequence.is_empty() {
         anyhow::bail!("foundation prediction sequence cannot be empty");
     }
-    let charge = input.charge.filter(|charge| *charge > 0).ok_or_else(|| {
-        anyhow::anyhow!("foundation RT/CCS/MS2 prediction requires positive charge")
-    })?;
+    let charge = match input.charge {
+        Some(charge) if charge > 0 => Some(charge),
+        None if allow_absent_charge => None,
+        _ => anyhow::bail!("foundation RT/CCS/MS2 prediction requires positive charge"),
+    };
     let peptide_len = input.sequence.chars().count();
     let modifications = input
         .modifications
@@ -1376,16 +1398,17 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
         modifications,
     };
 
-    let precursor_mz = match input.precursor_mz {
-        Some(mz) if mz.is_finite() && mz > 0.0 => mz,
-        Some(mz) => anyhow::bail!(
+    let precursor_mz = match (input.precursor_mz, charge) {
+        (Some(mz), _) if mz.is_finite() && mz > 0.0 => Some(mz),
+        (Some(mz), _) => anyhow::bail!(
             "foundation prediction precursor m/z must be positive and finite, got {mz}"
         ),
-        None => {
+        (None, Some(charge)) => {
             let neutral_mass =
                 foundation_peptidoform_neutral_mass(&peptidoform).map_err(anyhow::Error::msg)?;
-            ((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32
+            Some(((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32)
         }
+        (None, None) => None,
     };
 
     Ok(FoundationTrainingRecord {
@@ -1395,8 +1418,8 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
         fragments: Vec::new(),
         observed_spectrum_peaks: Vec::new(),
         context: TrainingContext {
-            charge: Some(charge),
-            precursor_mz: Some(precursor_mz),
+            charge,
+            precursor_mz,
             nce: input.nce.filter(|value| value.is_finite()),
             instrument_id: input.instrument_id,
             instrument_name: input.instrument_name.clone(),
@@ -1411,6 +1434,18 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn absent_charge_is_rejected_unless_rt_is_charge_invariant() {
+        let input = PredictionInput::unmodified("PEPTIDE");
+        assert!(prediction_record(&input).is_err());
+        let record = prediction_record_with_charge_policy(&input, true).unwrap();
+        assert_eq!(record.context.charge, None);
+        assert_eq!(record.context.precursor_mz, None);
+        let mut bad = input.clone();
+        bad.charge = Some(0);
+        assert!(prediction_record_with_charge_policy(&bad, true).is_err());
+    }
 
     #[test]
     fn production_input_maps_terminal_and_residue_modifications() {

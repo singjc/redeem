@@ -126,6 +126,15 @@ pub struct FoundationConfig {
     /// trainable CCS head learns an additive residual in standardized target
     /// space rather than the entire CCS value from scratch.
     pub ccs_physics_baseline: Option<FoundationCcsPhysicsBaselineConfig>,
+    /// Make RT predictions independent of precursor context (charge, m/z, NCE, instrument).
+    ///
+    /// The pair encoder's CCS and MS2 task tokens carry precursor context. With this flag the
+    /// RT token, global token and residue tokens may not attend to those two tokens, so the
+    /// shared trunk stays context-free and context only fuses late, inside the CCS/MS2 tokens
+    /// and heads. The RT specialist also receives an all-absent scalar context. The flag adds
+    /// no parameters, so a historical checkpoint can be warm-started under it, but its RT head
+    /// must be retrained before outputs are meaningful.
+    pub charge_invariant_rt: bool,
 }
 
 impl Default for FoundationConfig {
@@ -147,6 +156,7 @@ impl Default for FoundationConfig {
             ms2_output_activation: FoundationMs2OutputActivation::Relu,
             ccs_context_mode: FoundationCcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
+            charge_invariant_rt: false,
         }
     }
 }
@@ -154,14 +164,17 @@ impl Default for FoundationConfig {
 impl FoundationConfig {
     /// Whether two configs instantiate the same trainable parameter shapes/names.
     ///
-    /// MS2 output activation changes forward/autograd semantics but does not add, remove,
-    /// or resize parameters, so a historical ReLU checkpoint can be loaded into the
+    /// MS2 output activation and RT context isolation change forward/autograd semantics but
+    /// do not add, remove, or resize parameters, so a historical ReLU checkpoint can be loaded into the
     /// v0.13.8 Softplus candidate for a controlled zero-step comparison.
     pub fn parameter_compatible_with(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
         left.ms2_output_activation = FoundationMs2OutputActivation::Relu;
         right.ms2_output_activation = FoundationMs2OutputActivation::Relu;
+        // Context isolation is an attention mask plus zeroed RT context: no parameters.
+        left.charge_invariant_rt = false;
+        right.charge_invariant_rt = false;
         left == right
     }
 
