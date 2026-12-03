@@ -3539,6 +3539,31 @@ pub(crate) fn append_ccs_specialist_output(
     Ok(())
 }
 
+/// Append the checkpoint-backed native MS2 composed path.
+///
+/// The composed fragment owns the post-encoder context projection, configured context and
+/// fragment transformer stacks, base head, specialist blend gate, and final cleavage masking.
+/// Callers provide the complete public input map so this helper cannot silently invent or
+/// substitute an encoder boundary.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_ms2_specialist_output(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    input_map: HashMap<String, String>,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_ms2_composed_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "ms2_composed",
+        input_map,
+        HashMap::from([("ms2".into(), output.into())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
