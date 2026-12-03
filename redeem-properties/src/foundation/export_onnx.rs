@@ -3258,6 +3258,36 @@ pub(crate) fn append_graph_message_loop(
     Ok(())
 }
 
+/// Reshape public `[B,L,A,*]` atom tensors to the native flattened graph contracts.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_atom_tensor_reshapes(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    atom_features: &str,
+    adjacency: &str,
+    atom_mask: &str,
+    features_output: &str,
+    adjacency_output: &str,
+    mask_output: &str,
+) -> candle_onnx_export::Result<()> {
+    let atoms = metadata.model.peptide.max_atoms_per_residue as i64;
+    let features = metadata.model.peptide.atom_feature_dim as i64;
+    for (name, values) in [
+        ("atom_features_shape", vec![-1, atoms, features]),
+        ("adjacency_shape", vec![-1, atoms, atoms]),
+        ("atom_mask_shape", vec![-1, atoms]),
+    ] {
+        graph.add_initializer(
+            TensorData::from_i64(name, &[values.len() as i64], &values)
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
+    add_raw_node(graph, "Reshape", features_output, vec![atom_features.into(), "atom_features_shape".into()], vec![]);
+    add_raw_node(graph, "Reshape", adjacency_output, vec![adjacency.into(), "adjacency_shape".into()], vec![]);
+    add_raw_node(graph, "Reshape", mask_output, vec![atom_mask.into(), "atom_mask_shape".into()], vec![]);
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
