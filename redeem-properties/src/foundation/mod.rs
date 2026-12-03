@@ -4,6 +4,7 @@
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
+pub mod andes;
 pub mod batch_prediction;
 mod auxiliary_supervision;
 mod causal;
@@ -56,6 +57,8 @@ pub mod runtime;
 pub mod spectrum;
 pub mod split;
 pub mod training;
+
+pub use andes::{AndesPeptideForm, foundation_peptidoform_from_andes_form};
 
 pub use ccs_physics::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
