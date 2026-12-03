@@ -3288,6 +3288,76 @@ pub(crate) fn append_atom_tensor_reshapes(
     Ok(())
 }
 
+/// Compose the exact atom chemistry path through graph-message pooling.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn build_foundation_atom_residue_graph(
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let atoms = metadata.model.peptide.max_atoms_per_residue;
+    let features = metadata.model.peptide.atom_feature_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_atom_residue");
+    graph.add_input(
+        "atom_features_flat",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atoms), Dim::from(features)]),
+    );
+    graph.add_input(
+        "adjacency",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atoms), Dim::from(atoms)]),
+    );
+    graph.add_input(
+        "atom_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atoms)]),
+    );
+    graph.add_input(
+        "raw_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(features)]),
+    );
+    append_atom_input_projection(
+        &mut graph,
+        metadata,
+        tensors,
+        "atom_features_flat",
+        "atom_hidden_projected",
+    )?;
+    append_atom_mask(
+        &mut graph,
+        metadata,
+        "atom_hidden_projected",
+        "atom_mask",
+        "atom_hidden_masked",
+    )?;
+    append_graph_message_loop(
+        &mut graph,
+        metadata,
+        tensors,
+        metadata.model.peptide.graph_layers,
+        "adjacency",
+        "atom_mask",
+        "atom_hidden_masked",
+        "atom_hidden_graph",
+    )?;
+    append_graph_to_residue_pooling(
+        &mut graph,
+        metadata,
+        tensors,
+        "atom_hidden_graph",
+        "atom_mask",
+        "raw_chemistry",
+        "residue_chemistry",
+    )?;
+    graph.add_output(Value::new(
+        "residue_chemistry",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(metadata.model.peptide.model_dim)]),
+    ));
+    Ok(graph)
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
