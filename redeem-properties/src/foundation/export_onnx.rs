@@ -3052,6 +3052,39 @@ pub(crate) fn append_pair_interaction_chain(
     Ok(())
 }
 
+/// Append checkpoint-backed contextual RT/CCS/MS2 task tokens from the public 13-input context.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_contextual_task_tokens(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
+    let names = [
+        "charge",
+        "charge_present",
+        "precursor_mz",
+        "precursor_mz_present",
+        "nce",
+        "nce_present",
+        "instrument_ids",
+        "instrument_present",
+    ];
+    let input_map = names
+        .iter()
+        .map(|name| ((*name).to_string(), (*name).to_string()))
+        .collect();
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "contextual_task_tokens",
+        input_map,
+        HashMap::from([("contextual_task_tokens".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
