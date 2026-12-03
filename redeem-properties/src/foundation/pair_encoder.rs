@@ -1512,6 +1512,7 @@ impl PairTaskPeptideModel {
         })
     }
 
+    #[cfg(feature = "onnx-export")]
     pub(crate) fn forward_parity_intermediates_t(
         &self,
         batch: &FoundationBatch,
