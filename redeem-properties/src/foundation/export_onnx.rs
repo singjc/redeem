@@ -3219,6 +3219,45 @@ pub(crate) fn append_atom_mask(
     Ok(())
 }
 
+/// Append every configured graph-message layer in order over shaped atom tensors.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_graph_message_loop(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    graph_layers: usize,
+    adjacency: &str,
+    atom_mask: &str,
+    initial_hidden: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    if graph_layers == 0 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "Foundation encoder graph-message loop requires at least one configured layer".into(),
+        ));
+    }
+    let mut current = initial_hidden.to_string();
+    for layer in 0..graph_layers {
+        let next = if layer + 1 == graph_layers {
+            output.to_string()
+        } else {
+            format!("graph_hidden_{layer}")
+        };
+        append_graph_message_layer(
+            graph,
+            metadata,
+            tensors,
+            layer,
+            &current,
+            adjacency,
+            atom_mask,
+            &next,
+        )?;
+        current = next;
+    }
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
