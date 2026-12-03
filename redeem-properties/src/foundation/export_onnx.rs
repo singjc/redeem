@@ -4852,7 +4852,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
 ) -> candle_onnx_export::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let instrument_vocab = metadata.model.peptide.instrument_vocab_size;
-    let instrument_dim = 16usize;
+    let instrument_dim = 32usize;
     let mut graph = build_foundation_input_graph(metadata);
     for (name, shape) in [
         ("task.embedding", vec![4, model_dim]),
@@ -5705,11 +5705,11 @@ mod tests {
             ),
             (
                 "task.ms2_instrument_embedding".to_string(),
-                Tensor::zeros((vocab, 16), DType::F32, &Device::Cpu).unwrap(),
+                Tensor::zeros((vocab, 32), DType::F32, &Device::Cpu).unwrap(),
             ),
             (
                 "task.ms2_context".to_string(),
-                Tensor::zeros((model_dim, 21), DType::F32, &Device::Cpu).unwrap(),
+                Tensor::zeros((model_dim, 37), DType::F32, &Device::Cpu).unwrap(),
             ),
         ]));
         let graph = build_foundation_contextual_task_tokens_graph(&metadata, &tensors).unwrap();
