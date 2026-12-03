@@ -1,0 +1,17 @@
+[package]
+name = "redeem-foundation-featurizer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.76"
+description = "Slim canonical Foundation peptide chemistry and tensor featurizer"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+candle-core = { version = "0.8.4", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]

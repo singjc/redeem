@@ -75,3 +75,6 @@ onnx-export = ["dep:candle-onnx-export"]
 [lib]
 name = "redeem_properties"
 path = "src/lib.rs"
+
+[dependencies.redeem-foundation-featurizer]
+path = "../crates/redeem-foundation-featurizer"
