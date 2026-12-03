@@ -711,6 +711,17 @@ pub fn residue_graph(residue: char) -> Option<ResidueChemicalGraph> {
 mod tests {
     use super::*;
 
+    /// Foundation v3 models were trained on this exact tryptophan graph: the indole's
+    /// benzene ring is closed with five carbons, so W has 13 atoms instead of 14.
+    /// It is a known simplification, kept for parity with trained artifacts. Changing
+    /// it changes W tensors and needs a new layout version and retrained models.
+    #[test]
+    fn tryptophan_graph_is_frozen_for_v3_parity() {
+        let w = residue_graph('W').unwrap();
+        assert_eq!(w.atoms.len(), 13);
+        assert_eq!(w.bonds.len(), 14);
+    }
+
     #[test]
     fn all_standard_residues_have_graphs() {
         for aa in "ACDEFGHIKLMNPQRSTVWY".chars() {

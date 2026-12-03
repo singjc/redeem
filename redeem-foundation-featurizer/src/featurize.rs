@@ -254,6 +254,19 @@ impl PeptideGraphFeaturizer {
                 );
             }
 
+            if let Some(m) = peptide
+                .modifications
+                .iter()
+                .find(|m| m.residue_index >= residues.len())
+            {
+                candle_core::bail!(
+                    "modification residue index {} is outside peptide {} (length {})",
+                    m.residue_index,
+                    peptide.sequence,
+                    residues.len()
+                );
+            }
+
             for (residue_idx, residue) in residues.iter().copied().enumerate() {
                 let mut graph = residue_graph(residue).ok_or_else(|| {
                     candle_core::Error::Msg(format!("unsupported amino acid '{residue}'"))
@@ -371,6 +384,19 @@ pub fn residue_token_id(residue: char) -> usize {
 mod tests {
     use super::*;
     use crate::FoundationFeaturizerConfig;
+
+    #[test]
+    fn out_of_range_modification_index_is_rejected() {
+        let featurizer =
+            PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
+        let peptide = |index| PeptidoformInput {
+            sequence: "AC".into(),
+            modifications: vec![FoundationModification::mass_delta(index, 79.96633)],
+        };
+        assert!(featurizer.featurize_data(&[peptide(1)]).is_ok());
+        let error = featurizer.featurize_data(&[peptide(2)]).unwrap_err();
+        assert!(error.to_string().contains("outside peptide"));
+    }
 
     #[test]
     fn unmodified_peptide_preserves_explicit_context_fields() {
