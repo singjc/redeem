@@ -4,7 +4,7 @@
 #include <cstdint>
 
 // Canonical slim Foundation v3 tensor contract shared with
-// crates/redeem-foundation-featurizer. All flat buffers are row-major.
+// redeem-foundation-featurizer. All flat buffers are row-major.
 namespace RedeemFoundationV3 {
 
 constexpr std::size_t MaxSequenceLength = 64;

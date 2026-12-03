@@ -77,4 +77,4 @@ name = "redeem_properties"
 path = "src/lib.rs"
 
 [dependencies.redeem-foundation-featurizer]
-path = "../crates/redeem-foundation-featurizer"
+path = "../redeem-foundation-featurizer"
