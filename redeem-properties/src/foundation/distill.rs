@@ -196,8 +196,8 @@ fn fit_standardize(values: impl Iterator<Item = f32>) -> FoundationRegressionNor
 
 /// Train `student_config` on teacher labels for `inputs` and save it to `output_dir`.
 ///
-/// Inputs are split deterministically: every `1/validation_fraction`-th input is held out
-/// and only used for the returned fidelity report.
+/// Inputs are split deterministically: `round(n * validation_fraction)` evenly spread
+/// inputs are held out and only used for the returned fidelity report.
 pub fn distill_foundation_student(
     teacher: &(dyn PredictionModel + Sync),
     inputs: &[PredictionInput],
@@ -210,6 +210,13 @@ pub fn distill_foundation_student(
         !inputs.is_empty(),
         "distillation needs at least one input peptide"
     );
+    validate_distill_config(config)?;
+    let records = teacher_labelled_records(teacher, inputs, config.teacher_batch_size)?;
+    distill_from_records(records, student_config, config, output_dir, device)
+}
+
+/// Reject configurations that cannot train before any teacher pass runs.
+fn validate_distill_config(config: &FoundationDistillConfig) -> Result<()> {
     ensure!(
         config.epochs > 0 && config.batch_size > 0,
         "epochs and batch_size must be positive"
@@ -218,8 +225,20 @@ pub fn distill_foundation_student(
         (0.0..1.0).contains(&config.validation_fraction),
         "validation_fraction must be in [0, 1)"
     );
-    let records = teacher_labelled_records(teacher, inputs, config.teacher_batch_size)?;
-    distill_from_records(records, student_config, config, output_dir, device)
+    ensure!(
+        config.task_weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+            && config.task_weights.iter().any(|w| *w > 0.0),
+        "task_weights [rt, ccs, ms2] must be finite and nonnegative with at least one positive, got {:?}",
+        config.task_weights
+    );
+    Ok(())
+}
+
+/// Deterministic, evenly spread hold-out of `round(n * fraction)` records, always
+/// leaving at least one for training. `fraction == 0` holds out nothing.
+fn validation_split(n: usize, fraction: f64) -> Vec<bool> {
+    let held = ((n as f64 * fraction).round() as usize).min(n.saturating_sub(1));
+    (0..n).map(|i| (i + 1) * held / n > i * held / n).collect()
 }
 
 /// Train a student on already teacher-labelled records (see [`teacher_labelled_records`]).
@@ -235,22 +254,17 @@ pub fn distill_from_records(
         !records.is_empty(),
         "distillation needs at least one labelled record"
     );
-    ensure!(
-        config.epochs > 0 && config.batch_size > 0,
-        "epochs and batch_size must be positive"
-    );
-    ensure!(
-        (0.0..1.0).contains(&config.validation_fraction),
-        "validation_fraction must be in [0, 1)"
-    );
-    let stride = if config.validation_fraction > 0.0 {
-        (1.0 / config.validation_fraction).round().max(2.0) as usize
-    } else {
-        usize::MAX
-    };
+    let n = records.len();
+    // The head trains on harmonized RT labels, so the saved checkpoint must say so.
+    let mut student_config = student_config;
+    student_config.rt_objective = RetentionTimeObjective::Harmonized;
+    validate_distill_config(config)?;
     let (mut train, mut validation) = (Vec::new(), Vec::new());
-    for (i, r) in records.into_iter().enumerate() {
-        if stride != usize::MAX && i % stride == stride - 1 {
+    for (r, held_out) in records
+        .into_iter()
+        .zip(validation_split(n, config.validation_fraction))
+    {
+        if held_out {
             validation.push(r)
         } else {
             train.push(r)
@@ -558,6 +572,36 @@ mod tests {
     }
 
     #[test]
+    fn validation_split_honors_fraction_and_keeps_training_rows() {
+        let held = |n, f| validation_split(n, f).iter().filter(|h| **h).count();
+        assert_eq!(held(100, 0.8), 80);
+        assert_eq!(held(100, 0.1), 10);
+        assert_eq!(held(100, 0.0), 0);
+        assert_eq!(held(3, 0.9), 2);
+        assert_eq!(held(1, 0.5), 0);
+        let split = validation_split(10, 0.3);
+        assert_eq!(split, validation_split(10, 0.3));
+        assert!(split[..5].contains(&true) && split[5..].contains(&true));
+    }
+
+    #[test]
+    fn invalid_task_weights_are_rejected() {
+        for weights in [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [f64::NAN, 1.0, 1.0]] {
+            let config = FoundationDistillConfig {
+                task_weights: weights,
+                ..Default::default()
+            };
+            let error = validate_distill_config(&config).unwrap_err();
+            assert!(error.to_string().contains("task_weights"), "{error}");
+        }
+        let config = FoundationDistillConfig {
+            task_weights: [1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        validate_distill_config(&config).unwrap();
+    }
+
+    #[test]
     fn tiny_student_learns_teacher_and_round_trips() {
         let seqs = [
             "PEPTIDEK",
@@ -597,6 +641,11 @@ mod tests {
         .unwrap();
         assert!(summary.epoch_train_loss.last().unwrap() < &summary.epoch_train_loss[0]);
         let loaded = FoundationModel::load(&dir, Device::Cpu).unwrap();
+        // The head trained on harmonized RT, whatever objective the caller passed.
+        assert_eq!(
+            loaded.config().rt_objective,
+            RetentionTimeObjective::Harmonized
+        );
         let out = loaded.predict_batch(&[input("PEPTIDEK")]).unwrap();
         assert!(out[0].rt.unwrap().is_finite() && out[0].ccs.unwrap().is_finite());
         std::fs::remove_dir_all(&dir).unwrap();

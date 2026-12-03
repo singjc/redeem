@@ -151,18 +151,32 @@ pub struct FoundationTensorBatch {
 
 impl FoundationTensorBatch {
     pub fn validate(&self) -> Result<()> {
+        let overflow = || {
+            candle_core::Error::Msg(format!(
+                "Foundation tensor declared shape overflows usize: batch {} x seq {} x atoms {} x features {}",
+                self.batch_size,
+                self.max_sequence_len,
+                self.max_atoms_per_residue,
+                self.atom_feature_dim
+            ))
+        };
+        let residues = self
+            .batch_size
+            .checked_mul(self.max_sequence_len)
+            .ok_or_else(overflow)?;
+        let atoms = residues
+            .checked_mul(self.max_atoms_per_residue)
+            .ok_or_else(overflow)?;
         let expected = [
-            self.batch_size
-                * self.max_sequence_len
-                * self.max_atoms_per_residue
-                * self.atom_feature_dim,
-            self.batch_size
-                * self.max_sequence_len
-                * self.max_atoms_per_residue
-                * self.max_atoms_per_residue,
-            self.batch_size * self.max_sequence_len * self.max_atoms_per_residue,
-            self.batch_size * self.max_sequence_len,
-            self.batch_size * self.max_sequence_len,
+            atoms
+                .checked_mul(self.atom_feature_dim)
+                .ok_or_else(overflow)?,
+            atoms
+                .checked_mul(self.max_atoms_per_residue)
+                .ok_or_else(overflow)?,
+            atoms,
+            residues,
+            residues,
             self.batch_size,
             self.batch_size,
             self.batch_size,
@@ -364,5 +378,35 @@ pub fn residue_token_id(residue: char) -> usize {
         'W' => 19,
         'Y' => 20,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_declared_shape_is_rejected() {
+        let batch = FoundationTensorBatch {
+            batch_size: 16,
+            max_sequence_len: 1 << 60,
+            max_atoms_per_residue: 24,
+            atom_feature_dim: 12,
+            atom_features: Vec::new(),
+            adjacency: Vec::new(),
+            atom_mask: Vec::new(),
+            residue_ids: Vec::new(),
+            residue_mask: Vec::new(),
+            instrument_ids: vec![0; 16],
+            charge: vec![0.; 16],
+            charge_present: vec![0.; 16],
+            precursor_mz: vec![0.; 16],
+            precursor_mz_present: vec![0.; 16],
+            nce: vec![0.; 16],
+            nce_present: vec![0.; 16],
+            instrument_present: vec![0.; 16],
+        };
+        let error = batch.validate().unwrap_err();
+        assert!(error.to_string().contains("overflows"), "{error}");
     }
 }

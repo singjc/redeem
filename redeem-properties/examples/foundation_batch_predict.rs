@@ -106,22 +106,36 @@ fn run() -> Result<()> {
     if response_path == "-" {
         std::io::stdout().lock().write_all(response.as_bytes())?;
     } else {
-        // Do not truncate an existing response or leave a stale partial success.
-        let mut file = match std::fs::OpenOptions::new()
+        // Write a complete temp file next to the destination, then publish it with
+        // hard_link, which never replaces an existing response. An interrupted run
+        // leaves at most a stray temp file, never a partial `response_path`.
+        let final_path = std::path::Path::new(response_path);
+        if final_path.exists() {
+            bail!("create response {response_path}: file already exists");
+        }
+        let dir = match final_path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        };
+        let name = final_path
+            .file_name()
+            .with_context(|| format!("response path {response_path} has no file name"))?;
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".{}.tmp", std::process::id()));
+        let temp_path = dir.join(temp_name);
+        let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(response_path)
-        {
-            Ok(file) => file,
-            Err(error) => bail!("create response {response_path}: {error}"),
-        };
-        if let Err(error) = file
-            .write_all(response.as_bytes())
-            .and_then(|_| file.sync_all())
-        {
-            drop(file);
-            let _ = std::fs::remove_file(response_path);
-            return Err(error.into());
+            .open(&temp_path)
+            .and_then(|mut file| {
+                file.write_all(response.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|_| std::fs::hard_link(&temp_path, final_path));
+        let _ = std::fs::remove_file(&temp_path);
+        if let Err(error) = written {
+            bail!("publish response {response_path}: {error}");
         }
     }
     Ok(())

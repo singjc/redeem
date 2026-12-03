@@ -43,12 +43,11 @@ impl std::error::Error for AndesFoundationBridgeError {}
 impl AndesPeptideForm {
     /// Convert a normal Andes peptide form at the canonical boundary.
     pub fn into_foundation(self) -> Result<(PeptidoformInput, TrainingContext)> {
-        let raw = self
-            .sequence
-            .as_deref()
-            .or(self.modified_sequence.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        fn nonblank(value: Option<&str>) -> Option<&str> {
+            value.map(str::trim).filter(|v| !v.is_empty())
+        }
+        let raw = nonblank(self.sequence.as_deref())
+            .or_else(|| nonblank(self.modified_sequence.as_deref()))
             .ok_or_else(|| anyhow::anyhow!("Andes Form has no peptide sequence"))?;
 
         let peptidoform = if self
@@ -136,6 +135,18 @@ mod tests {
     #[test]
     fn modified_form_uses_canonical_parser() {
         let peptide = foundation_peptidoform_from_andes_form("PEP[+15.9949]TIDE").unwrap();
+        assert_eq!(peptide.sequence, "PEPTIDE");
+        assert_eq!(peptide.modifications.len(), 1);
+    }
+
+    #[test]
+    fn blank_sequence_falls_back_to_modified_sequence() {
+        let form = AndesPeptideForm {
+            sequence: Some("  ".into()),
+            modified_sequence: Some("PEP[+15.9949]TIDE".into()),
+            ..Default::default()
+        };
+        let (peptide, _) = form.into_foundation().unwrap();
         assert_eq!(peptide.sequence, "PEPTIDE");
         assert_eq!(peptide.modifications.len(), 1);
     }

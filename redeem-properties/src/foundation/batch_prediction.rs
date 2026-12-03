@@ -58,6 +58,10 @@ pub struct BatchPredictionResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BatchPredictionResult {
     pub id: String,
+    /// [`input_fingerprint`] of the model inputs this row was predicted from. Cached
+    /// labels must match it before reuse (see `foundation_distill --labels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_rt: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +71,18 @@ pub struct BatchPredictionResult {
     pub predicted_ms2: Option<Vec<Vec<f32>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inverse_score: Option<f32>,
+}
+
+/// Versioned identity of the model inputs (peptidoform, charge, precursor m/z, NCE,
+/// instrument). Observed RT and peaks are not model inputs and do not change it.
+/// FNV-1a over the `Debug` form, so any change to `PredictionInput` invalidates caches.
+pub fn input_fingerprint(input: &PredictionInput) -> String {
+    let hash = format!("{input:?}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("v1:{hash:016x}")
 }
 
 impl BatchPredictionRow {
@@ -180,19 +196,18 @@ impl BatchPredictionRequest {
             "at least one prediction model is required"
         );
         let mut results = Vec::with_capacity(self.rows.len());
-        let properties = match predictor {
-            Some(model) => Some(self.predict_properties(model, batch_size)?),
+        let mut properties = match predictor {
+            Some(model) => Some(self.predict_properties(model, batch_size)?.into_iter()),
             None => None,
         };
-        for (i, (row, input)) in self
+        for (row, input) in self
             .rows
             .iter()
             .zip(self.rows.iter().map(BatchPredictionRow::input))
-            .enumerate()
         {
             let input = input?;
-            let output = match &properties {
-                Some(p) => p[i].clone(),
+            let output = match properties.as_mut() {
+                Some(p) => p.next().context("property prediction missing for row")?,
                 None => Default::default(),
             };
             {
@@ -241,6 +256,7 @@ impl BatchPredictionRequest {
                 }
                 results.push(BatchPredictionResult {
                     id: row.id.clone(),
+                    input_fingerprint: Some(input_fingerprint(&input)),
                     predicted_rt: output.rt,
                     predicted_ccs: output.ccs,
                     predicted_ms2: output.ms2,
@@ -393,6 +409,16 @@ mod tests {
         assert_eq!(fake.0.load(Ordering::SeqCst), 1);
         assert_eq!(response.rows[1].id, "psm-2");
         assert_eq!(response.rows[1].predicted_ccs, Some(200.));
+        // Fingerprint tracks model inputs only: observed RT/peaks do not change it.
+        assert_eq!(
+            response.rows[0].input_fingerprint,
+            response.rows[1].input_fingerprint
+        );
+        let fp = response.rows[0].input_fingerprint.clone().unwrap();
+        assert!(fp.starts_with("v1:"));
+        let mut changed = r.rows[0].input().unwrap();
+        changed.sequence = "PEPTIDK".into();
+        assert_ne!(input_fingerprint(&changed), fp);
         r.rows[1].charge = 3;
         r.predict(Some(&fake), None, 1).unwrap();
         assert_eq!(fake.0.load(Ordering::SeqCst), 3);

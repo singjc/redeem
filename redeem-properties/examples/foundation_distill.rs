@@ -15,7 +15,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::batch_prediction::{
-    BatchPredictionRequest, BatchPredictionResponse,
+    input_fingerprint, BatchPredictionRequest, BatchPredictionResponse,
 };
 use redeem_properties::foundation::distill::{
     distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
@@ -95,6 +95,12 @@ fn main() -> Result<()> {
                     let label = by_id
                         .get(&row.id)
                         .with_context(|| format!("no teacher label for row {}", row.id))?;
+                    ensure!(
+                        label.input_fingerprint.as_deref() == Some(&input_fingerprint(input)),
+                        "teacher label for row {} was predicted from different model inputs \
+                         (or has no input_fingerprint); regenerate {path} with foundation_batch_predict",
+                        row.id
+                    );
                     let output = PredictionOutput {
                         rt: label.predicted_rt,
                         ccs: label.predicted_ccs,

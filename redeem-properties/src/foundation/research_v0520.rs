@@ -289,6 +289,23 @@ impl ResearchV0520Mobility {
     }
 }
 
+/// v0.52 metadata carries no instrument vocabulary, so a bare name cannot be resolved.
+/// Refuse rather than predict as if the instrument were absent.
+fn reject_unresolved_instrument_names(
+    inputs: &[crate::models::model_interface::PredictionInput],
+) -> Result<()> {
+    if let Some(input) = inputs
+        .iter()
+        .find(|input| input.instrument_name.is_some() && input.instrument_id.is_none())
+    {
+        anyhow::bail!(
+            "v0.52 research predictor cannot resolve instrument name {:?} (checkpoint has no instrument vocabulary); pass an explicit instrument_id or omit the instrument",
+            input.instrument_name.as_deref().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 /// RT/MS2 from the v0.52 student, CCS from the v0.35 teacher + v0.52 correction.
 /// RT is the checkpoint's harmonized coordinate, not seconds.
 impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
@@ -296,6 +313,7 @@ impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
         &self,
         inputs: &[crate::models::model_interface::PredictionInput],
     ) -> Result<Vec<crate::models::model_interface::PredictionOutput>> {
+        reject_unresolved_instrument_names(inputs)?;
         let records = inputs
             .iter()
             .map(super::runtime::prediction_record)
@@ -441,5 +459,22 @@ mod tests {
                 "missing namespace {name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod instrument_tests {
+    use super::*;
+    use crate::models::model_interface::PredictionInput;
+
+    #[test]
+    fn named_instrument_without_id_is_rejected() {
+        let mut input = PredictionInput::unmodified("PEPTIDE");
+        reject_unresolved_instrument_names(std::slice::from_ref(&input)).unwrap();
+        input.instrument_name = Some("timsTOF".into());
+        let error = reject_unresolved_instrument_names(std::slice::from_ref(&input)).unwrap_err();
+        assert!(error.to_string().contains("timsTOF"), "{error}");
+        input.instrument_id = Some(3);
+        reject_unresolved_instrument_names(&[input]).unwrap();
     }
 }
