@@ -6105,6 +6105,21 @@ mod tests {
     }
 
     #[test]
+    fn ms2_specialist_append_rejects_missing_checkpoint_before_splice() {
+        let metadata = metadata();
+        let mut graph = OnnxGraph::new("ms2_contract");
+        let error = append_ms2_specialist_output(
+            &mut graph,
+            &metadata,
+            &FoundationTensorTable::from_tensors(HashMap::new()),
+            HashMap::new(),
+            "ms2",
+        )
+        .unwrap_err();
+        assert!(graph.nodes().is_empty());
+    }
+
+    #[test]
     fn pair_initialization_composes_task_and_residue_hidden_contract() {
         let metadata = metadata();
         let d = metadata.model.peptide.model_dim;
