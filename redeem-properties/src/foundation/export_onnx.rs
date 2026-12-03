@@ -637,9 +637,9 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let left = ops::slice_i64(
         &mut graph,
         residues.clone(),
-        &[1],
         &[0],
-        Some(&[-1]),
+        &[(metadata.model.peptide.max_sequence_len - 1) as i64],
+        Some(&[1]),
         None,
         "left_residues",
     )?;
@@ -647,20 +647,117 @@ pub fn build_foundation_ms2_specialist_head_graph(
         &mut graph,
         residues,
         &[1],
-        &[1],
-        Some(&[-1]),
+        &[metadata.model.peptide.max_sequence_len as i64],
+        Some(&[1]),
         None,
         "right_residues",
     )?;
     let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
-    let features = ops::concat(&mut graph, &[left, right, task], 2, "fragment_features")?;
-    let features = ops::linear(
+    graph.add_initializer(
+        TensorData::from_i64(
+            "ms2_task_batch_index",
+            &[1],
+            &[0],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64(
+            "ms2_task_shape_tail",
+            &[2],
+            &[
+                (metadata.model.peptide.max_sequence_len - 1) as i64,
+                d as i64,
+            ],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
         &mut graph,
-        features,
-        "specialists.ms2.fragment_projection.weight",
-        Some("specialists.ms2.fragment_projection.bias"),
+        "Shape",
+        "ms2_task_input_shape",
+        vec!["ms2_task_expanded".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "ms2_task_batch_dim",
+        vec![
+            "ms2_task_input_shape".into(),
+            "ms2_task_batch_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "ms2_task_shape",
+        vec![
+            "ms2_task_batch_dim".into(),
+            "ms2_task_shape_tail".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Expand",
+        "ms2_task_broadcast",
+        vec![task.name.clone(), "ms2_task_shape".into()],
+        vec![],
+    );
+    let task = Value::new(
+        "ms2_task_broadcast",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(d),
+        ]),
+    );
+    let features = ops::concat(&mut graph, &[left, right, task], 2, "fragment_features")?;
+    add_raw_node(
+        &mut graph,
+        "Transpose",
+        "fragment_projection_weight_t",
+        vec!["specialists.ms2.fragment_projection.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "fragment_projection_matmul",
+        vec![features.name.clone(), "fragment_projection_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "fragment_projection",
-    )?;
+        vec![
+            "fragment_projection_matmul".into(),
+            "specialists.ms2.fragment_projection.bias".into(),
+        ],
+        vec![],
+    );
+    let features = Value::new(
+        "fragment_projection",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(d),
+        ]),
+    );
+    graph.add_value_info(Value::new(
+        "fragment_projection",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(d),
+        ]),
+    ));
     let mut features = features;
     for index in 0..metadata.model.specialists.ms2_fragment_layers {
         let block = build_foundation_ms2_transformer_graph(metadata, tensors, false, index)?;
@@ -675,6 +772,15 @@ pub fn build_foundation_ms2_specialist_head_graph(
             ]),
             HashMap::from([("masked".into(), output_name.clone())]),
         );
+        graph.add_value_info(Value::new(
+            output_name.clone(),
+            TensorElementType::Float32,
+            Shape::from_dims([
+                Dim::from("batch"),
+                Dim::from(metadata.model.peptide.max_sequence_len - 1),
+                Dim::from(d),
+            ]),
+        ));
         features = Value::new(
             output_name,
             TensorElementType::Float32,
@@ -682,21 +788,73 @@ pub fn build_foundation_ms2_specialist_head_graph(
         );
     }
     let fragment_hidden_name = features.name.clone();
-    let presence_logits = ops::linear(
+    add_raw_node(
         &mut graph,
-        features.clone(),
-        "specialists.ms2.presence.weight",
-        Some("specialists.ms2.presence.bias"),
+        "Transpose",
+        "presence_weight_t",
+        vec!["specialists.ms2.presence.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "presence_logits_matmul",
+        vec![features.name.clone(), "presence_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "presence_logits",
-    )?;
+        vec![
+            "presence_logits_matmul".into(),
+            "specialists.ms2.presence.bias".into(),
+        ],
+        vec![],
+    );
+    let presence_logits = Value::new(
+        "presence_logits",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(channels),
+        ]),
+    );
     let presence = ops::sigmoid(&mut graph, presence_logits, "presence")?;
-    let intensity_logits = ops::linear(
+    add_raw_node(
         &mut graph,
-        features,
-        "specialists.ms2.intensity.weight",
-        Some("specialists.ms2.intensity.bias"),
+        "Transpose",
+        "intensity_weight_t",
+        vec!["specialists.ms2.intensity.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "intensity_logits_matmul",
+        vec![features.name, "intensity_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "intensity_logits",
-    )?;
+        vec![
+            "intensity_logits_matmul".into(),
+            "specialists.ms2.intensity.bias".into(),
+        ],
+        vec![],
+    );
+    let intensity_logits = Value::new(
+        "intensity_logits",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(channels),
+        ]),
+    );
     let intensity = match metadata.model.peptide.ms2_output_activation {
         FoundationMs2OutputActivation::Relu => {
             ops::relu(&mut graph, intensity_logits, "intensity")?
@@ -787,10 +945,9 @@ pub fn build_foundation_ms2_specialist_head_graph(
 
 /// Build the checkpoint-backed native pair-aware CCS specialist.
 ///
-/// This intentionally stops at the safe graph subset: pair summaries, directional CCS states,
-/// context gate, residue/pair pooling, and the configured CCS MLP. Mobility transformer blocks
-/// are not emitted here because their checkpoint namespace and attention helper contract are not
-/// yet exposed by the ONNX branch.
+/// This lowers the native pair-aware CCS specialist, including its mobility Transformer blocks.
+/// The block order is important: native inference fuses pair and physics features, applies input
+/// normalization and residue masking, and only then runs the mobility Transformer stack.
 pub fn build_foundation_ccs_specialist_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
@@ -798,6 +955,8 @@ pub fn build_foundation_ccs_specialist_graph(
     let d = metadata.model.peptide.model_dim;
     let h = metadata.model.specialists.mlp_hidden_dim;
     let b = metadata.model.specialists.mlp_bottleneck_dim;
+    let sequence = metadata.model.peptide.max_sequence_len;
+    let tokens = sequence + 4;
     let specs = [
         (
             "specialists.mobility_ccs.physics_projection.weight",
@@ -904,8 +1063,8 @@ pub fn build_foundation_ccs_specialist_graph(
     let mobility_out = ops::slice_i64(
         &mut graph,
         pair.clone(),
-        &[1, 2],
-        &[2, 3],
+        &[1, 4],
+        &[2, tokens as i64],
         Some(&[1, 2]),
         None,
         "mobility_to_residue",
@@ -919,8 +1078,8 @@ pub fn build_foundation_ccs_specialist_graph(
     let mobility_in = ops::slice_i64(
         &mut graph,
         pair.clone(),
-        &[2, 1],
-        &[3, 2],
+        &[4, 1],
+        &[tokens as i64, 2],
         Some(&[1, 2]),
         None,
         "residue_to_mobility",
@@ -934,8 +1093,8 @@ pub fn build_foundation_ccs_specialist_graph(
     let residue_pair = ops::slice_i64(
         &mut graph,
         pair,
-        &[2, 2],
-        &[3, 3],
+        &[4, 4],
+        &[tokens as i64, tokens as i64],
         Some(&[1, 2]),
         None,
         "residue_pair",
@@ -948,8 +1107,18 @@ pub fn build_foundation_ccs_specialist_graph(
         false,
         "residue_count",
     )?;
-    let count = ops::unsqueeze_axes(&mut graph, count, &[1, 2], "residue_count_expanded")?;
-    let pair_summary = ops::div(&mut graph, pair_sum, count.clone(), "pair_summary_mean")?;
+    let count_expanded = ops::unsqueeze_axes(
+        &mut graph,
+        count.clone(),
+        &[1, 2],
+        "residue_count_expanded",
+    )?;
+    let pair_summary = ops::div(
+        &mut graph,
+        pair_sum,
+        count_expanded,
+        "pair_summary_mean",
+    )?;
     let mask3 = ops::unsqueeze_axes(
         &mut graph,
         residue_mask.clone(),
@@ -974,28 +1143,94 @@ pub fn build_foundation_ccs_specialist_graph(
     let pair_summary = ops::mul(&mut graph, pair_summary, gate.clone(), "gated_pair_summary")?;
     let gated_mobility_out =
         ops::mul(&mut graph, mobility_out, gate.clone(), "gated_mobility_out")?;
-    let mobility_out = ops::linear(
+    add_raw_node(
         &mut graph,
-        gated_mobility_out,
-        "specialists.mobility_ccs.mobility_to_residue.weight",
-        Some("specialists.mobility_ccs.mobility_to_residue.bias"),
+        "Transpose",
+        "mobility_to_residue_weight_t",
+        vec!["specialists.mobility_ccs.mobility_to_residue.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "mobility_out_matmul",
+        vec![gated_mobility_out.name, "mobility_to_residue_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "mobility_out_projected",
-    )?;
+        vec![
+            "mobility_out_matmul".into(),
+            "specialists.mobility_ccs.mobility_to_residue.bias".into(),
+        ],
+        vec![],
+    );
+    let mobility_out = Value::new(
+        "mobility_out_projected",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
+    );
     let gated_mobility_in = ops::mul(&mut graph, mobility_in, gate, "gated_mobility_in")?;
-    let mobility_in = ops::linear(
+    add_raw_node(
         &mut graph,
-        gated_mobility_in,
-        "specialists.mobility_ccs.residue_to_mobility.weight",
-        Some("specialists.mobility_ccs.residue_to_mobility.bias"),
+        "Transpose",
+        "residue_to_mobility_weight_t",
+        vec!["specialists.mobility_ccs.residue_to_mobility.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "mobility_in_matmul",
+        vec![gated_mobility_in.name, "residue_to_mobility_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "mobility_in_projected",
-    )?;
-    let pair_residue = ops::linear(
+        vec![
+            "mobility_in_matmul".into(),
+            "specialists.mobility_ccs.residue_to_mobility.bias".into(),
+        ],
+        vec![],
+    );
+    let mobility_in = Value::new(
+        "mobility_in_projected",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
+    );
+    add_raw_node(
         &mut graph,
-        pair_summary.clone(),
-        "specialists.mobility_ccs.residue_pair.weight",
-        Some("specialists.mobility_ccs.residue_pair.bias"),
+        "Transpose",
+        "residue_pair_weight_t",
+        vec!["specialists.mobility_ccs.residue_pair.weight".into()],
+        vec![Attribute::ints("perm", vec![1, 0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "MatMul",
+        "pair_residue_matmul",
+        vec![pair_summary.name.clone(), "residue_pair_weight_t".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
         "pair_residue",
-    )?;
+        vec![
+            "pair_residue_matmul".into(),
+            "specialists.mobility_ccs.residue_pair.bias".into(),
+        ],
+        vec![],
+    );
+    let pair_residue = Value::new(
+        "pair_residue",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
+    );
     let physics = ops::linear(
         &mut graph,
         context,
@@ -1027,12 +1262,31 @@ pub fn build_foundation_ccs_specialist_graph(
             Attribute::float("epsilon", 1e-5),
         ],
     );
-    let hidden = Value::new(
+    let mut hidden = Value::new(
         "ccs_input_norm",
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
     );
-    let hidden = ops::mul(&mut graph, hidden, mask3, "ccs_masked_hidden")?;
+    hidden = ops::mul(&mut graph, hidden, mask3, "ccs_masked_hidden")?;
+    for index in 0..metadata.model.specialists.mobility_layers {
+        let transformer = build_foundation_mobility_transformer_graph(metadata, tensors, index)?;
+        let output = format!("ccs_mobility_hidden_{index}");
+        compose_fragment(
+            &mut graph,
+            &transformer,
+            &format!("ccs_mobility_transformer_{index}"),
+            HashMap::from([
+                ("hidden".into(), hidden.name.clone()),
+                ("token_mask".into(), residue_mask.name.clone()),
+            ]),
+            HashMap::from([("masked".into(), output.clone())]),
+        );
+        hidden = Value::new(
+            output,
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
+        );
+    }
     let pooled_sum = ops::reduce_sum_axes(&mut graph, hidden, &[1], false, "ccs_residue_sum")?;
     let count_2d = ops::unsqueeze_axes(&mut graph, count.clone(), &[1], "ccs_count_2d")?;
     let pooled = ops::div(&mut graph, pooled_sum, count_2d, "ccs_residue_mean")?;
@@ -1163,6 +1417,11 @@ fn build_foundation_transformer_graph_with_namespace(
         ));
     }
     let h = d / heads;
+    let sequence = if namespace.contains("fragment_transformer") {
+        metadata.model.peptide.max_sequence_len.saturating_sub(1)
+    } else {
+        metadata.model.peptide.max_sequence_len
+    };
     let names = [
         (
             format!("{namespace}.{index}.attention_norm.weight"),
@@ -1223,8 +1482,11 @@ fn build_foundation_transformer_graph_with_namespace(
     }
     for (name, values) in [
         ("shape.flat", vec![-1, d as i64]),
-        ("shape.hidden", vec![-1, -1, d as i64]),
-        ("shape.heads", vec![-1, -1, heads as i64, h as i64]),
+        ("shape.hidden", vec![0, sequence as i64, d as i64]),
+        (
+            "shape.heads",
+            vec![0, sequence as i64, heads as i64, h as i64],
+        ),
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[values.len() as i64], &values)
@@ -1264,16 +1526,16 @@ fn build_foundation_transformer_graph_with_namespace(
     );
     for qkv in ["query", "key", "value"] {
         raw!(
-            "Reshape",
-            &format!("{qkv}_flat"),
-            ["attn_norm", "shape.flat"],
-            []
+            "Transpose",
+            &format!("{qkv}_weight_t"),
+            [format!("{p}.attention.{qkv}.weight")],
+            [Attribute::ints("perm", vec![1, 0])]
         );
         raw!(
-            "Gemm",
+            "MatMul",
             &format!("{qkv}_gemm"),
-            [format!("{qkv}_flat"), format!("{p}.attention.{qkv}.weight")],
-            [Attribute::int("transB", 1)]
+            ["attn_norm", format!("{qkv}_weight_t")],
+            []
         );
         raw!(
             "Reshape",
@@ -1321,11 +1583,22 @@ fn build_foundation_transformer_graph_with_namespace(
     );
     raw!("Reshape", "context_flat", ["context", "shape.hidden"], []);
     raw!(
-        "Gemm",
+        "Transpose",
+        "attention_output_weight_t",
+        [format!("{p}.attention.output.weight")],
+        [Attribute::ints("perm", vec![1, 0])]
+    );
+    raw!(
+        "MatMul",
+        "attention_output_matmul",
+        ["context_flat", "attention_output_weight_t"],
+        []
+    );
+    raw!(
+        "Add",
         "attention_out",
         [
-            "context_flat",
-            format!("{p}.attention.output.weight"),
+            "attention_output_matmul",
             format!("{p}.attention.output.bias")
         ],
         []
@@ -1350,32 +1623,54 @@ fn build_foundation_transformer_graph_with_namespace(
             Attribute::float("epsilon", 1e-5)
         ]
     );
-    raw!("Reshape", "ff_flat", ["ff_norm", "shape.flat"], []);
     raw!(
-        "Gemm",
+        "Transpose",
+        "ff_in_weight_t",
+        [format!("{p}.ff_in.weight")],
+        [Attribute::ints("perm", vec![1, 0])]
+    );
+    raw!(
+        "MatMul",
+        "ff_in_matmul",
+        ["ff_norm", "ff_in_weight_t"],
+        []
+    );
+    raw!(
+        "Add",
         "ff_in",
-        [
-            "ff_flat",
-            format!("{p}.ff_in.weight"),
-            format!("{p}.ff_in.bias")
-        ],
+        ["ff_in_matmul", format!("{p}.ff_in.bias")],
         []
     );
     raw!("Relu", "ff_relu", ["ff_in"], []);
     raw!(
-        "Gemm",
-        "ff_out",
-        [
-            "ff_relu",
-            format!("{p}.ff_out.weight"),
-            format!("{p}.ff_out.bias")
-        ],
+        "Transpose",
+        "ff_out_weight_t",
+        [format!("{p}.ff_out.weight")],
+        [Attribute::ints("perm", vec![1, 0])]
+    );
+    raw!(
+        "MatMul",
+        "ff_out_matmul",
+        ["ff_relu", "ff_out_weight_t"],
         []
     );
-    raw!("Reshape", "ff", ["ff_out", "shape.hidden"], []);
+    raw!(
+        "Add",
+        "ff_out",
+        ["ff_out_matmul", format!("{p}.ff_out.bias")],
+        []
+    );
+    raw!("Identity", "ff", ["ff_out"], []);
     raw!("Add", "residual", ["attention_residual", "ff"], []);
     raw!("Unsqueeze", "mask_expanded", ["token_mask", "axis.2"], []);
     raw!("Mul", "masked", ["residual", "mask_expanded"], []);
+    for name in ["attention", "attention_residual", "ff", "residual", "masked"] {
+        graph.add_value_info(Value::new(
+            name,
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from(sequence), Dim::from(d)]),
+        ));
+    }
     graph.add_output(Value::new(
         "masked",
         TensorElementType::Float32,
@@ -1483,9 +1778,44 @@ pub fn build_foundation_atom_mask_graph(
     Ok(graph)
 }
 
-/// Build one checkpoint-backed masked residual linear block.
+fn build_foundation_flat_atom_mask_graph(
+    metadata: &FoundationCheckpointMetadata,
+) -> candle_onnx_export::Result<OnnxGraph> {
+    let atom_count = metadata.model.peptide.max_atoms_per_residue;
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    let mut graph = OnnxGraph::new("redeem_foundation_flat_atom_mask");
+    let atom_hidden = graph.add_input(
+        "atom_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_atoms"),
+            Dim::from(atom_count),
+            Dim::from(hidden),
+        ]),
+    );
+    let atom_mask = graph.add_input(
+        "atom_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch_atoms"), Dim::from(atom_count)]),
+    );
+    let expanded_mask = ops::unsqueeze_axes(&mut graph, atom_mask, &[2], "atom_mask_expanded")?;
+    let output = ops::mul(&mut graph, atom_hidden, expanded_mask, "masked_atom_hidden")?;
+    graph.add_output(Value::new(
+        output.name,
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch_atoms"),
+            Dim::from(atom_count),
+            Dim::from(hidden),
+        ]),
+    ));
+    Ok(graph)
+}
+
+/// Build the flattened atom-mask variant used by the internal graph-message bridge.
 ///
-/// The block is the executable primitive shared by the graph-message path: callers provide
+/// The public helper above retains the four-dimensional contract. The encoder bridge reaches
+/// graph-message layers after flattening residue rows, so it uses this private rank-3 variant.
 /// flattened `[batch_items, hidden]` states and an equally shaped mask. It emits
 /// `mask * (input + input @ weight.T + bias)` using real ONNX nodes and the exact checkpoint
 /// namespace supplied by the caller. Keeping the flattened boundary avoids inventing dynamic
@@ -1649,30 +1979,66 @@ pub fn build_foundation_graph_message_graph(
         hidden_input.clone(),
         "neighbor_state",
     )?;
-    let self_state = ops::linear(
-        &mut graph,
-        hidden_input.clone(),
-        &format!("graph.{layer}.self.weight"),
-        Some(&format!("graph.{layer}.self.bias")),
-        "self_projection",
-    )?;
-    let neighbor_state = ops::linear(
+    let neighbor_flat = ops::reshape_to(
         &mut graph,
         neighbor_state,
+        &[-1, hidden as i64],
+        "neighbor_flat",
+    )?;
+    let neighbor_projection_flat = ops::linear(
+        &mut graph,
+        neighbor_flat,
         &format!("graph.{layer}.neighbor.weight"),
         Some(&format!("graph.{layer}.neighbor.bias")),
+        "neighbor_projection_flat",
+    )?;
+    let neighbor_projection = ops::reshape_to(
+        &mut graph,
+        neighbor_projection_flat,
+        &[-1, atoms as i64, hidden as i64],
         "neighbor_projection",
     )?;
-    let pre_activation = ops::add(&mut graph, self_state, neighbor_state, "pre_activation")?;
+    let self_flat = ops::reshape_to(
+        &mut graph,
+        hidden_input.clone(),
+        &[-1, hidden as i64],
+        "self_flat",
+    )?;
+    let self_projection_flat = ops::linear(
+        &mut graph,
+        self_flat,
+        &format!("graph.{layer}.self.weight"),
+        Some(&format!("graph.{layer}.self.bias")),
+        "self_projection_flat",
+    )?;
+    let self_projection = ops::reshape_to(
+        &mut graph,
+        self_projection_flat,
+        &[-1, atoms as i64, hidden as i64],
+        "self_projection",
+    )?;
+    let pre_activation = ops::add(&mut graph, self_projection, neighbor_projection, "pre_activation")?;
     let update = ops::relu(&mut graph, pre_activation, "update")?;
-    let update = ops::linear(
+    let update_flat = ops::reshape_to(
         &mut graph,
         update,
+        &[-1, hidden as i64],
+        "update_flat",
+    )?;
+    let update_projection_flat = ops::linear(
+        &mut graph,
+        update_flat,
         &format!("graph.{layer}.output.weight"),
         Some(&format!("graph.{layer}.output.bias")),
+        "output_projection_flat",
+    )?;
+    let update_projection = ops::reshape_to(
+        &mut graph,
+        update_projection_flat,
+        &[-1, atoms as i64, hidden as i64],
         "output_projection",
     )?;
-    let residual = ops::add(&mut graph, hidden_input, update, "residual")?;
+    let residual = ops::add(&mut graph, hidden_input, update_projection, "residual")?;
     let normalized = ops::layer_normalization(
         &mut graph,
         residual,
@@ -2125,12 +2491,6 @@ pub fn build_foundation_pair_initialization_graph(
         &[-1, tokens as i64, pair_dim as i64],
         "pair_chemistry_left_rows",
     )?;
-    let chemistry_left = ops::unsqueeze_axes(
-        &mut graph,
-        chemistry_left,
-        &[2],
-        "pair_chemistry_left_unsqueezed",
-    )?;
     let chemistry_right = ops::linear(
         &mut graph,
         chemistry_flat,
@@ -2143,6 +2503,79 @@ pub fn build_foundation_pair_initialization_graph(
         chemistry_right,
         &[-1, tokens as i64, pair_dim as i64],
         "pair_chemistry_right_rows",
+    )?;
+    // Native initialization projects residue chemistry only, then prepends four zero task rows.
+    // Projecting token-aligned zero chemistry would incorrectly retain the projection bias in those
+    // task rows and changes the pair state before the first interaction block.
+    let pair_zero = graph.add_initializer_value(
+        TensorData::from_f32("pair_zero", &[], &[0.0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    let chemistry_left_task = ops::slice_i64(
+        &mut graph,
+        chemistry_left.clone(),
+        &[0],
+        &[4],
+        Some(&[1]),
+        Some(&[1]),
+        "pair_chemistry_left_task_rows",
+    )?;
+    let chemistry_left_task = ops::mul(
+        &mut graph,
+        chemistry_left_task,
+        pair_zero.clone(),
+        "pair_chemistry_left_zero_task_rows",
+    )?;
+    let chemistry_left_residue = ops::slice_i64(
+        &mut graph,
+        chemistry_left,
+        &[4],
+        &[tokens as i64],
+        Some(&[1]),
+        Some(&[1]),
+        "pair_chemistry_left_residue_rows",
+    )?;
+    let chemistry_left = ops::concat(
+        &mut graph,
+        &[chemistry_left_task, chemistry_left_residue],
+        1,
+        "pair_chemistry_left_rows_native",
+    )?;
+    let chemistry_right_task = ops::slice_i64(
+        &mut graph,
+        chemistry_right.clone(),
+        &[0],
+        &[4],
+        Some(&[1]),
+        Some(&[1]),
+        "pair_chemistry_right_task_rows",
+    )?;
+    let chemistry_right_task = ops::mul(
+        &mut graph,
+        chemistry_right_task,
+        pair_zero,
+        "pair_chemistry_right_zero_task_rows",
+    )?;
+    let chemistry_right_residue = ops::slice_i64(
+        &mut graph,
+        chemistry_right,
+        &[4],
+        &[tokens as i64],
+        Some(&[1]),
+        Some(&[1]),
+        "pair_chemistry_right_residue_rows",
+    )?;
+    let chemistry_right = ops::concat(
+        &mut graph,
+        &[chemistry_right_task, chemistry_right_residue],
+        1,
+        "pair_chemistry_right_rows_native",
+    )?;
+    let chemistry_left = ops::unsqueeze_axes(
+        &mut graph,
+        chemistry_left,
+        &[2],
+        "pair_chemistry_left_unsqueezed",
     )?;
     let chemistry_right = ops::unsqueeze_axes(
         &mut graph,
@@ -2277,11 +2710,11 @@ pub fn build_foundation_pair_interaction_chain_graph(
         &mut graph,
         &initialization,
         "init",
+        HashMap::new(),
         HashMap::from([
             ("pair_hidden".to_string(), "pair_hidden".to_string()),
             ("pair_state".to_string(), "pair_state_0".to_string()),
         ]),
-        HashMap::new(),
     );
     compose_fragment(
         &mut graph,
@@ -2449,6 +2882,11 @@ pub fn build_foundation_ms2_composed_graph(
         graph.add_input(&input.name, input.elem_type, input.shape.clone());
     }
     graph.add_input(
+        "residue_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(metadata.model.peptide.max_sequence_len)]),
+    );
+    graph.add_input(
         "cleavage_mask",
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
@@ -2541,9 +2979,9 @@ pub fn build_foundation_ms2_composed_graph(
     let ms2_embedding = ops::slice_i64(
         &mut graph,
         hidden.clone(),
-        &[1],
         &[2],
-        Some(&[3]),
+        &[3],
+        Some(&[1]),
         None,
         "ms2_embedding_slice",
     )?;
@@ -2551,9 +2989,9 @@ pub fn build_foundation_ms2_composed_graph(
     let mut contextual_residues = ops::slice_i64(
         &mut graph,
         hidden,
-        &[1],
         &[4],
-        Some(&[tokens as i64]),
+        &[tokens as i64],
+        Some(&[1]),
         None,
         "contextual_residue_embeddings",
     )?;
@@ -2619,9 +3057,25 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch")]),
     );
+    let charge_2d = ops::unsqueeze_axes(&mut graph, charge, &[1], "ms2_charge_2d")?;
+    let charge_present_2d =
+        ops::unsqueeze_axes(&mut graph, charge_present, &[1], "ms2_charge_present_2d")?;
+    let mz_2d = ops::unsqueeze_axes(&mut graph, mz, &[1], "ms2_mz_2d")?;
+    let mz_present_2d =
+        ops::unsqueeze_axes(&mut graph, mz_present, &[1], "ms2_mz_present_2d")?;
+    let nce_2d = ops::unsqueeze_axes(&mut graph, nce, &[1], "ms2_nce_2d")?;
+    let nce_present_2d =
+        ops::unsqueeze_axes(&mut graph, nce_present, &[1], "ms2_nce_present_2d")?;
     let scalar = ops::concat(
         &mut graph,
-        &[charge, charge_present, mz, mz_present, nce, nce_present],
+        &[
+            charge_2d,
+            charge_present_2d,
+            mz_2d,
+            mz_present_2d,
+            nce_2d,
+            nce_present_2d,
+        ],
         1,
         "ms2_scalar_context",
     )?;
@@ -2658,11 +3112,16 @@ pub fn build_foundation_ms2_composed_graph(
             &block,
             &format!("ms2_context_transformer_{index}"),
             HashMap::from([
-            ("hidden".into(), contextual_residues.name),
-            ("token_mask".into(), "token_mask".into()),
+                ("hidden".into(), contextual_residues.name),
+                ("token_mask".into(), "residue_mask".into()),
             ]),
             HashMap::from([("masked".into(), format!("ms2_context_{index}"))]),
         );
+        graph.add_value_info(Value::new(
+            format!("ms2_context_{index}"),
+            TensorElementType::Float32,
+            Shape::from_dims([Dim::from("batch"), Dim::from(metadata.model.peptide.max_sequence_len), Dim::from(d)]),
+        ));
         contextual_residues = Value::new(
             format!("ms2_context_{index}"),
             TensorElementType::Float32,
@@ -2693,6 +3152,29 @@ pub fn build_foundation_ms2_composed_graph(
             ),
         ]),
     );
+    graph.add_value_info(Value::new(
+        "ms2_specialist_head.left_residues",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(d),
+        ]),
+    ));
+    graph.add_value_info(Value::new(
+        "ms2_specialist_head.right_residues",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from(d),
+        ]),
+    ));
+    graph.add_value_info(Value::new(
+        "ms2_specialist_head.ms2_task_expanded",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
+    ));
     let left = ops::slice_i64(
         &mut graph,
         Value::new(
@@ -2700,9 +3182,9 @@ pub fn build_foundation_ms2_composed_graph(
             TensorElementType::Float32,
             Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
         ),
-        &[1],
         &[4],
-        Some(&[tokens as i64 - 1]),
+        &[(tokens - 1) as i64],
+        Some(&[1]),
         None,
         "base_left",
     )?;
@@ -2713,9 +3195,9 @@ pub fn build_foundation_ms2_composed_graph(
             TensorElementType::Float32,
             Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
         ),
-        &[1],
         &[5],
-        Some(&[tokens as i64]),
+        &[tokens as i64],
+        Some(&[1]),
         None,
         "base_right",
     )?;
@@ -2726,17 +3208,56 @@ pub fn build_foundation_ms2_composed_graph(
             TensorElementType::Float32,
             Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
         ),
-        &[1],
-        &[1],
-        Some(&[2]),
+        &[2],
+        &[3],
+        Some(&[1]),
         None,
         "base_task_slice",
     )?;
     let base_task = ops::squeeze_axes(&mut graph, base_task, &[1], "base_task")?;
     let base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
     graph.add_initializer(
-        TensorData::from_i64("base_task_shape", &[3], &[-1, -1, d as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        TensorData::from_i64(
+            "base_task_batch_index",
+            &[1],
+            &[0],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64(
+            "base_task_shape_tail",
+            &[2],
+            &[(tokens - 5) as i64, d as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "base_task_input_shape",
+        vec!["base_task_expanded".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "base_task_batch_dim",
+        vec![
+            "base_task_input_shape".into(),
+            "base_task_batch_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "base_task_shape",
+        vec![
+            "base_task_batch_dim".into(),
+            "base_task_shape_tail".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
         &mut graph,
@@ -2748,22 +3269,46 @@ pub fn build_foundation_ms2_composed_graph(
     let base_task = Value::new(
         "base_task_broadcast",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 5), Dim::from(d)]),
     );
     let base_features = ops::concat(&mut graph, &[left, right, base_task], 2, "base_features")?;
-    let base_hidden = ops::linear(
+    let base_features_flat = ops::reshape_to(
         &mut graph,
         base_features,
+        &[-1, (3 * d) as i64],
+        "base_features_flat",
+    )?;
+    let base_hidden_flat = ops::linear(
+        &mut graph,
+        base_features_flat,
         "heads.ms2.hidden.weight",
         Some("heads.ms2.hidden.bias"),
+        "base_hidden_linear_flat",
+    )?;
+    let base_hidden = ops::reshape_to(
+        &mut graph,
+        base_hidden_flat,
+        &[-1, (tokens - 5) as i64, metadata.model.peptide.transformer_ff_dim as i64],
         "base_hidden_linear",
     )?;
     let base_hidden = ops::relu(&mut graph, base_hidden, "base_hidden")?;
-    let base_logits = ops::linear(
+    let base_hidden_flat = ops::reshape_to(
         &mut graph,
         base_hidden,
+        &[-1, metadata.model.peptide.transformer_ff_dim as i64],
+        "base_hidden_flat",
+    )?;
+    let base_logits_flat = ops::linear(
+        &mut graph,
+        base_hidden_flat,
         "heads.ms2.output.weight",
         Some("heads.ms2.output.bias"),
+        "base_logits_flat",
+    )?;
+    let base_logits = ops::reshape_to(
+        &mut graph,
+        base_logits_flat,
+        &[-1, (tokens - 5) as i64, channels as i64],
         "base_logits",
     )?;
     let base = match metadata.model.peptide.ms2_output_activation {
@@ -2817,21 +3362,33 @@ pub fn build_foundation_ms2_composed_graph(
                 TensorElementType::Float32,
                 Shape::from_dims([
                     Dim::from("batch"),
-                    Dim::from("cleavage"),
+                    Dim::from(tokens - 5),
                     Dim::from(channels),
                 ]),
             )
         }
     };
-    let gate_logits = ops::linear(
+    let gate_input = ops::reshape_to(
         &mut graph,
         Value::new(
             "fragment_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 5), Dim::from(d)]),
         ),
+        &[-1, d as i64],
+        "blend_gate_input_flat",
+    )?;
+    let gate_logits_flat = ops::linear(
+        &mut graph,
+        gate_input,
         "specialists.ms2.blend_gate.weight",
         Some("specialists.ms2.blend_gate.bias"),
+        "blend_gate_logits_flat",
+    )?;
+    let gate_logits = ops::reshape_to(
+        &mut graph,
+        gate_logits_flat,
+        &[-1, (tokens - 5) as i64, channels as i64],
         "blend_gate_logits",
     )?;
     let gate = ops::sigmoid(&mut graph, gate_logits, "blend_gate_sigmoid")?;
@@ -3024,7 +3581,6 @@ pub fn build_foundation_ccs_composed_graph(
 ) -> candle_onnx_export::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_ccs_specialist_graph(metadata, tensors)?;
-    let layers = metadata.model.specialists.mobility_layers;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     let d = metadata.model.peptide.model_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_ccs_composed");
@@ -3067,70 +3623,61 @@ pub fn build_foundation_ccs_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
     );
-    let ccs_embedding = ops::slice_i64(
+    let ccs_embedding = add_named_slice_i64(
         &mut graph,
-        hidden.clone(),
+        &hidden,
         &[1],
         &[2],
-        Some(&[1]),
-        None,
+        &[1],
         "ccs_embedding_slice",
-    )?;
-    let ccs_embedding = ops::squeeze_axes(&mut graph, ccs_embedding, &[1], "ccs_embedding")?;
-    let global_embedding = ops::slice_i64(
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
+    );
+    let ccs_embedding = add_named_squeeze_axes(
         &mut graph,
-        hidden.clone(),
+        &ccs_embedding,
+        &[1],
+        "ccs_embedding",
+        Shape::from_dims([Dim::from("batch"), Dim::from(d)]),
+    );
+    let global_embedding = add_named_slice_i64(
+        &mut graph,
+        &hidden,
         &[3],
         &[4],
-        Some(&[1]),
-        None,
+        &[1],
         "global_embedding_slice",
-    )?;
-    let global_embedding =
-        ops::squeeze_axes(&mut graph, global_embedding, &[1], "global_embedding")?;
-    let residue_embeddings = ops::slice_i64(
+        Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
+    );
+    let global_embedding = add_named_squeeze_axes(
         &mut graph,
-        hidden,
+        &global_embedding,
+        &[1],
+        "global_embedding",
+        Shape::from_dims([Dim::from("batch"), Dim::from(d)]),
+    );
+    let residue_embeddings = add_named_slice_i64(
+        &mut graph,
+        &hidden,
         &[4],
         &[tokens as i64],
-        Some(&[1]),
-        None,
-        "residue_embeddings",
-    )?;
+        &[1],
+        "ccs_residue_embeddings",
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 4), Dim::from(d)]),
+    );
     let token_mask = Value::new(
         "token_mask",
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
     );
-    let residue_mask = ops::slice_i64(
+    let residue_mask = add_named_slice_i64(
         &mut graph,
-        token_mask,
+        &token_mask,
         &[4],
         &[tokens as i64],
-        Some(&[1]),
-        None,
+        &[1],
         "residue_mask",
-    )?;
-    let mut current = residue_embeddings;
-    for index in 0..layers {
-        let transformer = build_foundation_mobility_transformer_graph(metadata, tensors, index)?;
-        let output = format!("mobility_hidden_{index}");
-        compose_fragment(
-            &mut graph,
-            &transformer,
-            &format!("mobility_transformer_{index}"),
-            HashMap::from([
-                ("hidden".into(), current.name.clone()),
-                ("token_mask".into(), "residue_mask".into()),
-            ]),
-            HashMap::from([("masked".into(), output.clone())]),
-        );
-        current = Value::new(
-            output,
-            TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
-        );
-    }
+        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 4)]),
+    );
     compose_fragment(
         &mut graph,
         &specialist,
@@ -3138,7 +3685,7 @@ pub fn build_foundation_ccs_composed_graph(
         HashMap::from([
             ("ccs_embedding".into(), ccs_embedding.name),
             ("global_embedding".into(), global_embedding.name),
-            ("residue_embeddings".into(), current.name),
+            ("residue_embeddings".into(), residue_embeddings.name),
             ("pair_embeddings".into(), "pair_state".into()),
             ("residue_mask".into(), "residue_mask".into()),
             ("ccs_context".into(), "ccs_context".into()),
@@ -3191,21 +3738,56 @@ fn compose_fragment(
         };
         initializer_map.insert(source, target);
     }
-    let rename = |name: &str| {
-        input_map
+    let fragment_inputs: std::collections::HashSet<String> = fragment
+        .inputs()
+        .iter()
+        .map(|input| input.name.clone())
+        .collect();
+    let graph_inputs: std::collections::HashSet<String> = graph
+        .inputs()
+        .iter()
+        .map(|input| input.name.clone())
+        .collect();
+    let rename_input = |name: &str| {
+        if fragment_inputs.contains(name) {
+            input_map
+                .get(name)
+                .cloned()
+                .or_else(|| graph_inputs.contains(name).then(|| name.to_string()))
+                .unwrap_or_else(|| format!("{prefix}.{name}"))
+        } else {
+            initializer_map
+                .get(name)
+                .cloned()
+                .or_else(|| output_map.get(name).cloned())
+                .unwrap_or_else(|| format!("{prefix}.{name}"))
+        }
+    };
+    let rename_output = |name: &str| {
+        output_map
             .get(name)
             .cloned()
-            .or_else(|| output_map.get(name).cloned())
-            .or_else(|| initializer_map.get(name).cloned())
             .unwrap_or_else(|| format!("{prefix}.{name}"))
     };
+    for value in fragment.value_info() {
+        let name = if fragment_inputs.contains(&value.name) {
+            rename_input(&value.name)
+        } else {
+            rename_output(&value.name)
+        };
+        graph.add_value_info(Value::new(
+            name,
+            value.elem_type,
+            value.shape.clone(),
+        ));
+    }
     for node in fragment.nodes() {
         graph.add_node(Node {
             name: format!("{prefix}.{}", node.name),
             op_type: node.op_type.clone(),
             domain: node.domain.clone(),
-            inputs: node.inputs.iter().map(|name| rename(name)).collect(),
-            outputs: node.outputs.iter().map(|name| rename(name)).collect(),
+            inputs: node.inputs.iter().map(|name| rename_input(name)).collect(),
+            outputs: node.outputs.iter().map(|name| rename_output(name)).collect(),
             attributes: node.attributes.clone(),
         });
     }
@@ -3563,7 +4145,7 @@ pub(crate) fn append_atom_mask(
     atom_mask: &str,
     output: &str,
 ) -> candle_onnx_export::Result<()> {
-    let fragment = build_foundation_atom_mask_graph(metadata)?;
+    let fragment = build_foundation_flat_atom_mask_graph(metadata)?;
     splice_encoder_graph(
         graph,
         &fragment,
@@ -3690,17 +4272,48 @@ pub(crate) fn build_foundation_atom_residue_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch_atoms"), Dim::from(features)]),
     );
+    graph.add_initializer(
+        TensorData::from_i64(
+            "atom_features_gemm_shape",
+            &[2],
+            &[-1, features as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Reshape",
+        "atom_features_gemm_input",
+        vec!["atom_features_flat".into(), "atom_features_gemm_shape".into()],
+        vec![],
+    );
     append_atom_input_projection(
         &mut graph,
         metadata,
         tensors,
-        "atom_features_flat",
+        "atom_features_gemm_input",
         "atom_hidden_projected",
     )?;
+    let hidden = metadata.model.peptide.graph_hidden_dim;
+    graph.add_initializer(
+        TensorData::from_i64(
+            "atom_hidden_shape",
+            &[3],
+            &[-1, atoms as i64, hidden as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Reshape",
+        "atom_hidden_shaped",
+        vec!["atom_hidden_projected".into(), "atom_hidden_shape".into()],
+        vec![],
+    );
     append_atom_mask(
         &mut graph,
         metadata,
-        "atom_hidden_projected",
+        "atom_hidden_shaped",
         "atom_mask",
         "atom_hidden_masked",
     )?;
@@ -3964,7 +4577,7 @@ fn build_foundation_pair_interaction_graph_at(
     let pair_ff_dim = FOUNDATION_PAIR_FF_DIM;
     let residue_ff_dim = metadata.model.peptide.transformer_ff_dim;
     let pair_dim = 128usize;
-    let names = [
+    let mut names = vec![
         (
             format!("interaction.{index}.residue_attention_norm.weight"),
             vec![model_dim],
@@ -4098,6 +4711,12 @@ fn build_foundation_pair_interaction_graph_at(
             vec![model_dim],
         ),
     ];
+    names.extend((4..heads).map(|head| {
+        (
+            format!("interaction.{index}.attention.pair_bias.{head}.weight"),
+            vec![1, pair_dim],
+        )
+    }));
     let mut graph = OnnxGraph::new(&format!("redeem_foundation_pair_interaction_{index}"));
     let hidden = graph.add_input(
         "residue_hidden",
@@ -4140,8 +4759,19 @@ fn build_foundation_pair_interaction_graph_at(
     for (name, values) in [
         ("shape.hidden.flat", vec![-1, model_dim as i64]),
         ("shape.hidden", vec![-1, tokens as i64, model_dim as i64]),
+        ("shape.query.flat", vec![-1, model_dim as i64]),
+        ("shape.key.flat", vec![-1, model_dim as i64]),
+        ("shape.value.flat", vec![-1, model_dim as i64]),
         (
             "shape.query",
+            vec![-1, tokens as i64, heads as i64, head_dim as i64],
+        ),
+        (
+            "shape.key",
+            vec![-1, tokens as i64, heads as i64, head_dim as i64],
+        ),
+        (
+            "shape.value",
             vec![-1, tokens as i64, heads as i64, head_dim as i64],
         ),
         ("shape.pair.flat", vec![-1, pair_dim as i64]),
@@ -4356,7 +4986,8 @@ fn build_foundation_pair_interaction_graph_at(
             "shape.context.flat".into(),
         ],
     );
-    add!(
+    add_raw_node(
+        &mut graph,
         "Gemm",
         "attention_output_gemm",
         vec![
@@ -4364,6 +4995,7 @@ fn build_foundation_pair_interaction_graph_at(
             format!("interaction.{index}.attention.output.weight").into(),
             format!("interaction.{index}.attention.output.bias").into(),
         ],
+        vec![Attribute::int("transB", 1)],
     );
     add!(
         "Reshape",
@@ -4402,7 +5034,6 @@ fn build_foundation_pair_interaction_graph_at(
     );
     for (norm, input) in [
         ("residue_to_pair_norm", "attention_masked"),
-        ("pair_transition_norm", "pair_update_masked"),
         ("residue_transition_norm", "attention_masked"),
     ] {
         add_raw_node(
@@ -4505,6 +5136,20 @@ fn build_foundation_pair_interaction_graph_at(
         "Mul",
         "pair_update_masked",
         vec!["pair_update_residual".into(), "pair_mask_expanded".into()],
+    );
+    add_raw_node(
+        &mut graph,
+        "LayerNormalization",
+        "pair_transition_norm",
+        vec![
+            "pair_update_masked".into(),
+            format!("interaction.{index}.pair_transition_norm.weight"),
+            format!("interaction.{index}.pair_transition_norm.bias"),
+        ],
+        vec![
+            Attribute::int("axis", -1),
+            Attribute::float("epsilon", 1e-5),
+        ],
     );
     add!(
         "Reshape",
@@ -4945,15 +5590,15 @@ pub fn build_foundation_forward_graph_from_tensors(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(features)]),
     );
-    let residue_chemistry = ops::slice_i64(
+    let residue_chemistry = add_named_slice_i64(
         &mut graph,
-        token_chemistry,
-        &[1],
+        &token_chemistry,
         &[4],
-        Some(&[tokens as i64]),
-        None,
+        &[tokens as i64],
+        &[1],
         "residue_raw_chemistry",
-    )?;
+        Shape::from_dims([Dim::from("batch"), Dim::from(sequence), Dim::from(features)]),
+    );
     let raw_shape = "raw_chemistry_shape";
     graph.add_initializer(
         TensorData::from_i64(raw_shape, &[2], &[-1, features as i64])
@@ -5028,51 +5673,6 @@ pub fn build_foundation_forward_graph_from_tensors(
         "rt",
     )?;
 
-    let hidden = Value::new(
-        "normalized_hidden",
-        TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(metadata.model.peptide.model_dim),
-        ]),
-    );
-    let ccs_embedding = ops::slice_i64(
-        &mut graph,
-        hidden.clone(),
-        &[1],
-        &[1],
-        Some(&[2]),
-        None,
-        "forward_ccs_slice",
-    )?;
-    let ccs_embedding =
-        ops::squeeze_axes(&mut graph, ccs_embedding, &[1], "forward_ccs_embedding")?;
-    let global_embedding = ops::slice_i64(
-        &mut graph,
-        hidden.clone(),
-        &[1],
-        &[3],
-        Some(&[4]),
-        None,
-        "forward_global_slice",
-    )?;
-    let global_embedding = ops::squeeze_axes(
-        &mut graph,
-        global_embedding,
-        &[1],
-        "forward_global_embedding",
-    )?;
-    let residue_hidden = ops::slice_i64(
-        &mut graph,
-        hidden,
-        &[1],
-        &[4],
-        Some(&[tokens as i64]),
-        None,
-        "forward_residue_embeddings",
-    )?;
-
     let ccs = build_foundation_ccs_composed_graph(metadata, tensors)?;
     splice_encoder_graph(
         &mut graph,
@@ -5098,8 +5698,6 @@ pub fn build_foundation_forward_graph_from_tensors(
         ]),
         HashMap::from([("ccs".into(), "ccs".into())]),
     );
-    let _ = (ccs_embedding, global_embedding, residue_hidden);
-
     let ms2 = build_foundation_ms2_composed_graph(metadata, tensors)?;
     splice_encoder_graph(
         &mut graph,
@@ -5121,6 +5719,7 @@ pub fn build_foundation_forward_graph_from_tensors(
             ),
             ("token_mask".into(), "token_mask".into()),
             ("pair_mask".into(), "pair_mask".into()),
+            ("residue_mask".into(), "residue_mask".into()),
             ("cleavage_mask".into(), "cleavage_mask".into()),
             ("instrument_ids".into(), "instrument_ids".into()),
             ("charge".into(), "charge".into()),
@@ -5230,17 +5829,9 @@ pub fn build_foundation_derived_pair_inputs_graph(
     let atom_mask = input("atom_mask", &graph);
     let residue_mask = input("residue_mask", &graph);
 
-    let atom_mask_expanded =
-        ops::unsqueeze_axes(&mut graph, atom_mask.clone(), &[3], "atom_mask_expanded")?;
-    let masked_atom_features = ops::mul(
-        &mut graph,
-        atom_features,
-        atom_mask_expanded,
-        "masked_atom_features",
-    )?;
     let chemistry_sum = ops::reduce_sum_axes(
         &mut graph,
-        masked_atom_features,
+        atom_features,
         &[2],
         false,
         "chemistry_sum",
@@ -5486,9 +6077,9 @@ pub fn build_foundation_specialist_context_graph(
     let left_mask = ops::slice_i64(
         &mut graph,
         residue_mask.clone(),
-        &[1],
         &[0],
-        Some(&[(sequence - 1) as i64]),
+        &[(sequence - 1) as i64],
+        Some(&[1]),
         None,
         "cleavage_left_mask",
     )?;
@@ -5496,8 +6087,8 @@ pub fn build_foundation_specialist_context_graph(
         &mut graph,
         residue_mask,
         &[1],
-        &[1],
-        Some(&[sequence as i64]),
+        &[sequence as i64],
+        Some(&[1]),
         None,
         "cleavage_right_mask",
     )?;
@@ -5551,11 +6142,13 @@ pub fn build_foundation_contextual_task_tokens_graph(
     for (name, shape) in [
         ("task.embedding", vec![4, model_dim]),
         ("task.ccs_context", vec![model_dim, 6]),
+        ("task.ccs_context.bias", vec![model_dim]),
         (
             "task.ms2_instrument_embedding",
             vec![instrument_vocab, instrument_dim],
         ),
         ("task.ms2_context", vec![model_dim, instrument_dim + 5]),
+        ("task.ms2_context.bias", vec![model_dim]),
     ] {
         let tensor = tensors
             .tensor(name)
@@ -5697,7 +6290,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
         &mut graph,
         ccs_features,
         "task.ccs_context",
-        None,
+        Some("task.ccs_context.bias"),
         "ccs_context_2d",
     )?;
     let ccs_context = ops::unsqueeze_axes(&mut graph, ccs_context, &[1], "ccs_context")?;
@@ -5745,7 +6338,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
         &mut graph,
         ms2_features,
         "task.ms2_context",
-        None,
+        Some("task.ms2_context.bias"),
         "ms2_context_2d",
     )?;
     let ms2_context = ops::unsqueeze_axes(&mut graph, ms2_context, &[1], "ms2_context")?;
@@ -5822,6 +6415,63 @@ fn add_raw_node(
         |node, attr| node.with_attr(attr),
     );
     graph.add_node(node);
+}
+
+fn add_named_slice_i64(
+    graph: &mut OnnxGraph,
+    input: &Value,
+    starts: &[i64],
+    ends: &[i64],
+    axes: &[i64],
+    output: &str,
+    shape: Shape,
+) -> Value {
+    let starts_name = format!("{output}.starts");
+    let ends_name = format!("{output}.ends");
+    let axes_name = format!("{output}.axes");
+    for (name, values) in [
+        (starts_name.as_str(), starts),
+        (ends_name.as_str(), ends),
+        (axes_name.as_str(), axes),
+    ] {
+        if let Ok(tensor) = TensorData::from_i64(name, &[values.len() as i64], values) {
+            graph.add_initializer(tensor);
+        }
+    }
+    add_raw_node(
+        graph,
+        "Slice",
+        output,
+        vec![
+            input.name.clone(),
+            starts_name,
+            ends_name,
+            axes_name,
+        ],
+        vec![],
+    );
+    Value::new(output, TensorElementType::Float32, shape)
+}
+
+fn add_named_squeeze_axes(
+    graph: &mut OnnxGraph,
+    input: &Value,
+    axes: &[i64],
+    output: &str,
+    shape: Shape,
+) -> Value {
+    let axes_name = format!("{output}.axes");
+    if let Ok(tensor) = TensorData::from_i64(&axes_name, &[axes.len() as i64], axes) {
+        graph.add_initializer(tensor);
+    }
+    add_raw_node(
+        graph,
+        "Squeeze",
+        output,
+        vec![input.name.clone(), axes_name],
+        vec![],
+    );
+    Value::new(output, TensorElementType::Float32, shape)
 }
 
 #[cfg(test)]
@@ -6400,12 +7050,20 @@ mod tests {
                 Tensor::zeros((model_dim, 6), DType::F32, &Device::Cpu).unwrap(),
             ),
             (
+                "task.ccs_context.bias".to_string(),
+                Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
                 "task.ms2_instrument_embedding".to_string(),
                 Tensor::zeros((vocab, 32), DType::F32, &Device::Cpu).unwrap(),
             ),
             (
                 "task.ms2_context".to_string(),
                 Tensor::zeros((model_dim, 37), DType::F32, &Device::Cpu).unwrap(),
+            ),
+            (
+                "task.ms2_context.bias".to_string(),
+                Tensor::zeros(model_dim, DType::F32, &Device::Cpu).unwrap(),
             ),
         ]));
         let graph = build_foundation_contextual_task_tokens_graph(&metadata, &tensors).unwrap();
@@ -6549,11 +7207,17 @@ mod tests {
                 "Max",
                 "Div",
                 "MatMul",
+                "Reshape",
                 "Gemm",
+                "Reshape",
+                "Reshape",
                 "Gemm",
+                "Reshape",
                 "Add",
                 "Relu",
+                "Reshape",
                 "Gemm",
+                "Reshape",
                 "Add",
                 "LayerNormalization",
                 "Unsqueeze",
@@ -6635,6 +7299,14 @@ mod tests {
                 format!("interaction.1.{suffix}"),
                 Tensor::ones(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
             );
+        }
+        for head in 4..metadata.model.peptide.num_attention_heads {
+            for index in 0..2 {
+                tensors.insert(
+                    format!("interaction.{index}.attention.pair_bias.{head}.weight"),
+                    Tensor::zeros((1, 128), DType::F32, &Device::Cpu).unwrap(),
+                );
+            }
         }
         let table = FoundationTensorTable::from_tensors(tensors);
         let graph = build_foundation_pair_interaction_graph(&metadata, &table).unwrap();
@@ -6742,6 +7414,12 @@ mod tests {
                 tensors.insert(
                     format!("interaction.{index}.{suffix}"),
                     Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
+                );
+            }
+            for head in 4..metadata.model.peptide.num_attention_heads {
+                tensors.insert(
+                    format!("interaction.{index}.attention.pair_bias.{head}.weight"),
+                    Tensor::zeros((1, 128), DType::F32, &Device::Cpu).unwrap(),
                 );
             }
         }
@@ -7144,10 +7822,10 @@ mod tests {
         let signed = f32::from_le_bytes(tensor.raw_data[offset..offset + 4].try_into().unwrap());
         assert_eq!(signed, 1.0 / sequence as f32);
         assert!(graph.nodes().iter().any(|node| node.op_type == "ReduceSum"));
-        assert!(graph
+        assert!(!graph
             .nodes()
             .iter()
-            .any(|node| { node.op_type == "Mul" && node.outputs == ["masked_atom_features"] }));
+            .any(|node| node.outputs == ["masked_atom_features"]));
     }
 
     #[test]
