@@ -134,6 +134,10 @@ pub struct FoundationConfig {
     /// and heads. The RT specialist also receives an all-absent scalar context. The flag adds
     /// no parameters, so a historical checkpoint can be warm-started under it, but its RT head
     /// must be retrained before outputs are meaningful.
+    ///
+    /// Training YAML path: `model.peptide.charge_invariant_rt: true`. The field is omitted from
+    /// serialized configs while it is `false`, so legacy checkpoint metadata stays byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub charge_invariant_rt: bool,
 }
 

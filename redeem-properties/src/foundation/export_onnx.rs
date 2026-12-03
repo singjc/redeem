@@ -6123,15 +6123,20 @@ pub fn build_foundation_specialist_context_graph(
     ));
     let rt_alias_node = graph.unique_name("context_alias_rt");
     if metadata.model.peptide.charge_invariant_rt {
-        // Charge-invariant RT consumes the all-absent context, matching the native specialist.
-        graph.add_initializer(
-            TensorData::from_f32("rt_context_zero", &[], &[0.0])
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
-        );
+        // Charge-invariant RT consumes the all-absent context, matching the native specialist's
+        // `zeros_like`. Only the tensor shape is read, so RT has no data dependence on the
+        // context inputs (unlike `context * 0`, which would also propagate NaN/Inf).
+        let shape_node = graph.unique_name("context_rt_shape");
+        graph.add_node(Node::new(
+            shape_node,
+            "Shape",
+            vec!["specialist_scalar_context".into()],
+            vec!["rt_context_shape".into()],
+        ));
         graph.add_node(Node::new(
             rt_alias_node,
-            "Mul",
-            vec!["specialist_scalar_context".into(), "rt_context_zero".into()],
+            "ConstantOfShape",
+            vec!["rt_context_shape".into()],
             vec!["rt_context".into()],
         ));
     } else {

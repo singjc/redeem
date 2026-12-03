@@ -28,6 +28,66 @@ The model supports these opt-in features:
 
 The default settings keep the base model behavior.
 
+### Charge-invariant RT (`model.peptide.charge_invariant_rt`)
+
+RT is set by chromatography, which happens before electrospray ionization. RT must not
+depend on the precursor charge, the m/z, the NCE or the instrument. In the historical pair
+backbone, the CCS and MS2 task tokens carry that precursor context into the shared
+interaction trunk. Full attention then spreads the context into the RT token and into every
+residue embedding. In the measured case, changing charge 2 to 3 moved student RT by 2-4 min
+on average, and by up to 28 min.
+
+To turn on isolation, set this in the training config:
+
+```yaml
+model:
+  peptide_backbone: residue_pair_task_tokens
+  peptide:
+    charge_invariant_rt: true
+```
+
+With the flag set:
+
+- An additive `-1e4` attention bias stops the RT, global and residue queries from attending
+  to the CCS and MS2 task keys. Pair updates combine only positions `i` and `j`, so these
+  tokens and their mutual pair entries stay context-free. The precursor context fuses only
+  into the CCS/MS2 tokens, the CCS/MS2 heads and the MS2/mobility specialists.
+- The RT specialist receives an all-zero (absent) scalar context.
+- RT output, `rt_embedding`, the global embedding, the residue embeddings and the
+  residue-residue pair block are bit-identical across contexts. Tests check this natively,
+  and an ONNX Runtime check covers the exported graph.
+- `predict_batch` and the batch-prediction YAML accept rows without a charge. Those rows
+  return RT only. CCS, MS2 and inverse scoring still need a charge.
+- The export manifest records `rt_precursor_context_invariant: true`.
+
+The flag adds no parameters. A historical checkpoint can therefore warm-start under it, but
+the model must be retrained before its outputs are meaningful. When the flag is off, nothing
+changes: legacy configs and manifests serialize byte-identically, and a golden test pins the
+legacy forward pass to `origin/develop`. The flag requires the `residue_pair_task_tokens`
+backbone.
+
+#### Inference: run the trunk once per peptide?
+
+Today the exported ONNX graph is one fused trunk-plus-heads graph. It takes all 13 inputs,
+so it still runs once per (peptide, charge) row. With the flag, a consumer can already
+compute RT once per peptidoform with any context (absent is fine) and reuse it for every
+charge. A trunk/head graph split is feasible but is not implemented yet. The work splits in
+two:
+
+- Trunk graph, run once per peptide. Atom graph, residue embedding, pair initialization,
+  and all interaction layers for the RT, global and residue tokens. Outputs: RT, the residue
+  embeddings, the residue-residue pair block, and the per-layer context-free hidden states
+  (the keys and values the context tokens attend to).
+- Head graph, run once per charge. It recomputes only the two context tokens (CCS, MS2)
+  and their pair rows and columns through each interaction layer, against the cached trunk
+  states. The cost per layer is `O(L)` instead of `O(L^2)`. It then runs the CCS head, the
+  mobility specialist and the MS2 specialist.
+
+With the masked design, the CCS and MS2 tokens stay inside the trunk. So the head graph
+must replay those two token rows layer by layer. A full re-architecture would move all
+context fusion after the trunk, so that the head graph only consumes final embeddings. That
+is a breaking change that requires retraining.
+
 ## Training
 
 The current recipe uses the research curriculum for 60 epochs:

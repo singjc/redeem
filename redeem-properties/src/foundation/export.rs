@@ -94,6 +94,18 @@ pub struct FoundationExportManifest {
     /// Checkpoint RT/CCS standardization. Present on every checkpoint-backed export manifest.
     #[serde(default)]
     pub target_normalization: Option<FoundationExportTargetNormalization>,
+    /// True when the checkpoint sets `model.peptide.charge_invariant_rt`.
+    ///
+    /// The exported `rt` output then has no numerical dependence on the eight precursor-context
+    /// inputs (`charge` .. `instrument_present`): the RT token, global token and residue tokens
+    /// cannot attend to the CCS/MS2 task tokens, and the RT specialist reads an all-zero
+    /// context. A consumer may therefore compute RT once per peptidoform with any context row
+    /// (all-absent is fine) and reuse it across charge states, running the graph per charge only
+    /// for `ccs` and `ms2`. The graph itself is still one fused trunk+heads graph; see
+    /// `docs/foundation_model.md` for the trunk/head split assessment. Omitted while `false`, so
+    /// legacy manifests serialize unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rt_precursor_context_invariant: bool,
 }
 
 impl FoundationExportManifest {
@@ -113,6 +125,7 @@ impl FoundationExportManifest {
                 .collect(),
             regression_output_space: FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE.to_string(),
             target_normalization: None,
+            rt_precursor_context_invariant: config.peptide.charge_invariant_rt,
         }
     }
 
@@ -165,6 +178,13 @@ impl FoundationExportManifest {
                 "foundation export regression output space `{}` does not match `{}`",
                 self.regression_output_space,
                 expected.regression_output_space
+            );
+        }
+        if self.rt_precursor_context_invariant != expected.rt_precursor_context_invariant {
+            bail!(
+                "foundation export rt_precursor_context_invariant={} does not match checkpoint charge_invariant_rt={}",
+                self.rt_precursor_context_invariant,
+                expected.rt_precursor_context_invariant
             );
         }
         if let Some(recorded) = self.target_normalization {
@@ -278,6 +298,26 @@ mod tests {
         metadata.target_normalization.ccs.standard_deviation = None;
         let error = FoundationExportManifest::for_checkpoint(&metadata).unwrap_err();
         assert!(error.to_string().contains("ccs target normalization"));
+    }
+
+    #[test]
+    fn manifest_records_charge_invariant_rt_without_changing_legacy_yaml() {
+        let legacy = standardized_metadata();
+        let manifest = FoundationExportManifest::for_checkpoint(&legacy).unwrap();
+        assert!(!manifest.rt_precursor_context_invariant);
+        assert!(!serde_yaml::to_string(&manifest)
+            .unwrap()
+            .contains("rt_precursor_context_invariant"));
+
+        let mut invariant = standardized_metadata();
+        invariant.model.peptide.charge_invariant_rt = true;
+        let manifest = FoundationExportManifest::for_checkpoint(&invariant).unwrap();
+        assert!(manifest.rt_precursor_context_invariant);
+        manifest.validate_against(&invariant).unwrap();
+        let yaml = serde_yaml::to_string(&manifest).unwrap();
+        assert!(yaml.contains("rt_precursor_context_invariant: true"));
+        let error = manifest.validate_against(&legacy).unwrap_err();
+        assert!(error.to_string().contains("rt_precursor_context_invariant"));
     }
 
     #[test]
