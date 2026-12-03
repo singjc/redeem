@@ -113,9 +113,18 @@ pub fn multi_task_loss_with_distillation(
 ) -> Result<FoundationDistillationLosses> {
     let distillation = distillation.validate()?;
     let native = multi_task_loss_with_ms2_config(output, targets, weights, ms2_config)?;
-    let teacher_rt = paired_teacher_mse(&output.rt, teacher.rt.as_ref())?;
-    let teacher_ccs = paired_teacher_mse(&output.ccs, teacher.ccs.as_ref())?;
-    let teacher_ms2 = paired_teacher_mse(&output.ms2, teacher.ms2.as_ref())?;
+    // Only active terms reach the teacher shape check, so e.g. RT-only distillation works
+    // when student and teacher emit different MS2 channel counts.
+    let active_term = |weight: f64, prediction: &Tensor, teacher: Option<&Tensor>| {
+        if weight > 0.0 {
+            paired_teacher_mse(prediction, teacher)
+        } else {
+            Ok(None)
+        }
+    };
+    let teacher_rt = active_term(distillation.rt_weight, &output.rt, teacher.rt.as_ref())?;
+    let teacher_ccs = active_term(distillation.ccs_weight, &output.ccs, teacher.ccs.as_ref())?;
+    let teacher_ms2 = active_term(distillation.ms2_weight, &output.ms2, teacher.ms2.as_ref())?;
     let teacher_inverse_tokens = None;
     let mut total = native.total.clone();
     for (term, weight) in [
@@ -137,12 +146,33 @@ pub fn multi_task_loss_with_distillation(
     })
 }
 
-/// Match teacher-forced inverse decoder logits.
+/// Match teacher-forced inverse decoder logits `[batch, max_tokens, vocabulary]`.
+///
+/// The squared error is averaged only over the active prediction positions
+/// (`active_indices` into the flattened `batch * max_tokens` axis, as produced by the
+/// causal collator) and the vocabulary axis, so padding never contributes.
 pub fn inverse_token_distillation_loss(
     prediction: &Tensor,
     teacher: Option<&Tensor>,
+    active_indices: &Tensor,
 ) -> Result<Option<Tensor>> {
-    paired_teacher_mse(prediction, teacher)
+    let Some(teacher) = teacher else {
+        return Ok(None);
+    };
+    if prediction.dims() != teacher.dims() {
+        candle_core::bail!(
+            "inverse distillation requires matching teacher/student logits (same inverse.max_tokens and vocabulary): prediction {:?}, teacher {:?}",
+            prediction.dims(),
+            teacher.dims()
+        );
+    }
+    let (batch, tokens, classes) = prediction.dims3()?;
+    let active = |logits: &Tensor| -> Result<Tensor> {
+        logits
+            .reshape((batch * tokens, classes))?
+            .index_select(active_indices, 0)
+    };
+    paired_teacher_mse(&active(prediction)?, Some(&active(teacher)?))
 }
 
 fn paired_teacher_mse(prediction: &Tensor, teacher: Option<&Tensor>) -> Result<Option<Tensor>> {
@@ -641,6 +671,32 @@ mod tests {
         assert_eq!(restored.rt_weight, 0.5);
         assert_eq!(restored.ccs_weight, 0.25);
         assert_eq!(restored.ms2_weight, 0.75);
+    }
+
+    #[test]
+    fn inverse_distillation_averages_only_active_positions() {
+        let device = Device::Cpu;
+        // [batch=1, tokens=3, vocabulary=2]; position 2 is padding.
+        let prediction =
+            Tensor::new(&[[[1.0f32, 2.0], [3.0, 4.0], [100.0, -100.0]]], &device).unwrap();
+        let teacher = Tensor::new(&[[[1.0f32, 2.0], [3.0, 6.0], [0.0, 0.0]]], &device).unwrap();
+        let loss = |indices: &[u32]| {
+            let active = Tensor::new(indices, &device).unwrap();
+            inverse_token_distillation_loss(&prediction, Some(&teacher), &active)
+                .unwrap()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        // Only position 1 differs among active positions: (4-6)^2 / (2 positions * 2 classes).
+        assert!((loss(&[0, 1]) - 1.0).abs() < 1e-6);
+        assert!(
+            loss(&[0, 1, 2]) > 1000.0,
+            "padding would dominate if included"
+        );
+        let wider = Tensor::zeros((1, 4, 2), DType::F32, &device).unwrap();
+        let active = Tensor::new(&[0u32], &device).unwrap();
+        assert!(inverse_token_distillation_loss(&prediction, Some(&wider), &active).is_err());
     }
 
     #[test]

@@ -15,9 +15,9 @@ use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
-    contrastive_info_nce_loss, inverse_token_distillation_loss,
-    multi_task_loss_with_distillation, FoundationDistillationConfig, FoundationLossWeights,
-    FoundationMs2LossConfig, FoundationTeacherOutputs, FoundationTargets,
+    contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
+    FoundationDistillationConfig, FoundationLossWeights, FoundationMs2LossConfig,
+    FoundationTargets, FoundationTeacherOutputs,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
@@ -586,8 +586,20 @@ pub fn train_foundation_model(
             device.clone(),
         )?;
         teacher.load_weights(checkpoint).with_context(|| {
-            format!("load foundation teacher checkpoint {}", checkpoint.display())
+            format!(
+                "load foundation teacher checkpoint {}",
+                checkpoint.display()
+            )
         })?;
+        if training.distillation.inverse_token_weight > 0.0
+            && teacher.config().inverse.max_tokens != model_config.inverse.max_tokens
+        {
+            anyhow::bail!(
+                "inverse token distillation requires teacher and student to share inverse.max_tokens (teacher {}, student {})",
+                teacher.config().inverse.max_tokens,
+                model_config.inverse.max_tokens
+            );
+        }
         Some(teacher)
     } else {
         None
@@ -599,10 +611,10 @@ pub fn train_foundation_model(
                 "foundation resume_from_epoch requires the epoch checkpoint as checkpoint_file",
             )?;
             let path = checkpoint.join("metadata.yaml");
-            let metadata: super::runtime::FoundationCheckpointMetadata =
-                serde_yaml::from_str(&fs::read_to_string(&path).with_context(|| {
-                    format!("read resume metadata {}", path.display())
-                })?)?;
+            let metadata: super::runtime::FoundationCheckpointMetadata = serde_yaml::from_str(
+                &fs::read_to_string(&path)
+                    .with_context(|| format!("read resume metadata {}", path.display()))?,
+            )?;
             if metadata.completed_epochs != resume {
                 anyhow::bail!(
                     "foundation resume_from_epoch={resume} but checkpoint records completed_epochs={}",
@@ -1555,12 +1567,13 @@ fn batch_loss(
         )
     };
     let targets = normalized_targets(&views.first.targets, model.target_normalization())?;
-    let teacher_outputs = if let Some(teacher) = teacher {
-        let output = teacher.forward_properties_t(
-            &views.first.input,
-            &views.first.context,
-            false,
-        )?;
+    let d = config.distillation;
+    let forward_distillation = d.rt_weight > 0.0 || d.ccs_weight > 0.0 || d.ms2_weight > 0.0;
+    // Skip the forward teacher pass entirely when no forward term is weighted.
+    let forward_teacher = teacher.filter(|_| forward_distillation);
+    let teacher_outputs = if let Some(teacher) = forward_teacher {
+        let output =
+            teacher.forward_properties_t(&views.first.input, &views.first.context, false)?;
         FoundationTeacherOutputs {
             rt: Some(output.rt.detach()),
             ccs: Some(output.ccs.detach()),
@@ -1583,7 +1596,7 @@ fn batch_loss(
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
     let mut terms: Vec<(&'static str, Tensor)> = Vec::new();
-    if teacher.is_some() {
+    if forward_teacher.is_some() {
         let weighted = (distilled.total - &forward.total)?;
         terms.push(("distillation", weighted.clone()));
         total = (total + weighted)?;
@@ -1664,7 +1677,10 @@ fn batch_loss(
     let mut inverse_loss = None;
     let mut inverse_ptm_mass_loss = None;
     let mut cross_modal_alignment = None;
-    if !inverse_records.is_empty() && config.inverse_weight > 0.0 {
+    // Native inverse loss and inverse distillation are gated independently.
+    let native_inverse = config.inverse_weight > 0.0;
+    let inverse_teacher = teacher.filter(|_| config.distillation.inverse_token_weight > 0.0);
+    if !inverse_records.is_empty() && (native_inverse || inverse_teacher.is_some()) {
         let spectra = inverse_records
             .iter()
             .map(|record| FoundationSpectrum::from_training_record(record).unwrap())
@@ -1680,39 +1696,41 @@ fn batch_loss(
             .collate(&inverse_records, device, 0)?;
         let inverse_output =
             model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, train)?;
-        let token_loss =
-            super::causal::foundation_causal_next_token_loss(&inverse_output, &causal_batch)?;
-        let weighted = token_loss.affine(config.inverse_weight, 0.0)?;
-        terms.push(("inverse", weighted.clone()));
-        total = (total + weighted)?;
-        inverse_loss = Some(token_loss);
-
-        if let Some(teacher) = teacher {
-            if config.distillation.inverse_token_weight > 0.0 {
-                let teacher_spectrum_batch = teacher.spectrum_collator().collate(&spectra, device)?;
-                let teacher_causal_batch = teacher.causal_collator().collate(&peptides, device)?;
-                let teacher_clean = teacher
-                    .peptide_collator()
-                    .collate(&inverse_records, device, 0)?;
-                let teacher_output = teacher.inverse_forward_t(
-                    &teacher_causal_batch,
-                    &teacher_spectrum_batch,
-                    &teacher_clean.context,
-                    false,
-                )?;
-                let distillation = inverse_token_distillation_loss(
-                    &inverse_output.token_logits,
-                    Some(&teacher_output.token_logits.detach()),
-                )?
-                .context("inverse token distillation produced no loss")?;
-                let weighted =
-                    distillation.affine(config.distillation.inverse_token_weight, 0.0)?;
-                terms.push(("inverse_distillation", weighted.clone()));
-                total = (total + weighted)?;
-            }
+        if native_inverse {
+            let token_loss =
+                super::causal::foundation_causal_next_token_loss(&inverse_output, &causal_batch)?;
+            let weighted = token_loss.affine(config.inverse_weight, 0.0)?;
+            terms.push(("inverse", weighted.clone()));
+            total = (total + weighted)?;
+            inverse_loss = Some(token_loss);
         }
 
-        if config.inverse_ptm_mass_weight > 0.0 {
+        if let Some(teacher) = inverse_teacher {
+            let teacher_spectrum_batch = teacher.spectrum_collator().collate(&spectra, device)?;
+            let teacher_causal_batch = teacher.causal_collator().collate(&peptides, device)?;
+            let teacher_clean = teacher
+                .peptide_collator()
+                .collate(&inverse_records, device, 0)?;
+            let teacher_output = teacher.inverse_forward_t(
+                &teacher_causal_batch,
+                &teacher_spectrum_batch,
+                &teacher_clean.context,
+                false,
+            )?;
+            let distillation = inverse_token_distillation_loss(
+                &inverse_output.token_logits,
+                Some(&teacher_output.token_logits.detach()),
+                &causal_batch.active_indices,
+            )?
+            .context("inverse token distillation produced no loss")?;
+            let weighted = distillation.affine(config.distillation.inverse_token_weight, 0.0)?;
+            terms.push(("inverse_distillation", weighted.clone()));
+            total = (total + weighted)?;
+        }
+
+        // Auxiliary inverse objectives keep their historical dependence on the native
+        // inverse loss being enabled.
+        if native_inverse && config.inverse_ptm_mass_weight > 0.0 {
             let mass_loss = model.inverse_mass_loss(&inverse_output, &causal_batch)?;
             let weighted = mass_loss.affine(config.inverse_ptm_mass_weight, 0.0)?;
             terms.push(("inverse_ptm_mass", weighted.clone()));
@@ -1720,7 +1738,8 @@ fn batch_loss(
             inverse_ptm_mass_loss = Some(mass_loss);
         }
 
-        if inverse_records.len() > 1 && config.cross_modal_alignment_weight > 0.0 {
+        if native_inverse && inverse_records.len() > 1 && config.cross_modal_alignment_weight > 0.0
+        {
             let peptide_output = model.forward_properties_t(&clean.input, &clean.context, train)?;
             let spectrum_projection = model.project_spectrum(&inverse_output.spectrum_embedding)?;
             let alignment = contrastive_info_nce_loss(
@@ -2574,7 +2593,9 @@ mod tests {
         let (cycles, planned) = (1024usize, 60 * 1024 * 5);
         let resumed_first = 40 * cycles * 5;
         let lr = scheduled_learning_rate(&config, resumed_first, planned);
-        assert!(lr < config.learning_rate && lr > config.learning_rate * config.min_learning_rate_ratio);
+        assert!(
+            lr < config.learning_rate && lr > config.learning_rate * config.min_learning_rate_ratio
+        );
         assert!(scheduled_learning_rate(&config, resumed_first - 1, planned) > lr);
     }
 
@@ -2666,9 +2687,14 @@ mod tests {
         assert_eq!(first, (0..16).collect::<Vec<_>>());
     }
 
-    fn tiny_distillation_model(
+    fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> FoundationModel {
+        tiny_distillation_model_with(transformer_layers, graph_layers, |_| {})
+    }
+
+    fn tiny_distillation_model_with(
         transformer_layers: usize,
         graph_layers: usize,
+        customize: impl FnOnce(&mut FoundationModelConfig),
     ) -> FoundationModel {
         use super::super::config::FoundationConfig;
         use super::super::normalization::FoundationRegressionNormalization;
@@ -2692,6 +2718,7 @@ mod tests {
         model_config.inverse.spectrum_layers = 1;
         model_config.inverse.decoder_layers = 1;
         model_config.inverse.dropout = 0.0;
+        customize(&mut model_config);
         let standardize = |mean: f64, sd: f64| FoundationRegressionNormalization {
             strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
             mean: Some(mean),
@@ -2742,6 +2769,82 @@ mod tests {
             run_id: None,
         };
         vec![record("PEPTIDEK", 25.0, 0.0), record("ACDEFGHK", 41.0, 3.0)]
+    }
+
+    /// Inverse distillation must run when only its own weight is positive, and must
+    /// not add the native inverse loss in that case.
+    #[test]
+    fn inverse_distillation_runs_without_native_inverse_loss() {
+        let student = tiny_distillation_model(1, 1);
+        let teacher = tiny_distillation_model(2, 1);
+        let records = spectrum_records();
+        let mut staged = staged_training_config(
+            &FoundationTrainingConfig::default(),
+            FoundationCurriculumStage::Inverse,
+        );
+        staged.inverse_weight = 0.0;
+        staged.distillation.inverse_token_weight = 0.25;
+        let loss = batch_loss(
+            &student,
+            &records,
+            student.peptide_collator(),
+            &staged,
+            7,
+            false,
+            &Device::Cpu,
+            Some(&teacher),
+        )
+        .unwrap();
+        let names: Vec<_> = loss.terms.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"inverse_distillation"), "{names:?}");
+        assert!(!names.contains(&"inverse"), "{names:?}");
+        assert!(
+            !names.contains(&"distillation"),
+            "no forward teacher pass: {names:?}"
+        );
+        assert!(loss.scalars.inverse.is_none());
+    }
+
+    /// RT-only distillation must not trip the shape check on an inactive MS2 term
+    /// when the teacher emits a different number of fragment channels.
+    #[test]
+    fn rt_only_distillation_tolerates_teacher_with_different_ms2_channels() {
+        let student = tiny_distillation_model(1, 1);
+        let teacher =
+            tiny_distillation_model_with(2, 1, |config| config.peptide.ms2_fragment_channels = 4);
+        assert_ne!(
+            student.config().peptide.ms2_fragment_channels,
+            teacher.config().peptide.ms2_fragment_channels
+        );
+        let records = spectrum_records();
+        let base = staged_training_config(
+            &FoundationTrainingConfig::default(),
+            FoundationCurriculumStage::Property,
+        );
+        let run = |ms2_weight: f64| {
+            let mut staged = base.clone();
+            staged.distillation = FoundationDistillationConfig {
+                rt_weight: 0.5,
+                ms2_weight,
+                ..FoundationDistillationConfig::default()
+            };
+            batch_loss(
+                &student,
+                &records,
+                student.peptide_collator(),
+                &staged,
+                7,
+                false,
+                &Device::Cpu,
+                Some(&teacher),
+            )
+        };
+        let rt_only = run(0.0).expect("RT-only distillation must ignore MS2 shape");
+        assert!(rt_only.total.to_scalar::<f32>().unwrap().is_finite());
+        assert!(
+            run(0.5).is_err(),
+            "active MS2 term still enforces matching shapes"
+        );
     }
 
     /// The inverse-token distillation term must be added to the total only when a
@@ -2833,10 +2936,8 @@ mod tests {
     #[test]
     fn compatible_warm_start_copies_shared_tensors_and_reports_counts() {
         let teacher = tiny_distillation_model(2, 2);
-        let dir = std::env::temp_dir().join(format!(
-            "redeem_compat_warm_start_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("redeem_compat_warm_start_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let metadata = FoundationCheckpointMetadata {
             schema: "redeem.foundation.model".into(),
@@ -2949,8 +3050,10 @@ mod tests {
         };
 
         assert!(term(&run(None, 0.5)).is_none(), "no teacher, no term");
-        let zero = term(&run(Some(&teacher), 0.0)).expect("term present with teacher");
-        assert!(zero.to_scalar::<f32>().unwrap().abs() < 1e-7);
+        assert!(
+            term(&run(Some(&teacher), 0.0)).is_none(),
+            "zero forward weights skip the forward teacher pass"
+        );
 
         let quarter = run(Some(&teacher), 0.25);
         let half = term(&run(Some(&teacher), 0.5))
