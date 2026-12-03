@@ -21,7 +21,7 @@
 //! branch rather than through the old v0.51 mobility residual.
 
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, PeptideTransformerBlock, Linear, linear};
 use super::model::PrecursorContextBatch;
 use super::multimodal_v0270::FoundationFragmentContextBatchV0270;
 use super::multimodal_v0360::{
@@ -35,7 +35,7 @@ use super::multimodal_v0510::{
     PeptideFoundationV0510Model,
 };
 use candle_core::{DType, Module, Result, Tensor};
-use candle_nn::{self as nn, ops, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0520: &str =
@@ -172,40 +172,40 @@ impl MobilityAwarePairRefinementV0520 {
         }
         let head_input = 4 * residue_dim + FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            physics_projection: nn::linear(
+            physics_projection: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 residue_dim,
                 vb.pp("physics_projection"),
             )?,
-            physics_pair_gate: nn::linear(
+            physics_pair_gate: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 pair_dim,
                 vb.pp("physics_pair_gate"),
             )?,
-            mobility_to_residue_projection: nn::linear(
+            mobility_to_residue_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("mobility_to_residue_projection"),
             )?,
-            residue_to_mobility_projection: nn::linear(
+            residue_to_mobility_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("residue_to_mobility_projection"),
             )?,
-            residue_pair_projection: nn::linear(
+            residue_pair_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("residue_pair_projection"),
             )?,
-            pair_global_projection: nn::linear(
+            pair_global_projection: linear(
                 pair_dim,
                 residue_dim,
                 vb.pp("pair_global_projection"),
             )?,
             input_norm: FoundationLayerNorm::new(residue_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(
+            hidden: linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(
                 config.specialist_hidden,
                 config.specialist_bottleneck,
                 vb.pp("bottleneck"),
@@ -215,7 +215,7 @@ impl MobilityAwarePairRefinementV0520 {
                 1,
                 vb.pp("output"),
             )?,
-            conformation_proxy: nn::linear(
+            conformation_proxy: linear(
                 residue_dim,
                 config.conformation_proxy_dim,
                 vb.pp("conformation_proxy"),
@@ -238,7 +238,8 @@ impl MobilityAwarePairRefinementV0520 {
         let (batch, sequence, residue_dim) = residues.dims3()?;
         let (pair_batch, pair_left, pair_right, pair_dim) = pair.dims4()?;
         let expected_tokens = FOUNDATION_V0500_TASK_COUNT + sequence;
-        if sequence != self.max_sequence_len
+        if sequence < 2
+            || sequence > self.max_sequence_len
             || residue_dim != self.residue_dim
             || pair_batch != batch
             || pair_left != expected_tokens
@@ -395,6 +396,40 @@ impl PeptideFoundationV0520Model {
         let (base_v0500, baseline_v0510_residual_native) = self
             .base_v0510
             .mobility_components_t(batch, context, physics, train)?;
+        self.mobility_from_base_t(base_v0500, baseline_v0510_residual_native, physics, train)
+    }
+
+    /// Inference: RT/MS2 and the mobility correction from ONE v0.50 trunk pass.
+    /// Same ops as `property_forward_t` + `mobility_aware_t`, which each rerun the trunk.
+    pub fn property_and_mobility_t(
+        &self,
+        batch: &FoundationBatch,
+        context: &PrecursorContextBatch,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        fragment: &FoundationFragmentContextBatchV0270,
+        train: bool,
+    ) -> Result<(
+        FoundationMultimodalForwardOutputV0510,
+        FoundationMobilityAwareOutputV0520,
+    )> {
+        let forward = self
+            .base_v0510
+            .property_forward_t(batch, context, physics, fragment, train)?;
+        let baseline =
+            self.base_v0510
+                .mobility_residual_from_base_t(&forward.base_v0500, physics, train)?;
+        let mobility =
+            self.mobility_from_base_t(forward.base_v0500.clone(), baseline, physics, train)?;
+        Ok((forward, mobility))
+    }
+
+    fn mobility_from_base_t(
+        &self,
+        base_v0500: FoundationMultimodalForwardOutputV0500,
+        baseline_v0510_residual_native: Tensor,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        train: bool,
+    ) -> Result<FoundationMobilityAwareOutputV0520> {
         let baseline_v0510_residual_native = baseline_v0510_residual_native.detach();
         let (mobility_correction_native, conformation_proxy) = self
             .mobility_pair_refinement

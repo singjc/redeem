@@ -4,6 +4,8 @@
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
+pub mod andes;
+pub mod batch_prediction;
 mod auxiliary_supervision;
 mod causal;
 pub mod ccs_physics;
@@ -13,6 +15,7 @@ pub mod config;
 pub mod corpus;
 pub mod data;
 pub mod dataset;
+pub mod distill;
 pub mod diffusion;
 pub mod experiment;
 pub mod export;
@@ -54,6 +57,8 @@ pub mod runtime;
 pub mod spectrum;
 pub mod split;
 pub mod training;
+
+pub use andes::{AndesFoundationBridgeError, AndesPeptideForm, foundation_peptidoform_from_andes_form};
 
 pub use ccs_physics::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
@@ -150,7 +155,7 @@ pub use export_onnx::{
 };
 pub use featurize::{
     exact_graph_modification_for, FoundationBatch, FoundationModification,
-    FoundationModificationSite, PeptideGraphFeaturizer, PeptidoformInput,
+    FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
 };
 
 pub use fragment_likelihood::{

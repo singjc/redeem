@@ -18,7 +18,7 @@ use super::config::FoundationConfig;
 use super::diffusion::{
     FoundationDiffusionConfig, FoundationSpectrumEncoding, PeptideSpectrumDiffusionModel,
 };
-use super::layers::{FoundationLayerNorm, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, PeptideTransformerBlock, Linear, linear};
 use super::loss::{foundation_ms2_loss, FoundationMs2LossConfig, FoundationMs2Losses};
 use super::model::{
     apply_ms2_output_activation, FoundationMultiTaskOutput, FoundationOutput, PrecursorContextBatch,
@@ -32,7 +32,7 @@ use super::multimodal_v0270::{
 };
 use super::spectrum::FoundationSpectrumBatch;
 use candle_core::{Module, Result, Tensor};
-use candle_nn::{self as nn, Linear, VarBuilder};
+use candle_nn::{self as nn, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0310: &str =
@@ -179,8 +179,8 @@ impl FragmentRepresentationAuxV0310 {
         let channels = config.forward().ms2_fragment_channels;
         let input_dim = 2 * model_dim + FOUNDATION_FRAGMENT_REPRESENTATION_AUX_CONTEXT_V0310;
         Ok(Self {
-            hidden: nn::linear(input_dim, config.fragment_aux_hidden, vb.pp("hidden"))?,
-            output: nn::linear(config.fragment_aux_hidden, channels, vb.pp("output"))?,
+            hidden: linear(input_dim, config.fragment_aux_hidden, vb.pp("hidden"))?,
+            output: linear(config.fragment_aux_hidden, channels, vb.pp("output"))?,
             model_dim,
             channels,
         })

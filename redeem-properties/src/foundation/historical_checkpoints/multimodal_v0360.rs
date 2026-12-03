@@ -16,14 +16,14 @@
 use super::config::FoundationConfig;
 use super::data::FoundationTrainingRecord;
 use super::diffusion::{foundation_peptidoform_neutral_mass, FoundationDiffusionConfig};
-use super::layers::{FoundationLayerNorm, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, PeptideTransformerBlock, Linear, linear};
 use super::model::{FoundationOutput, PrecursorContextBatch};
 use super::multimodal_v0350::{
     FoundationFragmentContextBatchV0350, FoundationMultimodalForwardOutputV0350,
     PeptideFoundationMultimodalV0350Config, PeptideFoundationMultimodalV0350Model,
 };
 use candle_core::{DType, Device, Module, Result, Tensor};
-use candle_nn::{self as nn, Linear, VarBuilder};
+use candle_nn::{self as nn, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0360: &str =
@@ -195,8 +195,8 @@ impl RtResidualSpecialistV0360 {
         let model_dim = config.forward().model_dim;
         let input_dim = model_dim + FOUNDATION_RT_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            hidden: nn::linear(input_dim, config.rt_specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(config.rt_specialist_hidden, 128, vb.pp("bottleneck"))?,
+            hidden: linear(input_dim, config.rt_specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(config.rt_specialist_hidden, 128, vb.pp("bottleneck"))?,
             output: zero_initialized_linear_v0360(128, 1, vb.pp("output"))?,
             model_dim,
         })
@@ -244,15 +244,15 @@ impl CcsResidualSpecialistV0360 {
         }
         let head_input = 2 * model_dim + FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            physics_projection: nn::linear(
+            physics_projection: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 model_dim,
                 vb.pp("physics_projection"),
             )?,
             input_norm: FoundationLayerNorm::new(model_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(head_input, config.ccs_specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(config.ccs_specialist_hidden, 192, vb.pp("bottleneck"))?,
+            hidden: linear(head_input, config.ccs_specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(config.ccs_specialist_hidden, 192, vb.pp("bottleneck"))?,
             output: zero_initialized_linear_v0360(192, 1, vb.pp("output"))?,
             model_dim,
         })

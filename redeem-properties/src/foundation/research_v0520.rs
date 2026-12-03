@@ -84,12 +84,12 @@ impl ResearchV0520Forward {
         )?;
         // Instantiate *all* historical namespaces, including student_v052,
         // so checkpoint shape/parameter coverage matches the original exporter.
-        let mut varmap = VarMap::new();
-        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let model = PeptideFoundationV0520Model::new(metadata.v0520_config, vb)?;
+        // Inference-only: plain tensors, not trainable Vars, so candle records no autograd
+        // graph. Every parameter must still exist in the checkpoint (missing names error).
         let weights = checkpoint.join("model.safetensors");
-        varmap
-            .load(&weights)
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &device) }
+            .with_context(|| format!("load original v0.52 weights {}", weights.display()))?;
+        let model = PeptideFoundationV0520Model::new(metadata.v0520_config, vb)
             .with_context(|| format!("load original v0.52 weights {}", weights.display()))?;
         Ok(Self {
             model,
@@ -218,16 +218,16 @@ impl ResearchV0520Mobility {
                 == serde_yaml::to_value(&student.normalization)?,
             "v0.35 teacher/v0.52 student normalization mismatch"
         );
-        let mut variables = VarMap::new();
-        let vb = VarBuilder::from_varmap(&variables, DType::F32, &student.device);
+        let weights = teacher_checkpoint.join("model.safetensors");
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &student.device)
+        }
+        .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
         let model = super::multimodal_v0350::PeptideFoundationMultimodalV0350Model::new(
             meta.v0350_config,
             vb,
-        )?;
-        let weights = teacher_checkpoint.join("model.safetensors");
-        variables
-            .load(&weights)
-            .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
+        )
+        .with_context(|| format!("load v0.35 teacher {}", weights.display()))?;
         Ok(Self {
             student,
             teacher: super::multimodal_v0510::FoundationV0350TeacherV0510::new(model),
@@ -289,6 +289,126 @@ impl ResearchV0520Mobility {
     }
 }
 
+/// v0.52 metadata carries no instrument vocabulary, so a bare name cannot be resolved.
+/// Refuse rather than predict as if the instrument were absent.
+fn reject_unresolved_instrument_names(
+    inputs: &[crate::models::model_interface::PredictionInput],
+) -> Result<()> {
+    if let Some(input) = inputs
+        .iter()
+        .find(|input| input.instrument_name.is_some() && input.instrument_id.is_none())
+    {
+        anyhow::bail!(
+            "v0.52 research predictor cannot resolve instrument name {:?} (checkpoint has no instrument vocabulary); pass an explicit instrument_id or omit the instrument",
+            input.instrument_name.as_deref().unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// RT/MS2 from the v0.52 student, CCS from the v0.35 teacher + v0.52 correction.
+/// RT is the checkpoint's harmonized coordinate, not seconds.
+impl crate::models::model_interface::PredictionModel for ResearchV0520Mobility {
+    fn predict_batch(
+        &self,
+        inputs: &[crate::models::model_interface::PredictionInput],
+    ) -> Result<Vec<crate::models::model_interface::PredictionOutput>> {
+        reject_unresolved_instrument_names(inputs)?;
+        let records = inputs
+            .iter()
+            .map(super::runtime::prediction_record)
+            .collect::<Result<Vec<_>>>()?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One collate + one trunk pass serves RT, MS2 and CCS. Same ops and inputs as
+        // `student.infer` + `self.infer`, which each rebuilt the batch and reran the trunk.
+        let s = &self.student;
+        let batch = s.collator.collate(&records, &s.device, 0)?;
+        let physics = FoundationScalarPhysicsBatchV0360::from_records(
+            &records,
+            s.max_sequence_len,
+            &s.device,
+        )?;
+        let fragments = FoundationFragmentContextBatchV0350::from_records(
+            &records,
+            &s.model.config().base_v0510.base_v0500.featurizer_config(),
+            &s.device,
+        )?;
+        let (forward, mobility, cropped) = {
+            // Dynamic padding: features are built at the trained width (normalizers stay
+            // at max_sequence_len), then the trunk runs only over the longest peptide in
+            // this batch. Padded positions are masked, so real-token outputs are unchanged.
+            let width = records
+                .iter()
+                .map(|r| r.peptidoform.sequence.chars().count())
+                .max()
+                .unwrap_or(2)
+                .clamp(2, s.max_sequence_len);
+            let input = &batch.input;
+            let cropped = super::featurize::FoundationBatch {
+                atom_features: input.atom_features.narrow(1, 0, width)?,
+                adjacency: input.adjacency.narrow(1, 0, width)?,
+                atom_mask: input.atom_mask.narrow(1, 0, width)?,
+                residue_ids: input.residue_ids.narrow(1, 0, width)?,
+                residue_mask: input.residue_mask.narrow(1, 0, width)?,
+            };
+            let mut fragments = fragments;
+            fragments.output_cleavage_count = width - 1;
+            let (mut forward, mobility) = s.model.property_and_mobility_t(
+                &cropped,
+                &batch.context,
+                &physics,
+                &fragments,
+                false,
+            )?;
+            let full = s.max_sequence_len - 1;
+            let channels = forward.ms2.dim(2)?;
+            if width - 1 < full {
+                let pad = candle_core::Tensor::zeros(
+                    (records.len(), full - (width - 1), channels),
+                    forward.ms2.dtype(),
+                    forward.ms2.device(),
+                )?;
+                forward.ms2 = candle_core::Tensor::cat(&[&forward.ms2, &pad], 1)?;
+            }
+            (forward, mobility, cropped)
+        };
+        let rt = s
+            .normalization
+            .rt
+            .denormalize_tensor(&forward.rt)?
+            .squeeze(1)?
+            .to_vec1::<f32>()?;
+        let ms2 = forward.ms2.to_vec3::<f32>()?;
+        let base_ccs = s.normalization.ccs.denormalize_tensor(
+            &self
+                .teacher
+                .protected_ccs_detached_t(&cropped, &batch.context)?,
+        )?;
+        let factor = original_bruker_ccs_factor(&batch.context)?;
+        let ccs = ((base_ccs.broadcast_div(&factor)? + &mobility.mobility_residual_native)?
+            .broadcast_mul(&factor))?
+        .to_vec2::<f32>()?;
+        ensure!(
+            rt.len() == records.len() && ms2.len() == records.len() && ccs.len() == records.len(),
+            "v0.52 prediction batch length mismatch"
+        );
+        Ok(rt
+            .into_iter()
+            .zip(ms2)
+            .zip(ccs)
+            .map(
+                |((rt, ms2), ccs)| crate::models::model_interface::PredictionOutput {
+                    rt: Some(rt),
+                    ccs: Some(ccs[0]),
+                    ms2: Some(ms2),
+                },
+            )
+            .collect())
+    }
+}
+
 // Exact tensor operations and constant from historical
 // foundation_train_multimodal_v0520.rs::bruker_ccs_factor.
 fn original_bruker_ccs_factor(
@@ -339,5 +459,22 @@ mod tests {
                 "missing namespace {name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod instrument_tests {
+    use super::*;
+    use crate::models::model_interface::PredictionInput;
+
+    #[test]
+    fn named_instrument_without_id_is_rejected() {
+        let mut input = PredictionInput::unmodified("PEPTIDE");
+        reject_unresolved_instrument_names(std::slice::from_ref(&input)).unwrap();
+        input.instrument_name = Some("timsTOF".into());
+        let error = reject_unresolved_instrument_names(std::slice::from_ref(&input)).unwrap_err();
+        assert!(error.to_string().contains("timsTOF"), "{error}");
+        input.instrument_id = Some(3);
+        reject_unresolved_instrument_names(&[input]).unwrap();
     }
 }

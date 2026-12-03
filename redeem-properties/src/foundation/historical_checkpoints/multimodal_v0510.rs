@@ -18,7 +18,7 @@
 
 use super::config::FoundationMs2OutputActivation;
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, PeptideTransformerBlock, Linear, linear};
 use super::model::{apply_ms2_output_activation, PrecursorContextBatch};
 use super::multimodal_v0270::{
     FoundationFragmentContextBatchV0270, FOUNDATION_FRAGMENT_CONTINUOUS_FEATURES_V0270,
@@ -33,7 +33,7 @@ use super::multimodal_v0500::{
     PeptideFoundationV0500Model,
 };
 use candle_core::{DType, Module, Result, Tensor};
-use candle_nn::{self as nn, ops, Embedding, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, Embedding, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 pub const FOUNDATION_MULTIMODAL_ARCHITECTURE_V0510: &str =
@@ -199,8 +199,8 @@ impl RtResidualHeadV0510 {
         let width = config.base_v0500.residue_dim;
         let input = 2 * width + FOUNDATION_RT_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            hidden: nn::linear(input, config.specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(
+            hidden: linear(input, config.specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(
                 config.specialist_hidden,
                 config.specialist_bottleneck,
                 vb.pp("bottleneck"),
@@ -263,7 +263,7 @@ impl Ms2ContextConditionerV0510 {
                 instrument_dim,
                 vb.pp("instrument_embedding"),
             )?,
-            context_projection: nn::linear(
+            context_projection: linear(
                 instrument_dim + MS2_CONTEXT_SCALARS_V0510,
                 width,
                 vb.pp("context_projection"),
@@ -386,11 +386,11 @@ impl ContextualFragmentDecoderV0510 {
                 vb.pp("instrument_embedding"),
             )?,
             feature_norm: FoundationLayerNorm::new(feature_dim, 1e-5, vb.pp("feature_norm"))?,
-            token_projection: nn::linear(feature_dim, width, vb.pp("token_projection"))?,
+            token_projection: linear(feature_dim, width, vb.pp("token_projection"))?,
             blocks,
             output_norm: FoundationLayerNorm::new(width, 1e-5, vb.pp("output_norm"))?,
-            presence_head: nn::linear(width, 1, vb.pp("presence"))?,
-            intensity_head: nn::linear(width, 1, vb.pp("intensity"))?,
+            presence_head: linear(width, 1, vb.pp("presence"))?,
+            intensity_head: linear(width, 1, vb.pp("intensity"))?,
             // Zero gate means v0.51 starts exactly at the warm-started v0.50 MS2 surface.
             blend_gate: zero_initialized_linear_v0510(width, 1, vb.pp("blend_gate"))?,
             width,
@@ -551,15 +551,15 @@ impl MobilityResidualHeadV0510 {
         }
         let head_input = 3 * width + FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360;
         Ok(Self {
-            physics_projection: nn::linear(
+            physics_projection: linear(
                 FOUNDATION_CCS_SCALAR_CONTEXT_DIM_V0360,
                 width,
                 vb.pp("physics_projection"),
             )?,
             input_norm: FoundationLayerNorm::new(width, 1e-5, vb.pp("input_norm"))?,
             blocks,
-            hidden: nn::linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
-            bottleneck: nn::linear(
+            hidden: linear(head_input, config.specialist_hidden, vb.pp("hidden"))?,
+            bottleneck: linear(
                 config.specialist_hidden,
                 config.specialist_bottleneck,
                 vb.pp("bottleneck"),
@@ -633,12 +633,12 @@ impl PeptideFoundationV0510Model {
         let specialist = vb.pp(FOUNDATION_V0510_STUDENT_NAMESPACE);
         let width = config.base_v0500.residue_dim;
         Ok(Self {
-            teacher_peptide_projection: nn::linear(
+            teacher_peptide_projection: linear(
                 width,
                 config.teacher_dim,
                 specialist.pp("teacher_bridge.peptide"),
             )?,
-            teacher_residue_projection: nn::linear(
+            teacher_residue_projection: linear(
                 width,
                 config.teacher_dim,
                 specialist.pp("teacher_bridge.residue"),
@@ -698,6 +698,16 @@ impl PeptideFoundationV0510Model {
     ) -> Result<Tensor> {
         let (_, residual) = self.mobility_components_t(batch, context, physics, train)?;
         Ok(residual)
+    }
+
+    /// The v0.51 mobility residual from an already computed v0.50 trunk output.
+    pub fn mobility_residual_from_base_t(
+        &self,
+        base: &FoundationMultimodalForwardOutputV0500,
+        physics: &FoundationScalarPhysicsBatchV0360,
+        train: bool,
+    ) -> Result<Tensor> {
+        self.mobility_residual.forward_t(base, physics, train)
     }
 
     pub fn property_forward_t(

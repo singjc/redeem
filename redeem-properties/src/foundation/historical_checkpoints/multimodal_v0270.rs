@@ -25,7 +25,7 @@ use super::diffusion::{
 };
 use super::featurize::FoundationModificationSite;
 use super::fragment_relation::foundation_fragment_cleavage_geometry;
-use super::layers::{FoundationLayerNorm, MultiHeadCrossAttention, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, MultiHeadCrossAttention, PeptideTransformerBlock, Linear, linear};
 use super::loss::{foundation_ms2_loss, FoundationMs2LossConfig};
 use super::model::{
     apply_ms2_output_activation, gradient_scaled_identity, FoundationMultiTaskOutput,
@@ -33,7 +33,7 @@ use super::model::{
 };
 use super::spectrum::FoundationSpectrumBatch;
 use candle_core::{DType, Device, Module, Result, Tensor};
-use candle_nn::{self as nn, ops, Embedding, Linear, VarBuilder};
+use candle_nn::{self as nn, ops, Embedding, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Stable v0.27 architecture identifier.
@@ -472,8 +472,8 @@ impl CcsPropertyAdapterV0270 {
     fn new(input_dim: usize, hidden_dim: usize, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
             norm: FoundationLayerNorm::new(input_dim, 1e-5, vb.pp("norm"))?,
-            hidden_in: nn::linear(input_dim, hidden_dim, vb.pp("hidden_in"))?,
-            hidden_out: nn::linear(hidden_dim, hidden_dim, vb.pp("hidden_out"))?,
+            hidden_in: linear(input_dim, hidden_dim, vb.pp("hidden_in"))?,
+            hidden_out: linear(hidden_dim, hidden_dim, vb.pp("hidden_out"))?,
             output: zero_initialized_linear(hidden_dim, 1, vb.pp("output"))?,
         })
     }
@@ -528,8 +528,8 @@ impl RtSpecialistV0270 {
                 1e-5,
                 vb.pp("head.norm"),
             )?,
-            hidden_384: nn::linear(config.forward.model_dim * 2, 384, vb.pp("head.hidden_384"))?,
-            hidden_192: nn::linear(384, 192, vb.pp("head.hidden_192"))?,
+            hidden_384: linear(config.forward.model_dim * 2, 384, vb.pp("head.hidden_384"))?,
+            hidden_192: linear(384, 192, vb.pp("head.hidden_192"))?,
             output: zero_initialized_linear(192, 1, vb.pp("head.output"))?,
         })
     }
@@ -619,7 +619,7 @@ impl ContextualFragmentDecoderV0270 {
                 vb.pp("instrument_embedding"),
             )?,
             feature_norm: FoundationLayerNorm::new(feature_dim, 1e-5, vb.pp("feature_norm"))?,
-            token_projection: nn::linear(
+            token_projection: linear(
                 feature_dim,
                 config.forward.model_dim,
                 vb.pp("token_projection"),
@@ -630,8 +630,8 @@ impl ContextualFragmentDecoderV0270 {
                 1e-5,
                 vb.pp("output_norm"),
             )?,
-            presence_head: nn::linear(config.forward.model_dim, 1, vb.pp("presence"))?,
-            intensity_head: nn::linear(config.forward.model_dim, 1, vb.pp("intensity"))?,
+            presence_head: linear(config.forward.model_dim, 1, vb.pp("presence"))?,
+            intensity_head: linear(config.forward.model_dim, 1, vb.pp("intensity"))?,
             model_dim: config.forward.model_dim,
         })
     }
@@ -816,13 +816,13 @@ impl PeptideFoundationMultimodalForwardV0270 {
                 &config,
                 vb.pp("fragment_decoder"),
             )?,
-            residue_head: nn::linear(config.forward.model_dim, 21, vb.pp("heads.masked_residue"))?,
-            chemistry_head: nn::linear(
+            residue_head: linear(config.forward.model_dim, 21, vb.pp("heads.masked_residue"))?,
+            chemistry_head: linear(
                 config.forward.model_dim,
                 config.forward.atom_feature_dim,
                 vb.pp("heads.chemistry"),
             )?,
-            contrastive_head: nn::linear(
+            contrastive_head: linear(
                 config.forward.model_dim,
                 config.forward.contrastive_dim,
                 vb.pp("heads.contrastive"),
@@ -1017,7 +1017,7 @@ impl PeptideFoundationMultimodalV0270Model {
         let spectrum_encoder =
             FoundationSpectrumEncoder::new(&config.inverse, vb.pp("spectrum_encoder"))?;
         let forward = PeptideFoundationMultimodalForwardV0270::new(config.clone(), vb.clone())?;
-        let spectrum_projection = nn::linear(
+        let spectrum_projection = linear(
             config.inverse.model_dim,
             config.forward.contrastive_dim,
             vb.pp("alignment.spectrum_projection"),
@@ -1032,12 +1032,12 @@ impl PeptideFoundationMultimodalV0270Model {
             config.forward.num_attention_heads,
             vb.pp("multimodal_relation.cross_attention"),
         )?;
-        let relation_hidden = nn::linear(
+        let relation_hidden = linear(
             config.forward.model_dim * 5,
             config.forward.model_dim,
             vb.pp("multimodal_relation.hidden"),
         )?;
-        let relation_output = nn::linear(
+        let relation_output = linear(
             config.forward.model_dim,
             1,
             vb.pp("multimodal_relation.output"),

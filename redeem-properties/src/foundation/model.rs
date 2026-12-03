@@ -7,9 +7,9 @@ use super::config::{
     FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
 };
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, GraphMessageLayer, PeptideTransformerBlock};
+use super::layers::{FoundationLayerNorm, GraphMessageLayer, PeptideTransformerBlock, Linear, linear};
 use candle_core::{DType, Module, Result, Tensor};
-use candle_nn::{self as nn, Embedding, Linear, VarBuilder};
+use candle_nn::{self as nn, Embedding, VarBuilder};
 
 /// Foundation representation shared by all downstream peptide-property heads.
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ impl PeptideFoundationEncoder {
     /// Construct a randomly initialized encoder from a Candle variable builder.
     pub fn new(config: FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
-        let atom_input = nn::linear(
+        let atom_input = linear(
             config.atom_feature_dim,
             config.graph_hidden_dim,
             vb.pp("atom_input"),
@@ -52,7 +52,7 @@ impl PeptideFoundationEncoder {
                 GraphMessageLayer::new(config.graph_hidden_dim, vb.pp(format!("graph.{index}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        let graph_to_model = nn::linear(
+        let graph_to_model = linear(
             config.graph_hidden_dim,
             config.model_dim,
             vb.pp("graph_to_model"),
@@ -271,18 +271,18 @@ impl PeptideFoundationMultiTaskModel {
                 16,
                 vb.pp("context.instrument"),
             )?,
-            ms2_head: nn::linear(
+            ms2_head: linear(
                 config.model_dim * 2 + 21,
                 config.ms2_fragment_channels,
                 vb.pp("heads.ms2"),
             )?,
-            residue_head: nn::linear(config.model_dim, 21, vb.pp("heads.masked_residue"))?,
-            chemistry_head: nn::linear(
+            residue_head: linear(config.model_dim, 21, vb.pp("heads.masked_residue"))?,
+            chemistry_head: linear(
                 config.model_dim,
                 config.atom_feature_dim,
                 vb.pp("heads.chemistry"),
             )?,
-            contrastive_head: nn::linear(
+            contrastive_head: linear(
                 config.model_dim,
                 config.contrastive_dim,
                 vb.pp("heads.contrastive"),

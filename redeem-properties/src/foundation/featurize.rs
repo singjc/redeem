@@ -124,6 +124,94 @@ impl PeptidoformInput {
     }
 }
 
+/// CPU-owned, explicitly typed Foundation input tensors for language-neutral adapters.
+///
+/// Integer model inputs are represented as `u32` because the production Foundation
+/// artifacts consume ONNX `UINT32` for residue and instrument ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationTensorBatch {
+    pub batch_size: usize,
+    pub max_sequence_len: usize,
+    pub max_atoms_per_residue: usize,
+    pub atom_feature_dim: usize,
+    pub atom_features: Vec<f32>,
+    pub adjacency: Vec<f32>,
+    pub atom_mask: Vec<f32>,
+    pub residue_ids: Vec<u32>,
+    pub residue_mask: Vec<f32>,
+    pub instrument_ids: Vec<u32>,
+    pub charge: Vec<f32>,
+    pub charge_present: Vec<f32>,
+    pub precursor_mz: Vec<f32>,
+    pub precursor_mz_present: Vec<f32>,
+    pub nce: Vec<f32>,
+    pub nce_present: Vec<f32>,
+    pub instrument_present: Vec<f32>,
+}
+
+impl FoundationTensorBatch {
+    pub fn validate(&self) -> Result<()> {
+        let overflow = || {
+            candle_core::Error::Msg(format!(
+                "Foundation tensor declared shape overflows usize: batch {} x seq {} x atoms {} x features {}",
+                self.batch_size,
+                self.max_sequence_len,
+                self.max_atoms_per_residue,
+                self.atom_feature_dim
+            ))
+        };
+        let residues = self
+            .batch_size
+            .checked_mul(self.max_sequence_len)
+            .ok_or_else(overflow)?;
+        let atoms = residues
+            .checked_mul(self.max_atoms_per_residue)
+            .ok_or_else(overflow)?;
+        let expected = [
+            atoms
+                .checked_mul(self.atom_feature_dim)
+                .ok_or_else(overflow)?,
+            atoms
+                .checked_mul(self.max_atoms_per_residue)
+                .ok_or_else(overflow)?,
+            atoms,
+            residues,
+            residues,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+        ];
+        let actual = [
+            self.atom_features.len(),
+            self.adjacency.len(),
+            self.atom_mask.len(),
+            self.residue_ids.len(),
+            self.residue_mask.len(),
+            self.instrument_ids.len(),
+            self.charge.len(),
+            self.charge_present.len(),
+            self.precursor_mz.len(),
+            self.precursor_mz_present.len(),
+            self.nce.len(),
+            self.nce_present.len(),
+            self.instrument_present.len(),
+        ];
+        if expected != actual {
+            candle_core::bail!(
+                "Foundation tensor payload lengths do not match declared shapes: expected {:?}, got {:?}",
+                expected,
+                actual
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Tensorized peptide batch used by [`crate::foundation::PeptideFoundationEncoder`].
 #[derive(Debug, Clone)]
 pub struct FoundationBatch {
@@ -239,6 +327,31 @@ impl PeptideGraphFeaturizer {
             residue_mask: Tensor::from_vec(residue_mask, (b, l), device)?,
         })
     }
+
+    pub fn featurize_data(&self, peptides: &[PeptidoformInput]) -> Result<FoundationTensorBatch> {
+        let batch = self.featurize(peptides, &Device::Cpu)?;
+        let data = FoundationTensorBatch {
+            batch_size: peptides.len(),
+            max_sequence_len: self.config.max_sequence_len,
+            max_atoms_per_residue: self.config.max_atoms_per_residue,
+            atom_feature_dim: self.config.atom_feature_dim,
+            atom_features: batch.atom_features.flatten_all()?.to_vec1()?,
+            adjacency: batch.adjacency.flatten_all()?.to_vec1()?,
+            atom_mask: batch.atom_mask.flatten_all()?.to_vec1()?,
+            residue_ids: batch.residue_ids.flatten_all()?.to_vec1()?,
+            residue_mask: batch.residue_mask.flatten_all()?.to_vec1()?,
+            instrument_ids: vec![0; peptides.len()],
+            charge: vec![0.0; peptides.len()],
+            charge_present: vec![0.0; peptides.len()],
+            precursor_mz: vec![0.0; peptides.len()],
+            precursor_mz_present: vec![0.0; peptides.len()],
+            nce: vec![0.0; peptides.len()],
+            nce_present: vec![0.0; peptides.len()],
+            instrument_present: vec![0.0; peptides.len()],
+        };
+        data.validate()?;
+        Ok(data)
+    }
 }
 
 /// Stable residue vocabulary used by the learned sequence embedding.
@@ -265,5 +378,35 @@ pub fn residue_token_id(residue: char) -> usize {
         'W' => 19,
         'Y' => 20,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_declared_shape_is_rejected() {
+        let batch = FoundationTensorBatch {
+            batch_size: 16,
+            max_sequence_len: 1 << 60,
+            max_atoms_per_residue: 24,
+            atom_feature_dim: 12,
+            atom_features: Vec::new(),
+            adjacency: Vec::new(),
+            atom_mask: Vec::new(),
+            residue_ids: Vec::new(),
+            residue_mask: Vec::new(),
+            instrument_ids: vec![0; 16],
+            charge: vec![0.; 16],
+            charge_present: vec![0.; 16],
+            precursor_mz: vec![0.; 16],
+            precursor_mz_present: vec![0.; 16],
+            nce: vec![0.; 16],
+            nce_present: vec![0.; 16],
+            instrument_present: vec![0.; 16],
+        };
+        let error = batch.validate().unwrap_err();
+        assert!(error.to_string().contains("overflows"), "{error}");
     }
 }
