@@ -140,6 +140,13 @@ pub struct FoundationTensorBatch {
     pub residue_ids: Vec<u32>,
     pub residue_mask: Vec<f32>,
     pub instrument_ids: Vec<u32>,
+    pub charge: Vec<f32>,
+    pub charge_present: Vec<f32>,
+    pub precursor_mz: Vec<f32>,
+    pub precursor_mz_present: Vec<f32>,
+    pub nce: Vec<f32>,
+    pub nce_present: Vec<f32>,
+    pub instrument_present: Vec<f32>,
 }
 
 impl FoundationTensorBatch {
@@ -157,6 +164,12 @@ impl FoundationTensorBatch {
             self.batch_size * self.max_sequence_len,
             self.batch_size * self.max_sequence_len,
             self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
+            self.batch_size,
         ];
         let actual = [
             self.atom_features.len(),
@@ -165,6 +178,13 @@ impl FoundationTensorBatch {
             self.residue_ids.len(),
             self.residue_mask.len(),
             self.instrument_ids.len(),
+            self.charge.len(),
+            self.charge_present.len(),
+            self.precursor_mz.len(),
+            self.precursor_mz_present.len(),
+            self.nce.len(),
+            self.nce_present.len(),
+            self.instrument_present.len(),
         ];
         if expected != actual {
             candle_core::bail!(
@@ -306,6 +326,13 @@ impl PeptideGraphFeaturizer {
             residue_ids: batch.residue_ids.flatten_all()?.to_vec1()?,
             residue_mask: batch.residue_mask.flatten_all()?.to_vec1()?,
             instrument_ids: vec![0; peptides.len()],
+            charge: vec![0.0; peptides.len()],
+            charge_present: vec![0.0; peptides.len()],
+            precursor_mz: vec![0.0; peptides.len()],
+            precursor_mz_present: vec![0.0; peptides.len()],
+            nce: vec![0.0; peptides.len()],
+            nce_present: vec![0.0; peptides.len()],
+            instrument_present: vec![0.0; peptides.len()],
         };
         data.validate()?;
         Ok(data)

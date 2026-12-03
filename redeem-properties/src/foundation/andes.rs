@@ -5,7 +5,10 @@
 //! fields and receive the canonical Foundation peptidoform plus context. No
 //! chemistry is reimplemented here.
 
-use super::{parse_modified_peptide, PeptidoformInput, TrainingContext};
+use super::{
+    parse_modified_peptide, FoundationConfig, FoundationTensorBatch, PeptideGraphFeaturizer,
+    PeptidoformInput, TrainingContext,
+};
 use anyhow::{bail, Context, Result};
 
 /// Normal peptide input emitted by Andes' Form path.
@@ -18,6 +21,24 @@ pub struct AndesPeptideForm {
     /// Precursor context carried by the form.
     pub context: TrainingContext,
 }
+
+/// Typed failure for a semantic bridge that this checkout does not provide.
+#[derive(Debug)]
+pub enum AndesFoundationBridgeError {
+    FoundationOnnxContractUnavailable,
+}
+
+impl std::fmt::Display for AndesFoundationBridgeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FoundationOnnxContractUnavailable => formatter.write_str(
+                "Andes Form tensors are available, but FoundationOnnx prediction is unavailable: the ONNX predictor input/output contract is not implemented in this checkout",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AndesFoundationBridgeError {}
 
 impl AndesPeptideForm {
     /// Convert a normal Andes peptide form at the canonical boundary.
@@ -43,6 +64,35 @@ impl AndesPeptideForm {
         };
 
         Ok((peptidoform, self.context))
+    }
+
+    /// Produce canonical graph tensors and all eight explicit context tensors.
+    /// Unknown context remains unknown through presence tensors and is never
+    /// replaced with inferred chemistry or acquisition metadata.
+    pub fn into_foundation_tensors(
+        self,
+        config: FoundationConfig,
+    ) -> Result<FoundationTensorBatch> {
+        let (peptide, context) = self.into_foundation()?;
+        let mut batch = PeptideGraphFeaturizer::new(config)?.featurize_data(&[peptide])?;
+        batch.charge = vec![context.charge.unwrap_or_default() as f32];
+        batch.charge_present = vec![context.charge.is_some() as u8 as f32];
+        batch.precursor_mz = vec![context.precursor_mz.unwrap_or_default()];
+        batch.precursor_mz_present = vec![context.precursor_mz.is_some() as u8 as f32];
+        batch.nce = vec![context.nce.unwrap_or_default()];
+        batch.nce_present = vec![context.nce.is_some() as u8 as f32];
+        batch.instrument_ids = vec![context.instrument_id.unwrap_or_default()];
+        batch.instrument_present = vec![context.instrument_id.is_some() as u8 as f32];
+        batch.validate().map_err(anyhow::Error::msg)?;
+        Ok(batch)
+    }
+
+    /// Explicitly fail closed instead of fabricating an ONNX predictor contract.
+    pub fn predict_with_foundation_onnx(
+        self,
+        _config: FoundationConfig,
+    ) -> std::result::Result<(), AndesFoundationBridgeError> {
+        Err(AndesFoundationBridgeError::FoundationOnnxContractUnavailable)
     }
 }
 
@@ -92,5 +142,35 @@ mod tests {
     fn missing_form_fails_closed() {
         let error = AndesPeptideForm::default().into_foundation().unwrap_err();
         assert!(error.to_string().contains("no peptide sequence"));
+    }
+
+    #[test]
+    fn tensor_bridge_preserves_unknown_context_without_fabrication() {
+        let config = FoundationConfig::default();
+        let batch = AndesPeptideForm {
+            sequence: Some("PEPTIDE".into()),
+            ..Default::default()
+        }
+        .into_foundation_tensors(config)
+        .unwrap();
+        assert_eq!(
+            batch.atom_features.len(),
+            batch.max_sequence_len * batch.max_atoms_per_residue * batch.atom_feature_dim
+        );
+        assert_eq!(batch.charge, vec![0.0]);
+        assert_eq!(batch.charge_present, vec![0.0]);
+        assert_eq!(batch.precursor_mz_present, vec![0.0]);
+        assert_eq!(batch.nce_present, vec![0.0]);
+        assert_eq!(batch.instrument_present, vec![0.0]);
+    }
+
+    #[test]
+    fn onnx_prediction_fails_closed_when_contract_is_missing() {
+        let error = AndesPeptideForm::default()
+            .predict_with_foundation_onnx(FoundationConfig::default())
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ONNX predictor input/output contract"));
     }
 }
