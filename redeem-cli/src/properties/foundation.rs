@@ -2,8 +2,8 @@ use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_properties::foundation::{
-    FoundationModel, FoundationPartition, FoundationSpectrum, FoundationTrainingConfig,
-    load_foundation_records_from_run_partition, train_foundation_model,
+    load_foundation_records_from_run_partition, train_foundation_model, FoundationModel,
+    FoundationPartition, FoundationSpectrum, FoundationTrainingConfig,
 };
 use redeem_properties::utils::utils::get_device;
 use std::fs::File;
@@ -52,21 +52,6 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
 
 pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     match config.foundation_backend.as_str() {
-        "v0520_reference_export" => {
-            return super::foundation_v0520_export::run_inference(config);
-        }
-        "v0520_native" => {
-            return super::foundation_v0520_native::run_inference(config);
-        }
-        "v0520_native_ccs" => {
-            return super::foundation_v0520_ccs::run_inference(config);
-        }
-        "v0520_native_all" => {
-            return super::foundation_v0520_all::run_inference(config);
-        }
-        "v0520_peptide_panel" => {
-            return super::foundation_v0520_panel::run_inference(config);
-        }
         "unified" => {}
         other => anyhow::bail!("unsupported foundation backend '{other}'"),
     }

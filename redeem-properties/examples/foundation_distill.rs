@@ -1,17 +1,17 @@
 //! Distil a foundation teacher into a small fast student checkpoint.
 //!
 //! foundation_distill --peptides peptides.yaml --output STUDENT_DIR
-//!     (--rt-ms2-checkpoint V052 --ccs-checkpoint V035 | --labels teacher_response.yaml)
+//!     (--teacher-checkpoint TEACHER_DIR | --labels teacher_response.yaml)
 //!     [--config distill.yaml] [--size tiny|small|medium] [--train-threads N]
 //!
 //! `peptides.yaml` uses the batch-prediction request schema (rows of sequence,
 //! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. With
-//! checkpoints the teacher (original v0.52 research stack) labels the peptides live. With
+//! `--teacher-checkpoint` a unified FoundationModel teacher labels the peptides live. With
 //! `--labels`, a cached `foundation_batch_predict` response for the same request is used
 //! instead, so training can be re-run without the slow teacher. `--train-threads` caps
 //! training parallelism: the student's small matrices do not scale past a few threads.
 //! The student is a standard FoundationModel checkpoint for
-//! `foundation_batch_predict --rt-ms2-checkpoint STUDENT_DIR`.
+//! `foundation_batch_predict --checkpoint STUDENT_DIR`.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::batch_prediction::{
@@ -21,7 +21,7 @@ use redeem_properties::foundation::distill::{
     distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
     FoundationDistillConfig,
 };
-use redeem_properties::foundation::ResearchV0520Mobility;
+use redeem_properties::foundation::FoundationModel;
 use redeem_properties::models::model_interface::PredictionOutput;
 use std::{collections::HashMap, path::Path, time::Instant};
 
@@ -32,8 +32,7 @@ fn main() -> Result<()> {
     while let Some(key) = args.next() {
         ensure!(
             [
-                "--rt-ms2-checkpoint",
-                "--ccs-checkpoint",
+                "--teacher-checkpoint",
                 "--labels",
                 "--peptides",
                 "--output",
@@ -111,11 +110,8 @@ fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?
         }
         None => {
-            let teacher = ResearchV0520Mobility::load(
-                Path::new(get("--rt-ms2-checkpoint")?),
-                Path::new(get("--ccs-checkpoint")?),
-                Device::Cpu,
-            )?;
+            let teacher = FoundationModel::load(get("--teacher-checkpoint")?, Device::Cpu)
+                .context("--teacher-checkpoint must be a FoundationModel checkpoint")?;
             teacher_labelled_records(&teacher, &inputs, config.teacher_batch_size)?
         }
     };

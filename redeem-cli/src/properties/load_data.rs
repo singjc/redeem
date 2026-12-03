@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use csv::ReaderBuilder;
 use redeem_properties::utils::peptdeep_utils::{
-    ModificationMap, get_modification_indices, get_modification_string,
+    get_modification_indices, get_modification_string, ModificationMap,
 };
 use redeem_properties::utils::{
     data_handling::{PeptideData, TargetNormalization},
