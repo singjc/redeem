@@ -343,11 +343,25 @@ impl PeptideGraphFeaturizer {
         let a = self.config.max_atoms_per_residue;
         let f = self.config.atom_feature_dim;
 
-        let mut atom_features = vec![0.0f32; b * l * a * f];
-        let mut adjacency = vec![0.0f32; b * l * a * a];
-        let mut atom_mask = vec![0.0f32; b * l * a];
-        let mut residue_ids = vec![0u32; b * l];
-        let mut residue_mask = vec![0.0f32; b * l];
+        let product = |name: &str, factors: &[usize]| {
+            factors.iter().try_fold(1usize, |value, factor| {
+                value.checked_mul(*factor).ok_or_else(|| {
+                    FeaturizerError(format!(
+                        "Foundation tensor allocation size overflows for {name}"
+                    ))
+                })
+            })
+        };
+        let atom_features_len = product("atom_features", &[b, l, a, f])?;
+        let adjacency_len = product("adjacency", &[b, l, a, a])?;
+        let atom_mask_len = product("atom_mask", &[b, l, a])?;
+        let residue_len = product("residue tensors", &[b, l])?;
+
+        let mut atom_features = vec![0.0f32; atom_features_len];
+        let mut adjacency = vec![0.0f32; adjacency_len];
+        let mut atom_mask = vec![0.0f32; atom_mask_len];
+        let mut residue_ids = vec![0u32; residue_len];
+        let mut residue_mask = vec![0.0f32; residue_len];
 
         for (batch_idx, peptide) in peptides.iter().enumerate() {
             let residues: Vec<char> = peptide.sequence.chars().collect();
@@ -370,6 +384,19 @@ impl PeptideGraphFeaturizer {
                     m.residue_index,
                     peptide.sequence,
                     residues.len()
+                );
+            }
+
+            if let Some(m) = peptide.modifications.iter().find(|m| match m.site {
+                FoundationModificationSite::Residue(index) => index != m.residue_index,
+                FoundationModificationSite::NTerm => m.residue_index != 0,
+                FoundationModificationSite::CTerm => m.residue_index + 1 != residues.len(),
+            }) {
+                bail!(
+                    "modification site {:?} does not match residue index {} in peptide {}",
+                    m.site,
+                    m.residue_index,
+                    peptide.sequence
                 );
             }
 
@@ -605,5 +632,68 @@ mod tests {
         assert!(featurizer
             .featurize_data(&[PeptidoformInput::unmodified("PEP")])
             .is_err());
+    }
+
+    #[test]
+    fn tensor_validation_rejects_overflowing_shape_products() {
+        let batch = FoundationTensorBatch {
+            batch_size: 2,
+            max_sequence_len: usize::MAX / 2 + 1,
+            max_atoms_per_residue: 1,
+            atom_feature_dim: 1,
+            atom_features: Vec::new(),
+            adjacency: Vec::new(),
+            atom_mask: Vec::new(),
+            residue_ids: Vec::new(),
+            residue_mask: Vec::new(),
+            instrument_ids: vec![0; 2],
+            charge: vec![0.0; 2],
+            charge_present: vec![0.0; 2],
+            precursor_mz: vec![0.0; 2],
+            precursor_mz_present: vec![0.0; 2],
+            nce: vec![0.0; 2],
+            nce_present: vec![0.0; 2],
+            instrument_present: vec![0.0; 2],
+        };
+        assert!(batch.validate().is_err());
+    }
+
+    #[test]
+    fn featurize_rejects_overflowing_allocation_sizes() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationFeaturizerConfig {
+            max_sequence_len: usize::MAX / 2 + 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(featurizer
+            .featurize(
+                &[
+                    PeptidoformInput::unmodified("A"),
+                    PeptidoformInput::unmodified("A")
+                ],
+                &Device::Cpu
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn modification_site_must_match_residue_index() {
+        let featurizer =
+            PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
+        for modification in [
+            FoundationModification::mass_delta_at_site(
+                FoundationModificationSite::Residue(0),
+                1,
+                1.0,
+            ),
+            FoundationModification::mass_delta_at_site(FoundationModificationSite::NTerm, 1, 1.0),
+            FoundationModification::mass_delta_at_site(FoundationModificationSite::CTerm, 0, 1.0),
+        ] {
+            let peptide = PeptidoformInput {
+                sequence: "AC".into(),
+                modifications: vec![modification],
+            };
+            assert!(featurizer.featurize_data(&[peptide]).is_err());
+        }
     }
 }
