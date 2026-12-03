@@ -125,7 +125,7 @@ impl FoundationTensorTable {
         result.map_err(|error| candle_core::Error::Msg(error.to_string()))
     }
 
-    /// Validate the namespace and dimensions required by the native pair encoder boundary.
+    /// Validate the complete namespace and dimensions required by the native pair encoder boundary.
     ///
     /// This intentionally does not infer aliases or synthesize parameters. It is used before any
     /// graph mutation so unsupported or incomplete checkpoints fail closed.
@@ -134,26 +134,36 @@ impl FoundationTensorTable {
         boundary: &super::pair_encoder::PairEncoderExportBoundary,
     ) -> candle_core::Result<()> {
         let prefix = if boundary.checkpoint_prefix.is_empty() {
-            "encoder"
+            "chemistry"
         } else {
             boundary.checkpoint_prefix
         };
-        let required = format!("{prefix}.graph_layers.0");
+        let required = format!("{prefix}.graph");
         if !self.tensors.keys().any(|name| name.starts_with(&required)) {
             return Err(candle_core::Error::Msg(format!(
                 "missing Foundation encoder checkpoint namespace `{required}`"
             )));
         }
-        for (name, expected) in [
-            (format!("{prefix}.graph_layers.0.self.weight"), vec![boundary.graph_hidden_dim, 20]),
-            (format!("{prefix}.graph_layers.0.self.bias"), vec![boundary.graph_hidden_dim]),
-        ] {
-            let tensor = self.tensor(&name)?;
-            if tensor.dims() != expected.as_slice() {
-                return Err(candle_core::Error::Msg(format!(
-                    "Foundation encoder tensor `{name}` has shape {:?}, expected {expected:?}",
-                    tensor.dims()
-                )));
+        for layer in 0..boundary.graph_layers {
+            let layer_prefix = format!("{prefix}.graph.{layer}");
+            for (suffix, expected) in [
+                ("self.weight", vec![boundary.graph_hidden_dim, boundary.graph_hidden_dim]),
+                ("self.bias", vec![boundary.graph_hidden_dim]),
+                ("neighbor.weight", vec![boundary.graph_hidden_dim, boundary.graph_hidden_dim]),
+                ("neighbor.bias", vec![boundary.graph_hidden_dim]),
+                ("output.weight", vec![boundary.graph_hidden_dim, boundary.graph_hidden_dim]),
+                ("output.bias", vec![boundary.graph_hidden_dim]),
+                ("norm.weight", vec![boundary.graph_hidden_dim]),
+                ("norm.bias", vec![boundary.graph_hidden_dim]),
+            ] {
+                let name = format!("{layer_prefix}.{suffix}");
+                let tensor = self.tensor(&name)?;
+                if tensor.dims() != expected.as_slice() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "Foundation encoder tensor `{name}` has shape {:?}, expected {expected:?}",
+                        tensor.dims()
+                    )));
+                }
             }
         }
         Ok(())
