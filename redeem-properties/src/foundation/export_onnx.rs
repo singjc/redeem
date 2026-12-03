@@ -2892,6 +2892,21 @@ fn compose_fragment(
     }
 }
 
+/// Splice a checkpoint-backed encoder fragment into an owning graph.
+///
+/// This is the narrow graph-ownership bridge used by model-owned lowering. Input and output maps
+/// are explicit so private encoder implementations cannot rely on accidental node names.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn splice_encoder_graph(
+    graph: &mut OnnxGraph,
+    fragment: &OnnxGraph,
+    prefix: &str,
+    input_map: HashMap<String, String>,
+    output_map: HashMap<String, String>,
+) {
+    compose_fragment(graph, fragment, prefix, input_map, output_map);
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
