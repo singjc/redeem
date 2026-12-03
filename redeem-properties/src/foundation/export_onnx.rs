@@ -166,6 +166,56 @@ impl FoundationTensorTable {
                 }
             }
         }
+
+        // Validate the private residue-pair chain as well.  This is intentionally performed
+        // before graph mutation so a future native lowering cannot emit a graph whose chemistry
+        // prefix is complete while an interaction block is silently absent.
+        let d = boundary.model_dim;
+        let pair = boundary.pair_dim;
+        let ff = boundary.pair_ff_dim;
+        for layer in 0..boundary.interaction_layers {
+            let prefix = format!("interaction.{layer}");
+            for (suffix, expected) in [
+                ("residue_attention_norm.weight", vec![d]),
+                ("residue_attention_norm.bias", vec![d]),
+                ("pair_attention_norm.weight", vec![pair]),
+                ("pair_attention_norm.bias", vec![pair]),
+                ("attention.query.weight", vec![d, d]),
+                ("attention.key.weight", vec![d, d]),
+                ("attention.value.weight", vec![d, d]),
+                ("attention.output.weight", vec![d, d]),
+                ("attention.output.bias", vec![d]),
+                ("residue_to_pair_norm.weight", vec![d]),
+                ("residue_to_pair_norm.bias", vec![d]),
+                ("pair_update_left.weight", vec![pair, d]),
+                ("pair_update_left.bias", vec![pair]),
+                ("pair_update_right.weight", vec![pair, d]),
+                ("pair_update_right.bias", vec![pair]),
+                ("pair_update_out.weight", vec![pair, pair]),
+                ("pair_update_out.bias", vec![pair]),
+                ("pair_transition_norm.weight", vec![pair]),
+                ("pair_transition_norm.bias", vec![pair]),
+                ("pair_transition_in.weight", vec![ff, pair]),
+                ("pair_transition_in.bias", vec![ff]),
+                ("pair_transition_out.weight", vec![pair, ff]),
+                ("pair_transition_out.bias", vec![pair]),
+                ("residue_transition_norm.weight", vec![d]),
+                ("residue_transition_norm.bias", vec![d]),
+                ("residue_transition_in.weight", vec![ff, d]),
+                ("residue_transition_in.bias", vec![ff]),
+                ("residue_transition_out.weight", vec![d, ff]),
+                ("residue_transition_out.bias", vec![d]),
+            ] {
+                let name = format!("{prefix}.{suffix}");
+                let tensor = self.tensor(&name)?;
+                if tensor.dims() != expected.as_slice() {
+                    return Err(candle_core::Error::Msg(format!(
+                        "Foundation encoder tensor `{name}` has shape {:?}, expected {expected:?}",
+                        tensor.dims()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
