@@ -2960,6 +2960,32 @@ pub(crate) fn append_graph_to_residue_pooling(
     Ok(())
 }
 
+/// Append residue identity/position embeddings, input normalization, and residue masking.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_sequence_embedding(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    chemistry: &str,
+    residue_ids: &str,
+    residue_mask: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_residue_embedding_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "sequence_embedding",
+        HashMap::from([
+            ("residue_chemistry".to_string(), chemistry.to_string()),
+            ("residue_ids".to_string(), residue_ids.to_string()),
+            ("residue_mask".to_string(), residue_mask.to_string()),
+        ]),
+        HashMap::from([("residue_hidden".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
