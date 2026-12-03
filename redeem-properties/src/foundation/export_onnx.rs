@@ -2934,6 +2934,32 @@ pub(crate) fn append_graph_message_layer(
     Ok(())
 }
 
+/// Append the exact masked graph-to-residue projection after graph-message layers.
+#[cfg(feature = "onnx-export")]
+pub(crate) fn append_graph_to_residue_pooling(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+    tensors: &FoundationTensorTable,
+    atom_hidden: &str,
+    atom_mask: &str,
+    raw_chemistry: &str,
+    output: &str,
+) -> candle_onnx_export::Result<()> {
+    let fragment = build_foundation_graph_to_residue_pooling_graph(metadata, tensors)?;
+    splice_encoder_graph(
+        graph,
+        &fragment,
+        "graph_to_residue",
+        HashMap::from([
+            ("atom_hidden".to_string(), atom_hidden.to_string()),
+            ("atom_mask".to_string(), atom_mask.to_string()),
+            ("raw_chemistry".to_string(), raw_chemistry.to_string()),
+        ]),
+        HashMap::from([("residue_hidden".to_string(), output.to_string())]),
+    );
+    Ok(())
+}
+
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
