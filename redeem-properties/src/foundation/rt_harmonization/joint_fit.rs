@@ -44,8 +44,8 @@
 //! 2. the legacy RMS relative latent change `<= tol`;
 //! 3. the RMS IRLS-scaled gradient (block Newton step in latent/relative units) `<= tol`;
 //!
-//! or, equivalently at the current iterate, when (3) holds and the next lightly damped
-//! (`lambda <= 1`) Newton correction would change the latent coordinate and the objective by at
+//! or, equivalently at the current iterate, when (3) holds and the next nearly undamped
+//! (`lambda <= NEWTON_CHECK_MAX_DAMPING = 1e-2`) Newton correction would change the latent coordinate and the objective by at
 //! most `tol` each (Newton-decrement test). The second form is needed because at the optimum the
 //! achievable objective decrease is below the floating-point resolution of `F`, so a step cannot
 //! be accepted by measured decrease. Exhausting `max_iterations` or failing to find a decreasing
@@ -68,12 +68,16 @@ const INITIAL_DAMPING: f64 = 1.0e-3;
 const MIN_DAMPING: f64 = 1.0e-12;
 /// Upper bound on the damping parameter; beyond it the step is numerically zero.
 const MAX_DAMPING: f64 = 1.0e16;
+/// Max Marquardt damping at which a declined Newton correction may certify convergence
+/// (with Marquardt scaling the correction is then within ~1% of the undamped Newton step).
+const NEWTON_CHECK_MAX_DAMPING: f64 = 1.0e-2;
 /// Relative floor of the preliminary per-source residual scale.
 const SCALE_FLOOR_RELATIVE: f64 = 1.0e-6;
 /// Column block size of the dense Cholesky factorization.
 const CHOLESKY_BLOCK: usize = 64;
-/// Relative residual tolerance of the matrix-free reduced solve.
-const PCG_RELATIVE_TOLERANCE: f64 = 1.0e-10;
+/// Relative true-residual tolerance of the matrix-free reduced solve (an inexact-Newton forcing
+/// term far below the outer tolerance; tighter values hit the kappa * eps accuracy floor).
+const PCG_RELATIVE_TOLERANCE: f64 = 1.0e-8;
 /// Hard cap on conjugate-gradient iterations per trial step.
 const PCG_MAX_ITERATIONS: usize = 5000;
 /// `Auto` uses the dense exact reduced solve up to this many sources (2S x 2S = 4096^2 doubles).
@@ -663,43 +667,108 @@ impl<'a> Problem<'a> {
                 })
                 .collect()
         };
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let rhs_norm = dot(rhs, rhs).sqrt();
-        let mut x = vec![0.0f64; n];
-        if rhs_norm == 0.0 {
-            return Some((x, 0));
-        }
-        let mut r = rhs.to_vec();
-        let mut z = precondition(&r);
-        let mut direction = z.clone();
-        let mut rz = dot(&r, &z);
         let max_iterations = PCG_MAX_ITERATIONS.min(10 * n).max(50);
-        let mut iterations = 0usize;
-        while iterations < max_iterations {
-            let q = apply(&direction);
-            let curvature = dot(&direction, &q);
-            if !(curvature > 0.0 && curvature.is_finite()) {
+        preconditioned_conjugate_gradient(
+            &apply,
+            &precondition,
+            rhs,
+            max_iterations,
+            PCG_RELATIVE_TOLERANCE,
+        )
+    }
+}
+
+/// Second-order stopping predicate: the declined correction must be a genuine descent step
+/// (finite, non-negative predicted decrease; a negative value means a non-descent model and can
+/// never certify convergence) whose latent change and relative predicted decrease are <= `tol`.
+fn newton_check_passes(step_change: f64, relative_predicted: f64, tolerance: f64) -> bool {
+    step_change.is_finite()
+        && relative_predicted.is_finite()
+        && (0.0..=tolerance).contains(&step_change)
+        && (0.0..=tolerance).contains(&relative_predicted)
+}
+
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    left.iter().zip(right).map(|(x, y)| x * y).sum()
+}
+
+/// Preconditioned conjugate gradients (Hestenes & Stiefel 1952) for an SPD operator.
+///
+/// Returns `Some((x, iterations))` only if the TRUE residual `||rhs - A x||` (recomputed, not the
+/// recursively updated one) is at most `tolerance * ||rhs||` and everything is finite. Returns
+/// `None` when the iteration cap is exhausted, a non-positive or non-finite curvature `p^T A p`
+/// shows the operator is not SPD, or the preconditioner is not SPD on the residual. When the
+/// recursive residual meets the tolerance but the true one does not, the residual is replaced by
+/// the true residual and the iteration restarts (residual replacement, van der Vorst & Ye 2000).
+pub(super) fn preconditioned_conjugate_gradient(
+    apply: &dyn Fn(&[f64]) -> Vec<f64>,
+    precondition: &dyn Fn(&[f64]) -> Vec<f64>,
+    rhs: &[f64],
+    max_iterations: usize,
+    tolerance: f64,
+) -> Option<(Vec<f64>, usize)> {
+    let n = rhs.len();
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let rhs_norm = dot(rhs, rhs).sqrt();
+    let mut x = vec![0.0f64; n];
+    if rhs_norm == 0.0 {
+        return Some((x, 0));
+    }
+    let threshold = tolerance * rhs_norm;
+    let mut r = rhs.to_vec();
+    let mut z = precondition(&r);
+    let mut rz = dot(&r, &z);
+    if !(rz > 0.0 && rz.is_finite()) {
+        return None;
+    }
+    let mut direction = z.clone();
+    for iteration in 1..=max_iterations {
+        let q = apply(&direction);
+        let curvature = dot(&direction, &q);
+        if !(curvature > 0.0 && curvature.is_finite()) {
+            return None;
+        }
+        let alpha = rz / curvature;
+        if !alpha.is_finite() {
+            return None;
+        }
+        for i in 0..n {
+            x[i] += alpha * direction[i];
+            r[i] -= alpha * q[i];
+        }
+        if dot(&r, &r).sqrt() <= threshold {
+            let ax = apply(&x);
+            let true_residual: Vec<f64> = rhs.iter().zip(&ax).map(|(b, v)| b - v).collect();
+            let true_norm = dot(&true_residual, &true_residual).sqrt();
+            if !true_norm.is_finite() || x.iter().any(|v| !v.is_finite()) {
                 return None;
             }
-            let alpha = rz / curvature;
-            for i in 0..n {
-                x[i] += alpha * direction[i];
-                r[i] -= alpha * q[i];
+            if true_norm <= threshold {
+                return Some((x, iteration));
             }
-            iterations += 1;
-            if dot(&r, &r).sqrt() <= PCG_RELATIVE_TOLERANCE * rhs_norm {
-                break;
-            }
+            r = true_residual;
             z = precondition(&r);
-            let rz_next = dot(&r, &z);
-            let beta = rz_next / rz;
-            rz = rz_next;
-            for i in 0..n {
-                direction[i] = z[i] + beta * direction[i];
+            rz = dot(&r, &z);
+            if !(rz > 0.0 && rz.is_finite()) {
+                return None;
             }
+            direction = z;
+            continue;
         }
-        Some((x, iterations))
+        z = precondition(&r);
+        let rz_next = dot(&r, &z);
+        if !(rz_next > 0.0 && rz_next.is_finite()) {
+            return None;
+        }
+        let beta = rz_next / rz;
+        rz = rz_next;
+        for i in 0..n {
+            direction[i] = z[i] + beta * direction[i];
+        }
     }
+    None
 }
 
 /// In-place lower Cholesky factorization of a dense symmetric row-major matrix.
@@ -906,15 +975,15 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
             // Vandenberghe 2004, sec. 9.5.1): near the optimum the objective decrease of the
             // next step falls below the floating-point resolution of F, so acceptance by actual
             // decrease is uninformative. The iterate is declared converged if the gradient test
-            // holds AND the proposed (lightly damped) Newton correction would change the latent
+            // holds AND the proposed (nearly undamped) Newton correction would change the latent
             // coordinate and the objective by at most `tol`.
             if let Some((candidate, predicted, _)) = &trial {
-                if stationarity.0 <= input.tolerance && damping <= 1.0 {
+                if stationarity.0 <= input.tolerance && damping <= NEWTON_CHECK_MAX_DAMPING {
                     let mut fixed = candidate.clone();
                     if gauge_fix(&mut fixed).is_ok() {
                         let step_change = relative_change(&params.z, &fixed.z);
                         let relative_predicted = predicted / objective.max(f64::MIN_POSITIVE);
-                        if step_change <= input.tolerance && relative_predicted <= input.tolerance {
+                        if newton_check_passes(step_change, relative_predicted, input.tolerance) {
                             newton_check = Some((step_change, relative_predicted));
                             break None;
                         }
@@ -1049,6 +1118,113 @@ mod tests {
         for (a, b) in x.iter().zip(&x_true) {
             assert!((a - b).abs() < 1.0e-8, "{a} vs {b}");
         }
+    }
+
+    fn dense_operator(matrix: Vec<f64>, n: usize) -> impl Fn(&[f64]) -> Vec<f64> {
+        move |x: &[f64]| {
+            (0..n)
+                .map(|i| (0..n).map(|j| matrix[i * n + j] * x[j]).sum())
+                .collect()
+        }
+    }
+
+    fn spd_fixture(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut state = 11u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+        let m: Vec<f64> = (0..n * n).map(|_| next()).collect();
+        let mut matrix = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                matrix[i * n + j] = (0..n).map(|k| m[i * n + k] * m[j * n + k]).sum::<f64>()
+                    + if i == j { 0.05 } else { 0.0 };
+            }
+        }
+        let x_true: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).cos()).collect();
+        let rhs = (0..n)
+            .map(|i| (0..n).map(|j| matrix[i * n + j] * x_true[j]).sum())
+            .collect();
+        (matrix, rhs, x_true)
+    }
+
+    #[test]
+    fn pcg_solves_spd_system_and_verifies_true_residual() {
+        let n = 60;
+        let (matrix, rhs, x_true) = spd_fixture(n);
+        let diagonal: Vec<f64> = (0..n).map(|i| matrix[i * n + i]).collect();
+        let apply = dense_operator(matrix, n);
+        let precondition =
+            |r: &[f64]| -> Vec<f64> { r.iter().zip(&diagonal).map(|(v, d)| v / d).collect() };
+        let (x, iterations) =
+            preconditioned_conjugate_gradient(&apply, &precondition, &rhs, 10 * n, 1.0e-10)
+                .unwrap();
+        assert!(iterations > 0);
+        let ax = apply(&x);
+        let residual: f64 = rhs
+            .iter()
+            .zip(&ax)
+            .map(|(b, v)| (b - v).powi(2))
+            .sum::<f64>();
+        assert!(residual.sqrt() <= 1.0e-10 * dot(&rhs, &rhs).sqrt());
+        for (a, b) in x.iter().zip(&x_true) {
+            assert!((a - b).abs() < 1.0e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn newton_check_rejects_negative_nonfinite_or_large_values() {
+        assert!(newton_check_passes(5.0e-7, 2.0e-7, 1.0e-6));
+        assert!(newton_check_passes(0.0, 0.0, 1.0e-6));
+        assert!(!newton_check_passes(5.0e-7, -1.0e-9, 1.0e-6));
+        assert!(!newton_check_passes(5.0e-7, f64::NAN, 1.0e-6));
+        assert!(!newton_check_passes(f64::NAN, 1.0e-9, 1.0e-6));
+        assert!(!newton_check_passes(2.0e-6, 1.0e-9, 1.0e-6));
+        assert!(!newton_check_passes(5.0e-7, 2.0e-6, 1.0e-6));
+    }
+
+    #[test]
+    fn pcg_rejects_iteration_cap_exhaustion() {
+        let n = 60;
+        let (matrix, rhs, _) = spd_fixture(n);
+        let apply = dense_operator(matrix, n);
+        let identity = |r: &[f64]| r.to_vec();
+        assert!(preconditioned_conjugate_gradient(&apply, &identity, &rhs, 3, 1.0e-10).is_none());
+    }
+
+    #[test]
+    fn pcg_rejects_indefinite_operator_nonspd_preconditioner_and_nonfinite_input() {
+        let indefinite = dense_operator(vec![1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0], 3);
+        let identity = |r: &[f64]| r.to_vec();
+        assert!(preconditioned_conjugate_gradient(
+            &indefinite,
+            &identity,
+            &[0.0, 1.0, 0.0],
+            50,
+            1.0e-10
+        )
+        .is_none());
+        let spd = dense_operator(vec![2.0, 0.0, 0.0, 3.0], 2);
+        let negative = |r: &[f64]| r.iter().map(|v| -v).collect::<Vec<_>>();
+        assert!(
+            preconditioned_conjugate_gradient(&spd, &negative, &[1.0, 1.0], 50, 1.0e-10).is_none()
+        );
+        assert!(
+            preconditioned_conjugate_gradient(&spd, &identity, &[f64::NAN, 1.0], 50, 1.0e-10)
+                .is_none()
+        );
+        let nan_operator = |x: &[f64]| x.iter().map(|_| f64::NAN).collect::<Vec<_>>();
+        assert!(preconditioned_conjugate_gradient(
+            &nan_operator,
+            &identity,
+            &[1.0, 1.0],
+            50,
+            1.0e-10
+        )
+        .is_none());
     }
 
     #[test]
