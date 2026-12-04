@@ -3,7 +3,8 @@
 //! ```text
 //! zcat fit_triples.tsv.gz | rt_harmonization_fit_triples \
 //!     --algorithm legacy_alternating_median_v0136|joint_pseudo_huber_fixed_scale_lm_v1 \
-//!     [--schur-solver auto|dense_cholesky|conjugate_gradient] --max-iterations 50 --out fit.yaml
+//!     [--schur-solver auto|dense_cholesky|conjugate_gradient] \
+//!     [--model-curvature exact_newton|irls_gauss_newton] --max-iterations 50 --out fit.yaml
 //! ```
 //!
 //! Writes the full fit result (transforms, consistency metrics, solver diagnostics and trace) as
@@ -13,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use redeem_properties::foundation::{
     fit_foundation_rt_harmonization_from_observations, FoundationPartition,
     FoundationRtHarmonizationAlgorithm, FoundationRtHarmonizationFitConfig,
-    FoundationRtObservation, FoundationRtSchurSolver,
+    FoundationRtModelCurvature, FoundationRtObservation, FoundationRtSchurSolver,
 };
 use std::io::BufRead;
 
@@ -36,6 +37,10 @@ fn main() -> Result<()> {
             "--schur-solver" => {
                 config.schur_solver = serde_yaml::from_str::<FoundationRtSchurSolver>(&value)
                     .with_context(|| format!("unknown schur solver {value}"))?
+            }
+            "--model-curvature" => {
+                config.model_curvature = serde_yaml::from_str::<FoundationRtModelCurvature>(&value)
+                    .with_context(|| format!("unknown model curvature {value}"))?
             }
             "--out" => out = Some(value),
             _ => bail!("unknown flag {flag}"),
@@ -113,7 +118,7 @@ fn main() -> Result<()> {
     eprintln!(
         "algorithm={} schur={:?} converged={} iterations={} stop={:?} sources={} latent={} obs={} v1_objective={:?} grad_rms={:?} grad_max={:?} solve_s={:.1} fit_s={fit_seconds:.1} calibration={}",
         diagnostics.algorithm.as_str(),
-        diagnostics.schur_solver,
+        format!("{:?}/{:?}", diagnostics.schur_solver, diagnostics.model_curvature),
         result.converged,
         result.iterations,
         diagnostics.stop_reason,

@@ -245,7 +245,8 @@ pub use rt_harmonization::{
     FoundationRtHarmonizationDiagnostics, FoundationRtHarmonizationFitConfig,
     FoundationRtHarmonizationFitResult, FoundationRtHarmonizationIterationTrace,
     FoundationRtHarmonizationStopReason, FoundationRtHarmonizationTransform,
-    FoundationRtObservation, FoundationRtPreliminaryScaleSummary, FoundationRtSchurSolver,
+    FoundationRtModelCurvature, FoundationRtObservation, FoundationRtPreliminaryScaleSummary,
+    FoundationRtSchurSolver,
     FoundationRtSourceCalibrationSummary,
 };
 

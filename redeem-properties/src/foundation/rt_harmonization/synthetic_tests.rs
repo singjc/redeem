@@ -881,3 +881,150 @@ fn legacy_default_records_path_is_bitwise_unchanged() {
 const LEGACY_GOLDEN_CALIBRATION_ID: &str = "fnv1a64:6b38b9678bc198e4";
 const LEGACY_GOLDEN_ITERATIONS: usize = 37;
 const LEGACY_GOLDEN_YAML_FNV_AND_LEN: (u64, usize) = (0x9095_a313_3335_6734, 6454);
+
+/// Exact-Newton v1 calibration ids and iteration counts recorded at 0c21047 (before the
+/// `model_curvature` option existed) for `small_spec` and `small_chain_spec`.
+const V1_EXACT_PINNED_0C21047: [(&str, usize, u64); 2] = [
+    ("fnv1a64:0d4335da40180a85", 10, 0x408d_6e15_757b_0ea4),
+    ("fnv1a64:2c88bdd5138d6df3", 13, 0x4095_06f3_2564_a1b9),
+];
+
+fn irls_config(iterations: usize) -> FoundationRtHarmonizationFitConfig {
+    FoundationRtHarmonizationFitConfig {
+        model_curvature: FoundationRtModelCurvature::IrlsGaussNewton,
+        ..config(V1, iterations)
+    }
+}
+
+#[test]
+fn model_curvature_is_opt_in_frozen_and_fingerprinted() {
+    // Default config does not serialize the field: legacy and exact-v1 configs are unchanged.
+    let default_yaml =
+        serde_yaml::to_string(&FoundationRtHarmonizationFitConfig::default()).unwrap();
+    assert!(!default_yaml.contains("model_curvature"));
+    assert!(!serde_yaml::to_string(&config(V1, 50))
+        .unwrap()
+        .contains("model_curvature"));
+    let irls_yaml = serde_yaml::to_string(&irls_config(50)).unwrap();
+    assert!(
+        irls_yaml.contains("model_curvature: irls_gauss_newton"),
+        "{irls_yaml}"
+    );
+    let parsed: FoundationRtHarmonizationFitConfig = serde_yaml::from_str(&irls_yaml).unwrap();
+    assert_eq!(parsed, irls_config(50));
+    // Old configs without the field parse to the default.
+    let parsed_default: FoundationRtHarmonizationFitConfig =
+        serde_yaml::from_str(&default_yaml).unwrap();
+    assert_eq!(
+        parsed_default.model_curvature,
+        FoundationRtModelCurvature::ExactNewton
+    );
+    // Not applicable to the legacy algorithm.
+    let legacy_irls = FoundationRtHarmonizationFitConfig {
+        model_curvature: FoundationRtModelCurvature::IrlsGaussNewton,
+        ..config(LEGACY, 50)
+    };
+    assert!(legacy_irls.validate().is_err());
+
+    for (spec, (pinned_id, pinned_iterations, pinned_objective)) in
+        [small_spec(), small_chain_spec()]
+            .iter()
+            .zip(V1_EXACT_PINNED_0C21047)
+    {
+        let (observations, _) = synthetic_observations(spec);
+        let exact = fit(&observations, V1, 200);
+        let exact_diagnostics = exact.diagnostics.as_ref().unwrap();
+        // Existing exact-Newton variant is unchanged.
+        assert_eq!(exact.calibration_id, pinned_id);
+        assert_eq!(exact.iterations, pinned_iterations);
+        assert_eq!(
+            exact_diagnostics.v1_objective.unwrap().to_bits(),
+            pinned_objective
+        );
+        assert_eq!(
+            exact_diagnostics.model_curvature,
+            Some(FoundationRtModelCurvature::ExactNewton)
+        );
+        let irls =
+            fit_foundation_rt_harmonization_from_observations(&observations, irls_config(200))
+                .unwrap();
+        let irls_diagnostics = irls.diagnostics.as_ref().unwrap();
+        assert_ne!(
+            irls.calibration_id, exact.calibration_id,
+            "curvature must be fingerprinted"
+        );
+        assert_eq!(
+            irls.config.model_curvature,
+            FoundationRtModelCurvature::IrlsGaussNewton
+        );
+        assert_eq!(
+            irls_diagnostics.model_curvature,
+            Some(FoundationRtModelCurvature::IrlsGaussNewton)
+        );
+        // Same fixed objective inputs: identical preliminary scales.
+        assert_eq!(
+            irls_diagnostics.residual_scales,
+            exact_diagnostics.residual_scales
+        );
+        assert_eq!(
+            irls_diagnostics.preliminary_scale,
+            exact_diagnostics.preliminary_scale
+        );
+    }
+}
+
+#[test]
+fn irls_model_curvature_converges_monotonically_to_the_same_optimum() {
+    let tol = 1.0e-6;
+    for spec in [small_spec(), small_chain_spec()] {
+        let (observations, _) = synthetic_observations(&spec);
+        let exact = fit(&observations, V1, 200);
+        for schur in [
+            FoundationRtSchurSolver::DenseCholesky,
+            FoundationRtSchurSolver::ConjugateGradient,
+        ] {
+            let irls = fit_foundation_rt_harmonization_from_observations(
+                &observations,
+                FoundationRtHarmonizationFitConfig {
+                    schur_solver: schur,
+                    ..irls_config(200)
+                },
+            )
+            .unwrap();
+            let diagnostics = irls.diagnostics.as_ref().unwrap();
+            eprintln!(
+                "irls {schur:?}: converged={} iterations={} (exact {}) objective={:.12e} (exact {:.12e})",
+                irls.converged,
+                irls.iterations,
+                exact.iterations,
+                diagnostics.v1_objective.unwrap(),
+                exact.diagnostics.as_ref().unwrap().v1_objective.unwrap()
+            );
+            assert!(irls.converged);
+            assert_eq!(irls.config.convergence_tolerance, tol);
+            assert_eq!(
+                diagnostics.stop_reason,
+                FoundationRtHarmonizationStopReason::Converged
+            );
+            assert!(diagnostics.final_scaled_gradient_rms.unwrap() <= tol);
+            let mut previous = f64::INFINITY;
+            for item in &diagnostics.trace {
+                let objective = item.objective.unwrap();
+                assert!(objective < previous, "non-monotone at {}", item.iteration);
+                previous = objective;
+            }
+            let exact_objective = exact.diagnostics.as_ref().unwrap().v1_objective.unwrap();
+            assert!(
+                ((previous - exact_objective) / exact_objective).abs() < 1.0e-9,
+                "{previous} vs {exact_objective}"
+            );
+            for (source, summary) in &irls.sources {
+                let reference = &exact.sources[source].transform;
+                let x = summary.source_native_median;
+                let difference = (summary.transform.scale * x + summary.transform.offset)
+                    - (reference.scale * x + reference.offset);
+                assert!(difference.abs() < 1.0e-4, "{source}: {difference}");
+            }
+        }
+    }
+}

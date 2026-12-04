@@ -52,6 +52,36 @@ impl FoundationRtHarmonizationAlgorithm {
     }
 }
 
+/// Model curvature of the versioned joint solver's Levenberg-Marquardt quadratic model.
+///
+/// Both strategies minimize the same objective with the same exact gradient and accept a step
+/// only on measured objective decrease; they differ only in the step-generating model Hessian.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundationRtModelCurvature {
+    /// Exact loss curvature `rho''` plus the bilinear full-Newton cross term (may be indefinite).
+    #[default]
+    ExactNewton,
+    /// Gauss-Newton `J^T W J` with IRLS weights `W = psi(u) / (u sigma^2) > 0` (positive
+    /// semidefinite; no `-psi` cross term). IRLS weights give the classical quadratic
+    /// majorizer of the loss in residual space (Huber 1981, sec. 7.8; Holland & Welsch 1977).
+    IrlsGaussNewton,
+}
+
+impl FoundationRtModelCurvature {
+    /// Whether this is the default.
+    pub fn is_exact_newton(&self) -> bool {
+        *self == Self::ExactNewton
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactNewton => "exact_newton",
+            Self::IrlsGaussNewton => "irls_gauss_newton",
+        }
+    }
+}
+
 /// Reduced (Schur complement) linear solver for the versioned joint solver.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,6 +187,9 @@ pub struct FoundationRtHarmonizationFitConfig {
     /// Reduced linear solver of the versioned joint solver (ignored by the legacy algorithm).
     #[serde(skip_serializing_if = "FoundationRtSchurSolver::is_auto")]
     pub schur_solver: FoundationRtSchurSolver,
+    /// Model curvature of the versioned joint solver (rejected for the legacy algorithm).
+    #[serde(skip_serializing_if = "FoundationRtModelCurvature::is_exact_newton")]
+    pub model_curvature: FoundationRtModelCurvature,
 }
 
 impl Default for FoundationRtHarmonizationFitConfig {
@@ -172,6 +205,7 @@ impl Default for FoundationRtHarmonizationFitConfig {
             canonical_scale: 25.0,
             algorithm: FoundationRtHarmonizationAlgorithm::default(),
             schur_solver: FoundationRtSchurSolver::default(),
+            model_curvature: FoundationRtModelCurvature::default(),
         }
     }
 }
@@ -190,6 +224,13 @@ impl FoundationRtHarmonizationFitConfig {
         }
         if !(self.huber_delta > 0.0 && self.huber_delta.is_finite()) {
             anyhow::bail!("RT harmonization huber_delta must be positive and finite");
+        }
+        if self.algorithm == FoundationRtHarmonizationAlgorithm::LegacyAlternatingMedianV0136
+            && !self.model_curvature.is_exact_newton()
+        {
+            anyhow::bail!(
+                "RT harmonization model_curvature applies only to the versioned joint solver"
+            );
         }
         if !self.canonical_center.is_finite()
             || !(self.canonical_scale > 0.0 && self.canonical_scale.is_finite())
@@ -325,6 +366,9 @@ pub struct FoundationRtHarmonizationDiagnostics {
     /// Reduced linear solver actually used (v1 only).
     #[serde(default)]
     pub schur_solver: Option<String>,
+    /// LM model curvature used (v1 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_curvature: Option<FoundationRtModelCurvature>,
     /// Why the solver stopped.
     pub stop_reason: FoundationRtHarmonizationStopReason,
     /// Latent TRAIN peptidoforms (shared by at least two fitted sources).
@@ -765,6 +809,7 @@ fn fit_legacy_alternating_median(
         diagnostics: Some(FoundationRtHarmonizationDiagnostics {
             algorithm: config.algorithm,
             schur_solver: None,
+            model_curvature: None,
             stop_reason,
             latent_peptidoforms: graph.peptides.len(),
             shared_observations: graph.observations(),
@@ -851,6 +896,12 @@ fn fit_joint_pseudo_huber_v1(
         max_iterations: config.max_iterations,
         tolerance: config.convergence_tolerance,
         schur,
+        curvature: match config.model_curvature {
+            FoundationRtModelCurvature::ExactNewton => joint_fit::ModelCurvature::ExactNewton,
+            FoundationRtModelCurvature::IrlsGaussNewton => {
+                joint_fit::ModelCurvature::IrlsGaussNewton
+            }
+        },
     })?;
     for (source, model) in &output.models {
         if !(model.slope > 0.0 && model.slope.is_finite() && model.intercept.is_finite()) {
@@ -864,6 +915,7 @@ fn fit_joint_pseudo_huber_v1(
         diagnostics: Some(FoundationRtHarmonizationDiagnostics {
             algorithm: config.algorithm,
             schur_solver: Some(format!("{schur:?}")),
+            model_curvature: Some(config.model_curvature),
             stop_reason: output.stop_reason,
             latent_peptidoforms: graph.peptides.len(),
             shared_observations: graph.observations(),
@@ -1371,6 +1423,11 @@ fn calibration_fingerprint(
             hash.str(algorithm.as_str());
             hash.str(config.schur_solver.as_str());
             hash.str(joint_fit::PRELIMINARY_SCALE_METHOD);
+            // Hashed only when non-default so existing exact-Newton calibration ids are unchanged.
+            if !config.model_curvature.is_exact_newton() {
+                hash.str("model_curvature");
+                hash.str(config.model_curvature.as_str());
+            }
         }
     }
     match scope {

@@ -36,6 +36,14 @@
 //! converges slowly along weakly coupled directions (Buchanan & Fitzgibbon 2005). The median/MAD
 //! latent gauge is re-fixed after every accepted step; this leaves `F` unchanged.
 //!
+//! Opt-in `model_curvature = irls_gauss_newton` replaces the step-generating model Hessian by the
+//! Gauss-Newton matrix `J^T W J` with IRLS weights `W = psi(u) / (u sigma^2)` (positive
+//! semidefinite; the bilinear `-psi/sigma` term is omitted). The objective, gradient, scales,
+//! initial point, acceptance on measured decrease and stopping rule are unchanged. In residual
+//! space the IRLS quadratic majorizes the pseudo-Huber loss (Huber 1981, sec. 7.8); it is not a
+//! majorizer of `F` in the parameters because residuals are bilinear, so steps are still accepted
+//! only on actual decrease. Expected trade-off: a linear (not quadratic) local rate.
+//!
 //! # Convergence criterion
 //!
 //! With the unchanged `convergence_tolerance` `tol`, the fit is reported converged only when, at
@@ -88,6 +96,15 @@ pub(super) const AUTO_DENSE_MAX_SOURCES: usize = 2048;
 pub(super) enum SchurSolve {
     DenseCholesky,
     ConjugateGradient,
+}
+
+/// Model Hessian used to generate LM steps (the objective and gradient are identical).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelCurvature {
+    /// `rho''` curvature plus the bilinear `-psi/sigma` cross term (full Newton, may be indefinite).
+    ExactNewton,
+    /// `J^T W J` with `W = psi(u) / (u sigma^2)`: positive semidefinite Gauss-Newton/IRLS model.
+    IrlsGaussNewton,
 }
 
 /// Why a versioned solver stopped.
@@ -268,6 +285,7 @@ struct Problem<'a> {
     sigma: Vec<f64>,
     delta: f64,
     schur: SchurSolve,
+    curvature: ModelCurvature,
 }
 
 /// Gauss-Newton model of `F` at the current point.
@@ -315,6 +333,7 @@ impl<'a> Problem<'a> {
         let graph = self.graph;
         let n_obs = graph.observations();
         // Per observation: exact curvature, IRLS curvature, and psi(u)/sigma (gradient weight).
+        let irls_model = self.curvature == ModelCurvature::IrlsGaussNewton;
         let per_obs: Vec<(f64, f64, f64)> = (0..n_obs)
             .into_par_iter()
             .map(|obs| {
@@ -324,8 +343,13 @@ impl<'a> Problem<'a> {
                 let sigma = self.sigma[s];
                 let u = r / sigma;
                 let (_, curvature, weight) = pseudo_huber(u, self.delta);
-                let exact = curvature / (sigma * sigma);
                 let irls = weight / (sigma * sigma);
+                // Model curvature c: exact rho''/sigma^2, or the IRLS weight (J^T W J model).
+                let exact = if irls_model {
+                    irls
+                } else {
+                    curvature / (sigma * sigma)
+                };
                 (exact, irls, irls * r)
             })
             .collect();
@@ -388,7 +412,10 @@ impl<'a> Problem<'a> {
                     let (c, _, psi) = per_obs[obs];
                     let a = params.a[graph.obs_source[obs]];
                     let z = params.z[graph.obs_peptide[obs]];
-                    [c * a * z - psi, c * a]
+                    // The bilinear -psi/sigma term belongs to the exact Hessian only; J^T W J
+                    // omits it, which keeps the IRLS model positive semidefinite.
+                    let bilinear = if irls_model { 0.0 } else { psi };
+                    [c * a * z - bilinear, c * a]
                 })
                 .collect(),
         }
@@ -976,6 +1003,7 @@ pub(super) fn objective_at(
         sigma: sigma.to_vec(),
         delta,
         schur: SchurSolve::DenseCholesky,
+        curvature: ModelCurvature::ExactNewton,
     };
     problem.objective(&Params {
         a: models.iter().map(|m| m.slope).collect(),
@@ -993,6 +1021,7 @@ pub(super) struct JointFitInput<'a> {
     pub max_iterations: usize,
     pub tolerance: f64,
     pub schur: SchurSolve,
+    pub curvature: ModelCurvature,
 }
 
 pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFitOutput> {
@@ -1002,6 +1031,7 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
         sigma: input.sigma.clone(),
         delta: input.delta,
         schur: input.schur,
+        curvature: input.curvature,
     };
     let started = std::time::Instant::now();
     let mut params = Params {
@@ -1296,5 +1326,468 @@ mod tests {
     fn cholesky_rejects_indefinite_matrix() {
         let mut matrix = vec![1.0, 2.0, 2.0, 1.0];
         assert!(!cholesky_in_place(&mut matrix, 2));
+    }
+
+    // ---- Derivative and quadratic-model checks on an explicit small problem. ----
+    // Parameter order: [a_0, b_0, a_1, b_1, ..., z_0, z_1, ...].
+
+    const CURVATURES: [ModelCurvature; 2] =
+        [ModelCurvature::ExactNewton, ModelCurvature::IrlsGaussNewton];
+
+    fn derivative_fixture() -> (ObservationGraph, Vec<f64>, Params) {
+        let mut state = 11u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let truth_a = [1.0, 1.3, 0.8, 1.1];
+        let truth_b = [0.0, 5.0, -3.0, 2.0];
+        let mut train = AggregatedRt::new();
+        for s in 0..4 {
+            let mut peptides = BTreeMap::new();
+            for p in 0..12usize {
+                if (s + p) % 5 == 4 {
+                    continue;
+                }
+                let z = p as f64 * 3.0 - 15.0;
+                let mut y = truth_a[s] * z + truth_b[s] + 0.3 * (next() - 0.5);
+                if (s * 7 + p) % 6 == 0 {
+                    y += 12.0 * (next() - 0.3);
+                }
+                peptides.insert(format!("p{p:02}"), y);
+            }
+            train.insert(format!("s{s}"), peptides);
+        }
+        let sources: Vec<String> = (0..4).map(|s| format!("s{s}")).collect();
+        let graph = ObservationGraph::build(&train, &sources).unwrap();
+        let sigma = vec![0.5, 0.8, 0.4, 0.7];
+        // Away from the optimum, so residuals span the quadratic and linear-tail regimes.
+        let params = Params {
+            a: vec![0.9, 1.2, 0.95, 1.0],
+            b: vec![0.5, 4.0, -2.0, 1.0],
+            z: (0..graph.peptides.len())
+                .map(|p| p as f64 * 3.1 - 14.0 + 0.2 * (next() - 0.5))
+                .collect(),
+        };
+        (graph, sigma, params)
+    }
+
+    fn problem<'a>(
+        graph: &'a ObservationGraph,
+        sigma: &[f64],
+        curvature: ModelCurvature,
+        schur: SchurSolve,
+    ) -> Problem<'a> {
+        Problem {
+            graph,
+            sigma: sigma.to_vec(),
+            delta: 1.5,
+            schur,
+            curvature,
+        }
+    }
+
+    fn flat(params: &Params) -> Vec<f64> {
+        let mut out = Vec::new();
+        for s in 0..params.a.len() {
+            out.push(params.a[s]);
+            out.push(params.b[s]);
+        }
+        out.extend(&params.z);
+        out
+    }
+
+    fn unflat(values: &[f64], n_sources: usize) -> Params {
+        Params {
+            a: (0..n_sources).map(|s| values[2 * s]).collect(),
+            b: (0..n_sources).map(|s| values[2 * s + 1]).collect(),
+            z: values[2 * n_sources..].to_vec(),
+        }
+    }
+
+    fn gradient_vector(normal: &NormalEquations) -> Vec<f64> {
+        let mut out: Vec<f64> = normal.source_gradient.iter().flatten().copied().collect();
+        out.extend(&normal.peptide_gradient);
+        out
+    }
+
+    /// Dense undamped model Hessian assembled from the solver's normal-equation blocks.
+    fn model_hessian(graph: &ObservationGraph, normal: &NormalEquations) -> (Vec<f64>, usize) {
+        let ns = graph.sources.len();
+        let n = 2 * ns + graph.peptides.len();
+        let mut h = vec![0.0f64; n * n];
+        for (s, block) in normal.source_hessian.iter().enumerate() {
+            let i = 2 * s;
+            h[i * n + i] = block[0];
+            h[i * n + i + 1] = block[1];
+            h[(i + 1) * n + i] = block[1];
+            h[(i + 1) * n + i + 1] = block[2];
+        }
+        for (p, &v) in normal.peptide_hessian.iter().enumerate() {
+            h[(2 * ns + p) * (n + 1)] = v;
+        }
+        for (obs, w) in normal.obs_cross.iter().enumerate() {
+            let i = 2 * graph.obs_source[obs];
+            let j = 2 * ns + graph.obs_peptide[obs];
+            h[i * n + j] += w[0];
+            h[j * n + i] += w[0];
+            h[(i + 1) * n + j] += w[1];
+            h[j * n + i + 1] += w[1];
+        }
+        (h, n)
+    }
+
+    /// Eigenvalues of a small symmetric matrix by cyclic Jacobi rotations (ascending).
+    fn symmetric_eigenvalues(matrix: &[f64], n: usize) -> Vec<f64> {
+        let mut a = matrix.to_vec();
+        for _ in 0..100 {
+            let off: f64 = (0..n)
+                .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
+                .map(|(i, j)| a[i * n + j] * a[i * n + j])
+                .sum();
+            if off < 1.0e-26 {
+                break;
+            }
+            for p in 0..n {
+                for q in p + 1..n {
+                    let apq = a[p * n + q];
+                    if apq.abs() < 1.0e-300 {
+                        continue;
+                    }
+                    let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                    let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                    let t = if theta == 0.0 { 1.0 } else { t };
+                    let c = 1.0 / (t * t + 1.0).sqrt();
+                    let s = t * c;
+                    for k in 0..n {
+                        let akp = a[k * n + p];
+                        let akq = a[k * n + q];
+                        a[k * n + p] = c * akp - s * akq;
+                        a[k * n + q] = s * akp + c * akq;
+                    }
+                    for k in 0..n {
+                        let apk = a[p * n + k];
+                        let aqk = a[q * n + k];
+                        a[p * n + k] = c * apk - s * aqk;
+                        a[q * n + k] = s * apk + c * aqk;
+                    }
+                }
+            }
+        }
+        let mut eig: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
+        eig.sort_by(f64::total_cmp);
+        eig
+    }
+
+    fn max_abs(values: &[f64]) -> f64 {
+        values.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+    }
+
+    fn mat_vec(h: &[f64], n: usize, x: &[f64]) -> Vec<f64> {
+        (0..n).map(|i| dot(&h[i * n..(i + 1) * n], x)).collect()
+    }
+
+    #[test]
+    fn fixture_residuals_span_quadratic_and_tail_regimes() {
+        let (graph, sigma, params) = derivative_fixture();
+        let u: Vec<f64> = (0..graph.observations())
+            .map(|obs| {
+                let s = graph.obs_source[obs];
+                let p = graph.obs_peptide[obs];
+                (graph.obs_value[obs] - params.a[s] * params.z[p] - params.b[s]) / sigma[s]
+            })
+            .collect();
+        let inside = u.iter().filter(|v| v.abs() < 1.5).count();
+        let tail = u.iter().filter(|v| v.abs() > 4.5).count();
+        eprintln!(
+            "fixture: obs={} |u|<delta={inside} |u|>3delta={tail}",
+            u.len()
+        );
+        assert!(inside >= 5 && tail >= 5, "inside {inside}, tail {tail}");
+    }
+
+    #[test]
+    fn analytic_gradient_matches_central_finite_differences_for_both_curvatures() {
+        let (graph, sigma, params) = derivative_fixture();
+        let ns = graph.sources.len();
+        let x = flat(&params);
+        let mut reference: Option<(u64, Vec<u64>)> = None;
+        for curvature in CURVATURES {
+            let problem = problem(&graph, &sigma, curvature, SchurSolve::DenseCholesky);
+            let normal = problem.normal_equations(&params);
+            let g = gradient_vector(&normal);
+            let mut max_error = 0.0f64;
+            for i in 0..x.len() {
+                let h = 1.0e-6 * x[i].abs().max(1.0);
+                let (mut plus, mut minus) = (x.clone(), x.clone());
+                plus[i] += h;
+                minus[i] -= h;
+                let fd = (problem.objective(&unflat(&plus, ns))
+                    - problem.objective(&unflat(&minus, ns)))
+                    / (2.0 * h);
+                max_error = max_error.max((fd - g[i]).abs());
+            }
+            let relative = max_error / max_abs(&g);
+            eprintln!(
+                "FD gradient [{curvature:?}]: n={} max|g|={:.4e} max|fd-g|={max_error:.3e} rel={relative:.3e}",
+                x.len(),
+                max_abs(&g)
+            );
+            assert!(
+                relative < 1.0e-7,
+                "{curvature:?}: relative gradient error {relative:e}"
+            );
+            // Objective and gradient do not depend on the model curvature (bitwise).
+            let key = (
+                problem.objective(&params).to_bits(),
+                g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            match &reference {
+                None => reference = Some(key),
+                Some(previous) => assert_eq!(previous, &key, "objective/gradient changed"),
+            }
+        }
+    }
+
+    #[test]
+    fn exact_model_hessian_matches_central_finite_differences_of_gradient() {
+        let (graph, sigma, params) = derivative_fixture();
+        let ns = graph.sources.len();
+        let x = flat(&params);
+        let exact = problem(
+            &graph,
+            &sigma,
+            ModelCurvature::ExactNewton,
+            SchurSolve::DenseCholesky,
+        );
+        let normal = exact.normal_equations(&params);
+        // The singular-block IRLS fallback must not be active, or this would not test rho''.
+        for (h, w) in normal.source_hessian.iter().zip(&normal.source_irls) {
+            assert_ne!(h, w);
+        }
+        let (h_exact, n) = model_hessian(&graph, &normal);
+        let h_irls = {
+            let irls = problem(
+                &graph,
+                &sigma,
+                ModelCurvature::IrlsGaussNewton,
+                SchurSolve::DenseCholesky,
+            );
+            model_hessian(&graph, &irls.normal_equations(&params)).0
+        };
+        let mut fd = vec![0.0f64; n * n];
+        for j in 0..n {
+            let h = 1.0e-5 * x[j].abs().max(1.0);
+            let (mut plus, mut minus) = (x.clone(), x.clone());
+            plus[j] += h;
+            minus[j] -= h;
+            let gp = gradient_vector(&exact.normal_equations(&unflat(&plus, ns)));
+            let gm = gradient_vector(&exact.normal_equations(&unflat(&minus, ns)));
+            for i in 0..n {
+                fd[i * n + j] = (gp[i] - gm[i]) / (2.0 * h);
+            }
+        }
+        let scale = max_abs(&fd);
+        let exact_error = max_abs(
+            &fd.iter()
+                .zip(&h_exact)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+        );
+        let irls_gap = max_abs(
+            &fd.iter()
+                .zip(&h_irls)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+        );
+        let asymmetry = (0..n)
+            .flat_map(|i| (0..n).map(move |j| (i, j)))
+            .map(|(i, j)| (h_exact[i * n + j] - h_exact[j * n + i]).abs())
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "FD Hessian: n={n} max|H_fd|={scale:.4e} max|H_exact-H_fd|={exact_error:.3e} (rel {:.3e}); max|H_irls-H_fd|={irls_gap:.3e} (rel {:.3e}); asym={asymmetry:.1e}",
+            exact_error / scale,
+            irls_gap / scale
+        );
+        assert!(exact_error / scale < 1.0e-6, "exact Hessian relative error");
+        assert!(
+            irls_gap / scale > 1.0e-3,
+            "fixture must distinguish the two models"
+        );
+        assert_eq!(asymmetry, 0.0);
+    }
+
+    #[test]
+    fn irls_model_matrix_is_j_transpose_w_j_and_positive_semidefinite() {
+        let (graph, sigma, params) = derivative_fixture();
+        let ns = graph.sources.len();
+        let irls = problem(
+            &graph,
+            &sigma,
+            ModelCurvature::IrlsGaussNewton,
+            SchurSolve::DenseCholesky,
+        );
+        let (h, n) = model_hessian(&graph, &irls.normal_equations(&params));
+        // Independent assembly: sum_i w_i J_i J_i^T, J_i = d r_i / d theta, w_i = psi(u)/(u sigma^2).
+        let mut jtwj = vec![0.0f64; n * n];
+        for obs in 0..graph.observations() {
+            let s = graph.obs_source[obs];
+            let p = graph.obs_peptide[obs];
+            let r = graph.obs_value[obs] - params.a[s] * params.z[p] - params.b[s];
+            let u = r / sigma[s];
+            let weight = 1.0 / (1.0 + (u / 1.5).powi(2)).sqrt() / (sigma[s] * sigma[s]);
+            assert!(weight > 0.0 && weight.is_finite());
+            let entries = [
+                (2 * s, -params.z[p]),
+                (2 * s + 1, -1.0),
+                (2 * ns + p, -params.a[s]),
+            ];
+            for &(i, ji) in &entries {
+                for &(j, jj) in &entries {
+                    jtwj[i * n + j] += weight * ji * jj;
+                }
+            }
+        }
+        let error = max_abs(&h.iter().zip(&jtwj).map(|(a, b)| a - b).collect::<Vec<_>>());
+        let eig = symmetric_eigenvalues(&h, n);
+        let exact = problem(
+            &graph,
+            &sigma,
+            ModelCurvature::ExactNewton,
+            SchurSolve::DenseCholesky,
+        );
+        let exact_eig = symmetric_eigenvalues(
+            &model_hessian(&graph, &exact.normal_equations(&params)).0,
+            n,
+        );
+        let top = *eig.last().unwrap();
+        let near_zero = eig.iter().filter(|v| v.abs() <= 1.0e-10 * top).count();
+        eprintln!(
+            "IRLS J^T W J: max|H-JtWJ|={error:.3e} eig min={:.3e} 2nd={:.3e} 3rd={:.3e} max={top:.3e} near-zero(gauge)={near_zero}; exact-Newton eig min={:.3e}",
+            eig[0], eig[1], eig[2], exact_eig[0]
+        );
+        assert!(error <= 1.0e-12 * max_abs(&jtwj), "IRLS matrix != J^T W J");
+        assert!(eig[0] >= -1.0e-10 * top, "IRLS model not PSD: {}", eig[0]);
+        // Exactly the two latent gauge directions are null; all others are positive.
+        assert_eq!(near_zero, 2);
+        assert!(eig[2] > 1.0e-6 * top);
+        // Quadratic form check with random directions.
+        let mut state = 3u64;
+        for _ in 0..50 {
+            let v: Vec<f64> = (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+                })
+                .collect();
+            assert!(dot(&v, &mat_vec(&h, n, &v)) >= -1.0e-12 * top * dot(&v, &v));
+        }
+    }
+
+    #[test]
+    fn lm_step_solves_damped_system_and_predicted_decrease_matches_direct_quadratic() {
+        let (graph, sigma, params) = derivative_fixture();
+        let x = flat(&params);
+        for curvature in CURVATURES {
+            for schur in [SchurSolve::DenseCholesky, SchurSolve::ConjugateGradient] {
+                let problem = problem(&graph, &sigma, curvature, schur);
+                let normal = problem.normal_equations(&params);
+                let g = gradient_vector(&normal);
+                let (h, n) = model_hessian(&graph, &normal);
+                let mut d: Vec<f64> = normal
+                    .source_irls
+                    .iter()
+                    .flat_map(|b| [b[0].max(f64::MIN_POSITIVE), b[2].max(f64::MIN_POSITIVE)])
+                    .collect();
+                d.extend(normal.peptide_irls.iter().map(|v| v.max(f64::MIN_POSITIVE)));
+                let f0 = problem.objective(&params);
+                for damping in [1.0e-3, 1.0e-1, 1.0] {
+                    let Some((candidate, predicted, _)) =
+                        problem.damped_step(&params, &normal, damping)
+                    else {
+                        assert_eq!(
+                            curvature,
+                            ModelCurvature::ExactNewton,
+                            "IRLS step must exist"
+                        );
+                        eprintln!("step [{curvature:?} {schur:?} lambda={damping}]: damped exact model not PD, step declined");
+                        continue;
+                    };
+                    let step: Vec<f64> = flat(&candidate)
+                        .iter()
+                        .zip(&x)
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    // (H + lambda D) h = -g
+                    let hv = mat_vec(&h, n, &step);
+                    let residual: Vec<f64> = (0..n)
+                        .map(|i| hv[i] + damping * d[i] * step[i] + g[i])
+                        .collect();
+                    let solve_error = max_abs(&residual) / max_abs(&g);
+                    let direct = -(dot(&g, &step) + 0.5 * dot(&step, &hv));
+                    let predicted_error = (predicted - direct).abs() / direct.abs();
+                    let actual = f0 - problem.objective(&candidate);
+                    eprintln!(
+                        "step [{curvature:?} {schur:?} lambda={damping}]: |(H+lD)h+g|/|g|={solve_error:.2e} pred={predicted:.6e} direct={direct:.6e} rel={predicted_error:.2e} actual={actual:.6e} gain={:.4}",
+                        actual / predicted
+                    );
+                    let tolerance = match schur {
+                        SchurSolve::DenseCholesky => 1.0e-10,
+                        SchurSolve::ConjugateGradient => 1.0e-6,
+                    };
+                    assert!(
+                        solve_error < tolerance,
+                        "damped system residual {solve_error:e}"
+                    );
+                    assert!(
+                        predicted_error < tolerance,
+                        "predicted decrease mismatch {predicted_error:e}"
+                    );
+                    if curvature == ModelCurvature::IrlsGaussNewton {
+                        assert!(predicted > 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_model_is_second_order_accurate_and_irls_model_first_order() {
+        // Taylor remainder e(t) = |F(x + t d) - F(x) - t g.d - t^2/2 d'Hd| along a fixed direction:
+        // O(t^3) for the exact Hessian, O(t^2) for the IRLS model.
+        let (graph, sigma, params) = derivative_fixture();
+        let ns = graph.sources.len();
+        let x = flat(&params);
+        let direction: Vec<f64> = (0..x.len())
+            .map(|i| ((i * 37 % 11) as f64 - 5.0) / 5.0)
+            .collect();
+        for curvature in CURVATURES {
+            let problem = problem(&graph, &sigma, curvature, SchurSolve::DenseCholesky);
+            let normal = problem.normal_equations(&params);
+            let g = gradient_vector(&normal);
+            let (h, n) = model_hessian(&graph, &normal);
+            let f0 = problem.objective(&params);
+            let slope = dot(&g, &direction);
+            let curvature_term = dot(&direction, &mat_vec(&h, n, &direction));
+            let remainder = |t: f64| {
+                let moved: Vec<f64> = x.iter().zip(&direction).map(|(a, b)| a + t * b).collect();
+                (problem.objective(&unflat(&moved, ns))
+                    - f0
+                    - t * slope
+                    - 0.5 * t * t * curvature_term)
+                    .abs()
+            };
+            let (e1, e2) = (remainder(1.0e-2), remainder(1.0e-3));
+            let ratio = e2 / e1;
+            eprintln!(
+                "Taylor [{curvature:?}]: e(1e-2)={e1:.3e} e(1e-3)={e2:.3e} ratio={ratio:.3e}"
+            );
+            match curvature {
+                ModelCurvature::ExactNewton => assert!(ratio < 3.0e-3, "not third-order: {ratio}"),
+                ModelCurvature::IrlsGaussNewton => assert!(ratio > 3.0e-3, "unexpectedly exact"),
+            }
+        }
     }
 }
