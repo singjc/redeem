@@ -102,7 +102,13 @@ impl PairConditionedSelfAttention {
         })
     }
 
-    fn forward(&self, hidden: &Tensor, pair: &Tensor, token_mask: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden: &Tensor,
+        pair: &Tensor,
+        token_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
         let (pair_batch, pair_i, pair_j, pair_dim) = pair.dims4()?;
         if pair_batch != batch || pair_i != tokens || pair_j != tokens || pair_dim != PAIR_DIM {
@@ -154,7 +160,11 @@ impl PairConditionedSelfAttention {
             .unsqueeze(1)?
             .unsqueeze(1)?
             .broadcast_as((batch, self.num_heads, tokens, tokens))?;
-        let probabilities = ops::softmax(&(scores + key_mask)?, D::Minus1)?;
+        let mut scores = (scores + key_mask)?;
+        if let Some(bias) = isolation_bias {
+            scores = scores.broadcast_add(bias)?;
+        }
+        let probabilities = ops::softmax(&scores, D::Minus1)?;
         let context = probabilities
             .matmul(&v)?
             .transpose(1, 2)?
@@ -246,6 +256,7 @@ impl ResiduePairInteractionBlock {
         pair: &Tensor,
         token_mask: &Tensor,
         pair_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
         train: bool,
     ) -> Result<(Tensor, Tensor)> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
@@ -259,9 +270,12 @@ impl ResiduePairInteractionBlock {
 
         let normalized_hidden = self.residue_attention_norm.forward(hidden)?;
         let normalized_pair = self.pair_attention_norm.forward(pair)?;
-        let attention = self
-            .attention
-            .forward(&normalized_hidden, &normalized_pair, token_mask)?;
+        let attention = self.attention.forward(
+            &normalized_hidden,
+            &normalized_pair,
+            token_mask,
+            isolation_bias,
+        )?;
         let mut hidden = (hidden + self.dropout.forward_t(&attention, train)?)?;
         hidden = mask_token_state(&hidden, token_mask)?;
 
@@ -323,17 +337,24 @@ impl ResiduePairInteractionBlock {
         pair: &Tensor,
         token_mask: &Tensor,
         pair_mask: &Tensor,
+        isolation_bias: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
         let attention_norm_hidden = self.residue_attention_norm.forward(hidden)?;
         let attention_norm_pair = self.pair_attention_norm.forward(pair)?;
-        let attention = self
-            .attention
-            .forward(&attention_norm_hidden, &attention_norm_pair, token_mask)?;
+        let attention = self.attention.forward(
+            &attention_norm_hidden,
+            &attention_norm_pair,
+            token_mask,
+            isolation_bias,
+        )?;
         let mut hidden_after_attention = (hidden + &attention)?;
         hidden_after_attention = mask_token_state(&hidden_after_attention, token_mask)?;
 
-        let normalized_hidden = self.residue_to_pair_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let normalized_hidden = self
+            .residue_to_pair_norm
+            .forward(&hidden_after_attention)?
+            .contiguous()?;
         let left = self
             .pair_update_left
             .forward(&normalized_hidden)?
@@ -347,22 +368,34 @@ impl ResiduePairInteractionBlock {
         let residue_pair = ((&left + &right)? + left.broadcast_mul(&right)?)?.relu()?;
         let pair_update = self
             .pair_update_out
-            .forward(&residue_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .forward(
+                &residue_pair
+                    .reshape((batch * tokens * tokens, PAIR_DIM))?
+                    .contiguous()?,
+            )?
             .reshape((batch, tokens, tokens, PAIR_DIM))?;
         let pair_after_update = mask_pair_state(&(pair + &pair_update)?, pair_mask)?;
 
         let normalized_pair = self.pair_transition_norm.forward(&pair_after_update)?;
         let pair_transition = self
             .pair_transition_in
-            .forward(&normalized_pair.reshape((batch * tokens * tokens, PAIR_DIM))?.contiguous()?)?
+            .forward(
+                &normalized_pair
+                    .reshape((batch * tokens * tokens, PAIR_DIM))?
+                    .contiguous()?,
+            )?
             .relu()?;
         let pair_transition = self
             .pair_transition_out
             .forward(&pair_transition)?
             .reshape((batch, tokens, tokens, PAIR_DIM))?;
-        let pair_after_transition = mask_pair_state(&(pair_after_update.clone() + pair_transition)?, pair_mask)?;
+        let pair_after_transition =
+            mask_pair_state(&(pair_after_update.clone() + pair_transition)?, pair_mask)?;
 
-        let normalized_hidden = self.residue_transition_norm.forward(&hidden_after_attention)?.contiguous()?;
+        let normalized_hidden = self
+            .residue_transition_norm
+            .forward(&hidden_after_attention)?
+            .contiguous()?;
         let residue_transition = self
             .residue_transition_in
             .forward(&normalized_hidden)?
@@ -544,8 +577,16 @@ impl ProductionPairEncoder {
             .unsqueeze(2)?
             .broadcast_mul(&token_mask.unsqueeze(1)?)?;
         let mut pair = self.initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
+        let isolation_bias = self.context_isolation_bias(hidden.device())?;
         for block in &self.interaction_blocks {
-            (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+            (hidden, pair) = block.forward_t(
+                &hidden,
+                &pair,
+                &token_mask,
+                &pair_mask,
+                isolation_bias.as_ref(),
+                train,
+            )?;
         }
         hidden = self.residue_output_norm.forward(&hidden)?;
         hidden = mask_token_state(&hidden, &token_mask)?;
@@ -570,6 +611,19 @@ impl ProductionPairEncoder {
             ms2_embedding,
             pair_embeddings: pair,
         })
+    }
+
+    /// Additive `[T, T]` attention bias that keeps precursor context out of the shared trunk.
+    ///
+    /// Returns `None` unless `charge_invariant_rt` is set. Otherwise every query except the
+    /// CCS and MS2 task tokens gets `-10000` on the CCS and MS2 keys. Pair updates are
+    /// strictly per `(i, j)`, so this mask alone keeps the RT token, global token, residue
+    /// tokens and their pair rows free of charge, m/z, NCE and instrument.
+    fn context_isolation_bias(&self, device: &candle_core::Device) -> Result<Option<Tensor>> {
+        if !self.config.charge_invariant_rt {
+            return Ok(None);
+        }
+        context_isolation_bias(TASK_COUNT + self.config.max_sequence_len, device).map(Some)
     }
 
     fn encode_residues(
@@ -758,8 +812,15 @@ impl NativeRtSpecialist {
         &self,
         representation: &PairRepresentation,
         context: &PrecursorContextBatch,
+        charge_invariant: bool,
     ) -> Result<Tensor> {
         let scalar = specialist_scalar_context(context)?;
+        // Charge-invariant RT sees the all-absent context: zero values and zero presence flags.
+        let scalar = if charge_invariant {
+            scalar.zeros_like()?
+        } else {
+            scalar
+        };
         let features = Tensor::cat(
             &[
                 &representation.rt_embedding,
@@ -1332,6 +1393,31 @@ impl PairAwareMobilitySpecialist {
     }
 }
 
+/// Additive attention bias that blocks every non-context query from the CCS and MS2 task keys.
+pub(crate) fn context_isolation_bias(
+    tokens: usize,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
+    Tensor::from_vec(
+        context_isolation_bias_values(tokens),
+        (tokens, tokens),
+        device,
+    )
+}
+
+/// Row-major `[tokens, tokens]` values for [`context_isolation_bias`]; shared with ONNX export.
+pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
+    let mut values = vec![0.0f32; tokens * tokens];
+    for query in 0..tokens {
+        if query == TASK_CCS || query == TASK_MS2 {
+            continue;
+        }
+        values[query * tokens + TASK_CCS] = -10_000.0;
+        values[query * tokens + TASK_MS2] = -10_000.0;
+    }
+    values
+}
+
 fn specialist_scalar_context(context: &PrecursorContextBatch) -> Result<Tensor> {
     let scaled_charge = context.charge.affine(1.0 / 6.0, 0.0)?.unsqueeze(1)?;
     let scaled_mz = context
@@ -1571,7 +1657,10 @@ impl PairTaskPeptideModel {
             .graph_to_residue
             .forward(&atom_sum.broadcast_div(&atom_denominator)?)?
             .reshape((batch_size, sequence_len, self.config.model_dim))?;
-        let raw_residue = self.encoder.chemistry_to_residue.forward(&chemistry_targets)?;
+        let raw_residue = self
+            .encoder
+            .chemistry_to_residue
+            .forward(&chemistry_targets)?;
         let identity = self.encoder.residue_embedding.forward(&batch.residue_ids)?;
         let positions: Vec<u32> = (0..sequence_len as u32).collect();
         let position_ids = Tensor::from_vec(positions, sequence_len, batch.residue_ids.device())?
@@ -1582,7 +1671,8 @@ impl PairTaskPeptideModel {
             .forward(&position_ids)?
             .unsqueeze(0)?
             .broadcast_as((batch_size, sequence_len, self.config.model_dim))?;
-        let residue_pre_norm = (((graph_residue.clone() + &raw_residue)? + &identity)? + &position)?;
+        let residue_pre_norm =
+            (((graph_residue.clone() + &raw_residue)? + &identity)? + &position)?;
         let mut residues = self.encoder.residue_input_norm.forward(&residue_pre_norm)?;
         residues = mask_token_state(&residues, &batch.residue_mask)?;
         let task_tokens = self
@@ -1601,8 +1691,14 @@ impl PairTaskPeptideModel {
         let hidden_contiguous = hidden.contiguous()?;
         let pair_left_rows = self.encoder.pair_left.forward(&hidden_contiguous)?;
         let pair_right_rows = self.encoder.pair_right.forward(&hidden_contiguous)?;
-        let chemistry_left_rows = self.encoder.pair_chemistry_left.forward(&chemistry_targets)?;
-        let chemistry_right_rows = self.encoder.pair_chemistry_right.forward(&chemistry_targets)?;
+        let chemistry_left_rows = self
+            .encoder
+            .pair_chemistry_left
+            .forward(&chemistry_targets)?;
+        let chemistry_right_rows = self
+            .encoder
+            .pair_chemistry_right
+            .forward(&chemistry_targets)?;
         let task_zeros = Tensor::zeros(
             (batch_size, TASK_COUNT, PAIR_DIM),
             DType::F32,
@@ -1610,7 +1706,8 @@ impl PairTaskPeptideModel {
         )?;
         let chemistry_left_rows = Tensor::cat(&[&task_zeros, &chemistry_left_rows], 1)?;
         let chemistry_right_rows = Tensor::cat(&[&task_zeros, &chemistry_right_rows], 1)?;
-        let relative_features = relative_pair_features(self.config.max_sequence_len, hidden.device())?;
+        let relative_features =
+            relative_pair_features(self.config.max_sequence_len, hidden.device())?;
         let relative_projection = self
             .encoder
             .pair_relative_projection
@@ -1620,10 +1717,11 @@ impl PairTaskPeptideModel {
                     .contiguous()?,
             )?
             .reshape((1, tokens, tokens, PAIR_DIM))?;
-        let mut pair = self
-            .encoder
-            .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
+        let mut pair =
+            self.encoder
+                .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
         let pair_initial = pair.clone();
+        let isolation_bias = self.encoder.context_isolation_bias(hidden.device())?;
         let mut hidden = hidden;
         let mut hidden_after_interaction_0 = hidden.clone();
         let mut pair_after_interaction_0 = pair.clone();
@@ -1646,11 +1744,24 @@ impl PairTaskPeptideModel {
                     pair_after_update_0,
                     pair_after_transition_0,
                     hidden_after_residue_transition_0,
-                ) = block.forward_parity_t(&hidden, &pair, &token_mask, &pair_mask)?;
+                ) = block.forward_parity_t(
+                    &hidden,
+                    &pair,
+                    &token_mask,
+                    &pair_mask,
+                    isolation_bias.as_ref(),
+                )?;
                 hidden = hidden_after_residue_transition_0.clone();
                 pair = pair_after_transition_0.clone();
             } else {
-                (hidden, pair) = block.forward_t(&hidden, &pair, &token_mask, &pair_mask, train)?;
+                (hidden, pair) = block.forward_t(
+                    &hidden,
+                    &pair,
+                    &token_mask,
+                    &pair_mask,
+                    isolation_bias.as_ref(),
+                    train,
+                )?;
             }
             match index {
                 0 => {
@@ -1699,14 +1810,7 @@ impl PairTaskPeptideModel {
         batch: &FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<(
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-    )> {
+    ) -> candle_core::Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
         let representation = self.encoder.forward_t(batch, context, train)?;
         Ok((
             representation.rt_embedding,
@@ -1751,7 +1855,7 @@ impl PairTaskPeptideModel {
     )> {
         let representation = self.encoder.forward_t(batch, context, train)?;
         let rt = if let Some(specialist) = &self.rt_specialist {
-            specialist.forward(&representation, context)?
+            specialist.forward(&representation, context, self.config.charge_invariant_rt)?
         } else {
             self.rt_head_output.forward(
                 &self
@@ -2284,6 +2388,310 @@ mod tests {
         assert!(blend_native_ms2_with_base(&base, &wrong, &tokens, &gate).is_err());
         Ok(())
     }
+
+    /// Max |RT| and |CCS| change between an absent context and a full charge-3 context.
+    fn context_sensitivity(
+        charge_invariant_rt: bool,
+        specialists: FoundationSpecialistConfig,
+    ) -> Result<(f32, f32)> {
+        let device = Device::Cpu;
+        let mut config = smoke_config();
+        config.charge_invariant_rt = charge_invariant_rt;
+        let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
+        let peptides = [
+            PeptidoformInput::unmodified("PEPTIDEK"),
+            PeptidoformInput::unmodified("ACDKLMNPQR"),
+        ];
+        let batch = featurizer.featurize(&peptides, &device)?;
+        let absent = PrecursorContextBatch::unknown(2, &device)?;
+        let mut known = PrecursorContextBatch::unknown(2, &device)?;
+        known.charge = Tensor::new(&[3.0f32, 3.0], &device)?;
+        known.charge_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.precursor_mz = Tensor::new(&[310.0f32, 390.0], &device)?;
+        known.precursor_mz_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.nce = Tensor::new(&[28.0f32, 30.0], &device)?;
+        known.nce_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.instrument_ids = Tensor::new(&[3u32, 5], &device)?;
+        known.instrument_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let model = PairTaskPeptideModel::new(config, specialists, false, vb)?;
+        let without = model.forward_t(&batch, &absent, false)?;
+        let with = model.forward_t(&batch, &known, false)?;
+        let max_abs = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+        };
+        Ok((
+            max_abs(&without.rt, &with.rt)?,
+            max_abs(&without.ccs, &with.ccs)?,
+        ))
+    }
+
+    #[test]
+    fn charge_invariant_rt_ignores_precursor_context_but_ccs_does_not() -> Result<()> {
+        for specialists in [
+            FoundationSpecialistConfig::default(),
+            FoundationSpecialistConfig {
+                enabled: false,
+                ..FoundationSpecialistConfig::default()
+            },
+        ] {
+            let (rt, ccs) = context_sensitivity(true, specialists.clone())?;
+            assert!(rt <= 1.0e-6, "charge-invariant RT moved by {rt}");
+            assert!(
+                ccs > 1.0e-5,
+                "CCS must still see precursor context, moved {ccs}"
+            );
+            let (leaky_rt, _) = context_sensitivity(false, specialists)?;
+            assert!(
+                leaky_rt > 1.0e-5,
+                "default model is expected to leak context into RT (moved {leaky_rt})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_isolation_bias_blocks_only_context_keys() {
+        let tokens = TASK_COUNT + 3;
+        let values = context_isolation_bias_values(tokens);
+        for query in 0..tokens {
+            for key in 0..tokens {
+                let blocked =
+                    (key == TASK_CCS || key == TASK_MS2) && query != TASK_CCS && query != TASK_MS2;
+                let expected = if blocked { -10_000.0 } else { 0.0 };
+                assert_eq!(values[query * tokens + key], expected, "q={query} k={key}");
+            }
+        }
+    }
+
+    #[test]
+    fn charge_invariant_rt_is_parameter_compatible_and_defaults_off() {
+        let base = smoke_config();
+        assert!(!base.charge_invariant_rt);
+        let mut invariant = base.clone();
+        invariant.charge_invariant_rt = true;
+        assert!(base.parameter_compatible_with(&invariant));
+        let legacy: FoundationConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(!legacy.charge_invariant_rt);
+        // Legacy configs serialize exactly as before: the field is omitted while false.
+        let serialized = serde_yaml::to_string(&base).unwrap();
+        assert!(!serialized.contains("charge_invariant_rt"), "{serialized}");
+        let serialized = serde_yaml::to_string(&invariant).unwrap();
+        assert!(serialized.contains("charge_invariant_rt: true"));
+        let round_trip: FoundationConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip, invariant);
+    }
+
+    /// Overwrite every variable with name-seeded integer-LCG values in `[-0.08, 0.08]`.
+    ///
+    /// Random VarMap initialization is not reproducible across runs; these weights are, so
+    /// forward outputs can be pinned as a golden regression baseline.
+    fn fill_deterministic(varmap: &VarMap) -> Result<()> {
+        let data = varmap.data().lock().unwrap();
+        let mut names = data.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let var = &data[&name];
+            let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let values = (0..var.elem_count())
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((state >> 33) % 2001) as f32 / 1000.0 * 0.08 - 0.08
+                })
+                .collect::<Vec<_>>();
+            var.set(&Tensor::from_vec(values, var.shape(), var.device())?)?;
+        }
+        Ok(())
+    }
+
+    fn deterministic_pair_model(
+        charge_invariant_rt: bool,
+        specialists: FoundationSpecialistConfig,
+    ) -> Result<(PairTaskPeptideModel, VarMap)> {
+        let mut config = smoke_config();
+        config.charge_invariant_rt = charge_invariant_rt;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
+        let model = PairTaskPeptideModel::new(config, specialists, false, vb)?;
+        fill_deterministic(&varmap)?;
+        Ok((model, varmap))
+    }
+
+    /// Two peptides under one fully specified precursor context.
+    fn known_context(
+        charge: f32,
+        mz: [f32; 2],
+        nce: f32,
+        instrument: u32,
+    ) -> Result<PrecursorContextBatch> {
+        let device = Device::Cpu;
+        let mut context = PrecursorContextBatch::unknown(2, &device)?;
+        context.charge = Tensor::new(&[charge, charge], &device)?;
+        context.charge_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        context.precursor_mz = Tensor::new(&mz, &device)?;
+        context.precursor_mz_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        context.nce = Tensor::new(&[nce, nce], &device)?;
+        context.nce_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        context.instrument_ids = Tensor::new(&[instrument, instrument], &device)?;
+        context.instrument_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        Ok(context)
+    }
+
+    fn invariance_contexts() -> Result<Vec<PrecursorContextBatch>> {
+        Ok(vec![
+            PrecursorContextBatch::unknown(2, &Device::Cpu)?,
+            known_context(2.0, [465.2, 590.3], 28.0, 3)?,
+            known_context(3.0, [310.5, 393.9], 35.0, 5)?,
+            known_context(4.0, [233.1, 295.7], 20.0, 1)?,
+        ])
+    }
+
+    fn context_test_batch(config: &FoundationConfig) -> Result<FoundationBatch> {
+        let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
+        let mut modified = PeptidoformInput::unmodified("PEPTMIDEK");
+        modified
+            .modifications
+            .push(FoundationModification::mass_delta(4, 15.9949));
+        featurizer.featurize(
+            &[modified, PeptidoformInput::unmodified("ACDKLMNPQR")],
+            &Device::Cpu,
+        )
+    }
+
+    fn bits(tensor: &Tensor) -> Result<Vec<u32>> {
+        Ok(tensor
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect())
+    }
+
+    #[test]
+    fn charge_invariant_rt_is_bit_identical_across_precursor_contexts() -> Result<()> {
+        for specialists in [
+            FoundationSpecialistConfig::default(),
+            FoundationSpecialistConfig {
+                enabled: false,
+                ..FoundationSpecialistConfig::default()
+            },
+        ] {
+            let (model, _varmap) = deterministic_pair_model(true, specialists)?;
+            let batch = context_test_batch(&model.config)?;
+            let mut reference: Option<(Vec<Vec<u32>>, Tensor, Tensor)> = None;
+            for context in invariance_contexts()? {
+                let (rt_embedding, _, _, peptide_embedding, residue_embeddings, pair) =
+                    model.forward_representation_t(&batch, &context, false)?;
+                let output = model.forward_t(&batch, &context, false)?;
+                // The context-free stream: RT token, global token, residues, and the pair block
+                // over those positions. Only rows/columns of the CCS/MS2 tokens may differ.
+                let residue_pair = pair
+                    .narrow(1, TASK_COUNT, model.config.max_sequence_len)?
+                    .narrow(2, TASK_COUNT, model.config.max_sequence_len)?
+                    .contiguous()?;
+                let rt_pair_row = pair
+                    .narrow(1, TASK_RT, 1)?
+                    .narrow(2, TASK_COUNT, model.config.max_sequence_len)?
+                    .contiguous()?;
+                let invariant = vec![
+                    bits(&output.rt)?,
+                    bits(&rt_embedding)?,
+                    bits(&peptide_embedding)?,
+                    bits(&residue_embeddings)?,
+                    bits(&residue_pair)?,
+                    bits(&rt_pair_row)?,
+                ];
+                match &reference {
+                    None => reference = Some((invariant, output.ccs, output.ms2)),
+                    Some((expected, ccs, ms2)) => {
+                        for (index, (got, want)) in invariant.iter().zip(expected).enumerate() {
+                            assert_eq!(got, want, "context-free tensor {index} changed bits");
+                        }
+                        // (b) CCS and MS2 still respond to precursor context.
+                        let ccs_delta =
+                            (&output.ccs - ccs)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                        let ms2_delta =
+                            (&output.ms2 - ms2)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                        assert!(ccs_delta > 1.0e-5, "CCS ignored context ({ccs_delta})");
+                        assert!(ms2_delta > 1.0e-6, "MS2 ignored context ({ms2_delta})");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_pair_model_rt_still_depends_on_context() -> Result<()> {
+        // Guards the test above against passing vacuously: with the flag off the historical
+        // trunk leaks charge into RT and the residue embeddings.
+        let (model, _varmap) =
+            deterministic_pair_model(false, FoundationSpecialistConfig::default())?;
+        let batch = context_test_batch(&model.config)?;
+        let contexts = invariance_contexts()?;
+        let first = model.forward_t(&batch, &contexts[1], false)?;
+        let second = model.forward_t(&batch, &contexts[2], false)?;
+        assert_ne!(bits(&first.rt)?, bits(&second.rt)?);
+        assert_ne!(
+            bits(&first.foundation.residue_embeddings)?,
+            bits(&second.foundation.residue_embeddings)?
+        );
+        Ok(())
+    }
+
+    /// Golden outputs of the historical (flag-off) pair model on fixed deterministic weights.
+    ///
+    /// The values were produced by `origin/develop` before `charge_invariant_rt` existed and
+    /// matched this branch bit for bit on x86_64. The tolerance only absorbs CPU-kernel
+    /// differences between machines; any semantic change to the legacy path breaks it.
+    #[test]
+    fn legacy_pair_model_matches_pre_flag_golden_outputs() -> Result<()> {
+        let (model, _varmap) =
+            deterministic_pair_model(false, FoundationSpecialistConfig::default())?;
+        let batch = context_test_batch(&model.config)?;
+        let mut observed = Vec::new();
+        for context in invariance_contexts()? {
+            let output = model.forward_t(&batch, &context, false)?;
+            observed.extend(output.rt.flatten_all()?.to_vec1::<f32>()?);
+            observed.extend(output.ccs.flatten_all()?.to_vec1::<f32>()?);
+            observed.push(output.ms2.sum_all()?.to_scalar::<f32>()?);
+            observed.push(
+                output
+                    .foundation
+                    .residue_embeddings
+                    .sum_all()?
+                    .to_scalar::<f32>()?,
+            );
+        }
+        println!("LEGACY_GOLDEN {:?}", observed);
+        println!(
+            "LEGACY_GOLDEN_BITS {:?}",
+            observed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let golden = LEGACY_PAIR_MODEL_GOLDEN_BITS.map(f32::from_bits);
+        assert_eq!(observed.len(), golden.len());
+        for (index, (got, want)) in observed.iter().zip(golden).enumerate() {
+            let tolerance = 1.0e-5 * want.abs().max(1.0);
+            assert!(
+                (got - want).abs() <= tolerance,
+                "legacy output {index} drifted: got {got}, golden {want}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `f32` bit patterns printed by `origin/develop` (a0a0374) for the test above.
+    const LEGACY_PAIR_MODEL_GOLDEN_BITS: [u32; 24] = [
+        3118290048, 3120023040, 3171543891, 3171713614, 1085263163, 3231145634, 3157902368,
+        3159323240, 1029052806, 1028610362, 1085124320, 3231120621, 3158597752, 3159153036,
+        1029058084, 1028811712, 1085127756, 3231137039, 3165127264, 3165561032, 1028661008,
+        1028486636, 1085106515, 3231127850,
+    ];
 
     #[test]
     fn pair_task_model_forward_shapes_are_consistent() -> Result<()> {

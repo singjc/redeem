@@ -4919,11 +4919,37 @@ fn build_foundation_pair_interaction_graph_at(
         "key_mask_bias",
         vec!["key_mask_inverted".into(), "mask.neg_inf".into()],
     );
-    add!(
-        "Add",
-        "masked_attention_logits",
-        vec!["pair_conditioned_logits".into(), "key_mask_bias".into()],
-    );
+    if metadata.model.peptide.charge_invariant_rt {
+        // Same constant bias as the native `context_isolation_bias`: non-context queries may
+        // not attend to the CCS/MS2 task keys, so RT stays precursor-context free.
+        graph.add_initializer(
+            TensorData::from_f32(
+                "context_isolation_bias",
+                &[tokens as i64, tokens as i64],
+                &super::pair_encoder::context_isolation_bias_values(tokens),
+            )
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+        add!(
+            "Add",
+            "key_masked_attention_logits",
+            vec!["pair_conditioned_logits".into(), "key_mask_bias".into()],
+        );
+        add!(
+            "Add",
+            "masked_attention_logits",
+            vec![
+                "key_masked_attention_logits".into(),
+                "context_isolation_bias".into(),
+            ],
+        );
+    } else {
+        add!(
+            "Add",
+            "masked_attention_logits",
+            vec!["pair_conditioned_logits".into(), "key_mask_bias".into()],
+        );
+    }
     add_raw_node(
         &mut graph,
         "Softmax",
@@ -6096,12 +6122,31 @@ pub fn build_foundation_specialist_context_graph(
         vec!["ms2_scalar_context".into()],
     ));
     let rt_alias_node = graph.unique_name("context_alias_rt");
-    graph.add_node(Node::new(
-        rt_alias_node,
-        "Identity",
-        vec!["specialist_scalar_context".into()],
-        vec!["rt_context".into()],
-    ));
+    if metadata.model.peptide.charge_invariant_rt {
+        // Charge-invariant RT consumes the all-absent context, matching the native specialist's
+        // `zeros_like`. Only the tensor shape is read, so RT has no data dependence on the
+        // context inputs (unlike `context * 0`, which would also propagate NaN/Inf).
+        let shape_node = graph.unique_name("context_rt_shape");
+        graph.add_node(Node::new(
+            shape_node,
+            "Shape",
+            vec!["specialist_scalar_context".into()],
+            vec!["rt_context_shape".into()],
+        ));
+        graph.add_node(Node::new(
+            rt_alias_node,
+            "ConstantOfShape",
+            vec!["rt_context_shape".into()],
+            vec!["rt_context".into()],
+        ));
+    } else {
+        graph.add_node(Node::new(
+            rt_alias_node,
+            "Identity",
+            vec!["specialist_scalar_context".into()],
+            vec!["rt_context".into()],
+        ));
+    }
     Ok(graph)
 }
 

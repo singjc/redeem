@@ -22,8 +22,14 @@ pub struct BatchPredictionRow {
     pub sequence: String,
     #[serde(default)]
     pub modifications: Vec<BatchMassModification>,
-    pub charge: i32,
-    pub precursor_mz: f32,
+    /// Precursor charge. May be omitted for RT-only rows when the property checkpoint sets
+    /// `model.peptide.charge_invariant_rt`; such rows return `predicted_rt` only, and
+    /// CCS/MS2/inverse scoring still require a charge.
+    #[serde(default)]
+    pub charge: Option<i32>,
+    /// Precursor m/z. Required with `charge`, and must be omitted together with it.
+    #[serde(default)]
+    pub precursor_mz: Option<f32>,
     /// Observed RT in seconds, never used as a prediction label/input.
     pub rt: Option<f32>,
     pub peaks: Vec<BatchPeak>,
@@ -96,10 +102,18 @@ impl BatchPredictionRow {
                     .all(|a| b"ACDEFGHIKLMNPQRSTVWY".contains(&a)),
             "sequence must contain canonical uppercase amino acids"
         );
-        ensure!(self.charge > 0, "charge must be positive");
         ensure!(
-            self.precursor_mz.is_finite() && self.precursor_mz > 0.,
+            self.charge.map_or(true, |charge| charge > 0),
+            "charge must be positive"
+        );
+        ensure!(
+            self.precursor_mz
+                .map_or(true, |mz| mz.is_finite() && mz > 0.),
             "precursor_mz must be positive and finite"
+        );
+        ensure!(
+            self.charge.is_some() == self.precursor_mz.is_some(),
+            "charge and precursor_mz must be given together (omit both for RT-only rows)"
         );
         ensure!(
             self.rt.map_or(true, |v| v.is_finite() && v >= 0.),
@@ -152,8 +166,8 @@ impl BatchPredictionRow {
         Ok(PredictionInput {
             sequence: self.sequence.clone(),
             modifications,
-            charge: Some(self.charge),
-            precursor_mz: Some(self.precursor_mz),
+            charge: self.charge,
+            precursor_mz: self.precursor_mz,
             nce: self.nce,
             instrument_id: None,
             instrument_name: self.instrument.clone(),
@@ -219,20 +233,23 @@ impl BatchPredictionRequest {
                         .position(|known| known.eq_ignore_ascii_case(name))
                         .map(|index| index as u32);
                 }
-                let mut record = prediction_record(&inverse_input)?;
-                record.observed_spectrum_peaks = row
-                    .peaks
-                    .iter()
-                    .map(|p| ObservedSpectrumPeak {
-                        mz: p.mz,
-                        intensity: p.intensity,
-                    })
-                    .collect();
+                // Inverse scoring needs a precursor, so RT-only rows without charge skip it.
                 let inverse_score = match inverse {
-                    Some(model) => model
-                        .inverse_mean_nll(&record)
-                        .with_context(|| format!("inverse row {}", row.id))?,
-                    None => None,
+                    Some(model) if inverse_input.charge.is_some() => {
+                        let mut record = prediction_record(&inverse_input)?;
+                        record.observed_spectrum_peaks = row
+                            .peaks
+                            .iter()
+                            .map(|p| ObservedSpectrumPeak {
+                                mz: p.mz,
+                                intensity: p.intensity,
+                            })
+                            .collect();
+                        model
+                            .inverse_mean_nll(&record)
+                            .with_context(|| format!("inverse row {}", row.id))?
+                    }
+                    _ => None,
                 };
                 ensure!(
                     output.rt.map_or(true, f32::is_finite)
@@ -359,6 +376,9 @@ mod tests {
         for (from, to) in [
             ("schema_version: 1", "schema_version: 2"),
             ("charge: 2", "charge: 0"),
+            ("charge: 2", "charge: -1"),
+            ("  charge: 2\n", ""),
+            ("  precursor_mz: 400.2\n", ""),
             ("PEPTIDE", "PEpTIDE"),
             ("400.2", ".nan"),
             ("400.2", "-1"),
@@ -419,7 +439,7 @@ mod tests {
         let mut changed = r.rows[0].input().unwrap();
         changed.sequence = "PEPTIDK".into();
         assert_ne!(input_fingerprint(&changed), fp);
-        r.rows[1].charge = 3;
+        r.rows[1].charge = Some(3);
         r.predict(Some(&fake), None, 1).unwrap();
         assert_eq!(fake.0.load(Ordering::SeqCst), 3);
         let yaml = serde_yaml::to_string(&response).unwrap();
@@ -450,6 +470,28 @@ mod tests {
         assert!(request().predict(Some(&Broken(true)), None, 1).is_err());
         assert!(request().predict(Some(&Broken(false)), None, 1).is_err());
         assert!(request().predict(None, None, 1).is_err());
+    }
+
+    #[test]
+    fn rt_only_rows_may_omit_charge_and_precursor_mz() {
+        const RT_ONLY: &str =
+            "schema_version: 1\nrows:\n- id: rt-only\n  sequence: PEPTIDE\n  peaks: [{mz: 150, intensity: 100}]\n";
+        let r: BatchPredictionRequest = serde_yaml::from_str(RT_ONLY).unwrap();
+        r.validate().unwrap();
+        let input = r.rows[0].input().unwrap();
+        assert_eq!((input.charge, input.precursor_mz), (None, None));
+        // m/z without a charge (or the reverse) is rejected.
+        let with_mz: BatchPredictionRequest =
+            serde_yaml::from_str(&RT_ONLY.replace("  peaks", "  precursor_mz: 400.2\n  peaks"))
+                .unwrap();
+        assert!(with_mz.validate().is_err());
+        // Property models decide whether charge-less rows are allowed (only
+        // charge-invariant RT checkpoints accept them); inverse scoring is skipped.
+        let fake = Fake(AtomicUsize::new(0));
+        let model = tiny_inverse_model();
+        let response = r.predict(Some(&fake), Some(&model), 1).unwrap();
+        assert_eq!(response.rows[0].predicted_rt, Some(1.));
+        assert!(response.rows[0].inverse_score.is_none());
     }
 
     fn tiny_inverse_model() -> FoundationModel {

@@ -225,11 +225,29 @@ impl Default for FoundationModelConfig {
 }
 
 impl FoundationModelConfig {
+    /// Whether weights saved under `saved` may warm-start a model built from `self`.
+    ///
+    /// The architectures must match exactly, except for `peptide.charge_invariant_rt`: that
+    /// flag only changes the attention mask and the RT specialist context, not any parameter,
+    /// so a historical checkpoint can warm-start a charge-invariant retrain.
+    pub fn warm_start_compatible_with(&self, saved: &Self) -> bool {
+        let mut saved = saved.clone();
+        saved.peptide.charge_invariant_rt = self.peptide.charge_invariant_rt;
+        saved == *self
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.peptide.validate().map_err(anyhow::Error::msg)?;
         self.inverse.validate().map_err(anyhow::Error::msg)?;
         if self.peptide.instrument_vocab_size == 0 {
             anyhow::bail!("foundation instrument vocabulary must be non-zero");
+        }
+        if self.peptide.charge_invariant_rt
+            && self.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens
+        {
+            anyhow::bail!(
+                "peptide.charge_invariant_rt is implemented only for the residue_pair_task_tokens backbone"
+            );
         }
         Ok(())
     }
@@ -732,8 +750,14 @@ impl FoundationModel {
             );
         }
         let metadata = read_metadata(checkpoint)?;
-        if metadata.model != self.config {
+        if !self.config.warm_start_compatible_with(&metadata.model) {
             anyhow::bail!("foundation warm-start architecture does not match the current model");
+        }
+        if metadata.model.peptide.charge_invariant_rt != self.config.peptide.charge_invariant_rt {
+            eprintln!(
+                "foundation_warm_start charge_invariant_rt checkpoint={} model={}: parameters are shared, forward semantics differ until retrained",
+                metadata.model.peptide.charge_invariant_rt, self.config.peptide.charge_invariant_rt
+            );
         }
         if metadata.instrument_names != self.instrument_names {
             anyhow::bail!(
@@ -1219,6 +1243,7 @@ impl FoundationModelExport for FoundationModel {
 
 impl PredictionModel for FoundationModel {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
+        let rt_only_without_charge = self.config.peptide.charge_invariant_rt;
         let records = inputs
             .iter()
             .map(|input| {
@@ -1232,10 +1257,18 @@ impl PredictionModel for FoundationModel {
                             .map(|index| index as u32);
                     }
                 }
-                prediction_record(&resolved)
+                prediction_record_with_charge_policy(&resolved, rt_only_without_charge)
             })
             .collect::<Result<Vec<_>>>()?;
-        self.predict_records(&records)
+        let mut outputs = self.predict_records(&records)?;
+        // Without a charge only the charge-invariant RT is defined; CCS/MS2 need a precursor.
+        for (record, output) in records.iter().zip(outputs.iter_mut()) {
+            if record.context.charge.is_none() {
+                output.ccs = None;
+                output.ms2 = None;
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -1371,12 +1404,25 @@ fn no_corruption() -> FoundationCorruptionConfig {
 }
 
 pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
+    prediction_record_with_charge_policy(input, false)
+}
+
+/// Build a prediction record, optionally accepting a missing charge.
+///
+/// `allow_absent_charge` is only valid for `charge_invariant_rt` models: the record then
+/// carries no charge (and no derived m/z), so only its RT output is meaningful.
+pub(crate) fn prediction_record_with_charge_policy(
+    input: &PredictionInput,
+    allow_absent_charge: bool,
+) -> Result<FoundationTrainingRecord> {
     if input.sequence.is_empty() {
         anyhow::bail!("foundation prediction sequence cannot be empty");
     }
-    let charge = input.charge.filter(|charge| *charge > 0).ok_or_else(|| {
-        anyhow::anyhow!("foundation RT/CCS/MS2 prediction requires positive charge")
-    })?;
+    let charge = match input.charge {
+        Some(charge) if charge > 0 => Some(charge),
+        None if allow_absent_charge => None,
+        _ => anyhow::bail!("foundation RT/CCS/MS2 prediction requires positive charge"),
+    };
     let peptide_len = input.sequence.chars().count();
     let modifications = input
         .modifications
@@ -1417,16 +1463,17 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
         modifications,
     };
 
-    let precursor_mz = match input.precursor_mz {
-        Some(mz) if mz.is_finite() && mz > 0.0 => mz,
-        Some(mz) => anyhow::bail!(
+    let precursor_mz = match (input.precursor_mz, charge) {
+        (Some(mz), _) if mz.is_finite() && mz > 0.0 => Some(mz),
+        (Some(mz), _) => anyhow::bail!(
             "foundation prediction precursor m/z must be positive and finite, got {mz}"
         ),
-        None => {
+        (None, Some(charge)) => {
             let neutral_mass =
                 foundation_peptidoform_neutral_mass(&peptidoform).map_err(anyhow::Error::msg)?;
-            ((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32
+            Some(((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32)
         }
+        (None, None) => None,
     };
 
     Ok(FoundationTrainingRecord {
@@ -1436,8 +1483,8 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
         fragments: Vec::new(),
         observed_spectrum_peaks: Vec::new(),
         context: TrainingContext {
-            charge: Some(charge),
-            precursor_mz: Some(precursor_mz),
+            charge,
+            precursor_mz,
             nce: input.nce.filter(|value| value.is_finite()),
             instrument_id: input.instrument_id,
             instrument_name: input.instrument_name.clone(),
@@ -1452,6 +1499,337 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn absent_charge_is_rejected_unless_rt_is_charge_invariant() {
+        let input = PredictionInput::unmodified("PEPTIDE");
+        assert!(prediction_record(&input).is_err());
+        let record = prediction_record_with_charge_policy(&input, true).unwrap();
+        assert_eq!(record.context.charge, None);
+        assert_eq!(record.context.precursor_mz, None);
+        let mut bad = input.clone();
+        bad.charge = Some(0);
+        assert!(prediction_record_with_charge_policy(&bad, true).is_err());
+    }
+
+    /// Small production-shaped pair model (all specialists on) with reproducible weights.
+    pub(crate) fn deterministic_pair_model(charge_invariant_rt: bool) -> FoundationModel {
+        let mut config = FoundationModelConfig::default();
+        config.peptide_backbone = FoundationPeptideBackbone::ResiduePairTaskTokens;
+        config.peptide.max_sequence_len = 16;
+        config.peptide.graph_hidden_dim = 32;
+        config.peptide.graph_layers = 1;
+        config.peptide.model_dim = 64;
+        config.peptide.num_attention_heads = 4;
+        config.peptide.transformer_ff_dim = 128;
+        config.peptide.transformer_layers = 2;
+        config.peptide.dropout = 0.0;
+        config.peptide.charge_invariant_rt = charge_invariant_rt;
+        config.specialists.ms2_context_layers = 1;
+        config.specialists.ms2_fragment_layers = 1;
+        config.specialists.mobility_layers = 1;
+        config.specialists.mlp_hidden_dim = 64;
+        config.specialists.mlp_bottleneck_dim = 32;
+        config.inverse.max_tokens = 20;
+        config.inverse.model_dim = 16;
+        config.inverse.num_attention_heads = 2;
+        config.inverse.feed_forward_dim = 32;
+        config.inverse.spectrum_layers = 1;
+        config.inverse.decoder_layers = 1;
+        config.inverse.dropout = 0.0;
+        let model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let data = model.varmap().data().lock().unwrap();
+        let mut names = data.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let var = &data[&name];
+            let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let values = (0..var.elem_count())
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((state >> 33) % 2001) as f32 / 1000.0 * 0.08 - 0.08
+                })
+                .collect::<Vec<_>>();
+            var.set(&Tensor::from_vec(values, var.shape(), var.device()).unwrap())
+                .unwrap();
+        }
+        drop(data);
+        model
+    }
+
+    /// One peptide under several precursor contexts, including an absent charge.
+    fn charge_variant_inputs() -> Vec<PredictionInput> {
+        let mut inputs = Vec::new();
+        for (charge, nce, instrument) in [
+            (None, None, None),
+            (Some(2), Some(28.0), Some(3)),
+            (Some(3), Some(35.0), Some(5)),
+            (Some(4), None, Some(1)),
+        ] {
+            let mut input = PredictionInput::unmodified("PEPTMIDEK");
+            input.charge = charge;
+            input.nce = nce;
+            input.instrument_id = instrument;
+            inputs.push(input);
+        }
+        inputs
+    }
+
+    #[test]
+    fn predict_batch_returns_rt_only_rows_without_charge() {
+        let legacy = deterministic_pair_model(false);
+        let error = legacy.predict_batch(&charge_variant_inputs()).unwrap_err();
+        assert!(error.to_string().contains("requires positive charge"));
+
+        let model = deterministic_pair_model(true);
+        let outputs = model.predict_batch(&charge_variant_inputs()).unwrap();
+        assert_eq!(outputs.len(), 4);
+        assert!(outputs[0].ccs.is_none() && outputs[0].ms2.is_none());
+        let rt = outputs[0].rt.unwrap();
+        for output in &outputs[1..] {
+            assert!(output.ccs.is_some() && output.ms2.is_some());
+            assert_eq!(output.rt.unwrap().to_bits(), rt.to_bits());
+        }
+        assert_ne!(outputs[1].ccs, outputs[2].ccs);
+        // Rows are independent: a charge-less row predicted alone gives the same RT.
+        let alone = model.predict_batch(&charge_variant_inputs()[..1]).unwrap();
+        assert_eq!(alone[0].rt.unwrap().to_bits(), rt.to_bits());
+    }
+
+    #[test]
+    fn legacy_checkpoint_warm_starts_charge_invariant_model() {
+        let root = std::env::temp_dir().join(format!(
+            "redeem-charge-invariant-warm-start-{}",
+            std::process::id()
+        ));
+        let legacy = deterministic_pair_model(false);
+        let metadata = FoundationCheckpointMetadata::new(
+            legacy.config().clone(),
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+        );
+        legacy.save_checkpoint(&root, &metadata).unwrap();
+        let saved = std::fs::read_to_string(root.join("metadata.yaml")).unwrap();
+        assert!(!saved.contains("charge_invariant_rt"));
+
+        let mut config = legacy.config().clone();
+        config.peptide.charge_invariant_rt = true;
+        let mut invariant = FoundationModel::new(
+            config.clone(),
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+            Device::Cpu,
+        )
+        .unwrap();
+        invariant.load_weights(&root).unwrap();
+        let weights = |model: &FoundationModel| {
+            let data = model.varmap().data().lock().unwrap();
+            let mut names = data.keys().cloned().collect::<Vec<_>>();
+            names.sort();
+            names
+                .iter()
+                .map(|name| {
+                    data[name]
+                        .as_tensor()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(weights(&invariant), weights(&legacy));
+
+        // Any real architecture difference is still rejected.
+        config.peptide.transformer_layers += 1;
+        let mut different = FoundationModel::new(
+            config,
+            legacy.normalization,
+            legacy.instrument_names.clone(),
+            Device::Cpu,
+        )
+        .unwrap();
+        let error = different.load_weights(&root).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(error.to_string().contains("architecture does not match"));
+    }
+
+    #[test]
+    fn charge_invariant_rt_requires_pair_backbone() {
+        let mut config = FoundationModelConfig::default();
+        config.peptide.charge_invariant_rt = true;
+        config.peptide_backbone = FoundationPeptideBackbone::ResidueTransformer;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("residue_pair_task_tokens"));
+        config.peptide_backbone = FoundationPeptideBackbone::ResiduePairTaskTokens;
+        config.validate().unwrap();
+    }
+
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn charge_invariant_export_isolates_rt_from_context_inputs() {
+        let mut legacy = deterministic_pair_model(false);
+        legacy.normalization = standardized_export_normalization();
+        assert!(
+            !legacy
+                .export_manifest()
+                .unwrap()
+                .rt_precursor_context_invariant
+        );
+        let legacy = legacy.export_forward_onnx_from_weights().unwrap();
+        assert!(!legacy.has_initializer("context_isolation_bias"));
+        assert!(!legacy
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "ConstantOfShape"));
+
+        let mut model = deterministic_pair_model(true);
+        model.normalization = standardized_export_normalization();
+        assert!(
+            model
+                .export_manifest()
+                .unwrap()
+                .rt_precursor_context_invariant
+        );
+        let graph = model.export_forward_onnx_from_weights().unwrap();
+        assert_eq!(graph.outputs().len(), 3);
+        assert!(graph.has_initializer("context_isolation_bias"));
+        let interaction_bias_uses = graph
+            .nodes()
+            .iter()
+            .filter(|node| {
+                node.inputs
+                    .iter()
+                    .any(|input| input == "context_isolation_bias")
+            })
+            .count();
+        // The composed export embeds the encoder once per output path (RT backbone, CCS, MS2);
+        // every interaction attention in every copy must apply the isolation bias.
+        let attention_logits = graph
+            .nodes()
+            .iter()
+            .filter(|node| node.name.contains(".masked_attention_logits"))
+            .count();
+        assert!(interaction_bias_uses > 0);
+        assert_eq!(
+            interaction_bias_uses, attention_logits,
+            "every interaction block must apply the isolation bias"
+        );
+        assert_eq!(
+            interaction_bias_uses % model.config.peptide.transformer_layers,
+            0
+        );
+        assert!(graph
+            .nodes()
+            .iter()
+            .any(|node| node.op_type == "ConstantOfShape"));
+    }
+
+    /// Write a charge-invariant ONNX artifact plus native inputs/outputs for an external
+    /// ONNX Runtime check (`scripts/verify_foundation_charge_invariant_onnx.py`).
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    #[ignore = "set REDEEM_CHARGE_INVARIANT_ORT_DIR, then run the ORT verification script"]
+    fn dump_charge_invariant_onnx_for_ort() {
+        let root = std::path::PathBuf::from(
+            std::env::var("REDEEM_CHARGE_INVARIANT_ORT_DIR").expect("output directory"),
+        );
+        for (label, invariant) in [("invariant", true), ("legacy", false)] {
+            let dir = root.join(label);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut model = deterministic_pair_model(invariant);
+            model.normalization = standardized_export_normalization();
+            model
+                .save_forward_onnx_from_weights(dir.join("model.onnx"))
+                .unwrap();
+            let mut index = String::new();
+            let mut write = |case: usize, name: &str, tensor: &Tensor| {
+                let (dtype, bytes) = match tensor.dtype() {
+                    DType::U32 => (
+                        "uint32",
+                        tensor
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<u32>()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => (
+                        "float32",
+                        tensor
+                            .to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                let file = format!("case{case}.{name}.bin");
+                std::fs::write(dir.join(&file), bytes).unwrap();
+                let dims = tensor
+                    .dims()
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                index.push_str(&format!("{case}\t{name}\t{dtype}\t{dims}\t{file}\n"));
+            };
+            for (case, input) in charge_variant_inputs().iter().enumerate() {
+                // The legacy model needs a charge; give its absent-charge case charge 1.
+                let mut input = input.clone();
+                if !invariant && input.charge.is_none() {
+                    input.charge = Some(1);
+                }
+                let record = prediction_record_with_charge_policy(&input, invariant).unwrap();
+                let batch = model
+                    .peptide_collator
+                    .collate(&[record], &model.device, 0)
+                    .unwrap();
+                let (i, c) = (&batch.input, &batch.context);
+                for (name, tensor) in [
+                    ("atom_features", &i.atom_features),
+                    ("adjacency", &i.adjacency),
+                    ("atom_mask", &i.atom_mask),
+                    ("residue_ids", &i.residue_ids),
+                    ("residue_mask", &i.residue_mask),
+                    ("charge", &c.charge),
+                    ("charge_present", &c.charge_present),
+                    ("precursor_mz", &c.precursor_mz),
+                    ("precursor_mz_present", &c.precursor_mz_present),
+                    ("nce", &c.nce),
+                    ("nce_present", &c.nce_present),
+                    ("instrument_ids", &c.instrument_ids),
+                    ("instrument_present", &c.instrument_present),
+                ] {
+                    write(case, name, tensor);
+                }
+                let output = model.forward_properties_t(i, c, false).unwrap();
+                write(case, "native_rt", &output.rt);
+                write(case, "native_ccs", &output.ccs);
+                write(case, "native_ms2", &output.ms2);
+            }
+            std::fs::write(dir.join("index.tsv"), index).unwrap();
+        }
+    }
 
     #[test]
     fn production_input_maps_terminal_and_residue_modifications() {
