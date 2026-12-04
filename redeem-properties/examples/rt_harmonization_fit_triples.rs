@@ -32,6 +32,7 @@ fn main() -> Result<()> {
                         .with_context(|| format!("unknown algorithm {value}"))?
             }
             "--max-iterations" => config.max_iterations = value.parse()?,
+            "--huber-delta" => config.huber_delta = value.parse()?,
             "--schur-solver" => {
                 config.schur_solver = serde_yaml::from_str::<FoundationRtSchurSolver>(&value)
                     .with_context(|| format!("unknown schur solver {value}"))?

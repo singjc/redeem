@@ -14,9 +14,9 @@
 //! Zisserman 2003, appendix A6.8): quadratic near zero, linear tails with the same bounded
 //! influence `|psi| < delta` as Huber's loss (Huber 1964), but twice continuously differentiable
 //! with `rho'' > 0`, so Newton-type steps have no flat or kinked directions. `sigma_s` is a fixed,
-//! TRAIN-only preliminary residual scale per source (1.4826 * MAD of residuals of the
-//! deterministic initial fit), following the "M-estimator with a previously computed scale"
-//! construction (Maronna, Martin & Yohai 2006, sec. 2.7 and 4.4.2). With the scale fixed, `F` is a
+//! TRAIN-only preliminary residual scale per source (1.4826 * MAD of leave-one-source-out
+//! residuals of the deterministic initial fit, see `preliminary_scales`), following the
+//! "M-estimator with a previously computed scale" construction (Maronna, Martin & Yohai 2006, sec. 2.7 and 4.4.2). With the scale fixed, `F` is a
 //! single well-defined function, convex in every per-source `(a_s, b_s)` block and every `z_p`,
 //! and invariant under the latent gauge `z -> alpha z + beta`, `a -> a / alpha`,
 //! `b -> b - a beta / alpha` because residuals are measured in source-native units. Per-source
@@ -862,23 +862,62 @@ fn relative_change(old: &[f64], new: &[f64]) -> f64 {
     (numerator / count).sqrt() / (denominator / count).sqrt().max(1.0)
 }
 
-/// Fixed preliminary scale: 1.4826 * MAD of residuals of the initial per-source robust fit,
-/// floored at `SCALE_FLOOR_RELATIVE` times the source-native robust spread.
+/// Fixed preliminary scale: 1.4826 * MAD of leave-one-source-out residuals of the initial
+/// per-source robust fit, floored at `SCALE_FLOOR_RELATIVE` times the source-native spread.
+///
+/// For observation `(s, p)` the reference latent value is the median of the inverse initial-fit
+/// estimates `(y_tp - b_t) / a_t` over the OTHER sources `t != s` of peptide `p`. Using the
+/// pooled consensus instead would bias the scale of a source toward zero whenever it supplies the
+/// median itself (e.g. two- or three-source peptides), giving it an arbitrarily large weight
+/// (self-influence; cf. deleted/jackknife residuals, Cook & Weisberg 1982, ch. 2).
 pub(super) fn preliminary_scales(
     graph: &ObservationGraph,
-    latent: &[f64],
     models: &[AffineRawFromLatent],
 ) -> Result<Vec<f64>> {
+    let estimate: Vec<f64> = (0..graph.observations())
+        .map(|obs| {
+            let model = models[graph.obs_source[obs]];
+            (graph.obs_value[obs] - model.intercept) / model.slope
+        })
+        .collect();
+    let mut leave_out = vec![f64::NAN; graph.observations()];
+    let per_peptide: Vec<Vec<(usize, f64)>> = (0..graph.peptides.len())
+        .into_par_iter()
+        .map(|p| {
+            let observations = graph.peptide_observations(p);
+            let mut sorted: Vec<(f64, usize)> = observations
+                .iter()
+                .map(|&obs| (estimate[obs], obs))
+                .collect();
+            sorted.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
+            let k = sorted.len();
+            let remaining = k - 1;
+            (0..k)
+                .map(|removed| {
+                    // Value at index i of the sorted list with position `removed` deleted.
+                    let at = |i: usize| sorted[if i < removed { i } else { i + 1 }].0;
+                    let middle = remaining / 2;
+                    let value = if remaining % 2 == 1 {
+                        at(middle)
+                    } else {
+                        0.5 * (at(middle - 1) + at(middle))
+                    };
+                    (sorted[removed].1, value)
+                })
+                .collect()
+        })
+        .collect();
+    for (obs, value) in per_peptide.into_iter().flatten() {
+        leave_out[obs] = value;
+    }
     (0..graph.sources.len())
         .map(|s| {
             let range = graph.source_range(s);
+            let model = models[s];
             let mut residuals: Vec<f64> = range
                 .clone()
                 .map(|obs| {
-                    (graph.obs_value[obs]
-                        - models[s].slope * latent[graph.obs_peptide[obs]]
-                        - models[s].intercept)
-                        .abs()
+                    (graph.obs_value[obs] - model.slope * leave_out[obs] - model.intercept).abs()
                 })
                 .collect();
             let mad = 1.4826 * median(&mut residuals)?;

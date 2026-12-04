@@ -682,7 +682,7 @@ fn fit_legacy_alternating_median(
     let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
     let (initial_latent, initial_models) =
         v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
-    let sigma = joint_fit::preliminary_scales(&graph, &initial_latent, &initial_models)?;
+    let sigma = joint_fit::preliminary_scales(&graph, &initial_models)?;
     let legacy_models: Vec<AffineRawFromLatent> =
         fitted_sources.iter().map(|s| source_models[s]).collect();
     let legacy_latent: Vec<f64> = graph
@@ -773,7 +773,7 @@ fn fit_joint_pseudo_huber_v1(
     let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
     let (initial_latent, initial_models) =
         v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
-    let sigma = joint_fit::preliminary_scales(&graph, &initial_latent, &initial_models)?;
+    let sigma = joint_fit::preliminary_scales(&graph, &initial_models)?;
     let schur = match config.schur_solver {
         FoundationRtSchurSolver::DenseCholesky => joint_fit::SchurSolve::DenseCholesky,
         FoundationRtSchurSolver::ConjugateGradient => joint_fit::SchurSolve::ConjugateGradient,
