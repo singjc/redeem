@@ -55,8 +55,9 @@ pub use ccs_physics::{
 };
 
 pub use chemistry::{
-    common_unimod_definition, exact_graph_modification, ElementalComposition,
-    ExactGraphModification, FoundationModificationDefinition, ModificationAttachmentSite,
+    common_unimod_definition, exact_graph_modification, exact_graph_modification_at,
+    unimod_requires_exact_graph, AtomIsotope, ElementalComposition, ExactGraphModification,
+    FoundationModificationDefinition, ModificationAttachmentSite, ResidueModificationRequest,
 };
 
 pub use config::{

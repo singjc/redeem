@@ -1,8 +1,8 @@
 //! Conversion of peptide sequences into batched hierarchical molecular graphs.
 
 use super::chemistry::{
-    exact_graph_modification, residue_graph, ExactGraphModification, ModificationAttachmentSite,
-    ATOM_FEATURE_DIM,
+    exact_graph_modification_at, residue_graph, ExactGraphModification, ModificationAttachmentSite,
+    ResidueModificationRequest, ATOM_FEATURE_DIM,
 };
 use super::config::FoundationConfig;
 use candle_core::{DType, Device, Result, Tensor};
@@ -79,6 +79,20 @@ impl FoundationModification {
         }
     }
 
+    /// Residue-local chemistry request for this modification.
+    pub fn residue_request(&self) -> ResidueModificationRequest {
+        ResidueModificationRequest {
+            unimod_id: self.unimod_id,
+            site: match self.site {
+                FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
+                FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
+                FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
+            },
+            residue_index: self.residue_index,
+            mass_delta: self.mass_delta,
+        }
+    }
+
     /// Stable human-readable identity used by reports and split keys.
     pub fn identity_label(&self) -> String {
         match self.unimod_id {
@@ -96,13 +110,13 @@ pub fn exact_graph_modification_for(
     residue: char,
     modification: &FoundationModification,
 ) -> Option<ExactGraphModification> {
-    let unimod_id = modification.unimod_id?;
-    let site = match modification.site {
-        FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
-        FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
-        FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
-    };
-    exact_graph_modification(unimod_id, residue, site)
+    let request = modification.residue_request();
+    exact_graph_modification_at(
+        request.unimod_id?,
+        residue,
+        request.site,
+        request.residue_index,
+    )
 }
 
 /// Input peptidoform consumed by the foundation featurizer.
@@ -268,21 +282,53 @@ impl PeptideGraphFeaturizer {
                 );
             }
 
+            if let Some(modification) = peptide
+                .modifications
+                .iter()
+                .find(|modification| modification.residue_index >= residues.len())
+            {
+                candle_core::bail!(
+                    "modification residue index {} is outside peptide {} (length {})",
+                    modification.residue_index,
+                    peptide.sequence,
+                    residues.len()
+                );
+            }
+            if let Some(modification) =
+                peptide
+                    .modifications
+                    .iter()
+                    .find(|modification| match modification.site {
+                        FoundationModificationSite::Residue(index) => {
+                            index != modification.residue_index
+                        }
+                        FoundationModificationSite::NTerm => modification.residue_index != 0,
+                        FoundationModificationSite::CTerm => {
+                            modification.residue_index + 1 != residues.len()
+                        }
+                    })
+            {
+                candle_core::bail!(
+                    "modification site {:?} does not match residue index {} in peptide {}",
+                    modification.site,
+                    modification.residue_index,
+                    peptide.sequence
+                );
+            }
+
             for (residue_idx, residue) in residues.iter().copied().enumerate() {
                 let mut graph = residue_graph(residue).ok_or_else(|| {
                     candle_core::Error::Msg(format!("unsupported amino acid '{residue}'"))
                 })?;
-                for modification in peptide
+                let requests: Vec<ResidueModificationRequest> = peptide
                     .modifications
                     .iter()
                     .filter(|m| m.residue_index == residue_idx)
-                {
-                    let applied_exactly = exact_graph_modification_for(residue, modification)
-                        .is_some_and(|kind| graph.apply_exact_modification(kind));
-                    if !applied_exactly {
-                        graph.add_mass_delta_modification(modification.mass_delta);
-                    }
-                }
+                    .map(FoundationModification::residue_request)
+                    .collect();
+                graph.apply_modifications(&requests).map_err(|error| {
+                    candle_core::Error::Msg(format!("peptide {}: {error}", peptide.sequence))
+                })?;
                 if graph.atoms.len() > a {
                     candle_core::bail!(
                         "residue {} at index {} needs {} atom slots, configured maximum is {}",
@@ -408,5 +454,94 @@ mod tests {
         };
         let error = batch.validate().unwrap_err();
         assert!(error.to_string().contains("overflows"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod legacy_parity_tests {
+    use super::*;
+
+    include!("../../../redeem-foundation-featurizer/tests/support/legacy_peptides.rs");
+
+    /// Same corpus and digest as the slim crate's `tests/legacy_parity.rs`: the
+    /// redeem-properties featurizer must stay byte-identical to the pre-change
+    /// featurizer (develop fcd9a6d) for every previously accepted input.
+    #[test]
+    fn legacy_inputs_are_byte_identical_to_pre_exact_ptm_featurizer() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig {
+            max_atoms_per_residue: 24,
+            ..FoundationConfig::default()
+        })
+        .unwrap();
+        let peptides = legacy_peptides();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for peptide in &peptides {
+            let batch = featurizer
+                .featurize_data(std::slice::from_ref(peptide))
+                .unwrap_or_else(|error| panic!("legacy input {peptide:?} rejected: {error}"));
+            for value in batch
+                .atom_features
+                .iter()
+                .chain(&batch.adjacency)
+                .chain(&batch.atom_mask)
+                .chain(&batch.residue_mask)
+            {
+                fnv(&mut hash, &value.to_bits().to_le_bytes());
+            }
+            for value in &batch.residue_ids {
+                fnv(&mut hash, &value.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            hash, 0xffe8_0d73_7cc1_69c0,
+            "legacy digest drifted: {hash:#018x}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod placement_regression_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_modification_positions_before_grouping() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
+        let cases = [
+            ("K", FoundationModificationSite::Residue(1), 1, 121),
+            ("KA", FoundationModificationSite::Residue(1), 0, 121),
+            ("KQ", FoundationModificationSite::NTerm, 1, 28),
+            ("KA", FoundationModificationSite::CTerm, 0, 1),
+            (
+                "K",
+                FoundationModificationSite::Residue(usize::MAX),
+                usize::MAX,
+                121,
+            ),
+        ];
+        for (sequence, site, index, id) in cases {
+            let input = PeptidoformInput {
+                sequence: sequence.into(),
+                modifications: vec![FoundationModification::unimod(
+                    site,
+                    index,
+                    id,
+                    super::super::chemistry::common_unimod_definition(id)
+                        .unwrap()
+                        .mass_delta,
+                )],
+            };
+            let error = featurizer.featurize_data(&[input]).unwrap_err().to_string();
+            assert!(error.contains("modification"), "{sequence}: {error}");
+        }
+        let valid = PeptidoformInput {
+            sequence: "K".into(),
+            modifications: vec![FoundationModification::unimod(
+                FoundationModificationSite::Residue(0),
+                0,
+                121,
+                114.042927,
+            )],
+        };
+        assert!(featurizer.featurize_data(&[valid]).is_ok());
     }
 }
