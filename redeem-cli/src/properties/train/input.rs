@@ -110,7 +110,35 @@ impl PropertyTrainConfig {
         load_or_default!(head_learnable_scaler);
         load_or_default!(train_var_prefixes);
         load_or_default!(warmup_fraction);
-        load_or_default!(foundation);
+
+        // An explicit `foundation` block selects the joint foundation trainer's full
+        // hyperparameter set. Silently replacing a malformed block with the default
+        // trainer would run an experiment the user did not ask for, so fail closed.
+        // An omitted (or `null`) block keeps the shared-field defaults.
+        match partial.get("foundation") {
+            Some(val) => {
+                // serde's struct derive also accepts JSON arrays (positional fields), so
+                // `[]` would otherwise parse as an all-default config. Require an object.
+                if !(val.is_object() || val.is_null()) {
+                    anyhow::bail!(
+                        "Invalid 'foundation' training config in {}: expected a JSON object or null, found {}",
+                        config_path.display(),
+                        val
+                    );
+                }
+                config.foundation = serde_json::from_value(val.clone()).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Invalid 'foundation' training config in {}: {}",
+                        config_path.display(),
+                        e
+                    )
+                })?;
+            }
+            None => log::warn!(
+                "Config Missing field 'foundation', using default: {:?}",
+                config.foundation
+            ),
+        }
 
         // Apply CLI overrides
         if let Some(train_data) = matches.get_one::<String>("train_data") {

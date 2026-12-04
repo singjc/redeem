@@ -71,6 +71,38 @@ fn properties_train_nonexistent_config_errors() {
 }
 
 #[test]
+fn properties_train_malformed_foundation_config_fails_before_training() {
+    // End to end through the real `redeem` clap parser: a malformed explicit
+    // foundation block must abort instead of silently training with defaults.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("train.json");
+    let output = dir.path().join("foundation_model");
+    std::fs::write(
+        &config,
+        r#"{
+          "model_arch": "foundation",
+          "train_data": "/nonexistent/prepared_run.yaml",
+          "foundation": {"batch_size": "eight"}
+        }"#,
+    )
+    .unwrap();
+    cmd()
+        .args(["properties", "train"])
+        .arg(&config)
+        .arg("--output_file")
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Invalid 'foundation' training config",
+        ))
+        .stderr(
+            predicate::str::contains("batch_size").or(predicate::str::contains("invalid type")),
+        );
+    assert!(!output.exists(), "no training output may be created");
+}
+
+#[test]
 fn properties_inference_no_config_prints_template() {
     cmd()
         .args(["properties", "inference"])
