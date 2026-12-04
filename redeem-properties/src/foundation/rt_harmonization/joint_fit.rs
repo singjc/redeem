@@ -42,7 +42,14 @@
 //! an accepted step, all three hold:
 //! 1. relative objective decrease `(F_prev - F) / F <= tol`;
 //! 2. the legacy RMS relative latent change `<= tol`;
-//! 3. the RMS IRLS-scaled gradient (block Newton step in latent/relative units) `<= tol`.
+//! 3. the RMS IRLS-scaled gradient (block Newton step in latent/relative units) `<= tol`;
+//!
+//! or, equivalently at the current iterate, when (3) holds and the next lightly damped
+//! (`lambda <= 1`) Newton correction would change the latent coordinate and the objective by at
+//! most `tol` each (Newton-decrement test). The second form is needed because at the optimum the
+//! achievable objective decrease is below the floating-point resolution of `F`, so a step cannot
+//! be accepted by measured decrease. Exhausting `max_iterations` or failing to find a decreasing
+//! step is reported as not converged.
 //!
 //! Every reduction is computed in a fixed order so results are bitwise deterministic for any
 //! rayon thread count.
@@ -65,6 +72,19 @@ const MAX_DAMPING: f64 = 1.0e16;
 const SCALE_FLOOR_RELATIVE: f64 = 1.0e-6;
 /// Column block size of the dense Cholesky factorization.
 const CHOLESKY_BLOCK: usize = 64;
+/// Relative residual tolerance of the matrix-free reduced solve.
+const PCG_RELATIVE_TOLERANCE: f64 = 1.0e-10;
+/// Hard cap on conjugate-gradient iterations per trial step.
+const PCG_MAX_ITERATIONS: usize = 5000;
+/// `Auto` uses the dense exact reduced solve up to this many sources (2S x 2S = 4096^2 doubles).
+pub(super) const AUTO_DENSE_MAX_SOURCES: usize = 2048;
+
+/// Reduced (Schur) system solver actually used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SchurSolve {
+    DenseCholesky,
+    ConjugateGradient,
+}
 
 /// Why a versioned solver stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +123,12 @@ pub struct FoundationRtHarmonizationIterationTrace {
     /// Rejected trial steps before acceptance.
     #[serde(default)]
     pub rejected_steps: usize,
+    /// Reduced-system solver iterations summed over trial steps (1 per dense solve).
+    #[serde(default)]
+    pub linear_solver_iterations: Option<usize>,
+    /// Wall-clock seconds since the solver started (informational, not fingerprinted).
+    #[serde(default)]
+    pub elapsed_seconds: Option<f64>,
 }
 
 pub(super) struct JointFitOutput {
@@ -115,6 +141,9 @@ pub(super) struct JointFitOutput {
     pub final_objective: f64,
     pub final_scaled_gradient_rms: f64,
     pub final_scaled_gradient_max: f64,
+    /// `(latent change, relative predicted decrease)` of the declined final Newton correction
+    /// when convergence was established by the second-order stopping test.
+    pub final_newton_check: Option<(f64, f64)>,
 }
 
 /// TRAIN observations restricted to fitted sources and peptidoforms shared by >= 2 of them.
@@ -234,6 +263,7 @@ struct Problem<'a> {
     graph: &'a ObservationGraph,
     sigma: Vec<f64>,
     delta: f64,
+    schur: SchurSolve,
 }
 
 /// Gauss-Newton model of `F` at the current point.
@@ -251,8 +281,12 @@ struct NormalEquations {
     /// Per source IRLS block: [uaa, uab, ubb].
     source_irls: Vec<[f64; 3]>,
     peptide_irls: Vec<f64>,
-    /// Per observation exact curvature (`1/sigma^2` inside the Huber threshold, else 0).
-    obs_curvature: Vec<f64>,
+    /// Per observation Hessian cross terms `[d2F/da_s dz_p, d2F/db_s dz_p]`
+    /// `= [rho'' a_s z_p / sigma^2 - psi(u) / sigma, rho'' a_s / sigma^2]`. The `-psi/sigma` term
+    /// is the second-order bilinear coupling that Gauss-Newton drops; keeping it gives the full
+    /// Newton Hessian (damped Newton, Buchanan & Fitzgibbon 2005), which is what restores fast
+    /// local convergence when residuals are large (heavy-tailed RT disagreements).
+    obs_cross: Vec<[f64; 2]>,
 }
 
 impl<'a> Problem<'a> {
@@ -344,7 +378,15 @@ impl<'a> Problem<'a> {
             peptide_hessian: peptide_blocks.iter().map(|b| b.0).collect(),
             peptide_irls: peptide_blocks.iter().map(|b| b.1).collect(),
             peptide_gradient: peptide_blocks.iter().map(|b| b.2).collect(),
-            obs_curvature: per_obs.iter().map(|o| o.0).collect(),
+            obs_cross: (0..n_obs)
+                .into_par_iter()
+                .map(|obs| {
+                    let (c, _, psi) = per_obs[obs];
+                    let a = params.a[graph.obs_source[obs]];
+                    let z = params.z[graph.obs_peptide[obs]];
+                    [c * a * z - psi, c * a]
+                })
+                .collect(),
         }
     }
 
@@ -390,7 +432,7 @@ impl<'a> Problem<'a> {
         params: &Params,
         normal: &NormalEquations,
         damping: f64,
-    ) -> Option<(Params, f64)> {
+    ) -> Option<(Params, f64, usize)> {
         let graph = self.graph;
         let n_sources = graph.sources.len();
         let n = 2 * n_sources;
@@ -412,75 +454,72 @@ impl<'a> Problem<'a> {
             .map(|(&v, &d)| v + damping * d)
             .collect();
 
-        // Reduced system S = U - W V^-1 W^T, rhs = -g_s + W V^-1 g_z, assembled row-block-wise.
-        let mut matrix = vec![0.0f64; n * n];
-        let mut rhs = vec![0.0f64; n];
-        matrix
-            .par_chunks_mut(2 * n)
-            .zip(rhs.par_chunks_mut(2))
-            .enumerate()
-            .for_each(|(s, (rows, rhs_block))| {
-                let h = normal.source_hessian[s];
-                let d = source_diag[s];
-                rows[2 * s] += h[0] + damping * d[0];
-                rows[2 * s + 1] += h[1];
-                rows[n + 2 * s] += h[1];
-                rows[n + 2 * s + 1] += h[2] + damping * d[1];
-                rhs_block[0] -= normal.source_gradient[s][0];
-                rhs_block[1] -= normal.source_gradient[s][1];
+        // Reduced system S = Ud - W Vd^-1 W^T, rhs = -g_s + W Vd^-1 g_z, with
+        // W_(s,p) = c_sp a_s (z_p, 1)^T the source/peptide cross curvature.
+        let source_damped: Vec<[f64; 3]> = normal
+            .source_hessian
+            .iter()
+            .zip(&source_diag)
+            .map(|(h, d)| [h[0] + damping * d[0], h[1], h[2] + damping * d[1]])
+            .collect();
+        let rhs: Vec<f64> = (0..n_sources)
+            .into_par_iter()
+            .flat_map_iter(|s| {
+                let mut block = [-normal.source_gradient[s][0], -normal.source_gradient[s][1]];
                 let a_s = params.a[s];
                 for obs in graph.source_range(s) {
                     let p = graph.obs_peptide[obs];
-                    let c = normal.obs_curvature[obs];
-                    let wi = [c * a_s * params.z[p], c * a_s];
-                    let inv_v = 1.0 / peptide_damped[p];
-                    let gz = normal.peptide_gradient[p];
-                    rhs_block[0] += wi[0] * inv_v * gz;
-                    rhs_block[1] += wi[1] * inv_v * gz;
-                    for &other in graph.peptide_observations(p) {
-                        let t = graph.obs_source[other];
-                        let cj = normal.obs_curvature[other];
-                        let a_t = params.a[t];
-                        let wj = [cj * a_t * params.z[p], cj * a_t];
-                        rows[2 * t] -= wi[0] * wj[0] * inv_v;
-                        rows[2 * t + 1] -= wi[0] * wj[1] * inv_v;
-                        rows[n + 2 * t] -= wi[1] * wj[0] * inv_v;
-                        rows[n + 2 * t + 1] -= wi[1] * wj[1] * inv_v;
-                    }
+                    let w = normal.obs_cross[obs];
+                    let scale = normal.peptide_gradient[p] / peptide_damped[p];
+                    block[0] += w[0] * scale;
+                    block[1] += w[1] * scale;
                 }
-            });
-        if !cholesky_in_place(&mut matrix, n) {
-            return None;
-        }
-        let source_step = cholesky_solve(&matrix, n, &rhs);
+                block
+            })
+            .collect();
+        let (source_step, linear_iterations) = match self.schur {
+            SchurSolve::DenseCholesky => (
+                self.dense_schur_solve(params, normal, &source_damped, &peptide_damped, &rhs)?,
+                1,
+            ),
+            SchurSolve::ConjugateGradient => {
+                self.pcg_schur_solve(params, normal, &source_damped, &peptide_damped, &rhs)?
+            }
+        };
         let peptide_step: Vec<f64> = (0..graph.peptides.len())
             .into_par_iter()
             .map(|p| {
                 let mut value = -normal.peptide_gradient[p];
                 for &obs in graph.peptide_observations(p) {
                     let t = graph.obs_source[obs];
-                    let c = normal.obs_curvature[obs];
-                    let a_t = params.a[t];
-                    value -= c * a_t * params.z[p] * source_step[2 * t]
-                        + c * a_t * source_step[2 * t + 1];
+                    let w = normal.obs_cross[obs];
+                    value -= w[0] * source_step[2 * t] + w[1] * source_step[2 * t + 1];
                 }
                 value / peptide_damped[p]
             })
             .collect();
 
-        // Predicted decrease 0.5 * h^T (lambda D h - g) (Madsen, Nielsen & Tingleff 2004, eq. 3.9).
-        let mut predicted = 0.0f64;
+        // Predicted decrease of the undamped Gauss-Newton model for this (possibly inexact)
+        // step h = (ds, dz(ds)): pred = -M(h) + lambda/2 h^T D h with the damped model value
+        // M(h) = g_s.ds + ds^T Ud ds / 2 - sum_p Vd_p dz_p^2 / 2 (z eliminated exactly).
+        // For the exact solve this equals 0.5 h^T (lambda D h - g) (Madsen, Nielsen & Tingleff
+        // 2004, eq. 3.9); CG iterates from zero decrease the reduced quadratic monotonically, so
+        // it is positive whenever the gradient is nonzero.
+        let mut damped_model = 0.0f64;
+        let mut damping_energy = 0.0f64;
         for s in 0..n_sources {
             let (da, db) = (source_step[2 * s], source_step[2 * s + 1]);
-            predicted += da * (damping * source_diag[s][0] * da - normal.source_gradient[s][0]);
-            predicted += db * (damping * source_diag[s][1] * db - normal.source_gradient[s][1]);
+            let u = source_damped[s];
+            damped_model += normal.source_gradient[s][0] * da + normal.source_gradient[s][1] * db;
+            damped_model += 0.5 * (u[0] * da * da + 2.0 * u[1] * da * db + u[2] * db * db);
+            damping_energy += source_diag[s][0] * da * da + source_diag[s][1] * db * db;
         }
         for p in 0..graph.peptides.len() {
             let dz = peptide_step[p];
-            let d = peptide_diag[p];
-            predicted += dz * (damping * d * dz - normal.peptide_gradient[p]);
+            damped_model -= 0.5 * peptide_damped[p] * dz * dz;
+            damping_energy += peptide_diag[p] * dz * dz;
         }
-        predicted *= 0.5;
+        let predicted = -damped_model + 0.5 * damping * damping_energy;
 
         let mut candidate = params.clone();
         for s in 0..n_sources {
@@ -496,7 +535,170 @@ impl<'a> Problem<'a> {
         if !finite || !(predicted.is_finite()) {
             return None;
         }
-        Some((candidate, predicted))
+        Some((candidate, predicted, linear_iterations))
+    }
+
+    /// Exact reduced solve: dense assembly (cost sum_p k_p^2) and blocked Cholesky (O(S^3)).
+    fn dense_schur_solve(
+        &self,
+        params: &Params,
+        normal: &NormalEquations,
+        source_damped: &[[f64; 3]],
+        peptide_damped: &[f64],
+        rhs: &[f64],
+    ) -> Option<Vec<f64>> {
+        let graph = self.graph;
+        let n = 2 * graph.sources.len();
+        let mut matrix = vec![0.0f64; n * n];
+        matrix
+            .par_chunks_mut(2 * n)
+            .enumerate()
+            .for_each(|(s, rows)| {
+                let u = source_damped[s];
+                rows[2 * s] += u[0];
+                rows[2 * s + 1] += u[1];
+                rows[n + 2 * s] += u[1];
+                rows[n + 2 * s + 1] += u[2];
+                let a_s = params.a[s];
+                for obs in graph.source_range(s) {
+                    let p = graph.obs_peptide[obs];
+                    let wi = normal.obs_cross[obs];
+                    let inv_v = 1.0 / peptide_damped[p];
+                    for &other in graph.peptide_observations(p) {
+                        let t = graph.obs_source[other];
+                        let wj = normal.obs_cross[other];
+                        rows[2 * t] -= wi[0] * wj[0] * inv_v;
+                        rows[2 * t + 1] -= wi[0] * wj[1] * inv_v;
+                        rows[n + 2 * t] -= wi[1] * wj[0] * inv_v;
+                        rows[n + 2 * t + 1] -= wi[1] * wj[1] * inv_v;
+                    }
+                }
+            });
+        if !cholesky_in_place(&mut matrix, n) {
+            return None;
+        }
+        Some(cholesky_solve(&matrix, n, rhs))
+    }
+
+    /// Matrix-free reduced solve: block-Jacobi preconditioned conjugate gradients (Hestenes &
+    /// Stiefel 1952) on S = Ud - W Vd^-1 W^T, applied in O(observations) per iteration without
+    /// forming S ("iterative Schur", Agarwal, Snavely, Seitz & Szeliski 2010). The
+    /// preconditioner is the exact 2x2 per-source diagonal block of S.
+    fn pcg_schur_solve(
+        &self,
+        params: &Params,
+        normal: &NormalEquations,
+        source_damped: &[[f64; 3]],
+        peptide_damped: &[f64],
+        rhs: &[f64],
+    ) -> Option<(Vec<f64>, usize)> {
+        let graph = self.graph;
+        let n_sources = graph.sources.len();
+        let n = 2 * n_sources;
+        // Per-source diagonal block of S, inverted.
+        let preconditioner: Vec<[f64; 3]> = (0..n_sources)
+            .into_par_iter()
+            .map(|s| {
+                let mut block = source_damped[s];
+                let a_s = params.a[s];
+                for obs in graph.source_range(s) {
+                    let p = graph.obs_peptide[obs];
+                    let w = normal.obs_cross[obs];
+                    let inv_v = 1.0 / peptide_damped[p];
+                    block[0] -= w[0] * w[0] * inv_v;
+                    block[1] -= w[0] * w[1] * inv_v;
+                    block[2] -= w[1] * w[1] * inv_v;
+                }
+                let det = block[0] * block[2] - block[1] * block[1];
+                if det > 0.0 && block[0] > 0.0 {
+                    [block[2] / det, -block[1] / det, block[0] / det]
+                } else {
+                    [f64::NAN; 3]
+                }
+            })
+            .collect();
+        if preconditioner.iter().any(|b| !b[0].is_finite()) {
+            return None;
+        }
+        let apply = |x: &[f64]| -> Vec<f64> {
+            let peptide_t: Vec<f64> = (0..graph.peptides.len())
+                .into_par_iter()
+                .map(|p| {
+                    let mut t = 0.0f64;
+                    for &obs in graph.peptide_observations(p) {
+                        let s = graph.obs_source[obs];
+                        let w = normal.obs_cross[obs];
+                        t += w[0] * x[2 * s] + w[1] * x[2 * s + 1];
+                    }
+                    t / peptide_damped[p]
+                })
+                .collect();
+            (0..n_sources)
+                .into_par_iter()
+                .flat_map_iter(|s| {
+                    let u = source_damped[s];
+                    let mut y = [
+                        u[0] * x[2 * s] + u[1] * x[2 * s + 1],
+                        u[1] * x[2 * s] + u[2] * x[2 * s + 1],
+                    ];
+                    let a_s = params.a[s];
+                    for obs in graph.source_range(s) {
+                        let p = graph.obs_peptide[obs];
+                        let w = normal.obs_cross[obs];
+                        y[0] -= w[0] * peptide_t[p];
+                        y[1] -= w[1] * peptide_t[p];
+                    }
+                    y
+                })
+                .collect()
+        };
+        let precondition = |r: &[f64]| -> Vec<f64> {
+            (0..n_sources)
+                .flat_map(|s| {
+                    let m = preconditioner[s];
+                    [
+                        m[0] * r[2 * s] + m[1] * r[2 * s + 1],
+                        m[1] * r[2 * s] + m[2] * r[2 * s + 1],
+                    ]
+                })
+                .collect()
+        };
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let rhs_norm = dot(rhs, rhs).sqrt();
+        let mut x = vec![0.0f64; n];
+        if rhs_norm == 0.0 {
+            return Some((x, 0));
+        }
+        let mut r = rhs.to_vec();
+        let mut z = precondition(&r);
+        let mut direction = z.clone();
+        let mut rz = dot(&r, &z);
+        let max_iterations = PCG_MAX_ITERATIONS.min(10 * n).max(50);
+        let mut iterations = 0usize;
+        while iterations < max_iterations {
+            let q = apply(&direction);
+            let curvature = dot(&direction, &q);
+            if !(curvature > 0.0 && curvature.is_finite()) {
+                return None;
+            }
+            let alpha = rz / curvature;
+            for i in 0..n {
+                x[i] += alpha * direction[i];
+                r[i] -= alpha * q[i];
+            }
+            iterations += 1;
+            if dot(&r, &r).sqrt() <= PCG_RELATIVE_TOLERANCE * rhs_norm {
+                break;
+            }
+            z = precondition(&r);
+            let rz_next = dot(&r, &z);
+            let beta = rz_next / rz;
+            rz = rz_next;
+            for i in 0..n {
+                direction[i] = z[i] + beta * direction[i];
+            }
+        }
+        Some((x, iterations))
     }
 }
 
@@ -639,6 +841,7 @@ pub(super) fn objective_at(
         graph,
         sigma: sigma.to_vec(),
         delta,
+        schur: SchurSolve::DenseCholesky,
     };
     problem.objective(&Params {
         a: models.iter().map(|m| m.slope).collect(),
@@ -655,6 +858,7 @@ pub(super) struct JointFitInput<'a> {
     pub delta: f64,
     pub max_iterations: usize,
     pub tolerance: f64,
+    pub schur: SchurSolve,
 }
 
 pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFitOutput> {
@@ -663,7 +867,9 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
         graph,
         sigma: input.sigma.clone(),
         delta: input.delta,
+        schur: input.schur,
     };
+    let started = std::time::Instant::now();
     let mut params = Params {
         a: input.initial_models.iter().map(|m| m.slope).collect(),
         b: input.initial_models.iter().map(|m| m.intercept).collect(),
@@ -682,6 +888,7 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
     let mut iterations = 0usize;
     let mut normal = problem.normal_equations(&params);
     let mut stationarity = problem.scaled_gradient(&params, &normal);
+    let mut newton_check: Option<(f64, f64)> = None;
 
     for iteration in 1..=input.max_iterations {
         if last_step_small && stationarity.0 <= input.tolerance {
@@ -689,12 +896,33 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
             break;
         }
         let mut rejected = 0usize;
+        let mut linear_iterations = 0usize;
         let accepted = loop {
             if rejected >= MAX_REJECTIONS_PER_ITERATION || damping > MAX_DAMPING {
                 break None;
             }
             let trial = problem.damped_step(&params, &normal, damping);
-            let accepted = trial.and_then(|(mut candidate, predicted)| {
+            // Second-order stopping test at the current iterate (Newton-decrement style, Boyd &
+            // Vandenberghe 2004, sec. 9.5.1): near the optimum the objective decrease of the
+            // next step falls below the floating-point resolution of F, so acceptance by actual
+            // decrease is uninformative. The iterate is declared converged if the gradient test
+            // holds AND the proposed (lightly damped) Newton correction would change the latent
+            // coordinate and the objective by at most `tol`.
+            if let Some((candidate, predicted, _)) = &trial {
+                if stationarity.0 <= input.tolerance && damping <= 1.0 {
+                    let mut fixed = candidate.clone();
+                    if gauge_fix(&mut fixed).is_ok() {
+                        let step_change = relative_change(&params.z, &fixed.z);
+                        let relative_predicted = predicted / objective.max(f64::MIN_POSITIVE);
+                        if step_change <= input.tolerance && relative_predicted <= input.tolerance {
+                            newton_check = Some((step_change, relative_predicted));
+                            break None;
+                        }
+                    }
+                }
+            }
+            let accepted = trial.and_then(|(mut candidate, predicted, linear)| {
+                linear_iterations += linear;
                 let candidate_objective = problem.objective(&candidate);
                 let actual = objective - candidate_objective;
                 if actual > 0.0 && predicted > 0.0 {
@@ -717,6 +945,10 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
                 }
             }
         };
+        if newton_check.is_some() {
+            stop_reason = FoundationRtHarmonizationStopReason::Converged;
+            break;
+        }
         iterations = iteration;
         let Some((candidate, candidate_objective)) = accepted else {
             stop_reason = FoundationRtHarmonizationStopReason::Stalled;
@@ -734,6 +966,8 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
             scaled_gradient_max: Some(stationarity.1),
             damping: Some(damping),
             rejected_steps: rejected,
+            linear_solver_iterations: Some(linear_iterations),
+            elapsed_seconds: Some(started.elapsed().as_secs_f64()),
         });
         params = candidate;
         objective = candidate_objective;
@@ -776,6 +1010,7 @@ pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFi
         final_objective: objective,
         final_scaled_gradient_rms: stationarity.0,
         final_scaled_gradient_max: stationarity.1,
+        final_newton_check: newton_check,
     })
 }
 

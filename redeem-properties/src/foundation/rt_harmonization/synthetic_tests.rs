@@ -488,10 +488,24 @@ fn v1_converges_under_unchanged_tolerance_with_monotone_objective() {
         previous = objective;
     }
     assert_eq!(diagnostics.v1_objective, Some(previous));
-    let last = diagnostics.trace.last().unwrap();
-    assert!(last.relative_latent_change <= tol);
-    assert!(last.relative_objective_decrease.unwrap() <= tol);
+    // Documented stop rule: gradient test AND either the last accepted step or the declined
+    // final Newton correction is below tol in both latent change and relative objective change.
     assert!(diagnostics.final_scaled_gradient_rms.unwrap() <= tol);
+    let (step_change, objective_change) = match diagnostics.final_newton_check {
+        Some(check) => check,
+        None => {
+            let last = diagnostics.trace.last().unwrap();
+            (
+                last.relative_latent_change,
+                last.relative_objective_decrease.unwrap(),
+            )
+        }
+    };
+    assert!(step_change <= tol, "{step_change:e}");
+    assert!(
+        (0.0..=tol).contains(&objective_change),
+        "{objective_change:e}"
+    );
     for summary in result.sources.values() {
         summary.transform.validate().unwrap();
         assert!(summary.transform.scale > 0.0);
@@ -572,6 +586,16 @@ fn v1_is_equivariant_to_source_native_affine_relabeling() {
         })
         .collect();
     let result = fit(&relabeled, V1, 200);
+    for item in [&reference, &result] {
+        let d = item.diagnostics.as_ref().unwrap();
+        eprintln!(
+            "stop={:?} it={} grad={:?}",
+            d.stop_reason, item.iterations, d.final_scaled_gradient_rms
+        );
+        for t in d.trace.iter().rev().take(4) {
+            eprintln!("  {t:?}");
+        }
+    }
     assert!(reference.converged && result.converged);
     for (source, summary) in &result.sources {
         let expected = &reference.sources[source].transform;
@@ -695,6 +719,49 @@ fn disconnected_or_weakly_supported_sources_fail_closed() {
             error.contains("shared TRAIN peptidoforms") || error.contains("not connected"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn matrix_free_pcg_reduced_solve_matches_dense_solution() {
+    for spec in [small_spec(), small_chain_spec()] {
+        let (observations, _) = synthetic_observations(&spec);
+        let dense = fit_foundation_rt_harmonization_from_observations(
+            &observations,
+            FoundationRtHarmonizationFitConfig {
+                schur_solver: FoundationRtSchurSolver::DenseCholesky,
+                ..config(V1, 200)
+            },
+        )
+        .unwrap();
+        let pcg = fit_foundation_rt_harmonization_from_observations(
+            &observations,
+            FoundationRtHarmonizationFitConfig {
+                schur_solver: FoundationRtSchurSolver::ConjugateGradient,
+                ..config(V1, 200)
+            },
+        )
+        .unwrap();
+        assert!(dense.converged && pcg.converged);
+        assert_ne!(
+            dense.calibration_id, pcg.calibration_id,
+            "solver must be fingerprinted"
+        );
+        let pcg_diagnostics = pcg.diagnostics.as_ref().unwrap();
+        assert_eq!(
+            pcg_diagnostics.schur_solver.as_deref(),
+            Some("ConjugateGradient")
+        );
+        let dense_objective = dense.diagnostics.as_ref().unwrap().v1_objective.unwrap();
+        let pcg_objective = pcg_diagnostics.v1_objective.unwrap();
+        assert!(((dense_objective - pcg_objective) / dense_objective).abs() < 1.0e-9);
+        for (source, summary) in &pcg.sources {
+            let reference = &dense.sources[source].transform;
+            let x = summary.source_native_median;
+            let difference = (summary.transform.scale * x + summary.transform.offset)
+                - (reference.scale * x + reference.offset);
+            assert!(difference.abs() < 1.0e-4, "{source}: {difference}");
+        }
     }
 }
 

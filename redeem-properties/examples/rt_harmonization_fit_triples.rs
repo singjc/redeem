@@ -3,7 +3,7 @@
 //! ```text
 //! zcat fit_triples.tsv.gz | rt_harmonization_fit_triples \
 //!     --algorithm legacy_alternating_median_v0136|joint_pseudo_huber_fixed_scale_lm_v1 \
-//!     --max-iterations 50 --out fit.yaml
+//!     [--schur-solver auto|dense_cholesky|conjugate_gradient] --max-iterations 50 --out fit.yaml
 //! ```
 //!
 //! Writes the full fit result (transforms, consistency metrics, solver diagnostics and trace) as
@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use redeem_properties::foundation::{
     fit_foundation_rt_harmonization_from_observations, FoundationPartition,
     FoundationRtHarmonizationAlgorithm, FoundationRtHarmonizationFitConfig,
-    FoundationRtObservation,
+    FoundationRtObservation, FoundationRtSchurSolver,
 };
 use std::io::BufRead;
 
@@ -32,6 +32,10 @@ fn main() -> Result<()> {
                         .with_context(|| format!("unknown algorithm {value}"))?
             }
             "--max-iterations" => config.max_iterations = value.parse()?,
+            "--schur-solver" => {
+                config.schur_solver = serde_yaml::from_str::<FoundationRtSchurSolver>(&value)
+                    .with_context(|| format!("unknown schur solver {value}"))?
+            }
             "--out" => out = Some(value),
             _ => bail!("unknown flag {flag}"),
         }
@@ -106,8 +110,9 @@ fn main() -> Result<()> {
     let fit_seconds = fit_started.elapsed().as_secs_f64();
     let diagnostics = result.diagnostics.as_ref().context("missing diagnostics")?;
     eprintln!(
-        "algorithm={} converged={} iterations={} stop={:?} sources={} latent={} obs={} v1_objective={:?} grad_rms={:?} grad_max={:?} solve_s={:.1} fit_s={fit_seconds:.1} calibration={}",
+        "algorithm={} schur={:?} converged={} iterations={} stop={:?} sources={} latent={} obs={} v1_objective={:?} grad_rms={:?} grad_max={:?} solve_s={:.1} fit_s={fit_seconds:.1} calibration={}",
         diagnostics.algorithm.as_str(),
+        diagnostics.schur_solver,
         result.converged,
         result.iterations,
         diagnostics.stop_reason,
@@ -139,7 +144,7 @@ fn main() -> Result<()> {
     }
     for item in &diagnostics.trace {
         eprintln!(
-            "trace it={} dlat={:.6e} obj={:?} dobj={:?} grad_rms={:?} grad_max={:?} damping={:?} rejected={}",
+            "trace it={} dlat={:.6e} obj={:?} dobj={:?} grad_rms={:?} grad_max={:?} damping={:?} rejected={} linear={:?} t={:?}",
             item.iteration,
             item.relative_latent_change,
             item.objective,
@@ -147,7 +152,9 @@ fn main() -> Result<()> {
             item.scaled_gradient_rms,
             item.scaled_gradient_max,
             item.damping,
-            item.rejected_steps
+            item.rejected_steps,
+            item.linear_solver_iterations,
+            item.elapsed_seconds
         );
     }
     std::fs::write(&out, serde_yaml::to_string(&result)?)?;

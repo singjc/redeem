@@ -52,6 +52,35 @@ impl FoundationRtHarmonizationAlgorithm {
     }
 }
 
+/// Reduced (Schur complement) linear solver for the versioned joint solver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundationRtSchurSolver {
+    /// Dense exact Cholesky up to 2048 fitted sources, matrix-free PCG above.
+    #[default]
+    Auto,
+    /// Dense exact Cholesky: O(sum_p k_p^2) assembly and O(S^3) factorization, O(S^2) memory.
+    DenseCholesky,
+    /// Matrix-free block-Jacobi preconditioned conjugate gradients, O(observations) per
+    /// iteration and O(S + observations) memory.
+    ConjugateGradient,
+}
+
+impl FoundationRtSchurSolver {
+    /// Whether this is the default.
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::DenseCholesky => "dense_cholesky",
+            Self::ConjugateGradient => "conjugate_gradient",
+        }
+    }
+}
+
 /// Source-native RT -> common latent RT affine transform.
 ///
 /// `harmonized = scale * source_native + offset`.
@@ -125,6 +154,9 @@ pub struct FoundationRtHarmonizationFitConfig {
     /// default is not serialized so legacy fit outputs stay byte-identical.
     #[serde(skip_serializing_if = "FoundationRtHarmonizationAlgorithm::is_legacy")]
     pub algorithm: FoundationRtHarmonizationAlgorithm,
+    /// Reduced linear solver of the versioned joint solver (ignored by the legacy algorithm).
+    #[serde(skip_serializing_if = "FoundationRtSchurSolver::is_auto")]
+    pub schur_solver: FoundationRtSchurSolver,
 }
 
 impl Default for FoundationRtHarmonizationFitConfig {
@@ -139,6 +171,7 @@ impl Default for FoundationRtHarmonizationFitConfig {
             canonical_center: 50.0,
             canonical_scale: 25.0,
             algorithm: FoundationRtHarmonizationAlgorithm::default(),
+            schur_solver: FoundationRtSchurSolver::default(),
         }
     }
 }
@@ -236,6 +269,9 @@ pub struct FoundationRtHarmonizationFitResult {
 pub struct FoundationRtHarmonizationDiagnostics {
     /// Solver version that produced the transforms.
     pub algorithm: FoundationRtHarmonizationAlgorithm,
+    /// Reduced linear solver actually used (v1 only).
+    #[serde(default)]
+    pub schur_solver: Option<String>,
     /// Why the solver stopped.
     pub stop_reason: FoundationRtHarmonizationStopReason,
     /// Latent TRAIN peptidoforms (shared by at least two fitted sources).
@@ -249,6 +285,10 @@ pub struct FoundationRtHarmonizationDiagnostics {
     pub final_scaled_gradient_rms: Option<f64>,
     /// Max-norm IRLS-scaled gradient at the solution (v1 only).
     pub final_scaled_gradient_max: Option<f64>,
+    /// `(latent change, relative predicted decrease)` of the final Newton correction when the
+    /// v1 fit stopped by the second-order test (see `joint_fit` docs); `None` otherwise.
+    #[serde(default)]
+    pub final_newton_check: Option<(f64, f64)>,
     /// Wall-clock solve time; informational, excluded from the calibration fingerprint.
     pub solve_seconds: f64,
     /// Fixed preliminary per-source residual scales used by v1 (empty for legacy).
@@ -617,6 +657,8 @@ fn fit_legacy_alternating_median(
             scaled_gradient_max: None,
             damping: None,
             rejected_steps: 0,
+            linear_solver_iterations: None,
+            elapsed_seconds: Some(start.elapsed().as_secs_f64()),
         });
         latent = next_latent;
         source_models = next_models;
@@ -666,12 +708,14 @@ fn fit_legacy_alternating_median(
         converged,
         diagnostics: Some(FoundationRtHarmonizationDiagnostics {
             algorithm: config.algorithm,
+            schur_solver: None,
             stop_reason,
             latent_peptidoforms: graph.peptides.len(),
             shared_observations: graph.observations(),
             v1_objective: Some(objective),
             final_scaled_gradient_rms: None,
             final_scaled_gradient_max: None,
+            final_newton_check: None,
             solve_seconds,
             residual_scales: BTreeMap::new(),
             trace,
@@ -730,6 +774,16 @@ fn fit_joint_pseudo_huber_v1(
     let (initial_latent, initial_models) =
         v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
     let sigma = joint_fit::preliminary_scales(&graph, &initial_latent, &initial_models)?;
+    let schur = match config.schur_solver {
+        FoundationRtSchurSolver::DenseCholesky => joint_fit::SchurSolve::DenseCholesky,
+        FoundationRtSchurSolver::ConjugateGradient => joint_fit::SchurSolve::ConjugateGradient,
+        FoundationRtSchurSolver::Auto
+            if fitted_sources.len() <= joint_fit::AUTO_DENSE_MAX_SOURCES =>
+        {
+            joint_fit::SchurSolve::DenseCholesky
+        }
+        FoundationRtSchurSolver::Auto => joint_fit::SchurSolve::ConjugateGradient,
+    };
     let output = joint_fit::fit_joint_pseudo_huber(joint_fit::JointFitInput {
         graph: &graph,
         initial_latent,
@@ -738,6 +792,7 @@ fn fit_joint_pseudo_huber_v1(
         delta: config.huber_delta,
         max_iterations: config.max_iterations,
         tolerance: config.convergence_tolerance,
+        schur,
     })?;
     for (source, model) in &output.models {
         if !(model.slope > 0.0 && model.slope.is_finite() && model.intercept.is_finite()) {
@@ -750,12 +805,14 @@ fn fit_joint_pseudo_huber_v1(
         converged: output.converged,
         diagnostics: Some(FoundationRtHarmonizationDiagnostics {
             algorithm: config.algorithm,
+            schur_solver: Some(format!("{schur:?}")),
             stop_reason: output.stop_reason,
             latent_peptidoforms: graph.peptides.len(),
             shared_observations: graph.observations(),
             v1_objective: Some(output.final_objective),
             final_scaled_gradient_rms: Some(output.final_scaled_gradient_rms),
             final_scaled_gradient_max: Some(output.final_scaled_gradient_max),
+            final_newton_check: output.final_newton_check,
             solve_seconds: start.elapsed().as_secs_f64(),
             residual_scales: output.residual_scales,
             trace: output.trace,
@@ -1253,6 +1310,7 @@ fn calibration_fingerprint(
         algorithm => {
             hash.str("foundation-rt-harmonization-versioned");
             hash.str(algorithm.as_str());
+            hash.str(config.schur_solver.as_str());
         }
     }
     match scope {
