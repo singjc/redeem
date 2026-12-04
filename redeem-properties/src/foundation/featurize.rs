@@ -410,3 +410,42 @@ mod tests {
         assert!(error.to_string().contains("overflows"), "{error}");
     }
 }
+
+#[cfg(test)]
+mod legacy_parity_tests {
+    use super::*;
+
+    include!("../../../redeem-foundation-featurizer/tests/support/legacy_peptides.rs");
+
+    /// Same corpus and digest as the slim crate's `tests/legacy_parity.rs`: the
+    /// redeem-properties featurizer must stay byte-identical to the pre-change
+    /// featurizer (develop fcd9a6d) for every previously accepted input.
+    #[test]
+    fn legacy_inputs_are_byte_identical_to_pre_exact_ptm_featurizer() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig {
+            max_atoms_per_residue: 24,
+            ..FoundationConfig::default()
+        })
+        .unwrap();
+        let peptides = legacy_peptides();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for peptide in &peptides {
+            let batch = featurizer
+                .featurize_data(std::slice::from_ref(peptide))
+                .unwrap_or_else(|error| panic!("legacy input {peptide:?} rejected: {error}"));
+            for value in batch
+                .atom_features
+                .iter()
+                .chain(&batch.adjacency)
+                .chain(&batch.atom_mask)
+                .chain(&batch.residue_mask)
+            {
+                fnv(&mut hash, &value.to_bits().to_le_bytes());
+            }
+            for value in &batch.residue_ids {
+                fnv(&mut hash, &value.to_le_bytes());
+            }
+        }
+        assert_eq!(hash, 0xffe8_0d73_7cc1_69c0, "legacy digest drifted: {hash:#018x}");
+    }
+}
