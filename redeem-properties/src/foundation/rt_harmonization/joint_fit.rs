@@ -1,0 +1,824 @@
+//! Explicit-objective RT harmonization solver (`joint_pseudo_huber_fixed_scale_lm_v1`).
+//!
+//! # Objective
+//!
+//! For fitted TRAIN sources `s`, latent peptidoforms `p` observed in at least two fitted sources,
+//! and source-native RT `y_sp` (within-source median over TRAIN records), the solver minimizes
+//!
+//! ```text
+//! F(a, b, z) = sum_s sum_{p in P_s} rho((y_sp - a_s z_p - b_s) / sigma_s),   a_s > 0
+//! rho(u)     = delta^2 (sqrt(1 + (u / delta)^2) - 1)        (pseudo-Huber, delta = huber_delta)
+//! ```
+//!
+//! `rho` is the pseudo-Huber loss (Charbonnier, Blanc-Feraud, Aubert & Barlaud 1997; Hartley &
+//! Zisserman 2003, appendix A6.8): quadratic near zero, linear tails with the same bounded
+//! influence `|psi| < delta` as Huber's loss (Huber 1964), but twice continuously differentiable
+//! with `rho'' > 0`, so Newton-type steps have no flat or kinked directions. `sigma_s` is a fixed,
+//! TRAIN-only preliminary residual scale per source (1.4826 * MAD of residuals of the
+//! deterministic initial fit), following the "M-estimator with a previously computed scale"
+//! construction (Maronna, Martin & Yohai 2006, sec. 2.7 and 4.4.2). With the scale fixed, `F` is a
+//! single well-defined function, convex in every per-source `(a_s, b_s)` block and every `z_p`,
+//! and invariant under the latent gauge `z -> alpha z + beta`, `a -> a / alpha`,
+//! `b -> b - a beta / alpha` because residuals are measured in source-native units. Per-source
+//! scales are deliberately not re-estimated jointly: concomitant per-source scales in a latent
+//! factor model admit degenerate (Heywood-type) solutions where one source absorbs zero residual.
+//!
+//! # Algorithm
+//!
+//! Levenberg-Marquardt (Levenberg 1944; Marquardt 1963) with Nielsen's damping update
+//! (Madsen, Nielsen & Tingleff 2004, sec. 3.2) on the Gauss-Newton model with the exact loss
+//! curvature `rho''`. Marquardt scaling uses the IRLS curvature `psi(u)/u` (Holland & Welsch
+//! 1977). The `z` block of the normal equations is diagonal and is eliminated with the Schur
+//! complement as in sparse bundle adjustment (Triggs, McLauchlan, Hartley & Fitzgibbon 2000,
+//! sec. 6.1); the reduced `2S x 2S` source system is solved by dense Cholesky. A step is accepted
+//! only if it strictly decreases `F`, so the objective trajectory is monotone. Joint second-order
+//! steps replace alternation because alternating minimization on missing-data bilinear models
+//! converges slowly along weakly coupled directions (Buchanan & Fitzgibbon 2005). The median/MAD
+//! latent gauge is re-fixed after every accepted step; this leaves `F` unchanged.
+//!
+//! # Convergence criterion
+//!
+//! With the unchanged `convergence_tolerance` `tol`, the fit is reported converged only when, at
+//! an accepted step, all three hold:
+//! 1. relative objective decrease `(F_prev - F) / F <= tol`;
+//! 2. the legacy RMS relative latent change `<= tol`;
+//! 3. the RMS IRLS-scaled gradient (block Newton step in latent/relative units) `<= tol`.
+//!
+//! Every reduction is computed in a fixed order so results are bitwise deterministic for any
+//! rayon thread count.
+
+use super::{median, robust_scale, AffineRawFromLatent, AggregatedRt};
+use anyhow::{anyhow, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Maximum consecutive LM step rejections within one iteration before reporting a stall.
+const MAX_REJECTIONS_PER_ITERATION: usize = 60;
+/// Initial Marquardt damping relative to the Gauss-Newton diagonal.
+const INITIAL_DAMPING: f64 = 1.0e-3;
+/// Lower bound on the damping parameter (keeps the gauge-singular system positive definite).
+const MIN_DAMPING: f64 = 1.0e-12;
+/// Upper bound on the damping parameter; beyond it the step is numerically zero.
+const MAX_DAMPING: f64 = 1.0e16;
+/// Relative floor of the preliminary per-source residual scale.
+const SCALE_FLOOR_RELATIVE: f64 = 1.0e-6;
+/// Column block size of the dense Cholesky factorization.
+const CHOLESKY_BLOCK: usize = 64;
+
+/// Why a versioned solver stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundationRtHarmonizationStopReason {
+    /// The algorithm-specific convergence criterion was met.
+    Converged,
+    /// `max_iterations` was exhausted before the criterion was met.
+    MaxIterations,
+    /// No objective-decreasing LM step was found (damping exhausted).
+    Stalled,
+}
+
+/// One accepted iteration of an RT harmonization fit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationRtHarmonizationIterationTrace {
+    /// One-based iteration number.
+    pub iteration: usize,
+    /// RMS latent change divided by max(1, RMS previous latent), in the gauge-fixed coordinate.
+    pub relative_latent_change: f64,
+    /// Explicit objective after the iteration (`None` for the legacy heuristic).
+    #[serde(default)]
+    pub objective: Option<f64>,
+    /// `(F_prev - F) / F` (`None` for the legacy heuristic).
+    #[serde(default)]
+    pub relative_objective_decrease: Option<f64>,
+    /// RMS IRLS-scaled gradient measured before this iteration's step.
+    #[serde(default)]
+    pub scaled_gradient_rms: Option<f64>,
+    /// Max-norm of the IRLS-scaled gradient measured before this iteration's step.
+    #[serde(default)]
+    pub scaled_gradient_max: Option<f64>,
+    /// Marquardt damping used by the accepted step.
+    #[serde(default)]
+    pub damping: Option<f64>,
+    /// Rejected trial steps before acceptance.
+    #[serde(default)]
+    pub rejected_steps: usize,
+}
+
+pub(super) struct JointFitOutput {
+    pub models: BTreeMap<String, AffineRawFromLatent>,
+    pub iterations: usize,
+    pub converged: bool,
+    pub stop_reason: FoundationRtHarmonizationStopReason,
+    pub trace: Vec<FoundationRtHarmonizationIterationTrace>,
+    pub residual_scales: BTreeMap<String, f64>,
+    pub final_objective: f64,
+    pub final_scaled_gradient_rms: f64,
+    pub final_scaled_gradient_max: f64,
+}
+
+/// TRAIN observations restricted to fitted sources and peptidoforms shared by >= 2 of them.
+pub(super) struct ObservationGraph {
+    pub sources: Vec<String>,
+    pub peptides: Vec<String>,
+    /// Observation range of each source (observations are stored source-major).
+    source_offsets: Vec<usize>,
+    obs_source: Vec<usize>,
+    obs_peptide: Vec<usize>,
+    obs_value: Vec<f64>,
+    /// Observation range of each peptide inside `peptide_obs`.
+    peptide_offsets: Vec<usize>,
+    peptide_obs: Vec<usize>,
+}
+
+impl ObservationGraph {
+    pub fn build(train: &AggregatedRt, fitted_sources: &[String]) -> Result<Self> {
+        let source_index: BTreeMap<&str, usize> = fitted_sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (source.as_str(), index))
+            .collect();
+        let mut peptide_counts = BTreeMap::<&str, usize>::new();
+        for source in fitted_sources {
+            let peptides = train
+                .get(source)
+                .ok_or_else(|| anyhow!("missing RT source {source}"))?;
+            for peptide in peptides.keys() {
+                *peptide_counts.entry(peptide.as_str()).or_insert(0) += 1;
+            }
+        }
+        let peptides: Vec<String> = peptide_counts
+            .iter()
+            .filter(|(_, &count)| count >= 2)
+            .map(|(peptide, _)| (*peptide).to_string())
+            .collect();
+        let peptide_index: BTreeMap<&str, usize> = peptides
+            .iter()
+            .enumerate()
+            .map(|(index, peptide)| (peptide.as_str(), index))
+            .collect();
+
+        let mut source_offsets = Vec::with_capacity(fitted_sources.len() + 1);
+        let mut obs_source = Vec::new();
+        let mut obs_peptide = Vec::new();
+        let mut obs_value = Vec::new();
+        source_offsets.push(0);
+        for source in fitted_sources {
+            let s = source_index[source.as_str()];
+            for (peptide, &raw) in &train[source] {
+                if let Some(&p) = peptide_index.get(peptide.as_str()) {
+                    obs_source.push(s);
+                    obs_peptide.push(p);
+                    obs_value.push(raw);
+                }
+            }
+            source_offsets.push(obs_source.len());
+        }
+        let mut peptide_offsets = vec![0usize; peptides.len() + 1];
+        for &p in &obs_peptide {
+            peptide_offsets[p + 1] += 1;
+        }
+        for p in 0..peptides.len() {
+            peptide_offsets[p + 1] += peptide_offsets[p];
+        }
+        let mut cursor = peptide_offsets.clone();
+        let mut peptide_obs = vec![0usize; obs_peptide.len()];
+        // Source-major insertion keeps each peptide's observations in source order.
+        for (obs, &p) in obs_peptide.iter().enumerate() {
+            peptide_obs[cursor[p]] = obs;
+            cursor[p] += 1;
+        }
+        Ok(Self {
+            sources: fitted_sources.to_vec(),
+            peptides,
+            source_offsets,
+            obs_source,
+            obs_peptide,
+            obs_value,
+            peptide_offsets,
+            peptide_obs,
+        })
+    }
+
+    pub fn observations(&self) -> usize {
+        self.obs_value.len()
+    }
+
+    fn source_range(&self, s: usize) -> std::ops::Range<usize> {
+        self.source_offsets[s]..self.source_offsets[s + 1]
+    }
+
+    fn peptide_observations(&self, p: usize) -> &[usize] {
+        &self.peptide_obs[self.peptide_offsets[p]..self.peptide_offsets[p + 1]]
+    }
+}
+
+#[derive(Clone)]
+struct Params {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    z: Vec<f64>,
+}
+
+/// Pseudo-Huber loss terms `(rho, rho'', psi(u)/u)` for `rho(u) = delta^2 (sqrt(1 + (u/delta)^2) - 1)`.
+///
+/// `rho` is evaluated as `u^2 / (t + 1)` with `t = sqrt(1 + (u/delta)^2)`, algebraically equal
+/// but free of the cancellation in `delta^2 (t - 1)` for large `delta`.
+#[inline]
+fn pseudo_huber(u: f64, delta: f64) -> (f64, f64, f64) {
+    let t = (1.0 + (u / delta).powi(2)).sqrt();
+    (u * u / (t + 1.0), 1.0 / (t * t * t), 1.0 / t)
+}
+
+struct Problem<'a> {
+    graph: &'a ObservationGraph,
+    sigma: Vec<f64>,
+    delta: f64,
+}
+
+/// Gauss-Newton model of `F` at the current point.
+///
+/// The model Hessian uses the exact loss curvature `rho''`; IRLS weights `psi(u)/u` are used for
+/// Marquardt damping scales, for a positive-definite block modification if a block's exact
+/// curvature is numerically singular (adds a PSD term), and for stationarity units.
+struct NormalEquations {
+    /// Per source model Hessian block: [uaa, uab, ubb].
+    source_hessian: Vec<[f64; 3]>,
+    /// Per source gradient: [g_a, g_b].
+    source_gradient: Vec<[f64; 2]>,
+    peptide_hessian: Vec<f64>,
+    peptide_gradient: Vec<f64>,
+    /// Per source IRLS block: [uaa, uab, ubb].
+    source_irls: Vec<[f64; 3]>,
+    peptide_irls: Vec<f64>,
+    /// Per observation exact curvature (`1/sigma^2` inside the Huber threshold, else 0).
+    obs_curvature: Vec<f64>,
+}
+
+impl<'a> Problem<'a> {
+    fn objective(&self, params: &Params) -> f64 {
+        let graph = self.graph;
+        let per_source: Vec<f64> = (0..graph.sources.len())
+            .into_par_iter()
+            .map(|s| {
+                let mut total = 0.0f64;
+                for obs in graph.source_range(s) {
+                    let p = graph.obs_peptide[obs];
+                    let r = graph.obs_value[obs] - params.a[s] * params.z[p] - params.b[s];
+                    total += pseudo_huber(r / self.sigma[s], self.delta).0;
+                }
+                total
+            })
+            .collect();
+        per_source.iter().sum()
+    }
+
+    fn normal_equations(&self, params: &Params) -> NormalEquations {
+        let graph = self.graph;
+        let n_obs = graph.observations();
+        // Per observation: exact curvature, IRLS curvature, and psi(u)/sigma (gradient weight).
+        let per_obs: Vec<(f64, f64, f64)> = (0..n_obs)
+            .into_par_iter()
+            .map(|obs| {
+                let s = graph.obs_source[obs];
+                let p = graph.obs_peptide[obs];
+                let r = graph.obs_value[obs] - params.a[s] * params.z[p] - params.b[s];
+                let sigma = self.sigma[s];
+                let u = r / sigma;
+                let (_, curvature, weight) = pseudo_huber(u, self.delta);
+                let exact = curvature / (sigma * sigma);
+                let irls = weight / (sigma * sigma);
+                (exact, irls, irls * r)
+            })
+            .collect();
+        let source_blocks: Vec<([f64; 3], [f64; 3], [f64; 2])> = (0..graph.sources.len())
+            .into_par_iter()
+            .map(|s| {
+                let mut exact = [0.0f64; 3];
+                let mut irls = [0.0f64; 3];
+                let mut gradient = [0.0f64; 2];
+                let mut inside = 0usize;
+                for obs in graph.source_range(s) {
+                    let z = params.z[graph.obs_peptide[obs]];
+                    let (c, w, psi) = per_obs[obs];
+                    if c > 0.0 {
+                        inside += 1;
+                    }
+                    exact[0] += c * z * z;
+                    exact[1] += c * z;
+                    exact[2] += c;
+                    irls[0] += w * z * z;
+                    irls[1] += w * z;
+                    irls[2] += w;
+                    gradient[0] -= psi * z;
+                    gradient[1] -= psi;
+                }
+                let det = exact[0] * exact[2] - exact[1] * exact[1];
+                if inside < 2 || !(det > 1.0e-12 * exact[0] * exact[2]) {
+                    exact = irls;
+                }
+                (exact, irls, gradient)
+            })
+            .collect();
+        let peptide_blocks: Vec<(f64, f64, f64)> = (0..graph.peptides.len())
+            .into_par_iter()
+            .map(|p| {
+                let (mut v, mut v_irls, mut g) = (0.0f64, 0.0f64, 0.0f64);
+                for &obs in graph.peptide_observations(p) {
+                    let a = params.a[graph.obs_source[obs]];
+                    let (c, w, psi) = per_obs[obs];
+                    v += c * a * a;
+                    v_irls += w * a * a;
+                    g -= psi * a;
+                }
+                if !(v > 0.0) {
+                    v = v_irls;
+                }
+                (v, v_irls, g)
+            })
+            .collect();
+        NormalEquations {
+            source_hessian: source_blocks.iter().map(|b| b.0).collect(),
+            source_irls: source_blocks.iter().map(|b| b.1).collect(),
+            source_gradient: source_blocks.iter().map(|b| b.2).collect(),
+            peptide_hessian: peptide_blocks.iter().map(|b| b.0).collect(),
+            peptide_irls: peptide_blocks.iter().map(|b| b.1).collect(),
+            peptide_gradient: peptide_blocks.iter().map(|b| b.2).collect(),
+            obs_curvature: per_obs.iter().map(|o| o.0).collect(),
+        }
+    }
+
+    /// Block-Newton (IRLS curvature) step lengths in latent / relative-slope units.
+    fn scaled_gradient(&self, params: &Params, normal: &NormalEquations) -> (f64, f64) {
+        let mut sum_sq = 0.0f64;
+        let mut max_abs = 0.0f64;
+        let mut count = 0usize;
+        for (&v, &g) in normal.peptide_irls.iter().zip(&normal.peptide_gradient) {
+            let step = if v > 0.0 { g / v } else { 0.0 };
+            sum_sq += step * step;
+            max_abs = max_abs.max(step.abs());
+            count += 1;
+        }
+        for (s, (h, g)) in normal
+            .source_irls
+            .iter()
+            .zip(&normal.source_gradient)
+            .enumerate()
+        {
+            let det = h[0] * h[2] - h[1] * h[1];
+            let (da, db) = if det > 0.0 {
+                (
+                    (h[2] * g[0] - h[1] * g[1]) / det,
+                    (h[0] * g[1] - h[1] * g[0]) / det,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            for value in [da / params.a[s], db / params.a[s]] {
+                sum_sq += value * value;
+                max_abs = max_abs.max(value.abs());
+                count += 1;
+            }
+        }
+        ((sum_sq / count.max(1) as f64).sqrt(), max_abs)
+    }
+
+    /// Solve the Marquardt-damped Gauss-Newton system by Schur complement.
+    /// Returns the step and the predicted model decrease, or `None` if not positive definite.
+    fn damped_step(
+        &self,
+        params: &Params,
+        normal: &NormalEquations,
+        damping: f64,
+    ) -> Option<(Params, f64)> {
+        let graph = self.graph;
+        let n_sources = graph.sources.len();
+        let n = 2 * n_sources;
+        // Marquardt scaling by the IRLS diagonal (strictly positive, unlike the exact curvature).
+        let source_diag: Vec<[f64; 2]> = normal
+            .source_irls
+            .iter()
+            .map(|h| [h[0].max(f64::MIN_POSITIVE), h[2].max(f64::MIN_POSITIVE)])
+            .collect();
+        let peptide_diag: Vec<f64> = normal
+            .peptide_irls
+            .iter()
+            .map(|&v| v.max(f64::MIN_POSITIVE))
+            .collect();
+        let peptide_damped: Vec<f64> = normal
+            .peptide_hessian
+            .iter()
+            .zip(&peptide_diag)
+            .map(|(&v, &d)| v + damping * d)
+            .collect();
+
+        // Reduced system S = U - W V^-1 W^T, rhs = -g_s + W V^-1 g_z, assembled row-block-wise.
+        let mut matrix = vec![0.0f64; n * n];
+        let mut rhs = vec![0.0f64; n];
+        matrix
+            .par_chunks_mut(2 * n)
+            .zip(rhs.par_chunks_mut(2))
+            .enumerate()
+            .for_each(|(s, (rows, rhs_block))| {
+                let h = normal.source_hessian[s];
+                let d = source_diag[s];
+                rows[2 * s] += h[0] + damping * d[0];
+                rows[2 * s + 1] += h[1];
+                rows[n + 2 * s] += h[1];
+                rows[n + 2 * s + 1] += h[2] + damping * d[1];
+                rhs_block[0] -= normal.source_gradient[s][0];
+                rhs_block[1] -= normal.source_gradient[s][1];
+                let a_s = params.a[s];
+                for obs in graph.source_range(s) {
+                    let p = graph.obs_peptide[obs];
+                    let c = normal.obs_curvature[obs];
+                    let wi = [c * a_s * params.z[p], c * a_s];
+                    let inv_v = 1.0 / peptide_damped[p];
+                    let gz = normal.peptide_gradient[p];
+                    rhs_block[0] += wi[0] * inv_v * gz;
+                    rhs_block[1] += wi[1] * inv_v * gz;
+                    for &other in graph.peptide_observations(p) {
+                        let t = graph.obs_source[other];
+                        let cj = normal.obs_curvature[other];
+                        let a_t = params.a[t];
+                        let wj = [cj * a_t * params.z[p], cj * a_t];
+                        rows[2 * t] -= wi[0] * wj[0] * inv_v;
+                        rows[2 * t + 1] -= wi[0] * wj[1] * inv_v;
+                        rows[n + 2 * t] -= wi[1] * wj[0] * inv_v;
+                        rows[n + 2 * t + 1] -= wi[1] * wj[1] * inv_v;
+                    }
+                }
+            });
+        if !cholesky_in_place(&mut matrix, n) {
+            return None;
+        }
+        let source_step = cholesky_solve(&matrix, n, &rhs);
+        let peptide_step: Vec<f64> = (0..graph.peptides.len())
+            .into_par_iter()
+            .map(|p| {
+                let mut value = -normal.peptide_gradient[p];
+                for &obs in graph.peptide_observations(p) {
+                    let t = graph.obs_source[obs];
+                    let c = normal.obs_curvature[obs];
+                    let a_t = params.a[t];
+                    value -= c * a_t * params.z[p] * source_step[2 * t]
+                        + c * a_t * source_step[2 * t + 1];
+                }
+                value / peptide_damped[p]
+            })
+            .collect();
+
+        // Predicted decrease 0.5 * h^T (lambda D h - g) (Madsen, Nielsen & Tingleff 2004, eq. 3.9).
+        let mut predicted = 0.0f64;
+        for s in 0..n_sources {
+            let (da, db) = (source_step[2 * s], source_step[2 * s + 1]);
+            predicted += da * (damping * source_diag[s][0] * da - normal.source_gradient[s][0]);
+            predicted += db * (damping * source_diag[s][1] * db - normal.source_gradient[s][1]);
+        }
+        for p in 0..graph.peptides.len() {
+            let dz = peptide_step[p];
+            let d = peptide_diag[p];
+            predicted += dz * (damping * d * dz - normal.peptide_gradient[p]);
+        }
+        predicted *= 0.5;
+
+        let mut candidate = params.clone();
+        for s in 0..n_sources {
+            candidate.a[s] += source_step[2 * s];
+            candidate.b[s] += source_step[2 * s + 1];
+        }
+        for (z, dz) in candidate.z.iter_mut().zip(&peptide_step) {
+            *z += dz;
+        }
+        let finite = candidate.a.iter().all(|v| v.is_finite() && *v > 0.0)
+            && candidate.b.iter().all(|v| v.is_finite())
+            && candidate.z.iter().all(|v| v.is_finite());
+        if !finite || !(predicted.is_finite()) {
+            return None;
+        }
+        Some((candidate, predicted))
+    }
+}
+
+/// In-place lower Cholesky factorization of a dense symmetric row-major matrix.
+///
+/// Blocked right-looking variant; each entry is updated by a fixed operation sequence, so the
+/// result is independent of the rayon thread count.
+fn cholesky_in_place(matrix: &mut [f64], n: usize) -> bool {
+    let mut block_start = 0usize;
+    while block_start < n {
+        let block_end = (block_start + CHOLESKY_BLOCK).min(n);
+        for j in block_start..block_end {
+            let row_j = &matrix[j * n + block_start..j * n + j];
+            let pivot = matrix[j * n + j] - row_j.iter().map(|v| v * v).sum::<f64>();
+            if !(pivot > 0.0 && pivot.is_finite()) {
+                return false;
+            }
+            let l_jj = pivot.sqrt();
+            matrix[j * n + j] = l_jj;
+            let row_j: Vec<f64> = matrix[j * n + block_start..j * n + j].to_vec();
+            matrix[(j + 1) * n..].par_chunks_mut(n).for_each(|row| {
+                let dot: f64 = row[block_start..j]
+                    .iter()
+                    .zip(&row_j)
+                    .map(|(x, y)| x * y)
+                    .sum();
+                row[j] = (row[j] - dot) / l_jj;
+            });
+        }
+        if block_end < n {
+            let width = block_end - block_start;
+            let panel: Vec<f64> = (block_end..n)
+                .flat_map(|i| {
+                    matrix[i * n + block_start..i * n + block_end]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            matrix[block_end * n..]
+                .par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(offset, row)| {
+                    let i = block_end + offset;
+                    let panel_i = &panel[offset * width..(offset + 1) * width];
+                    for j in block_end..=i {
+                        let panel_j = &panel[(j - block_end) * width..(j - block_end + 1) * width];
+                        let dot: f64 = panel_i.iter().zip(panel_j).map(|(x, y)| x * y).sum();
+                        row[j] -= dot;
+                    }
+                });
+        }
+        block_start = block_end;
+    }
+    true
+}
+
+fn cholesky_solve(factor: &[f64], n: usize, rhs: &[f64]) -> Vec<f64> {
+    let mut y = rhs.to_vec();
+    for i in 0..n {
+        let dot: f64 = (0..i).map(|k| factor[i * n + k] * y[k]).sum();
+        y[i] = (y[i] - dot) / factor[i * n + i];
+    }
+    for i in (0..n).rev() {
+        let dot: f64 = ((i + 1)..n).map(|k| factor[k * n + i] * y[k]).sum();
+        y[i] = (y[i] - dot) / factor[i * n + i];
+    }
+    y
+}
+
+fn gauge_fix(params: &mut Params) -> Result<()> {
+    let mut values = params.z.clone();
+    let med = median(&mut values)?;
+    let scale = robust_scale(&params.z, med)?;
+    for z in &mut params.z {
+        *z = (*z - med) / scale;
+    }
+    for (a, b) in params.a.iter_mut().zip(params.b.iter_mut()) {
+        *b += *a * med;
+        *a *= scale;
+    }
+    Ok(())
+}
+
+fn relative_change(old: &[f64], new: &[f64]) -> f64 {
+    let mut numerator = 0.0f64;
+    let mut denominator = 0.0f64;
+    for (&previous, &value) in old.iter().zip(new) {
+        numerator += (value - previous).powi(2);
+        denominator += previous.powi(2);
+    }
+    let count = old.len().max(1) as f64;
+    (numerator / count).sqrt() / (denominator / count).sqrt().max(1.0)
+}
+
+/// Fixed preliminary scale: 1.4826 * MAD of residuals of the initial per-source robust fit,
+/// floored at `SCALE_FLOOR_RELATIVE` times the source-native robust spread.
+pub(super) fn preliminary_scales(
+    graph: &ObservationGraph,
+    latent: &[f64],
+    models: &[AffineRawFromLatent],
+) -> Result<Vec<f64>> {
+    (0..graph.sources.len())
+        .map(|s| {
+            let range = graph.source_range(s);
+            let mut residuals: Vec<f64> = range
+                .clone()
+                .map(|obs| {
+                    (graph.obs_value[obs]
+                        - models[s].slope * latent[graph.obs_peptide[obs]]
+                        - models[s].intercept)
+                        .abs()
+                })
+                .collect();
+            let mad = 1.4826 * median(&mut residuals)?;
+            let mut values: Vec<f64> = range.map(|obs| graph.obs_value[obs]).collect();
+            let center = median(&mut values)?;
+            let spread = robust_scale(&values, center)?;
+            let floor = SCALE_FLOOR_RELATIVE * spread;
+            let sigma = mad.max(floor);
+            if !(sigma > 0.0 && sigma.is_finite()) {
+                anyhow::bail!(
+                    "RT source '{}' has a degenerate preliminary residual scale",
+                    graph.sources[s]
+                );
+            }
+            Ok(sigma)
+        })
+        .collect()
+}
+
+/// Evaluate the v1 objective at arbitrary models/latent (e.g. legacy output) for comparison.
+pub(super) fn objective_at(
+    graph: &ObservationGraph,
+    sigma: &[f64],
+    delta: f64,
+    models: &[AffineRawFromLatent],
+    latent: &[f64],
+) -> f64 {
+    let problem = Problem {
+        graph,
+        sigma: sigma.to_vec(),
+        delta,
+    };
+    problem.objective(&Params {
+        a: models.iter().map(|m| m.slope).collect(),
+        b: models.iter().map(|m| m.intercept).collect(),
+        z: latent.to_vec(),
+    })
+}
+
+pub(super) struct JointFitInput<'a> {
+    pub graph: &'a ObservationGraph,
+    pub initial_latent: Vec<f64>,
+    pub initial_models: Vec<AffineRawFromLatent>,
+    pub sigma: Vec<f64>,
+    pub delta: f64,
+    pub max_iterations: usize,
+    pub tolerance: f64,
+}
+
+pub(super) fn fit_joint_pseudo_huber(input: JointFitInput<'_>) -> Result<JointFitOutput> {
+    let graph = input.graph;
+    let problem = Problem {
+        graph,
+        sigma: input.sigma.clone(),
+        delta: input.delta,
+    };
+    let mut params = Params {
+        a: input.initial_models.iter().map(|m| m.slope).collect(),
+        b: input.initial_models.iter().map(|m| m.intercept).collect(),
+        z: input.initial_latent,
+    };
+    if params.a.iter().any(|a| !(*a > 0.0 && a.is_finite())) {
+        anyhow::bail!("RT harmonization initial affine slopes must be positive and finite");
+    }
+    gauge_fix(&mut params)?;
+    let mut objective = problem.objective(&params);
+    let mut damping = INITIAL_DAMPING;
+    let mut damping_growth = 2.0f64;
+    let mut trace = Vec::new();
+    let mut last_step_small = false;
+    let mut stop_reason = FoundationRtHarmonizationStopReason::MaxIterations;
+    let mut iterations = 0usize;
+    let mut normal = problem.normal_equations(&params);
+    let mut stationarity = problem.scaled_gradient(&params, &normal);
+
+    for iteration in 1..=input.max_iterations {
+        if last_step_small && stationarity.0 <= input.tolerance {
+            stop_reason = FoundationRtHarmonizationStopReason::Converged;
+            break;
+        }
+        let mut rejected = 0usize;
+        let accepted = loop {
+            if rejected >= MAX_REJECTIONS_PER_ITERATION || damping > MAX_DAMPING {
+                break None;
+            }
+            let trial = problem.damped_step(&params, &normal, damping);
+            let accepted = trial.and_then(|(mut candidate, predicted)| {
+                let candidate_objective = problem.objective(&candidate);
+                let actual = objective - candidate_objective;
+                if actual > 0.0 && predicted > 0.0 {
+                    let gain = actual / predicted;
+                    damping = (damping * (1.0f64 / 3.0).max(1.0 - (2.0 * gain - 1.0).powi(3)))
+                        .max(MIN_DAMPING);
+                    damping_growth = 2.0;
+                    gauge_fix(&mut candidate).ok()?;
+                    Some((candidate, candidate_objective))
+                } else {
+                    None
+                }
+            });
+            match accepted {
+                Some(value) => break Some(value),
+                None => {
+                    damping *= damping_growth;
+                    damping_growth *= 2.0;
+                    rejected += 1;
+                }
+            }
+        };
+        iterations = iteration;
+        let Some((candidate, candidate_objective)) = accepted else {
+            stop_reason = FoundationRtHarmonizationStopReason::Stalled;
+            break;
+        };
+        let latent_change = relative_change(&params.z, &candidate.z);
+        let objective_decrease =
+            (objective - candidate_objective) / candidate_objective.max(f64::MIN_POSITIVE);
+        trace.push(FoundationRtHarmonizationIterationTrace {
+            iteration,
+            relative_latent_change: latent_change,
+            objective: Some(candidate_objective),
+            relative_objective_decrease: Some(objective_decrease),
+            scaled_gradient_rms: Some(stationarity.0),
+            scaled_gradient_max: Some(stationarity.1),
+            damping: Some(damping),
+            rejected_steps: rejected,
+        });
+        params = candidate;
+        objective = candidate_objective;
+        last_step_small = latent_change <= input.tolerance && objective_decrease <= input.tolerance;
+        normal = problem.normal_equations(&params);
+        stationarity = problem.scaled_gradient(&params, &normal);
+        if iteration == input.max_iterations && last_step_small && stationarity.0 <= input.tolerance
+        {
+            stop_reason = FoundationRtHarmonizationStopReason::Converged;
+        }
+    }
+
+    let models = graph
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(s, source)| {
+            (
+                source.clone(),
+                AffineRawFromLatent {
+                    slope: params.a[s],
+                    intercept: params.b[s],
+                },
+            )
+        })
+        .collect();
+    let residual_scales = graph
+        .sources
+        .iter()
+        .cloned()
+        .zip(input.sigma.iter().copied())
+        .collect();
+    Ok(JointFitOutput {
+        models,
+        iterations,
+        converged: stop_reason == FoundationRtHarmonizationStopReason::Converged,
+        stop_reason,
+        trace,
+        residual_scales,
+        final_objective: objective,
+        final_scaled_gradient_rms: stationarity.0,
+        final_scaled_gradient_max: stationarity.1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_cholesky_matches_reference_solve() {
+        let n = 150;
+        let mut matrix = vec![0.0f64; n * n];
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+        let m: Vec<f64> = (0..n * n).map(|_| next()).collect();
+        for i in 0..n {
+            for j in 0..n {
+                let mut v: f64 = (0..n).map(|k| m[i * n + k] * m[j * n + k]).sum();
+                if i == j {
+                    v += 1.0;
+                }
+                matrix[i * n + j] = v;
+            }
+        }
+        let original = matrix.clone();
+        let x_true: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| (0..n).map(|j| original[i * n + j] * x_true[j]).sum())
+            .collect();
+        assert!(cholesky_in_place(&mut matrix, n));
+        let x = cholesky_solve(&matrix, n, &rhs);
+        for (a, b) in x.iter().zip(&x_true) {
+            assert!((a - b).abs() < 1.0e-8, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn cholesky_rejects_indefinite_matrix() {
+        let mut matrix = vec![1.0, 2.0, 2.0, 1.0];
+        assert!(!cholesky_in_place(&mut matrix, 2));
+    }
+}

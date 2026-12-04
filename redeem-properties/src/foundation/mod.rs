@@ -5,8 +5,8 @@
 //! private compatibility details.
 
 pub mod andes;
-pub mod batch_prediction;
 mod auxiliary_supervision;
+pub mod batch_prediction;
 mod causal;
 pub mod ccs_physics;
 pub mod chemistry;
@@ -15,8 +15,8 @@ pub mod config;
 pub mod corpus;
 pub mod data;
 pub mod dataset;
-pub mod distill;
 pub mod diffusion;
+pub mod distill;
 pub mod experiment;
 pub mod export;
 #[cfg(feature = "onnx-export")]
@@ -42,7 +42,9 @@ pub mod spectrum;
 pub mod split;
 pub mod training;
 
-pub use andes::{AndesFoundationBridgeError, AndesPeptideForm, foundation_peptidoform_from_andes_form};
+pub use andes::{
+    foundation_peptidoform_from_andes_form, AndesFoundationBridgeError, AndesPeptideForm,
+};
 
 pub use ccs_physics::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
@@ -224,7 +226,6 @@ pub use normalization::{
     FoundationTargetNormalizationConfig,
 };
 
-
 pub use runtime::{
     read_foundation_checkpoint_metadata, FoundationCheckpointMetadata, FoundationModel,
     FoundationModelConfig, FoundationPeptideBackbone, FoundationRecordPrediction,
@@ -239,9 +240,12 @@ pub use training::{
 
 pub use rt_harmonization::{
     apply_foundation_rt_harmonization, fit_foundation_rt_harmonization,
-    foundation_rt_partition_consistency, FoundationRtCrossSourceConsistency,
-    FoundationRtHarmonizationFitConfig, FoundationRtHarmonizationFitResult,
-    FoundationRtHarmonizationTransform, FoundationRtSourceCalibrationSummary,
+    fit_foundation_rt_harmonization_from_observations, foundation_rt_partition_consistency,
+    FoundationRtCrossSourceConsistency, FoundationRtHarmonizationAlgorithm,
+    FoundationRtHarmonizationDiagnostics, FoundationRtHarmonizationFitConfig,
+    FoundationRtHarmonizationFitResult, FoundationRtHarmonizationIterationTrace,
+    FoundationRtHarmonizationStopReason, FoundationRtHarmonizationTransform,
+    FoundationRtObservation, FoundationRtSourceCalibrationSummary,
 };
 
 pub use spectrum::{

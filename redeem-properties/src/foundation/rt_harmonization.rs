@@ -16,6 +16,42 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod joint_fit;
+#[cfg(test)]
+mod synthetic_tests;
+
+pub use joint_fit::{FoundationRtHarmonizationIterationTrace, FoundationRtHarmonizationStopReason};
+
+/// Versioned estimator/solver used to fit RT harmonization transforms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundationRtHarmonizationAlgorithm {
+    /// v0136 heuristic (default, unchanged): alternate per-source Huber IRLS with the residual
+    /// MAD re-estimated inside every IRLS step and a per-peptide median of inverse affine
+    /// estimates. It minimizes no single objective; its stop rule is relative latent change only.
+    #[default]
+    LegacyAlternatingMedianV0136,
+    /// Explicit objective: joint fixed-scale pseudo-Huber M-estimation of all source affine maps
+    /// and latent peptide RTs, solved by monotone Levenberg-Marquardt with Schur elimination.
+    /// See the `joint_fit` module docs for the objective, references and stop criterion.
+    JointPseudoHuberFixedScaleLmV1,
+}
+
+impl FoundationRtHarmonizationAlgorithm {
+    /// Whether this is the legacy default.
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::LegacyAlternatingMedianV0136
+    }
+
+    /// Stable provenance identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyAlternatingMedianV0136 => "legacy_alternating_median_v0136",
+            Self::JointPseudoHuberFixedScaleLmV1 => "joint_pseudo_huber_fixed_scale_lm_v1",
+        }
+    }
+}
+
 /// Source-native RT -> common latent RT affine transform.
 ///
 /// `harmonized = scale * source_native + offset`.
@@ -85,6 +121,10 @@ pub struct FoundationRtHarmonizationFitConfig {
     pub canonical_center: f64,
     /// Robust standard-deviation unit of the final common latent RT coordinate.
     pub canonical_scale: f64,
+    /// Estimator/solver version. Defaults to the legacy v0136 heuristic for compatibility; the
+    /// default is not serialized so legacy fit outputs stay byte-identical.
+    #[serde(skip_serializing_if = "FoundationRtHarmonizationAlgorithm::is_legacy")]
+    pub algorithm: FoundationRtHarmonizationAlgorithm,
 }
 
 impl Default for FoundationRtHarmonizationFitConfig {
@@ -98,6 +138,7 @@ impl Default for FoundationRtHarmonizationFitConfig {
             irls_iterations: 8,
             canonical_center: 50.0,
             canonical_scale: 25.0,
+            algorithm: FoundationRtHarmonizationAlgorithm::default(),
         }
     }
 }
@@ -185,6 +226,35 @@ pub struct FoundationRtHarmonizationFitResult {
     pub validation_distribution_baseline: FoundationRtCrossSourceConsistency,
     /// Learned overlap-based consistency on VALIDATION.
     pub validation_harmonized: FoundationRtCrossSourceConsistency,
+    /// TRAIN-only solver diagnostics (absent in results written before this field existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<FoundationRtHarmonizationDiagnostics>,
+}
+
+/// TRAIN-only solver provenance and convergence diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationRtHarmonizationDiagnostics {
+    /// Solver version that produced the transforms.
+    pub algorithm: FoundationRtHarmonizationAlgorithm,
+    /// Why the solver stopped.
+    pub stop_reason: FoundationRtHarmonizationStopReason,
+    /// Latent TRAIN peptidoforms (shared by at least two fitted sources).
+    pub latent_peptidoforms: usize,
+    /// Source-peptidoform TRAIN observations entering the fit.
+    pub shared_observations: usize,
+    /// The `joint_pseudo_huber_fixed_scale_lm_v1` objective at the returned solution. For the
+    /// legacy algorithm it is evaluated read-only at the legacy iterate for comparison.
+    pub v1_objective: Option<f64>,
+    /// RMS IRLS-scaled gradient at the solution (v1 only).
+    pub final_scaled_gradient_rms: Option<f64>,
+    /// Max-norm IRLS-scaled gradient at the solution (v1 only).
+    pub final_scaled_gradient_max: Option<f64>,
+    /// Wall-clock solve time; informational, excluded from the calibration fingerprint.
+    pub solve_seconds: f64,
+    /// Fixed preliminary per-source residual scales used by v1 (empty for legacy).
+    pub residual_scales: BTreeMap<String, f64>,
+    /// Per-iteration trace.
+    pub trace: Vec<FoundationRtHarmonizationIterationTrace>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +289,104 @@ pub fn fit_foundation_rt_harmonization(
         benchmark,
         FoundationPartition::Validation,
     )?;
+    let train_record_counts = train_record_counts(records, provenance, benchmark);
+    fit_aggregated(
+        &train,
+        &validation,
+        &train_record_counts,
+        config,
+        FingerprintScope::Benchmark(benchmark),
+        false,
+    )
+}
+
+/// One source-native RT label for observation-level fitting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationRtObservation {
+    /// Benchmark partition of the record carrying this label.
+    pub partition: FoundationPartition,
+    /// Source identifier.
+    pub source_id: String,
+    /// Peptidoform key used to match observations across sources.
+    pub peptidoform: String,
+    /// Source-native RT label (`retention_time.normalized`).
+    pub rt: f32,
+}
+
+/// Fit from record-level `(partition, source, peptidoform, rt)` labels.
+///
+/// Equivalent to [`fit_foundation_rt_harmonization`] on the same labels except that the
+/// calibration fingerprint is derived from the aggregated labels instead of a benchmark
+/// manifest. TEST observations and non-finite labels are ignored; only TRAIN labels fit transforms.
+pub fn fit_foundation_rt_harmonization_from_observations(
+    observations: &[FoundationRtObservation],
+    config: FoundationRtHarmonizationFitConfig,
+) -> Result<FoundationRtHarmonizationFitResult> {
+    config.validate()?;
+    let mut train_values = BTreeMap::<String, BTreeMap<String, Vec<f64>>>::new();
+    let mut validation_values = BTreeMap::<String, BTreeMap<String, Vec<f64>>>::new();
+    let mut train_record_counts = BTreeMap::<String, usize>::new();
+    for observation in observations.iter().filter(|o| o.rt.is_finite()) {
+        let target = match observation.partition {
+            FoundationPartition::Train => {
+                *train_record_counts
+                    .entry(observation.source_id.clone())
+                    .or_insert(0) += 1;
+                &mut train_values
+            }
+            FoundationPartition::Validation => &mut validation_values,
+            FoundationPartition::Test => continue,
+        };
+        target
+            .entry(observation.source_id.clone())
+            .or_default()
+            .entry(observation.peptidoform.clone())
+            .or_default()
+            .push(f64::from(observation.rt));
+    }
+    let train = median_aggregate(train_values)?;
+    let validation = median_aggregate(validation_values)?;
+    let mut hash = StableFnv64::new();
+    for (tag, data) in [("train", &train), ("validation", &validation)] {
+        hash.str(tag);
+        for (source, peptides) in data {
+            hash.str(source);
+            for (peptide, value) in peptides {
+                hash.str(peptide);
+                hash.u64(value.to_bits());
+            }
+        }
+    }
+    fit_aggregated(
+        &train,
+        &validation,
+        &train_record_counts,
+        config,
+        FingerprintScope::Observations(hash.finish()),
+        true,
+    )
+}
+
+enum FingerprintScope<'a> {
+    Benchmark(&'a FoundationBenchmarkManifest),
+    Observations(u64),
+}
+
+struct SolverOutput {
+    models: BTreeMap<String, AffineRawFromLatent>,
+    iterations: usize,
+    converged: bool,
+    diagnostics: Option<FoundationRtHarmonizationDiagnostics>,
+}
+
+fn fit_aggregated(
+    train: &AggregatedRt,
+    validation: &AggregatedRt,
+    train_record_counts: &BTreeMap<String, usize>,
+    config: FoundationRtHarmonizationFitConfig,
+    scope: FingerprintScope<'_>,
+    legacy_diagnostics: bool,
+) -> Result<FoundationRtHarmonizationFitResult> {
     let rt_labelled_sources: Vec<String> = train
         .iter()
         .filter(|(_, peptides)| !peptides.is_empty())
@@ -228,7 +396,7 @@ pub fn fit_foundation_rt_harmonization(
         anyhow::bail!("RT harmonization requires at least two TRAIN sources with RT labels");
     }
 
-    let overlap_counts = source_pair_overlap_counts(&train);
+    let overlap_counts = source_pair_overlap_counts(train);
     let fitted_sources = connected_rt_sources(
         &rt_labelled_sources,
         &overlap_counts,
@@ -263,7 +431,7 @@ pub fn fit_foundation_rt_harmonization(
             missing_validation_sources
         );
     }
-    let shared_peptides = shared_peptides_by_source(&train, &fitted_set);
+    let shared_peptides = shared_peptides_by_source(train, &fitted_set);
     for source in &fitted_sources {
         let shared = shared_peptides.get(source).map_or(0, BTreeSet::len);
         if shared < config.min_source_shared_peptides {
@@ -276,65 +444,31 @@ pub fn fit_foundation_rt_harmonization(
         }
     }
 
-    let initial_scales = initial_source_scales(&train, &shared_peptides, &config)?;
-    let mut latent = initialize_latent(&train, &fitted_set, &initial_scales)?;
+    let initial_scales = initial_source_scales(train, &shared_peptides, &config)?;
+    let mut latent = initialize_latent(train, &fitted_set, &initial_scales)?;
     gauge_fix_latent_only(&mut latent)?;
 
-    let mut source_models = BTreeMap::<String, AffineRawFromLatent>::new();
-    let mut converged = false;
-    let mut completed_iterations = 0usize;
-    for iteration in 0..config.max_iterations {
-        let mut next_models = BTreeMap::new();
-        for source in &fitted_sources {
-            let peptides = train
-                .get(source)
-                .ok_or_else(|| anyhow!("missing source {source}"))?;
-            let pairs: Vec<(f64, f64)> = peptides
-                .iter()
-                .filter_map(|(peptide, &raw)| latent.get(peptide).map(|&z| (z, raw)))
-                .collect();
-            if pairs.len() < config.min_source_shared_peptides {
-                anyhow::bail!(
-                    "RT source '{source}' lost required shared-peptide support during fit"
-                );
-            }
-            let model = robust_linear_fit(&pairs, config.huber_delta, config.irls_iterations)?;
-            if !(model.slope > 1.0e-10 && model.slope.is_finite() && model.intercept.is_finite()) {
-                anyhow::bail!("RT source '{source}' produced invalid/non-positive affine slope");
-            }
-            next_models.insert(source.clone(), model);
+    let solver = match config.algorithm {
+        FoundationRtHarmonizationAlgorithm::LegacyAlternatingMedianV0136 => {
+            fit_legacy_alternating_median(
+                train,
+                &fitted_sources,
+                &fitted_set,
+                latent,
+                &config,
+                legacy_diagnostics,
+            )?
         }
-
-        let mut next_latent = BTreeMap::<String, f64>::new();
-        let peptide_sources = invert_source_peptides(&train, &fitted_set);
-        for (peptide, observations) in peptide_sources {
-            if observations.len() < 2 {
-                continue;
-            }
-            let mut estimates = Vec::with_capacity(observations.len());
-            for (source, raw) in observations {
-                if let Some(model) = next_models.get(&source) {
-                    estimates.push((raw - model.intercept) / model.slope);
-                }
-            }
-            if estimates.len() >= 2 {
-                next_latent.insert(peptide, median(&mut estimates)?);
-            }
+        FoundationRtHarmonizationAlgorithm::JointPseudoHuberFixedScaleLmV1 => {
+            fit_joint_pseudo_huber_v1(train, &fitted_sources, &fitted_set, &config)?
         }
-        if next_latent.is_empty() {
-            anyhow::bail!("RT harmonization latent update produced no shared peptides");
-        }
-        gauge_fix_latent_and_models(&mut next_latent, &mut next_models)?;
-
-        let delta = relative_latent_change(&latent, &next_latent);
-        latent = next_latent;
-        source_models = next_models;
-        completed_iterations = iteration + 1;
-        if delta <= config.convergence_tolerance {
-            converged = true;
-            break;
-        }
-    }
+    };
+    let SolverOutput {
+        models: source_models,
+        iterations: completed_iterations,
+        converged,
+        diagnostics,
+    } = solver;
     if source_models.is_empty() {
         anyhow::bail!("RT harmonization did not produce source models");
     }
@@ -349,7 +483,7 @@ pub fn fit_foundation_rt_harmonization(
             (source.clone(), scale.to_bits(), offset.to_bits())
         })
         .collect();
-    let calibration_id = calibration_fingerprint(benchmark, &config, &transform_bits);
+    let calibration_id = calibration_fingerprint(&scope, &config, &transform_bits);
 
     let mut source_summaries = BTreeMap::new();
     let mut transforms = BTreeMap::new();
@@ -363,7 +497,7 @@ pub fn fit_foundation_rt_harmonization(
         };
         transform.validate()?;
         transforms.insert(source.clone(), transform.clone());
-        let train_rt_records = train_record_count(records, provenance, benchmark, source);
+        let train_rt_records = train_record_counts.get(source).copied().unwrap_or(0);
         let train_rt_peptidoforms = train.get(source).map_or(0, BTreeMap::len);
         let shared_train_peptidoforms = shared_peptides.get(source).map_or(0, BTreeSet::len);
         let initial = initial_scales[source];
@@ -404,13 +538,228 @@ pub fn fit_foundation_rt_harmonization(
         rt_labelled_sources,
         fitted_sources,
         sources: source_summaries,
-        train_distribution_baseline: cross_source_consistency(&train, &baseline_transforms),
-        train_harmonized: cross_source_consistency(&train, &transforms),
+        train_distribution_baseline: cross_source_consistency(train, &baseline_transforms),
+        train_harmonized: cross_source_consistency(train, &transforms),
         validation_distribution_baseline: cross_source_consistency(
-            &validation,
+            validation,
             &baseline_transforms,
         ),
-        validation_harmonized: cross_source_consistency(&validation, &transforms),
+        validation_harmonized: cross_source_consistency(validation, &transforms),
+        diagnostics,
+    })
+}
+
+/// Legacy v0136 alternating heuristic, unchanged arithmetic; also records its delta trace and the
+/// v1 objective evaluated at its final iterate for comparison.
+fn fit_legacy_alternating_median(
+    train: &AggregatedRt,
+    fitted_sources: &[String],
+    fitted_set: &BTreeSet<String>,
+    mut latent: BTreeMap<String, f64>,
+    config: &FoundationRtHarmonizationFitConfig,
+    with_diagnostics: bool,
+) -> Result<SolverOutput> {
+    let start = std::time::Instant::now();
+    let mut source_models = BTreeMap::<String, AffineRawFromLatent>::new();
+    let mut converged = false;
+    let mut completed_iterations = 0usize;
+    let mut trace = Vec::new();
+    for iteration in 0..config.max_iterations {
+        let mut next_models = BTreeMap::new();
+        for source in fitted_sources {
+            let peptides = train
+                .get(source)
+                .ok_or_else(|| anyhow!("missing source {source}"))?;
+            let pairs: Vec<(f64, f64)> = peptides
+                .iter()
+                .filter_map(|(peptide, &raw)| latent.get(peptide).map(|&z| (z, raw)))
+                .collect();
+            if pairs.len() < config.min_source_shared_peptides {
+                anyhow::bail!(
+                    "RT source '{source}' lost required shared-peptide support during fit"
+                );
+            }
+            let model = robust_linear_fit(&pairs, config.huber_delta, config.irls_iterations)?;
+            if !(model.slope > 1.0e-10 && model.slope.is_finite() && model.intercept.is_finite()) {
+                anyhow::bail!("RT source '{source}' produced invalid/non-positive affine slope");
+            }
+            next_models.insert(source.clone(), model);
+        }
+
+        let mut next_latent = BTreeMap::<String, f64>::new();
+        let peptide_sources = invert_source_peptides(train, fitted_set);
+        for (peptide, observations) in peptide_sources {
+            if observations.len() < 2 {
+                continue;
+            }
+            let mut estimates = Vec::with_capacity(observations.len());
+            for (source, raw) in observations {
+                if let Some(model) = next_models.get(&source) {
+                    estimates.push((raw - model.intercept) / model.slope);
+                }
+            }
+            if estimates.len() >= 2 {
+                next_latent.insert(peptide, median(&mut estimates)?);
+            }
+        }
+        if next_latent.is_empty() {
+            anyhow::bail!("RT harmonization latent update produced no shared peptides");
+        }
+        gauge_fix_latent_and_models(&mut next_latent, &mut next_models)?;
+
+        let delta = relative_latent_change(&latent, &next_latent);
+        trace.push(FoundationRtHarmonizationIterationTrace {
+            iteration: iteration + 1,
+            relative_latent_change: delta,
+            objective: None,
+            relative_objective_decrease: None,
+            scaled_gradient_rms: None,
+            scaled_gradient_max: None,
+            damping: None,
+            rejected_steps: 0,
+        });
+        latent = next_latent;
+        source_models = next_models;
+        completed_iterations = iteration + 1;
+        if delta <= config.convergence_tolerance {
+            converged = true;
+            break;
+        }
+    }
+    let solve_seconds = start.elapsed().as_secs_f64();
+    if !with_diagnostics {
+        return Ok(SolverOutput {
+            models: source_models,
+            iterations: completed_iterations,
+            converged,
+            diagnostics: None,
+        });
+    }
+
+    // Read-only comparison against the explicit v1 objective (same preliminary scales).
+    let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
+    let (initial_latent, initial_models) =
+        v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
+    let sigma = joint_fit::preliminary_scales(&graph, &initial_latent, &initial_models)?;
+    let legacy_models: Vec<AffineRawFromLatent> =
+        fitted_sources.iter().map(|s| source_models[s]).collect();
+    let legacy_latent: Vec<f64> = graph
+        .peptides
+        .iter()
+        .map(|p| latent.get(p).copied().unwrap_or(f64::NAN))
+        .collect();
+    let objective = joint_fit::objective_at(
+        &graph,
+        &sigma,
+        config.huber_delta,
+        &legacy_models,
+        &legacy_latent,
+    );
+    let stop_reason = if converged {
+        FoundationRtHarmonizationStopReason::Converged
+    } else {
+        FoundationRtHarmonizationStopReason::MaxIterations
+    };
+    Ok(SolverOutput {
+        models: source_models,
+        iterations: completed_iterations,
+        converged,
+        diagnostics: Some(FoundationRtHarmonizationDiagnostics {
+            algorithm: config.algorithm,
+            stop_reason,
+            latent_peptidoforms: graph.peptides.len(),
+            shared_observations: graph.observations(),
+            v1_objective: Some(objective),
+            final_scaled_gradient_rms: None,
+            final_scaled_gradient_max: None,
+            solve_seconds,
+            residual_scales: BTreeMap::new(),
+            trace,
+        }),
+    })
+}
+
+/// v1 starting point: the legacy distribution-standardized median latent and one legacy
+/// per-source robust regression on it (deterministic, TRAIN-only).
+fn v1_initial_point(
+    train: &AggregatedRt,
+    fitted_sources: &[String],
+    fitted_set: &BTreeSet<String>,
+    config: &FoundationRtHarmonizationFitConfig,
+    graph: &joint_fit::ObservationGraph,
+) -> Result<(Vec<f64>, Vec<AffineRawFromLatent>)> {
+    let shared_peptides = shared_peptides_by_source(train, fitted_set);
+    let initial_scales = initial_source_scales(train, &shared_peptides, config)?;
+    let mut latent = initialize_latent(train, fitted_set, &initial_scales)?;
+    gauge_fix_latent_only(&mut latent)?;
+    let models = fitted_sources
+        .iter()
+        .map(|source| {
+            let pairs: Vec<(f64, f64)> = train[source]
+                .iter()
+                .filter_map(|(peptide, &raw)| latent.get(peptide).map(|&z| (z, raw)))
+                .collect();
+            let model = robust_linear_fit(&pairs, config.huber_delta, config.irls_iterations)?;
+            if !(model.slope > 1.0e-10 && model.slope.is_finite() && model.intercept.is_finite()) {
+                anyhow::bail!("RT source '{source}' produced invalid/non-positive initial slope");
+            }
+            Ok(model)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let latent_vec = graph
+        .peptides
+        .iter()
+        .map(|p| {
+            latent
+                .get(p)
+                .copied()
+                .ok_or_else(|| anyhow!("RT harmonization latent missing peptidoform {p}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((latent_vec, models))
+}
+
+fn fit_joint_pseudo_huber_v1(
+    train: &AggregatedRt,
+    fitted_sources: &[String],
+    fitted_set: &BTreeSet<String>,
+    config: &FoundationRtHarmonizationFitConfig,
+) -> Result<SolverOutput> {
+    let start = std::time::Instant::now();
+    let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
+    let (initial_latent, initial_models) =
+        v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
+    let sigma = joint_fit::preliminary_scales(&graph, &initial_latent, &initial_models)?;
+    let output = joint_fit::fit_joint_pseudo_huber(joint_fit::JointFitInput {
+        graph: &graph,
+        initial_latent,
+        initial_models,
+        sigma,
+        delta: config.huber_delta,
+        max_iterations: config.max_iterations,
+        tolerance: config.convergence_tolerance,
+    })?;
+    for (source, model) in &output.models {
+        if !(model.slope > 0.0 && model.slope.is_finite() && model.intercept.is_finite()) {
+            anyhow::bail!("RT source '{source}' produced invalid/non-positive affine slope");
+        }
+    }
+    Ok(SolverOutput {
+        models: output.models,
+        iterations: output.iterations,
+        converged: output.converged,
+        diagnostics: Some(FoundationRtHarmonizationDiagnostics {
+            algorithm: config.algorithm,
+            stop_reason: output.stop_reason,
+            latent_peptidoforms: graph.peptides.len(),
+            shared_observations: graph.observations(),
+            v1_objective: Some(output.final_objective),
+            final_scaled_gradient_rms: Some(output.final_scaled_gradient_rms),
+            final_scaled_gradient_max: Some(output.final_scaled_gradient_max),
+            solve_seconds: start.elapsed().as_secs_f64(),
+            residual_scales: output.residual_scales,
+            trace: output.trace,
+        }),
     })
 }
 
@@ -479,6 +828,10 @@ fn aggregate_partition(
             .push(f64::from(raw));
     }
 
+    median_aggregate(values)
+}
+
+fn median_aggregate(values: BTreeMap<String, BTreeMap<String, Vec<f64>>>) -> Result<AggregatedRt> {
     let mut aggregated = BTreeMap::new();
     for (source, peptides) in values {
         let mut out = BTreeMap::new();
@@ -827,28 +1180,26 @@ fn cross_source_consistency(
     }
 }
 
-fn train_record_count(
+fn train_record_counts(
     records: &[FoundationTrainingRecord],
     provenance: &[FoundationRecordProvenance],
     benchmark: &FoundationBenchmarkManifest,
-    source_id: &str,
-) -> usize {
-    benchmark
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for entry in benchmark
         .entries
         .iter()
         .filter(|entry| entry.partition == FoundationPartition::Train)
-        .filter(|entry| {
-            provenance
-                .get(entry.record_index)
-                .is_some_and(|item| item.source_id == source_id)
-        })
-        .filter(|entry| {
-            records
-                .get(entry.record_index)
-                .and_then(|record| record.retention_time.normalized)
-                .is_some_and(f32::is_finite)
-        })
-        .count()
+    {
+        let finite = records
+            .get(entry.record_index)
+            .and_then(|record| record.retention_time.normalized)
+            .is_some_and(f32::is_finite);
+        if let (true, Some(item)) = (finite, provenance.get(entry.record_index)) {
+            *counts.entry(item.source_id.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 fn robust_scale(values: &[f64], center: f64) -> Result<f64> {
@@ -889,14 +1240,31 @@ fn median(values: &mut [f64]) -> Result<f64> {
 }
 
 fn calibration_fingerprint(
-    benchmark: &FoundationBenchmarkManifest,
+    scope: &FingerprintScope<'_>,
     config: &FoundationRtHarmonizationFitConfig,
     transforms: &[(String, u64, u64)],
 ) -> String {
     let mut hash = StableFnv64::new();
-    hash.str("foundation-rt-harmonization-v0136");
-    hash.u64(benchmark.dataset_fingerprint);
-    hash.u64(benchmark.manifest_fingerprint());
+    // The legacy algorithm keeps its v0136 fingerprint byte-for-byte; other versions are tagged.
+    match config.algorithm {
+        FoundationRtHarmonizationAlgorithm::LegacyAlternatingMedianV0136 => {
+            hash.str("foundation-rt-harmonization-v0136");
+        }
+        algorithm => {
+            hash.str("foundation-rt-harmonization-versioned");
+            hash.str(algorithm.as_str());
+        }
+    }
+    match scope {
+        FingerprintScope::Benchmark(benchmark) => {
+            hash.u64(benchmark.dataset_fingerprint);
+            hash.u64(benchmark.manifest_fingerprint());
+        }
+        FingerprintScope::Observations(observations) => {
+            hash.str("observations");
+            hash.u64(*observations);
+        }
+    }
     hash.usize(config.min_pair_overlap);
     hash.usize(config.min_source_shared_peptides);
     hash.usize(config.max_iterations);
