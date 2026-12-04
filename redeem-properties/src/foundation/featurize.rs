@@ -1,8 +1,8 @@
 //! Conversion of peptide sequences into batched hierarchical molecular graphs.
 
 use super::chemistry::{
-    exact_graph_modification, residue_graph, ExactGraphModification, ModificationAttachmentSite,
-    ATOM_FEATURE_DIM,
+    exact_graph_modification_at, residue_graph, ExactGraphModification, ModificationAttachmentSite,
+    ResidueModificationRequest, ATOM_FEATURE_DIM,
 };
 use super::config::FoundationConfig;
 use candle_core::{DType, Device, Result, Tensor};
@@ -79,6 +79,20 @@ impl FoundationModification {
         }
     }
 
+    /// Residue-local chemistry request for this modification.
+    pub fn residue_request(&self) -> ResidueModificationRequest {
+        ResidueModificationRequest {
+            unimod_id: self.unimod_id,
+            site: match self.site {
+                FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
+                FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
+                FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
+            },
+            residue_index: self.residue_index,
+            mass_delta: self.mass_delta,
+        }
+    }
+
     /// Stable human-readable identity used by reports and split keys.
     pub fn identity_label(&self) -> String {
         match self.unimod_id {
@@ -96,13 +110,13 @@ pub fn exact_graph_modification_for(
     residue: char,
     modification: &FoundationModification,
 ) -> Option<ExactGraphModification> {
-    let unimod_id = modification.unimod_id?;
-    let site = match modification.site {
-        FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
-        FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
-        FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
-    };
-    exact_graph_modification(unimod_id, residue, site)
+    let request = modification.residue_request();
+    exact_graph_modification_at(
+        request.unimod_id?,
+        residue,
+        request.site,
+        request.residue_index,
+    )
 }
 
 /// Input peptidoform consumed by the foundation featurizer.
@@ -272,17 +286,15 @@ impl PeptideGraphFeaturizer {
                 let mut graph = residue_graph(residue).ok_or_else(|| {
                     candle_core::Error::Msg(format!("unsupported amino acid '{residue}'"))
                 })?;
-                for modification in peptide
+                let requests: Vec<ResidueModificationRequest> = peptide
                     .modifications
                     .iter()
                     .filter(|m| m.residue_index == residue_idx)
-                {
-                    let applied_exactly = exact_graph_modification_for(residue, modification)
-                        .is_some_and(|kind| graph.apply_exact_modification(kind));
-                    if !applied_exactly {
-                        graph.add_mass_delta_modification(modification.mass_delta);
-                    }
-                }
+                    .map(FoundationModification::residue_request)
+                    .collect();
+                graph.apply_modifications(&requests).map_err(|error| {
+                    candle_core::Error::Msg(format!("peptide {}: {error}", peptide.sequence))
+                })?;
                 if graph.atoms.len() > a {
                     candle_core::bail!(
                         "residue {} at index {} needs {} atom slots, configured maximum is {}",
@@ -446,6 +458,9 @@ mod legacy_parity_tests {
                 fnv(&mut hash, &value.to_le_bytes());
             }
         }
-        assert_eq!(hash, 0xffe8_0d73_7cc1_69c0, "legacy digest drifted: {hash:#018x}");
+        assert_eq!(
+            hash, 0xffe8_0d73_7cc1_69c0,
+            "legacy digest drifted: {hash:#018x}"
+        );
     }
 }

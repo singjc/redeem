@@ -12,7 +12,7 @@
 //! labels.  This is important for cross-run pretraining: normalized RT is an
 //! intrinsic/portable target whereas observed RT depends on LC context.
 
-use super::chemistry::common_unimod_definition;
+use super::chemistry::{common_unimod_definition, residue_graph, unimod_requires_exact_graph};
 use super::data::{FoundationTrainingRecord, FragmentTarget, RetentionTimeLabels, TrainingContext};
 use super::featurize::{
     exact_graph_modification_for, FoundationModification, FoundationModificationSite,
@@ -1715,10 +1715,59 @@ pub fn parse_modified_peptide(raw: &str) -> Result<PeptidoformInput> {
     if sequence.is_empty() {
         return Err(anyhow!("peptide '{raw}' contains no amino acids"));
     }
-    Ok(PeptidoformInput {
+    let peptide = PeptidoformInput {
         sequence,
-        modifications,
-    })
+        modifications: canonicalize_exact_only_sites(modifications),
+    };
+    validate_exact_only_chemistry(&peptide).with_context(|| format!("peptide '{raw}'"))?;
+    Ok(peptide)
+}
+
+/// Gln->pyro-Glu (UniMod:28, position "Any N-term") is canonically an N-terminal
+/// modification; `Q[UniMod:28]...` and `[UniMod:28]-Q...` load identically.
+fn canonicalize_exact_only_sites(
+    mut modifications: Vec<FoundationModification>,
+) -> Vec<FoundationModification> {
+    for modification in &mut modifications {
+        if modification.unimod_id == Some(28)
+            && modification.site == FoundationModificationSite::Residue(0)
+        {
+            modification.site = FoundationModificationSite::NTerm;
+        }
+    }
+    modifications
+}
+
+/// Reject, at load time, exact-only accessions on unsupported or ambiguous
+/// sites (e.g. methyl-/dimethyl-arginine) and conflicting combinations, using
+/// the same chemistry the featurizer applies. Peptides carrying only legacy or
+/// open mass-shift modifications are not inspected.
+fn validate_exact_only_chemistry(peptide: &PeptidoformInput) -> Result<()> {
+    let exact_only =
+        |m: &FoundationModification| m.unimod_id.is_some_and(unimod_requires_exact_graph);
+    if !peptide.modifications.iter().any(exact_only) {
+        return Ok(());
+    }
+    for (index, residue) in peptide.sequence.chars().enumerate() {
+        let requests: Vec<_> = peptide
+            .modifications
+            .iter()
+            .filter(|m| m.residue_index == index)
+            .map(FoundationModification::residue_request)
+            .collect();
+        if !requests
+            .iter()
+            .any(|r| r.unimod_id.is_some_and(unimod_requires_exact_graph))
+        {
+            continue;
+        }
+        let mut graph =
+            residue_graph(residue).ok_or_else(|| anyhow!("unsupported residue '{residue}'"))?;
+        graph
+            .apply_modifications(&requests)
+            .map_err(|error| anyhow!(error))?;
+    }
+    Ok(())
 }
 
 fn strip_flanking_residues(raw: &str) -> &str {
@@ -1801,6 +1850,314 @@ mod tests {
             FoundationModificationSite::NTerm
         );
         assert!((peptide.modifications[0].mass_delta - 42.010565).abs() < 1e-5);
+    }
+
+    fn corpus_table(rows: &[&str]) -> String {
+        let mut table = String::from("ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\n");
+        for row in rows {
+            table.push_str(row);
+            table.push_str("\t2\t31.5\n");
+        }
+        table
+    }
+
+    /// Pseudo-mass nodes are the only atoms with atomic-number feature 0.
+    fn pseudo_atom_count(batch: &crate::foundation::FoundationTensorBatch) -> usize {
+        let features = batch.atom_feature_dim;
+        batch
+            .atom_mask
+            .iter()
+            .enumerate()
+            .filter(|(slot, mask)| **mask > 0.0 && batch.atom_features[slot * features] == 0.0)
+            .count()
+    }
+
+    #[test]
+    fn parses_exact_corpus_unimod_annotations_in_corpus_notation() {
+        let cases = [
+            (
+                "AAVVK[UNIMOD:121]FHPIQGHR",
+                121,
+                FoundationModificationSite::Residue(4),
+            ),
+            (
+                "AAAGAGSAALK[UNIMOD:34]",
+                34,
+                FoundationModificationSite::Residue(10),
+            ),
+            (
+                "AAGE[UNIMOD:34]QVSNM",
+                34,
+                FoundationModificationSite::Residue(3),
+            ),
+            (
+                "AEVSDVGNAILDGAK[UNIMOD:36]",
+                36,
+                FoundationModificationSite::Residue(14),
+            ),
+            (
+                "AEVK[UNIMOD:37]QR",
+                37,
+                FoundationModificationSite::Residue(3),
+            ),
+            (
+                "AAAAAAALQAK[UNIMOD:259]",
+                259,
+                FoundationModificationSite::Residue(10),
+            ),
+            (
+                "AAAAAAAAGAFAGR[UNIMOD:267]",
+                267,
+                FoundationModificationSite::Residue(13),
+            ),
+            (
+                "PEPTIDEK[UNIMOD:188]",
+                188,
+                FoundationModificationSite::Residue(7),
+            ),
+            (
+                "[UNIMOD:28]QPEPTIDEK",
+                28,
+                FoundationModificationSite::NTerm,
+            ),
+            (
+                "[UNIMOD:28]-QPEPTIDEK",
+                28,
+                FoundationModificationSite::NTerm,
+            ),
+            (
+                "Q[UNIMOD:28]PEPTIDEK",
+                28,
+                FoundationModificationSite::NTerm,
+            ),
+            (
+                ".(UniMod:28)QPEPTIDEK",
+                28,
+                FoundationModificationSite::NTerm,
+            ),
+        ];
+        for (raw, id, site) in cases {
+            let peptide = parse_modified_peptide(raw).unwrap_or_else(|e| panic!("{raw}: {e:#}"));
+            assert_eq!(peptide.modifications.len(), 1, "{raw}");
+            let modification = &peptide.modifications[0];
+            assert_eq!(modification.unimod_id, Some(id), "{raw}");
+            assert_eq!(modification.site, site, "{raw}");
+            assert_eq!(
+                modification.mass_delta,
+                common_unimod_definition(id).unwrap().mass_delta,
+                "{raw}"
+            );
+            let residue = peptide
+                .sequence
+                .chars()
+                .nth(modification.residue_index)
+                .unwrap();
+            assert!(
+                exact_graph_modification_for(residue, modification).is_some(),
+                "{raw}"
+            );
+        }
+        // Stacked label + structural PTM on one lysine is preserved in order.
+        let stacked =
+            parse_modified_peptide("LGGK[UNIMOD:259][UNIMOD:121]AAR[UNIMOD:267]").unwrap();
+        let ids: Vec<_> = stacked.modifications.iter().map(|m| m.unimod_id).collect();
+        assert_eq!(ids, [Some(259), Some(121), Some(267)]);
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsupported_exact_corpus_sites_at_load() {
+        for raw in [
+            "ATER[UNIMOD:36]RELLEK",   // ADMA vs SDMA
+            "ATERR[UNIMOD:34]ELLEK",   // omega vs delta monomethylarginine
+            "AEVH[UNIMOD:34]QR",       // tau vs pi methylhistidine
+            "ADKT[UNIMOD:121]NVKAAWG", // non-canonical O-linked Gly-Gly
+            "AQ[UNIMOD:28]PEPK",       // pyro-Glu requires the N-terminal Q
+            "[UNIMOD:28]EPEPK",
+            "[UNIMOD:36]-PEPTIDEK",
+            "PEPTIDEL[UNIMOD:188]",
+            "PEPTIDER[UNIMOD:259]",
+            "PEPTIDEK[UNIMOD:267]",
+            "PEPTIDEK[UNIMOD:34][UNIMOD:36]",
+            "PEPTIDEK[UNIMOD:1][UNIMOD:121]",
+            "[UNIMOD:1][UNIMOD:28]QPEPK",
+        ] {
+            let error = format!("{:#}", parse_modified_peptide(raw).unwrap_err());
+            assert!(error.contains(raw), "{raw}: {error}");
+            assert!(
+                error.contains("not supported") || error.contains("conflicting"),
+                "{raw}: {error}"
+            );
+        }
+        // Legacy behavior is unchanged: oxidation on W still loads (pseudo fallback).
+        assert!(parse_modified_peptide("PEW[UNIMOD:35]K").is_ok());
+    }
+
+    #[test]
+    fn loader_and_featurizer_carry_exact_corpus_ptms_end_to_end() {
+        use crate::foundation::{FoundationConfig, PeptideGraphFeaturizer};
+
+        let supported = [
+            "AAVVK[UNIMOD:121]FHPIQGHR",
+            "AEVK[UNIMOD:37]QR",
+            "AAGE[UNIMOD:34]QVSNMK[UNIMOD:36]",
+            "[UNIMOD:28]QPEPTIDEK",
+            "LGGK[UNIMOD:259][UNIMOD:121]AAR[UNIMOD:267]",
+            "PEPTIDEK[UNIMOD:188]",
+        ];
+        let rejected = "ATER[UNIMOD:36]RELLEK";
+        let mut rows: Vec<&str> = supported.to_vec();
+        rows.push(rejected);
+        let table = corpus_table(&rows);
+
+        let strict = FoundationTableLoaderConfig::default();
+        let error = FoundationDatasetLoader::new(8)
+            .load_reader(table.as_bytes(), b'\t', &strict)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("UniMod:36"), "{error:#}");
+
+        let lenient = FoundationTableLoaderConfig {
+            strict: false,
+            ..FoundationTableLoaderConfig::default()
+        };
+        let report = FoundationDatasetLoader::new(8)
+            .load_reader_with_report(table.as_bytes(), b'\t', &lenient)
+            .unwrap();
+        assert_eq!(report.records.len(), supported.len());
+        assert_eq!(report.stats.skipped_error_rows, 1);
+        assert!(report.stats.error_examples[0].contains("not supported"));
+        assert_eq!(
+            report.stats.pseudo_graph_fallback_modification_occurrences,
+            0
+        );
+        assert_eq!(report.stats.exact_graph_modification_occurrences, 9);
+        for label in [
+            "UniMod:121 GG",
+            "UniMod:37 Trimethyl",
+            "UniMod:34 Methyl",
+            "UniMod:36 Dimethyl",
+            "UniMod:28 Gln->pyro-Glu",
+            "UniMod:259 Label:13C(6)15N(2)",
+            "UniMod:267 Label:13C(6)15N(4)",
+            "UniMod:188 Label:13C(6)",
+        ] {
+            assert!(
+                report
+                    .stats
+                    .exact_graph_unimod_occurrences
+                    .contains_key(label),
+                "{label}: {:?}",
+                report.stats.exact_graph_unimod_occurrences
+            );
+        }
+
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
+        let slim = crate::foundation::slim::PeptideGraphFeaturizer::new(
+            crate::foundation::slim::FoundationFeaturizerConfig {
+                max_atoms_per_residue: FoundationConfig::default().max_atoms_per_residue,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for record in &report.records {
+            let batch = featurizer
+                .featurize_data(std::slice::from_ref(&record.peptidoform))
+                .unwrap();
+            assert_eq!(pseudo_atom_count(&batch), 0, "{:?}", record.peptidoform);
+            // The slim adapter featurizer produces identical tensors.
+            let slim_input = crate::foundation::slim::PeptidoformInput {
+                sequence: record.peptidoform.sequence.clone(),
+                modifications: record
+                    .peptidoform
+                    .modifications
+                    .iter()
+                    .map(|m| crate::foundation::slim::FoundationModification {
+                        residue_index: m.residue_index,
+                        mass_delta: m.mass_delta,
+                        unimod_id: m.unimod_id,
+                        site: match m.site {
+                            FoundationModificationSite::Residue(i) => {
+                                crate::foundation::slim::FoundationModificationSite::Residue(i)
+                            }
+                            FoundationModificationSite::NTerm => {
+                                crate::foundation::slim::FoundationModificationSite::NTerm
+                            }
+                            FoundationModificationSite::CTerm => {
+                                crate::foundation::slim::FoundationModificationSite::CTerm
+                            }
+                        },
+                    })
+                    .collect(),
+            };
+            let slim_batch = slim.featurize_data(&[slim_input]).unwrap();
+            assert_eq!(batch.atom_features, slim_batch.atom_features);
+            assert_eq!(batch.adjacency, slim_batch.adjacency);
+            assert_eq!(batch.atom_mask, slim_batch.atom_mask);
+        }
+    }
+
+    #[test]
+    fn exact_corpus_ptms_shift_precursor_and_fragment_masses_by_unimod_mass() {
+        use crate::foundation::{
+            foundation_fragment_cleavage_geometry, foundation_peptidoform_neutral_mass,
+        };
+
+        let pairs = [
+            (
+                "LGGKAAR",
+                "LGGK[UNIMOD:259]AAR[UNIMOD:267]",
+                8.014_199 + 10.008_269,
+            ),
+            ("AAVVKFHPIQGHR", "AAVVK[UNIMOD:121]FHPIQGHR", 114.042_927),
+            ("AEVKQR", "AEVK[UNIMOD:37]QR", 42.046_95),
+            ("QPEPTIDEK", "[UNIMOD:28]QPEPTIDEK", -17.026_549),
+            ("PEPTIDEK", "PEPTIDEK[UNIMOD:188]", 6.020_129),
+        ];
+        for (light, heavy, delta) in pairs {
+            let light = parse_modified_peptide(light).unwrap();
+            let heavy = parse_modified_peptide(heavy).unwrap();
+            let precursor = foundation_peptidoform_neutral_mass(&heavy).unwrap()
+                - foundation_peptidoform_neutral_mass(&light).unwrap();
+            assert!((precursor - delta).abs() < 1.0e-4, "{precursor} vs {delta}");
+
+            let light_geometry = foundation_fragment_cleavage_geometry(&light).unwrap();
+            let heavy_geometry = foundation_fragment_cleavage_geometry(&heavy).unwrap();
+            for (l, h) in light_geometry.iter().zip(&heavy_geometry) {
+                // Every cleavage partitions the modification mass between b and y.
+                let b_shift = h.prefix_mass_da - l.prefix_mass_da;
+                let y_shift = h.suffix_with_water_mass_da - l.suffix_with_water_mass_da;
+                assert!((b_shift + y_shift - delta).abs() < 1.0e-4);
+            }
+        }
+        // Site-resolved: the K8 label sits on residue 3 of LGGKAAR, so b1..b3
+        // carry none of it and b4 carries the whole lysine label; y1 carries Arg10.
+        let light =
+            foundation_fragment_cleavage_geometry(&parse_modified_peptide("LGGKAAR").unwrap())
+                .unwrap();
+        let heavy = foundation_fragment_cleavage_geometry(
+            &parse_modified_peptide("LGGK[UNIMOD:259]AAR[UNIMOD:267]").unwrap(),
+        )
+        .unwrap();
+        let b = |g: &[crate::foundation::FoundationFragmentCleavageGeometry], i: usize| {
+            g[i].prefix_mass_da
+        };
+        assert!((b(&heavy, 2) - b(&light, 2)).abs() < 1.0e-9);
+        assert!((b(&heavy, 3) - b(&light, 3) - 8.014_199).abs() < 1.0e-4);
+        let y1 = |g: &[crate::foundation::FoundationFragmentCleavageGeometry]| {
+            g.last().unwrap().suffix_with_water_mass_da
+        };
+        assert!((y1(&heavy) - y1(&light) - 10.008_269).abs() < 1.0e-4);
+        // pyro-Glu reduces every b ion and leaves every y ion unchanged.
+        let light =
+            foundation_fragment_cleavage_geometry(&parse_modified_peptide("QPEPTIDEK").unwrap())
+                .unwrap();
+        let pyro = foundation_fragment_cleavage_geometry(
+            &parse_modified_peptide("Q[UNIMOD:28]PEPTIDEK").unwrap(),
+        )
+        .unwrap();
+        for (l, p) in light.iter().zip(&pyro) {
+            assert!((p.prefix_mass_da - l.prefix_mass_da + 17.026_549).abs() < 1.0e-4);
+            assert!((p.suffix_with_water_mass_da - l.suffix_with_water_mass_da).abs() < 1.0e-9);
+        }
     }
 
     #[test]
