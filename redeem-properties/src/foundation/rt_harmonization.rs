@@ -264,6 +264,59 @@ pub struct FoundationRtHarmonizationFitResult {
     pub diagnostics: Option<FoundationRtHarmonizationDiagnostics>,
 }
 
+/// Specification and TRAIN support of the v1 fixed preliminary per-source residual scales.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundationRtPreliminaryScaleSummary {
+    /// Scale specification identifier (also hashed into the calibration id).
+    pub method: String,
+    /// Fewest deleted residuals behind any source's scale.
+    pub min_source_observations: usize,
+    /// Median deleted residuals per source.
+    pub median_source_observations: usize,
+    /// Median over sources of the fraction of deleted residuals referenced by a single other
+    /// source (two-source peptides; these residuals carry both sources' noise).
+    pub median_single_reference_fraction: f64,
+    /// Max over sources of that fraction.
+    pub max_single_reference_fraction: f64,
+    /// Sources where more than half of the deleted residuals have a single reference.
+    pub majority_single_reference_sources: usize,
+    /// Sources whose MAD fell below the relative floor (floor used as fallback).
+    pub floored_sources: Vec<String>,
+}
+
+fn preliminary_scale_summary(
+    sources: &[String],
+    support: &[joint_fit::PreliminaryScaleSupport],
+) -> FoundationRtPreliminaryScaleSummary {
+    let mut observations: Vec<usize> = support.iter().map(|s| s.observations).collect();
+    observations.sort_unstable();
+    let mut fractions: Vec<f64> = support
+        .iter()
+        .map(|s| s.single_reference_observations as f64 / s.observations.max(1) as f64)
+        .collect();
+    fractions.sort_by(f64::total_cmp);
+    FoundationRtPreliminaryScaleSummary {
+        method: joint_fit::PRELIMINARY_SCALE_METHOD.to_string(),
+        min_source_observations: observations.first().copied().unwrap_or(0),
+        median_source_observations: observations
+            .get(observations.len() / 2)
+            .copied()
+            .unwrap_or(0),
+        median_single_reference_fraction: fractions
+            .get(fractions.len() / 2)
+            .copied()
+            .unwrap_or(0.0),
+        max_single_reference_fraction: fractions.last().copied().unwrap_or(0.0),
+        majority_single_reference_sources: fractions.iter().filter(|&&f| f > 0.5).count(),
+        floored_sources: sources
+            .iter()
+            .zip(support)
+            .filter(|(_, s)| s.floored)
+            .map(|(source, _)| source.clone())
+            .collect(),
+    }
+}
+
 /// TRAIN-only solver provenance and convergence diagnostics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundationRtHarmonizationDiagnostics {
@@ -293,6 +346,9 @@ pub struct FoundationRtHarmonizationDiagnostics {
     pub solve_seconds: f64,
     /// Fixed preliminary per-source residual scales used by v1 (empty for legacy).
     pub residual_scales: BTreeMap<String, f64>,
+    /// Specification and support of the v1 preliminary scales (`None` for legacy).
+    #[serde(default)]
+    pub preliminary_scale: Option<FoundationRtPreliminaryScaleSummary>,
     /// Per-iteration trace.
     pub trace: Vec<FoundationRtHarmonizationIterationTrace>,
 }
@@ -682,7 +738,7 @@ fn fit_legacy_alternating_median(
     let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
     let (initial_latent, initial_models) =
         v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
-    let sigma = joint_fit::preliminary_scales(&graph, &initial_models)?;
+    let (sigma, _) = joint_fit::preliminary_scales(&graph, &initial_models)?;
     let legacy_models: Vec<AffineRawFromLatent> =
         fitted_sources.iter().map(|s| source_models[s]).collect();
     let legacy_latent: Vec<f64> = graph
@@ -718,6 +774,7 @@ fn fit_legacy_alternating_median(
             final_newton_check: None,
             solve_seconds,
             residual_scales: BTreeMap::new(),
+            preliminary_scale: None,
             trace,
         }),
     })
@@ -773,7 +830,8 @@ fn fit_joint_pseudo_huber_v1(
     let graph = joint_fit::ObservationGraph::build(train, fitted_sources)?;
     let (initial_latent, initial_models) =
         v1_initial_point(train, fitted_sources, fitted_set, config, &graph)?;
-    let sigma = joint_fit::preliminary_scales(&graph, &initial_models)?;
+    let (sigma, support) = joint_fit::preliminary_scales(&graph, &initial_models)?;
+    let preliminary_scale = preliminary_scale_summary(&graph.sources, &support);
     let schur = match config.schur_solver {
         FoundationRtSchurSolver::DenseCholesky => joint_fit::SchurSolve::DenseCholesky,
         FoundationRtSchurSolver::ConjugateGradient => joint_fit::SchurSolve::ConjugateGradient,
@@ -815,6 +873,7 @@ fn fit_joint_pseudo_huber_v1(
             final_newton_check: output.final_newton_check,
             solve_seconds: start.elapsed().as_secs_f64(),
             residual_scales: output.residual_scales,
+            preliminary_scale: Some(preliminary_scale),
             trace: output.trace,
         }),
     })
@@ -1311,6 +1370,7 @@ fn calibration_fingerprint(
             hash.str("foundation-rt-harmonization-versioned");
             hash.str(algorithm.as_str());
             hash.str(config.schur_solver.as_str());
+            hash.str(joint_fit::PRELIMINARY_SCALE_METHOD);
         }
     }
     match scope {

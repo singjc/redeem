@@ -126,6 +126,7 @@ fn main() -> Result<()> {
         diagnostics.solve_seconds,
         result.calibration_id
     );
+    eprintln!("preliminary_scale: {:?}", diagnostics.preliminary_scale);
     for (label, value) in [
         ("train_baseline", &result.train_distribution_baseline),
         ("train_harmonized", &result.train_harmonized),

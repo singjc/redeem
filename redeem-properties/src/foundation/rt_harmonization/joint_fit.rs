@@ -873,7 +873,7 @@ fn relative_change(old: &[f64], new: &[f64]) -> f64 {
 pub(super) fn preliminary_scales(
     graph: &ObservationGraph,
     models: &[AffineRawFromLatent],
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, Vec<PreliminaryScaleSupport>)> {
     let estimate: Vec<f64> = (0..graph.observations())
         .map(|obs| {
             let model = models[graph.obs_source[obs]];
@@ -932,9 +932,35 @@ pub(super) fn preliminary_scales(
                     graph.sources[s]
                 );
             }
-            Ok(sigma)
+            let single_reference = graph
+                .source_range(s)
+                .filter(|&obs| graph.peptide_observations(graph.obs_peptide[obs]).len() == 2)
+                .count();
+            Ok((
+                sigma,
+                PreliminaryScaleSupport {
+                    observations: graph.source_range(s).len(),
+                    single_reference_observations: single_reference,
+                    floored: mad < floor,
+                },
+            ))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()
+        .map(|items| items.into_iter().unzip())
+}
+
+/// Identifier of the preliminary scale specification (hashed into v1 calibration ids).
+pub(super) const PRELIMINARY_SCALE_METHOD: &str = "leave_one_source_out_mad";
+
+/// Support of one source's deleted-residual scale estimate.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreliminaryScaleSupport {
+    /// Deleted residuals (shared TRAIN observations of the source).
+    pub observations: usize,
+    /// Deleted residuals whose reference is a single other source (two-source peptides).
+    pub single_reference_observations: usize,
+    /// Whether the MAD fell below the relative floor and the floor was used.
+    pub floored: bool,
 }
 
 /// Evaluate the v1 objective at arbitrary models/latent (e.g. legacy output) for comparison.

@@ -245,7 +245,8 @@ pub use rt_harmonization::{
     FoundationRtHarmonizationDiagnostics, FoundationRtHarmonizationFitConfig,
     FoundationRtHarmonizationFitResult, FoundationRtHarmonizationIterationTrace,
     FoundationRtHarmonizationStopReason, FoundationRtHarmonizationTransform,
-    FoundationRtObservation, FoundationRtSchurSolver, FoundationRtSourceCalibrationSummary,
+    FoundationRtObservation, FoundationRtPreliminaryScaleSummary, FoundationRtSchurSolver,
+    FoundationRtSourceCalibrationSummary,
 };
 
 pub use spectrum::{
