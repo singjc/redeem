@@ -884,7 +884,22 @@ impl ResidueChemicalGraph {
     /// exactly or the whole residue is rejected: unsupported or ambiguous sites,
     /// mass deltas that disagree with the registry, and conflicting modifications
     /// on the same chemical anchor return an error. Nothing is approximated.
+    /// A failed batch leaves this graph unchanged, including for callers that
+    /// retain and retry an already modified graph.
     pub fn apply_modifications(
+        &mut self,
+        modifications: &[ResidueModificationRequest],
+    ) -> Result<(), String> {
+        if modifications.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = self.clone();
+        candidate.apply_modifications_in_place(modifications)?;
+        *self = candidate;
+        Ok(())
+    }
+
+    fn apply_modifications_in_place(
         &mut self,
         modifications: &[ResidueModificationRequest],
     ) -> Result<(), String> {
@@ -925,7 +940,13 @@ impl ResidueChemicalGraph {
             Self::validate_exact_combination(residue, modifications, &exact_only)?;
         }
 
-        for modification in modifications {
+        // Pyro-Glu consumes the unmodified glutamine template. Apply it before
+        // independent C-terminal pseudo nodes, regardless of annotation order.
+        let ordered = modifications
+            .iter()
+            .filter(|m| m.unimod_id == Some(28))
+            .chain(modifications.iter().filter(|m| m.unimod_id != Some(28)));
+        for modification in ordered {
             let kind = modification.unimod_id.and_then(|id| {
                 exact_graph_modification_at(
                     id,
@@ -973,15 +994,31 @@ impl ResidueChemicalGraph {
             return conflict("more than one isotope label");
         }
         if exact_only.contains(&ExactGraphModification::PyroGluFromGlutamine)
-            && modifications.len() > 1
+            && modifications.iter().any(|modification| {
+                modification.unimod_id != Some(28)
+                    && modification.site != ModificationAttachmentSite::CTerm
+            })
         {
-            return conflict("pyro-Glu formation consumes the N-terminal amine");
+            return conflict(
+                "pyro-Glu formation consumes the N-terminal amine and glutamine side chain",
+            );
+        }
+        if exact_only
+            .iter()
+            .filter(|kind| **kind == ExactGraphModification::PyroGluFromGlutamine)
+            .count()
+            > 1
+        {
+            return conflict("more than one pyro-Glu modification");
         }
         let epsilon_occupants = modifications
             .iter()
             .filter(|modification| {
                 modification.site == ModificationAttachmentSite::Residue
-                    && matches!(modification.unimod_id, Some(1 | 34 | 36 | 37 | 121))
+                    && matches!(
+                        modification.unimod_id,
+                        Some(1 | 34 | 36 | 37 | 121 | 737 | 2016)
+                    )
             })
             .count();
         if residue == 'K' && epsilon_occupants > 1 {
@@ -1693,6 +1730,62 @@ mod tests {
                 error.contains("not supported"),
                 "UniMod:{id} on {residue}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn failed_modification_batch_is_atomic_and_retry_does_not_duplicate_shift() {
+        let mut graph = modified('K', &[request(1, Residue, 0)]).unwrap();
+        let before = graph.clone();
+        let shift = ResidueModificationRequest {
+            unimod_id: None,
+            site: CTerm,
+            residue_index: 0,
+            mass_delta: 12.345,
+        };
+        assert!(graph
+            .apply_modifications(&[shift, request(121, Residue, 0)])
+            .is_err());
+        assert_eq!(graph, before);
+        graph.apply_modifications(&[shift]).unwrap();
+        let mut expected = before;
+        expected.add_mass_delta_modification(shift.mass_delta);
+        assert_eq!(graph, expected);
+    }
+
+    #[test]
+    fn pyro_glu_accepts_independent_cterm_shift_in_either_order() {
+        let pyro = request(28, NTerm, 0);
+        let shift = ResidueModificationRequest {
+            unimod_id: None,
+            site: CTerm,
+            residue_index: 0,
+            mass_delta: 12.345,
+        };
+        let forward = modified('Q', &[pyro, shift]).unwrap();
+        assert_eq!(forward, modified('Q', &[shift, pyro]).unwrap());
+        let mut expected = modified('Q', &[pyro]).unwrap();
+        expected.add_mass_delta_modification(shift.mass_delta);
+        assert_eq!(forward, expected);
+        assert!(modified('Q', &[pyro, pyro]).is_err());
+        assert!(modified('Q', &[pyro, request(1, NTerm, 0)]).is_err());
+    }
+
+    #[test]
+    fn tmt_side_chain_conflicts_but_nterm_label_is_independent() {
+        for label in [737, 2016] {
+            for ids in [[label, 121], [121, label]] {
+                let requests = ids.map(|id| request(id, Residue, 0));
+                assert!(modified('K', &requests)
+                    .unwrap_err()
+                    .contains("conflicting"));
+            }
+            for requests in [
+                [request(label, NTerm, 0), request(121, Residue, 0)],
+                [request(121, Residue, 0), request(label, NTerm, 0)],
+            ] {
+                assert!(modified('K', &requests).is_ok());
+            }
         }
     }
 

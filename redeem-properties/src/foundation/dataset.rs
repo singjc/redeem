@@ -1979,6 +1979,9 @@ mod tests {
             "PEPTIDEK[UNIMOD:267]",
             "PEPTIDEK[UNIMOD:34][UNIMOD:36]",
             "PEPTIDEK[UNIMOD:1][UNIMOD:121]",
+            "K[UNIMOD:121][UNIMOD:2016]AA",
+            "K[UNIMOD:2016][UNIMOD:121]AA",
+            "K[UNIMOD:121][UNIMOD:737]AA",
             "[UNIMOD:1][UNIMOD:28]QPEPK",
         ] {
             let error = format!("{:#}", parse_modified_peptide(raw).unwrap_err());
@@ -1988,6 +1991,9 @@ mod tests {
                 "{raw}: {error}"
             );
         }
+        // A terminal label and a side-chain remnant occupy distinct amines.
+        assert!(parse_modified_peptide("[UNIMOD:2016]-K[UNIMOD:121]AA").is_ok());
+        assert!(parse_modified_peptide("[UNIMOD:737]-K[UNIMOD:121]AA").is_ok());
         // Legacy behavior is unchanged: oxidation on W still loads (pseudo fallback).
         assert!(parse_modified_peptide("PEW[UNIMOD:35]K").is_ok());
     }

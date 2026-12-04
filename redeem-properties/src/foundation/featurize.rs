@@ -282,6 +282,40 @@ impl PeptideGraphFeaturizer {
                 );
             }
 
+            if let Some(modification) = peptide
+                .modifications
+                .iter()
+                .find(|modification| modification.residue_index >= residues.len())
+            {
+                candle_core::bail!(
+                    "modification residue index {} is outside peptide {} (length {})",
+                    modification.residue_index,
+                    peptide.sequence,
+                    residues.len()
+                );
+            }
+            if let Some(modification) =
+                peptide
+                    .modifications
+                    .iter()
+                    .find(|modification| match modification.site {
+                        FoundationModificationSite::Residue(index) => {
+                            index != modification.residue_index
+                        }
+                        FoundationModificationSite::NTerm => modification.residue_index != 0,
+                        FoundationModificationSite::CTerm => {
+                            modification.residue_index + 1 != residues.len()
+                        }
+                    })
+            {
+                candle_core::bail!(
+                    "modification site {:?} does not match residue index {} in peptide {}",
+                    modification.site,
+                    modification.residue_index,
+                    peptide.sequence
+                );
+            }
+
             for (residue_idx, residue) in residues.iter().copied().enumerate() {
                 let mut graph = residue_graph(residue).ok_or_else(|| {
                     candle_core::Error::Msg(format!("unsupported amino acid '{residue}'"))
@@ -462,5 +496,52 @@ mod legacy_parity_tests {
             hash, 0xffe8_0d73_7cc1_69c0,
             "legacy digest drifted: {hash:#018x}"
         );
+    }
+}
+
+#[cfg(test)]
+mod placement_regression_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_modification_positions_before_grouping() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
+        let cases = [
+            ("K", FoundationModificationSite::Residue(1), 1, 121),
+            ("KA", FoundationModificationSite::Residue(1), 0, 121),
+            ("KQ", FoundationModificationSite::NTerm, 1, 28),
+            ("KA", FoundationModificationSite::CTerm, 0, 1),
+            (
+                "K",
+                FoundationModificationSite::Residue(usize::MAX),
+                usize::MAX,
+                121,
+            ),
+        ];
+        for (sequence, site, index, id) in cases {
+            let input = PeptidoformInput {
+                sequence: sequence.into(),
+                modifications: vec![FoundationModification::unimod(
+                    site,
+                    index,
+                    id,
+                    super::super::chemistry::common_unimod_definition(id)
+                        .unwrap()
+                        .mass_delta,
+                )],
+            };
+            let error = featurizer.featurize_data(&[input]).unwrap_err().to_string();
+            assert!(error.contains("modification"), "{sequence}: {error}");
+        }
+        let valid = PeptidoformInput {
+            sequence: "K".into(),
+            modifications: vec![FoundationModification::unimod(
+                FoundationModificationSite::Residue(0),
+                0,
+                121,
+                114.042927,
+            )],
+        };
+        assert!(featurizer.featurize_data(&[valid]).is_ok());
     }
 }
