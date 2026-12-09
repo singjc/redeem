@@ -30,6 +30,9 @@ use super::normalization::{
 use super::optimizer::{FoundationAdamW, FoundationAdamWConfig};
 use super::runtime::{FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig};
 use super::spectrum::FoundationSpectrum;
+use super::telemetry::{
+    FoundationTelemetryConfig, FoundationTelemetryWriter, TelemetryEpochContext,
+};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
 use serde::{Deserialize, Serialize};
@@ -125,6 +128,11 @@ pub struct FoundationTrainingConfig {
     /// cosine with the total gradient. `None` = off (all historical runs).
     #[serde(default)]
     pub term_gradient_probe_every: Option<usize>,
+    /// Opt-in per-epoch telemetry dump (`<output>/telemetry/epoch_NNN.json`) for external
+    /// dashboards: weight histograms, fixed Validation predictions, embeddings, and inverse
+    /// spectrum-to-peptide cases. `None` = off (all historical runs).
+    #[serde(default)]
+    pub telemetry: Option<FoundationTelemetryConfig>,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -190,6 +198,7 @@ impl Default for FoundationTrainingConfig {
             save_epoch_checkpoints: false,
             resume_from_epoch: None,
             term_gradient_probe_every: None,
+            telemetry: None,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -250,6 +259,9 @@ impl FoundationTrainingConfig {
             if !(max_norm > 0.0 && max_norm.is_finite()) {
                 anyhow::bail!("foundation max_gradient_norm must be positive and finite");
             }
+        }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.validate()?;
         }
         if self.term_gradient_probe_every == Some(0) {
             anyhow::bail!("foundation term_gradient_probe_every must be positive when set");
@@ -760,6 +772,17 @@ pub fn train_foundation_model(
         "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\n",
     )?;
 
+    let telemetry = match training.telemetry.clone() {
+        Some(config) => Some(FoundationTelemetryWriter::new(
+            output_dir,
+            config,
+            &corpus.records,
+            &validation_indices,
+            training.batch_size,
+        )?),
+        None => None,
+    };
+
     let mut best_validation_loss = f64::INFINITY;
     let mut patience_reference_loss = f64::INFINITY;
     let mut best_forward_score = f64::INFINITY;
@@ -887,6 +910,25 @@ pub fn train_foundation_model(
             completed_epochs,
             validation_metrics,
         )?;
+        if let Some(writer) = telemetry
+            .as_ref()
+            .filter(|writer| writer.should_write(completed_epochs))
+        {
+            let context = TelemetryEpochContext {
+                epoch: completed_epochs,
+                global_update,
+                learning_rate: scheduled_learning_rate(&training, global_update, planned_updates),
+            };
+            match writer.write_epoch(&model, &corpus.records, context, &device) {
+                Ok(path) => eprintln!(
+                    "foundation_telemetry epoch={completed_epochs} file={}",
+                    path.display()
+                ),
+                Err(error) => eprintln!(
+                    "foundation_telemetry_warning epoch={completed_epochs} error={error:#}"
+                ),
+            }
+        }
         if training.save_epoch_checkpoints {
             let metadata = checkpoint_metadata(
                 model_config.clone(),
@@ -3224,5 +3266,57 @@ mod tests {
             .all_vars()
             .iter()
             .any(|var| grads.get(var.as_tensor()).is_some()));
+    }
+
+    /// The telemetry dump runs every lane (forward, embeddings, inverse, generation,
+    /// weights) on a tiny model and publishes parseable JSON without a partial file.
+    #[test]
+    fn telemetry_writer_dumps_every_lane_for_fixed_samples() {
+        let model = tiny_distillation_model(1, 1);
+        let mut records = spectrum_records();
+        records[0].ccs = Some(420.0);
+        let dir = std::env::temp_dir().join(format!("redeem_telemetry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = FoundationTelemetryConfig {
+            generation_records: 1,
+            retrieval_top_k: 2,
+            ..FoundationTelemetryConfig::default()
+        };
+        let writer = FoundationTelemetryWriter::new(&dir, config, &records, &[0, 1], 4).unwrap();
+        assert!(writer.should_write(1));
+        let context = TelemetryEpochContext {
+            epoch: 1,
+            global_update: 7,
+            learning_rate: 1.0e-4,
+        };
+        let path = writer
+            .write_epoch(&model, &records, context, &Device::Cpu)
+            .unwrap();
+        assert_eq!(path, dir.join("telemetry/epoch_001.json"));
+        assert!(!dir.join("telemetry/epoch_001.json.partial").exists());
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["schema"], "redeem.foundation.telemetry/v1");
+        assert_eq!(json["global_update"], 7);
+        assert_eq!(json["errors"].as_array().unwrap().len(), 0);
+        assert!(json["weights"].as_array().unwrap().len() > 10);
+        let forward = json["forward"].as_array().unwrap();
+        assert_eq!(forward.len(), 2);
+        assert_eq!(forward[0]["peptidoform"], "PEPTIDEK");
+        assert_eq!(forward[0]["ccs_target"], 420.0);
+        assert!(forward[0]["rt_pred"].is_number());
+        assert_eq!(forward[0]["ms2_predicted"].as_array().unwrap().len(), 7);
+        let matrices = json["forward_embeddings"]["matrices"].as_array().unwrap();
+        assert_eq!(matrices[1][0], "contrastive");
+        assert_eq!(matrices[1][1].as_array().unwrap().len(), 2);
+        let inverse = json["inverse"].as_array().unwrap();
+        assert_eq!(inverse.len(), 2);
+        let rank = inverse[0]["retrieval_rank"].as_u64().unwrap();
+        assert!((1..=2).contains(&rank));
+        assert_eq!(inverse[0]["retrieval_top_k"].as_array().unwrap().len(), 2);
+        assert!(inverse[0]["nll"].is_number());
+        assert!(inverse[0]["generated_exact"].is_boolean() || inverse[0]["generated"].is_null());
+        assert!(inverse[1]["generated_exact"].is_null());
+        assert_eq!(inverse[1]["peaks"].as_array().unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

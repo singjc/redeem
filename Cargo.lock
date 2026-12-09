@@ -3204,6 +3204,7 @@ dependencies = [
  "reqwest",
  "rustyms",
  "serde",
+ "serde_json",
  "serde_yaml",
  "sysinfo",
  "tqdm",
