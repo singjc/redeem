@@ -125,6 +125,8 @@ def test_backfill_then_incremental_sync(tmp_path, storage_mode):
     plain = tmp_path / "plain"
     write_run(run, epochs=2, telemetry=True)
     write_run(plain, epochs=3, telemetry=False)
+    # An old run from before validation_metrics.tsv: its history alone is logged.
+    (plain / "validation_metrics.tsv").unlink()
     args = ["--project", "demo", "--trackio-dir", str(trackio_dir), "--projector-dir",
             str(tmp_path / "projector"), str(run), f"legacy={plain}"]
     assert run_sync(args, storage_mode) == 0
@@ -138,6 +140,8 @@ def test_backfill_then_incremental_sync(tmp_path, storage_mode):
         assert key in names["run_demo_1"], key
     assert "metrics/retrieval_mrr" not in names["run_demo_1"]  # blank cells are skipped
     assert "weights/global_l2" not in names["legacy"]
+    assert "loss/train_total" in names["legacy"]
+    assert not any(key.startswith("metrics/") for key in names["legacy"])
     epoch_dir = tmp_path / "projector/run_demo_1/epoch_002"
     assert (epoch_dir / "projector_config.pbtxt").exists()
     if importlib.util.find_spec("tensorboard") is not None:

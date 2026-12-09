@@ -103,14 +103,17 @@ def telemetry_epochs(run_dir: Path) -> dict[int, Path]:
 
 
 def run_config(run_dir: Path) -> dict:
-    path = run_dir / "training.yaml"
+    """Flattened `training.yaml`, or `training_config.json` in packaged models."""
     config = {"run_dir": str(run_dir)}
-    if not path.exists():
-        return config
     try:
-        import yaml
+        if (run_dir / "training.yaml").exists():
+            import yaml
 
-        raw = yaml.safe_load(path.read_text()) or {}
+            raw = yaml.safe_load((run_dir / "training.yaml").read_text()) or {}
+        elif (run_dir / "training_config.json").exists():
+            raw = json.loads((run_dir / "training_config.json").read_text())
+        else:
+            return config
     except Exception:  # config is informative only
         return config
     flat: dict = {}
@@ -739,8 +742,11 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     validation = read_tsv(run_dir / "validation_metrics.tsv")
     telemetry = telemetry_epochs(run_dir)
     # An epoch's history row precedes its validation row and telemetry file; wait for the
-    # validation row so a curve is never logged half-filled.
-    ready_scalars = sorted(e for e in history if e in validation and e not in scalars_done)
+    # validation row so a curve is never logged half-filled. Runs from before
+    # `validation_metrics.tsv` existed (or packaged models) log their history alone.
+    has_validation = (run_dir / "validation_metrics.tsv").exists()
+    ready_scalars = sorted(e for e in history
+                           if (e in validation or not has_validation) and e not in scalars_done)
     ready_telemetry = sorted(e for e in telemetry if e not in telemetry_done)
     if not ready_scalars and not ready_telemetry:
         return 0
