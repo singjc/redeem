@@ -53,6 +53,10 @@ venv/bin/python scripts/telemetry/foundation_trackio_sync.py --project redeem-fo
   so reruns and restarts only add new epochs. Runs without telemetry still get all curves,
   so finished runs can be backfilled.
 - `--follow` polls every `--interval` seconds (default 120).
+- Backfill of older runs: any output directory with `training_history.tsv` works. Runs
+  without `validation_metrics.tsv` (older binaries, packaged models) get their loss curves
+  only; the config comes from `training.yaml` or `training_config.json`. Runs trained
+  without `telemetry:` have no weight, sample, embedding or inverse panels.
 - `--projector-dir DIR` also writes TensorBoard Embedding Projector files
   (Projector tab) for an interactive 3D embedding view, one directory per
   `<run>/epoch_NNN`. If `tensorboard` is installed in the sync venv, each epoch
