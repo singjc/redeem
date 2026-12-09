@@ -4,6 +4,7 @@ Run: python -m pytest scripts/telemetry/test_foundation_trackio_sync.py
 (needs trackio, numpy, matplotlib; plotly optional).
 """
 
+import argparse
 import importlib.util
 import json
 import os
@@ -137,7 +138,12 @@ def test_backfill_then_incremental_sync(tmp_path, storage_mode):
         assert key in names["run_demo_1"], key
     assert "metrics/retrieval_mrr" not in names["run_demo_1"]  # blank cells are skipped
     assert "weights/global_l2" not in names["legacy"]
-    assert (tmp_path / "projector/run_demo_1/epoch_002/projector_config.pbtxt").exists()
+    epoch_dir = tmp_path / "projector/run_demo_1/epoch_002"
+    assert (epoch_dir / "projector_config.pbtxt").exists()
+    if importlib.util.find_spec("tensorboard") is not None:
+        assert list(epoch_dir.glob("events.out.tfevents.*"))  # a run TensorBoard can list
+    state_files = list((trackio_dir / "redeem_sync_state").glob("*.json"))
+    assert len(state_files) == 2 and not list((trackio_dir / "redeem_sync_state").glob("*.partial"))
 
     # A rerun logs nothing new; a new epoch logs exactly that epoch.
     database = sqlite3.connect(trackio_dir / "demo.db")
@@ -150,3 +156,72 @@ def test_backfill_then_incremental_sync(tmp_path, storage_mode):
         "SELECT step FROM metrics WHERE run_name='run_demo_1'")}
     assert steps == {1, 2, 3}
     assert database.execute("SELECT COUNT(*) FROM metrics").fetchone()[0] == before + 2
+
+
+def test_read_tsv_ignores_a_row_without_its_newline(tmp_path):
+    path = tmp_path / "history.tsv"
+    # Every tab of epoch 2 is written, but its last value and newline are not.
+    path.write_text("epoch\ttrain_total\tvalidation_total\n1\t0.5\t0.6\n2\t0.4\t")
+    assert set(sync.read_tsv(path)) == {1}
+    path.write_text("epoch\ttrain_total\tvalidation_total\n1\t0.5\t0.6\n2\t0.4\t0.45\n")
+    assert sync.read_tsv(path)[2]["validation_total"] == pytest.approx(0.45)
+    path.write_text("epoch\ttrain")  # header still being written
+    assert sync.read_tsv(path) == {}
+
+
+def test_one_dimensional_embeddings_still_plot():
+    cases = [{"peptidoform": f"P{i}", "length": 5 + i, "rt_target": float(i)} for i in range(4)]
+    coords, ratio = sync.pca(np.arange(4.0).reshape(4, 1))
+    assert coords.shape == (4, 2) and np.all(coords[:, 1] == 0) and ratio.shape == (2,)
+    matrix = np.arange(4.0).reshape(4, 1).tolist()
+    assert sync.embedding_scatter(matrix, cases, "length", "t") is not None
+    assert sync.paired_embedding_scatter(matrix, matrix, cases) is not None
+
+
+def test_state_paths_do_not_collide(tmp_path):
+    assert sync.state_path(tmp_path, "a__b", "c") != sync.state_path(tmp_path, "a", "b__c")
+
+
+def test_legacy_state_is_adopted_once(tmp_path):
+    legacy = tmp_path / "demo__run1.json"
+    legacy.write_text(json.dumps({"run_dir": "/r", "scalars": [1, 2], "telemetry": [1]}))
+    state_file, state = sync.load_state(tmp_path, "demo", "run1")
+    assert state["scalars"] == [1, 2] and state["project"] == "demo"
+    assert state_file.exists() and not legacy.exists()
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_failed_generation_counts_against_rates():
+    cases = [
+        {"peptidoform": "PEPTIDEK", "length": 8, "generated_exact": True,
+         "generated_il_equivalent": True, "generated": "PEPTIDEK", "generation_attempted": True},
+        {"peptidoform": "PEPTLDEK", "length": 8, "generated_exact": False,
+         "generated_il_equivalent": False, "generated": None, "generation_attempted": True,
+         "generation_error": "no EOS within 64 tokens"},
+        {"peptidoform": "SAMPLER", "length": 7, "generated_exact": None,
+         "generated_il_equivalent": None, "generation_attempted": False},
+    ]
+    args = argparse.Namespace(inverse_images=0, tolerance_da=0.02)
+    payload = sync.inverse_payload({"inverse": cases}, args)
+    assert payload["inverse/generation_exact"] == pytest.approx(0.5)
+    assert payload["inverse/generation_il_equivalent"] == pytest.approx(0.5)
+    assert payload["inverse/generation_failed"] == pytest.approx(0.5)
+    assert sync.generated_label(cases[1]) == "failed: no EOS within 64 tokens"
+    assert sync.fmt_cosine(0.0) == 0.0
+
+
+def test_only_data_loss_warnings_block_the_checkpoint():
+    import warnings
+
+    def caught(message):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter("always")
+            warnings.warn(message)
+        return records[0]
+
+    assert sync.is_trackio_loss_warning(caught(
+        "trackio failed to flush metric logs for run 'x': disk full. User code will continue, "
+        "but this batch could not be persisted."))
+    assert sync.is_trackio_loss_warning(caught(
+        "Could not flush all logs within 30s. Some data may be buffered locally."))
+    assert not sync.is_trackio_loss_warning(caught("trackio.log() skipped metric 'x': bad"))

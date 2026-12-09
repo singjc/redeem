@@ -108,6 +108,8 @@ pub(crate) struct FoundationTelemetryWriter {
     forward: Vec<usize>,
     inverse: Vec<usize>,
     batch_size: usize,
+    /// Validation's MS2 cosine epsilon, so sample cosines match `ms2_cosine_similarity`.
+    cosine_epsilon: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,8 +197,12 @@ struct InverseCase {
     generated: Option<String>,
     generated_sequence: Option<String>,
     generated_modifications: Option<Vec<Modification>>,
+    /// `None` when not decoded; `Some(false)` also for failed decodes.
     generated_exact: Option<bool>,
     generated_il_equivalent: Option<bool>,
+    generation_attempted: bool,
+    /// Decoder error for a failed attempt.
+    generation_error: Option<String>,
     peak_count: usize,
     /// Most intense observed peaks as `[m/z, intensity]`, sorted by m/z.
     peaks: Vec<(f32, f32)>,
@@ -216,6 +222,7 @@ impl FoundationTelemetryWriter {
         records: &[FoundationTrainingRecord],
         validation_indices: &[usize],
         batch_size: usize,
+        cosine_epsilon: f64,
     ) -> Result<Self> {
         config.validate()?;
         let directory = output_dir.join("telemetry");
@@ -241,6 +248,7 @@ impl FoundationTelemetryWriter {
             forward,
             inverse,
             batch_size: batch_size.max(2),
+            cosine_epsilon,
         })
     }
 
@@ -324,8 +332,12 @@ impl FoundationTelemetryWriter {
             }
             for ((&index, record), prediction) in chunk.iter().zip(&owned).zip(&predictions) {
                 let with_matrices = cases.len() < self.config.ms2_examples;
-                let (ms2_cosine, ms2_points, observed, predicted) =
-                    ms2_comparison(record, prediction.ms2.as_deref(), with_matrices);
+                let (ms2_cosine, ms2_points, observed, predicted) = ms2_comparison(
+                    record,
+                    prediction.ms2.as_deref(),
+                    with_matrices,
+                    self.cosine_epsilon,
+                );
                 cases.push(ForwardCase {
                     record_index: index,
                     peptidoform: canonical_peptidoform_label(&record.peptidoform),
@@ -421,9 +433,16 @@ impl FoundationTelemetryWriter {
                 &labels,
                 self.config.retrieval_top_k,
             );
-            let generated = (position < self.config.generation_records)
-                .then(|| model.generate_peptide(record).ok())
-                .flatten();
+            // A failed decode (no EOS within max_tokens, no valid token) is a wrong
+            // answer, not a missing one: it counts against the generation rates.
+            let attempt =
+                (position < self.config.generation_records).then(|| model.generate_peptide(record));
+            let generation_attempted = attempt.is_some();
+            let generation_error = attempt
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .map(|error| format!("{error:#}"));
+            let generated = attempt.and_then(Result::ok);
             let spectrum = FoundationSpectrum::from_training_record(record)
                 .context("telemetry inverse record lost its spectrum")?;
             let mut peaks = spectrum
@@ -449,12 +468,18 @@ impl FoundationTelemetryWriter {
                     .filter(|value| value.is_finite()),
                 retrieval_rank,
                 retrieval_top_k,
-                generated_exact: generated
-                    .as_ref()
-                    .map(|peptide| peptide.sequence == record.peptidoform.sequence),
-                generated_il_equivalent: generated
-                    .as_ref()
-                    .map(|peptide| il_equivalent(&peptide.sequence, &record.peptidoform.sequence)),
+                generated_exact: generation_attempted.then(|| {
+                    generated
+                        .as_ref()
+                        .is_some_and(|peptide| peptide.sequence == record.peptidoform.sequence)
+                }),
+                generated_il_equivalent: generation_attempted.then(|| {
+                    generated.as_ref().is_some_and(|peptide| {
+                        il_equivalent(&peptide.sequence, &record.peptidoform.sequence)
+                    })
+                }),
+                generation_attempted,
+                generation_error,
                 generated: generated.as_ref().map(canonical_peptidoform_label),
                 generated_sequence: generated.as_ref().map(|peptide| peptide.sequence.clone()),
                 generated_modifications: generated.as_ref().map(modifications),
@@ -526,6 +551,7 @@ fn ms2_comparison(
     record: &FoundationTrainingRecord,
     predicted: Option<&[Vec<f32>]>,
     with_matrices: bool,
+    cosine_epsilon: f64,
 ) -> Ms2Comparison {
     let Some(predicted) = predicted.filter(|rows| !rows.is_empty()) else {
         return (None, 0, None, None);
@@ -561,9 +587,13 @@ fn ms2_comparison(
         observed_norm += t * t;
         points += 1;
     }
-    let denominator = predicted_norm.sqrt() * observed_norm.sqrt();
-    let cosine = (denominator > 0.0 && denominator.is_finite())
-        .then(|| (dot / denominator).clamp(-1.0, 1.0));
+    // Same rule as the Validation metric (`accumulate_forward_metrics`): epsilon in both
+    // norms, so an all-zero prediction scores 0 instead of being dropped.
+    let denominator =
+        (predicted_norm + cosine_epsilon).sqrt() * (observed_norm + cosine_epsilon).sqrt();
+    let cosine = (points > 0 && denominator > 0.0 && denominator.is_finite())
+        .then(|| (dot / denominator).clamp(-1.0, 1.0))
+        .filter(|cosine| cosine.is_finite());
     if !with_matrices {
         return (cosine, points, None, None);
     }
@@ -781,6 +811,38 @@ mod tests {
         assert_eq!(top[0].peptidoform, "B");
         let (rank, _) = retrieval(1, &spectra, &peptides, &labels, 2);
         assert_eq!(rank, Some(2));
+    }
+
+    #[test]
+    fn ms2_cosine_matches_validation_rule_for_zero_predictions() {
+        use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
+        let record = FoundationTrainingRecord {
+            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            retention_time: RetentionTimeLabels::default(),
+            ccs: None,
+            fragments: vec![FragmentTarget {
+                cleavage_index: 1,
+                channel: 0,
+                intensity: 1.0,
+                product_mz: None,
+            }],
+            observed_spectrum_peaks: Vec::new(),
+            context: TrainingContext::default(),
+            run_id: None,
+        };
+        let zeros = vec![vec![0.0f32; 8]; 7];
+        let (cosine, points, observed, predicted) =
+            ms2_comparison(&record, Some(zeros.as_slice()), true, 1.0e-8);
+        assert_eq!(cosine, Some(0.0));
+        assert_eq!(points, 1);
+        assert_eq!(observed.unwrap(), vec![(1, 0, 1.0)]);
+        assert_eq!(predicted.unwrap().len(), 7);
+        let mut aligned = zeros.clone();
+        aligned[1][0] = 0.5;
+        let (cosine, _, observed, _) =
+            ms2_comparison(&record, Some(aligned.as_slice()), false, 1.0e-8);
+        assert!((cosine.unwrap() - 1.0).abs() < 1.0e-6);
+        assert!(observed.is_none());
     }
 
     #[test]

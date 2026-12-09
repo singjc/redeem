@@ -54,7 +54,13 @@ venv/bin/python scripts/telemetry/foundation_trackio_sync.py --project redeem-fo
   so finished runs can be backfilled.
 - `--follow` polls every `--interval` seconds (default 120).
 - `--projector-dir DIR` also writes TensorBoard Embedding Projector files
-  (`tensorboard --logdir DIR`, Projector tab) for an interactive 3D embedding view.
+  (Projector tab) for an interactive 3D embedding view, one directory per
+  `<run>/epoch_NNN`. If `tensorboard` is installed in the sync venv, each epoch
+  directory gets an empty event file so `tensorboard --logdir DIR` lists every epoch as a
+  run. Otherwise open one epoch: `tensorboard --logdir DIR/<run>/epoch_NNN`.
+- The checkpoint advances only after Trackio has flushed an epoch without a data-loss
+  warning; otherwise the epochs are retried on the next poll, so a crash never loses one
+  (at worst a step is logged twice).
 
 Dashboard keys:
 
@@ -65,7 +71,7 @@ Dashboard keys:
 | `weights/*`, `weights_l2/*`, `weights_l2_change/*`, `weights_hist/*` | global and per-module L2 norm, relative change since the previous telemetry epoch, histograms of the largest tensors |
 | `sample/*`, `val/*` | sample RT/CCS MAE, MS2 cosine; predicted-vs-target scatters (hover shows the peptidoform); MS2 observed-vs-predicted mirror plots |
 | `embeddings/*` | PCA of pooled encoder and contrastive embeddings (colored by RT and length); paired spectrum/peptide projections |
-| `inverse/*` | sample top-1/top-5/MRR, NLL, generation exact and I/L-equivalent rates, a table of all inverse cases (true peptide, rank, top-k, generated), annotated spectra (peaks explained by the true vs generated peptide) |
+| `inverse/*` | sample top-1/top-5/MRR, NLL, generation exact, I/L-equivalent and failed-decode rates (failed decodes count as wrong), a table of all inverse cases (true peptide, rank, top-k, generated), annotated spectra (peaks explained by the true vs generated peptide) |
 
 ## 3. View
 
@@ -76,11 +82,13 @@ laptop with `ssh -L 7860:127.0.0.1:7860 <that-login-node>` and open http://127.0
 
 To share a URL instead, create a free Hugging Face account and run
 `trackio sync --project redeem-foundation --space-id <user>/redeem-trackio --private`
-(or pass `--space-id` to the sync script).
+(or pass `--space-id` to the sync script, which creates the Space as private). Trackio
+does not change the visibility of an existing Space, so check that one yourself.
 
 ## Tests
 
 ```bash
+venv/bin/python -m pip install pytest
 venv/bin/python -m pytest scripts/telemetry/test_foundation_trackio_sync.py
 cargo test -p redeem-properties --lib telemetry
 ```

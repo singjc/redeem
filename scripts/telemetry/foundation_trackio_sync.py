@@ -34,6 +34,7 @@ or run `TRACKIO_DIR=... trackio show --project redeem-foundation`. Sync state is
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -41,6 +42,7 @@ import os
 import re
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -67,14 +69,18 @@ def read_tsv(path: Path) -> dict[int, dict[str, float | None]]:
     rows: dict[int, dict[str, float | None]] = {}
     if not path.exists():
         return rows
-    lines = path.read_text().splitlines()
+    lines = path.read_text().splitlines(keepends=True)
     if not lines:
         return rows
-    header = lines[0].split("\t")
+    if not lines[-1].endswith("\n"):
+        lines.pop()  # the writer has not finished this row (it may already have every tab)
+    if not lines:
+        return rows
+    header = lines[0].rstrip("\r\n").split("\t")
     for line in lines[1:]:
-        cells = line.split("\t")
+        cells = line.rstrip("\r\n").split("\t")
         if len(cells) != len(header):
-            continue  # a row still being written
+            continue
         row = {}
         for key, cell in zip(header, cells):
             try:
@@ -236,11 +242,18 @@ def scatter(points, x_key, y_key, color_key, title, x_label, y_label, identity=F
 
 
 def pca(matrix: np.ndarray, components: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Projection on the first `components` PCs. Missing PCs (a one-column embedding,
+    `contrastive_dim=1`) are zero-padded so callers can always unpack two coordinates."""
     centered = matrix - matrix.mean(axis=0, keepdims=True)
     _, singular, vt = np.linalg.svd(centered, full_matrices=False)
     variance = singular**2
     ratio = variance[:components] / max(variance.sum(), 1e-12)
-    return centered @ vt[:components].T, ratio
+    coords = centered @ vt[:components].T
+    missing = components - coords.shape[1]
+    if missing > 0:
+        coords = np.pad(coords, ((0, 0), (0, missing)))
+        ratio = np.pad(ratio, (0, missing))
+    return coords, ratio
 
 
 def embedding_scatter(matrix, cases, color_key, title):
@@ -438,6 +451,19 @@ def inverse_mirror(case: dict, tolerance_da: float):
 # ----------------------------------------------------------------------------- telemetry
 
 
+def fmt_cosine(value) -> float:
+    """Rounded cosine for a table cell; NaN only when missing (0.0 is a real score)."""
+    return float("nan") if value is None else round(value, 4)
+
+
+def generated_label(case: dict) -> str:
+    if case.get("generated"):
+        return case["generated"]
+    if case.get("generation_error"):
+        return f"failed: {case['generation_error']}"
+    return ""
+
+
 def module_group(name: str, depth: int) -> str:
     return ".".join(name.split(".")[:depth])
 
@@ -516,7 +542,7 @@ def forward_payload(data: dict, args) -> dict:
             image = ms2_mirror(case, channels)
             if image is not None:
                 rows.append([case["peptidoform"], case.get("charge") or 0, case["length"],
-                             round(case.get("ms2_cosine") or float("nan"), 4), image])
+                             fmt_cosine(case.get("ms2_cosine")), image])
     if rows:
         payload["val/ms2_examples"] = trackio.Table(
             columns=["peptidoform", "charge", "length", "cosine", "mirror"], data=rows)
@@ -550,11 +576,14 @@ def inverse_payload(data: dict, args) -> dict:
     nlls = [c["nll"] for c in cases if c.get("nll") is not None]
     if nlls:
         payload["inverse/sample_nll"] = float(np.mean(nlls))
+    # A failed decode is reported as generated_exact=False, so it stays in the denominator.
     generated = [c for c in cases if c.get("generated_exact") is not None]
     if generated:
-        payload["inverse/generation_exact"] = float(np.mean([c["generated_exact"] for c in generated]))
+        payload["inverse/generation_exact"] = float(np.mean([bool(c["generated_exact"]) for c in generated]))
         payload["inverse/generation_il_equivalent"] = float(
-            np.mean([c["generated_il_equivalent"] for c in generated]))
+            np.mean([bool(c.get("generated_il_equivalent")) for c in generated]))
+        payload["inverse/generation_failed"] = float(
+            np.mean([c.get("generation_error") is not None for c in generated]))
     plot = scatter(cases, "length", "nll", "charge", "Inverse NLL by length", "length", "NLL")
     if plot is not None:
         payload["inverse/nll_by_length"] = plot
@@ -563,7 +592,7 @@ def inverse_payload(data: dict, args) -> dict:
         top = "; ".join(f"{c['peptidoform']} ({c['score']:.3f})" for c in case.get("retrieval_top_k") or [])
         rows.append([index, case["peptidoform"], case.get("charge") or 0, case["length"],
                      round(case["nll"], 4) if case.get("nll") is not None else float("nan"),
-                     case.get("retrieval_rank") or 0, top, case.get("generated") or "",
+                     case.get("retrieval_rank") or 0, top, generated_label(case),
                      "" if case.get("generated_exact") is None else str(case["generated_exact"])])
     payload["inverse/cases"] = trackio.Table(
         columns=["case", "true", "charge", "length", "nll", "rank", "top_k", "generated", "exact"],
@@ -577,7 +606,7 @@ def inverse_payload(data: dict, args) -> dict:
         image, true_explained, gen_explained = inverse_mirror(case, args.tolerance_da)
         if image is None:
             continue
-        image_rows.append([index, case["peptidoform"], case.get("generated") or "",
+        image_rows.append([index, case["peptidoform"], generated_label(case),
                            str(case["generated_exact"]), case.get("retrieval_rank") or 0,
                            round(true_explained, 3),
                            round(gen_explained, 3) if gen_explained is not None else float("nan"),
@@ -595,9 +624,13 @@ def inverse_payload(data: dict, args) -> dict:
 
 
 def write_projector(data: dict, run_name: str, epoch: int, root: Path) -> None:
-    """TensorBoard Embedding Projector files (`tensorboard --logdir root`)."""
+    """TensorBoard Embedding Projector files. TensorBoard only discovers nested runs that
+    hold an event file, so one is written when `tensorboard` is installed; then
+    `tensorboard --logdir root` lists every `<run>/epoch_NNN`. Without it, point
+    `--logdir` at a single epoch directory."""
     directory = root / run_name / f"epoch_{epoch:03d}"
     directory.mkdir(parents=True, exist_ok=True)
+    register_tensorboard_run(directory)
     blocks = []
     for section, cases_key in (("forward_embeddings", "forward"), ("inverse_embeddings", "inverse")):
         cases = data.get(cases_key) or []
@@ -615,6 +648,17 @@ def write_projector(data: dict, run_name: str, epoch: int, root: Path) -> None:
                 f'embeddings {{\n  tensor_name: "{stem}"\n  tensor_path: "{stem}.tsv"\n'
                 f'  metadata_path: "{stem}_metadata.tsv"\n}}\n')
     (directory / "projector_config.pbtxt").write_text("".join(blocks))
+
+
+def register_tensorboard_run(directory: Path) -> None:
+    if any(directory.glob("events.out.tfevents.*")):
+        return
+    try:
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+    except ImportError:
+        return
+    writer = EventFileWriter(str(directory))
+    writer.close()
 
 
 def telemetry_payload(path: Path, previous_path: Path | None, args, run_name: str) -> dict:
@@ -639,19 +683,55 @@ def telemetry_payload(path: Path, previous_path: Path | None, args, run_name: st
 
 
 def state_path(state_dir: Path, project: str, name: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{project}__{name}")
-    return state_dir / f"{safe}.json"
+    """Checkpoint file for one (project, run). The readable prefix is lossy, so the
+    hash of the structured pair keeps distinct pairs apart (`a__b`/`c` vs `a`/`b__c`)."""
+    readable = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{project}__{name}")[:80]
+    digest = hashlib.sha256(json.dumps([project, name]).encode()).hexdigest()[:16]
+    return state_dir / f"{readable}__{digest}.json"
+
+
+def load_state(state_dir: Path, project: str, name: str) -> tuple[Path, dict]:
+    state_file = state_path(state_dir, project, name)
+    if state_file.exists():
+        return state_file, json.loads(state_file.read_text())
+    # Checkpoints from before the hashed names. They hold no project, so adopt one only
+    # once: it is renamed to the new name.
+    legacy = state_dir / (re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{project}__{name}") + ".json")
+    if legacy.exists():
+        state = json.loads(legacy.read_text())
+        state.update(project=project, name=name)
+        write_state(state_file, state)
+        legacy.unlink()
+        return state_file, state
+    return state_file, {}
+
+
+def write_state(state_file: Path, state: dict) -> None:
+    """Atomic replace, so an interrupted write keeps the previous checkpoint."""
+    partial = state_file.with_name(f"{state_file.name}.{os.getpid()}.partial")
+    partial.write_text(json.dumps(state))
+    os.replace(partial, state_file)
+
+
+# Trackio's non-fatal warnings that mean logged records may not have reached storage.
+# Others (a skipped metric, no GPU, ...) repeat on every retry, so they must not block.
+TRACKIO_LOSS_WARNING = re.compile(
+    r"could not be persisted|could be lost|may be dropped|could not flush|"
+    r"failed to flush|failed to process metrics|may be buffered locally", re.IGNORECASE)
+
+
+def is_trackio_loss_warning(warning: warnings.WarningMessage) -> bool:
+    return bool(TRACKIO_LOSS_WARNING.search(str(warning.message)))
 
 
 def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     import trackio
 
-    state_file = state_path(state_dir, args.project, name)
-    state = json.loads(state_file.read_text()) if state_file.exists() else {}
+    state_file, state = load_state(state_dir, args.project, name)
     if state.get("run_dir") not in (None, str(run_dir)):
         print(f"[{name}] state belongs to {state['run_dir']}; use another --name", file=sys.stderr)
         return 0
-    state["run_dir"] = str(run_dir)
+    state.update(run_dir=str(run_dir), project=args.project, name=name)
     scalars_done = set(state.get("scalars", []))
     telemetry_done = set(state.get("telemetry", []))
 
@@ -665,28 +745,42 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     if not ready_scalars and not ready_telemetry:
         return 0
 
-    trackio.init(project=args.project, name=name, group=args.group, config=run_config(run_dir),
-                 resume="allow", space_id=args.space_id)
-    logged = 0
-    try:
-        all_telemetry = sorted(telemetry)
-        for epoch in sorted(set(ready_scalars) | set(ready_telemetry)):
-            if epoch in ready_scalars:
-                trackio.log(scalar_payload(history.get(epoch), validation.get(epoch)), step=epoch)
-                scalars_done.add(epoch)
-            if epoch in ready_telemetry:
-                earlier = [e for e in all_telemetry if e < epoch]
-                previous = telemetry[earlier[-1]] if earlier else None
-                try:
-                    trackio.log(telemetry_payload(telemetry[epoch], previous, args, name), step=epoch)
-                except (ValueError, KeyError, json.JSONDecodeError) as error:
-                    print(f"[{name}] skipped telemetry epoch {epoch}: {error}", file=sys.stderr)
-                telemetry_done.add(epoch)
-            logged += 1
-            state["scalars"], state["telemetry"] = sorted(scalars_done), sorted(telemetry_done)
-            state_file.write_text(json.dumps(state))
-    finally:
-        trackio.finish()
+    # `trackio.log` only queues records for a background sender, and Trackio reports a
+    # failed write as a warning rather than an exception. So the checkpoint advances only
+    # after `finish()` has flushed the queue without a data-loss warning. Otherwise the
+    # epochs are retried next time. A retry can repeat a step that did persist, but an
+    # epoch is never lost.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        trackio.init(project=args.project, name=name, group=args.group, config=run_config(run_dir),
+                     resume="allow", space_id=args.space_id,
+                     private=True if args.space_id else None)
+        logged = 0
+        try:
+            all_telemetry = sorted(telemetry)
+            for epoch in sorted(set(ready_scalars) | set(ready_telemetry)):
+                if epoch in ready_scalars:
+                    trackio.log(scalar_payload(history.get(epoch), validation.get(epoch)), step=epoch)
+                    scalars_done.add(epoch)
+                if epoch in ready_telemetry:
+                    earlier = [e for e in all_telemetry if e < epoch]
+                    previous = telemetry[earlier[-1]] if earlier else None
+                    try:
+                        trackio.log(telemetry_payload(telemetry[epoch], previous, args, name), step=epoch)
+                    except (ValueError, KeyError, json.JSONDecodeError) as error:
+                        print(f"[{name}] skipped telemetry epoch {epoch}: {error}", file=sys.stderr)
+                    telemetry_done.add(epoch)
+                logged += 1
+        finally:
+            trackio.finish()
+    for warning in caught:
+        print(f"[{name}] warning: {warning.message}", file=sys.stderr)
+    if any(is_trackio_loss_warning(warning) for warning in caught):
+        print(f"[{name}] Trackio reported a write problem; not advancing the checkpoint, "
+              "will retry", file=sys.stderr)
+        return 0
+    state["scalars"], state["telemetry"] = sorted(scalars_done), sorted(telemetry_done)
+    write_state(state_file, state)
     print(f"[{name}] logged {logged} epoch(s): scalars={ready_scalars} telemetry={ready_telemetry}")
     return logged
 

@@ -772,16 +772,23 @@ pub fn train_foundation_model(
         "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\n",
     )?;
 
-    let telemetry = match training.telemetry.clone() {
-        Some(config) => Some(FoundationTelemetryWriter::new(
+    // `training.validate()` already rejected a bad telemetry config, so a failure here is
+    // I/O (for example creating `telemetry/`). Telemetry is diagnostic only: warn and
+    // train without it rather than abort after the output headers were written.
+    let telemetry = training.telemetry.clone().and_then(|config| {
+        FoundationTelemetryWriter::new(
             output_dir,
             config,
             &corpus.records,
             &validation_indices,
             training.batch_size,
-        )?),
-        None => None,
-    };
+            training.ms2_loss.cosine_epsilon,
+        )
+        .map_err(|error| {
+            eprintln!("foundation_telemetry_warning disabled: {error:#}");
+        })
+        .ok()
+    });
 
     let mut best_validation_loss = f64::INFINITY;
     let mut patience_reference_loss = f64::INFINITY;
@@ -3282,7 +3289,8 @@ mod tests {
             retrieval_top_k: 2,
             ..FoundationTelemetryConfig::default()
         };
-        let writer = FoundationTelemetryWriter::new(&dir, config, &records, &[0, 1], 4).unwrap();
+        let writer =
+            FoundationTelemetryWriter::new(&dir, config, &records, &[0, 1], 4, 1.0e-8).unwrap();
         assert!(writer.should_write(1));
         let context = TelemetryEpochContext {
             epoch: 1,
@@ -3314,7 +3322,14 @@ mod tests {
         assert!((1..=2).contains(&rank));
         assert_eq!(inverse[0]["retrieval_top_k"].as_array().unwrap().len(), 2);
         assert!(inverse[0]["nll"].is_number());
-        assert!(inverse[0]["generated_exact"].is_boolean() || inverse[0]["generated"].is_null());
+        // Attempted decodes always report exactness (a failed decode counts as false).
+        assert_eq!(inverse[0]["generation_attempted"], true);
+        assert!(inverse[0]["generated_exact"].is_boolean());
+        assert_eq!(
+            inverse[0]["generated"].is_null(),
+            inverse[0]["generation_error"].is_string()
+        );
+        assert_eq!(inverse[1]["generation_attempted"], false);
         assert!(inverse[1]["generated_exact"].is_null());
         assert_eq!(inverse[1]["peaks"].as_array().unwrap().len(), 4);
         let _ = fs::remove_dir_all(&dir);
