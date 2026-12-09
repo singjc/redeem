@@ -40,6 +40,7 @@ pub mod rt_harmonization;
 pub mod runtime;
 pub mod spectrum;
 pub mod split;
+pub mod telemetry;
 pub mod training;
 
 pub use andes::{AndesFoundationBridgeError, AndesPeptideForm, foundation_peptidoform_from_andes_form};
