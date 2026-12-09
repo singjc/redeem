@@ -186,7 +186,11 @@ def interactive(fig_builder, fallback_builder):
         import plotly  # noqa: F401
     except ImportError:
         return fallback_builder()
-    html = fig_builder().to_html(include_plotlyjs="cdn", full_html=False)
+    fig = fig_builder()
+    # The dashboard shows HTML in narrow iframes: fill them instead of a fixed size.
+    fig.update_layout(autosize=True, margin=dict(l=50, r=20, t=50, b=45), title_font_size=13)
+    html = fig.to_html(include_plotlyjs="cdn", full_html=False, default_width="100%",
+                       default_height="390px", config={"responsive": True, "displaylogo": False})
     return trackio.Html(html)
 
 
@@ -214,8 +218,7 @@ def scatter(points, x_key, y_key, color_key, title, x_label, y_label, identity=F
             low, high = float(min(xs.min(), ys.min())), float(max(xs.max(), ys.max()))
             fig.add_trace(go.Scatter(x=[low, high], y=[low, high], mode="lines",
                                      line=dict(color="gray", dash="dash"), showlegend=False))
-        fig.update_layout(title=title, xaxis_title=x_label, yaxis_title=y_label,
-                          width=620, height=480, showlegend=False)
+        fig.update_layout(title=title, xaxis_title=x_label, yaxis_title=y_label, showlegend=False)
         return fig
 
     def png():
@@ -250,8 +253,8 @@ def embedding_scatter(matrix, cases, color_key, title):
          "peptidoform": case.get("peptidoform", "")}
         for (x, y), case in zip(coords, cases)
     ]
-    return scatter(points, "pc1", "pc2", color_key,
-                   f"{title} (PC1 {ratio[0]:.0%}, PC2 {ratio[1]:.0%})", "PC1", "PC2")
+    return scatter(points, "pc1", "pc2", color_key, title,
+                   f"PC1 ({ratio[0]:.0%} var)", f"PC2 ({ratio[1]:.0%} var)")
 
 
 def paired_embedding_scatter(peptides, spectra, cases):
@@ -264,7 +267,8 @@ def paired_embedding_scatter(peptides, spectra, cases):
     coords, ratio = pca(np.vstack([norm(peptides), norm(spectra)]))
     n = peptides.shape[0]
     labels = [c.get("peptidoform", "") for c in cases]
-    title = f"Spectrum vs peptide projections (PC1 {ratio[0]:.0%}, PC2 {ratio[1]:.0%})"
+    title = "Spectrum vs peptide projections"
+    x_label, y_label = f"PC1 ({ratio[0]:.0%} var)", f"PC2 ({ratio[1]:.0%} var)"
 
     def plotly_fig():
         import plotly.graph_objects as go
@@ -280,7 +284,8 @@ def paired_embedding_scatter(peptides, spectra, cases):
                                  text=labels, marker=dict(symbol="circle", size=7)))
         fig.add_trace(go.Scatter(x=coords[n:, 0], y=coords[n:, 1], mode="markers", name="spectrum",
                                  text=labels, marker=dict(symbol="x", size=7)))
-        fig.update_layout(title=title, width=620, height=480)
+        fig.update_layout(title=title, xaxis_title=x_label, yaxis_title=y_label,
+                          legend=dict(orientation="h", y=-0.2))
         return fig
 
     def png():
@@ -292,7 +297,7 @@ def paired_embedding_scatter(peptides, spectra, cases):
         ax.scatter(coords[:n, 0], coords[:n, 1], s=12, label="peptide")
         ax.scatter(coords[n:, 0], coords[n:, 1], s=12, marker="x", label="spectrum")
         ax.legend()
-        ax.set(title=title, xlabel="PC1", ylabel="PC2")
+        ax.set(title=title, xlabel=x_label, ylabel=y_label)
         return figure_image(fig)
 
     return interactive(plotly_fig, png)
@@ -516,12 +521,12 @@ def forward_payload(data: dict, args) -> dict:
         payload["val/ms2_examples"] = trackio.Table(
             columns=["peptidoform", "charge", "length", "cosine", "mirror"], data=rows)
     embeddings = dict((data.get("forward_embeddings") or {}).get("matrices") or [])
-    for name, title in (("encoder", "Pooled encoder embedding"),
-                        ("contrastive", "Contrastive peptide projection")):
+    for name, title in (("encoder", "Encoder embedding"),
+                        ("contrastive", "Contrastive projection")):
         matrix = embeddings.get(name)
         if matrix and len(matrix) == len(cases):
             for color in ("rt_target", "length"):
-                plot = embedding_scatter(matrix, cases, color, f"{title} by {color}")
+                plot = embedding_scatter(matrix, cases, color, f"{title} by {color.replace('_target', '')}")
                 if plot is not None:
                     payload[f"embeddings/{name}_by_{color}"] = plot
     return payload
@@ -555,7 +560,7 @@ def inverse_payload(data: dict, args) -> dict:
         payload["inverse/nll_by_length"] = plot
     rows = []
     for index, case in enumerate(cases):
-        top = "<br>".join(f"{c['peptidoform']} ({c['score']:.3f})" for c in case.get("retrieval_top_k") or [])
+        top = "; ".join(f"{c['peptidoform']} ({c['score']:.3f})" for c in case.get("retrieval_top_k") or [])
         rows.append([index, case["peptidoform"], case.get("charge") or 0, case["length"],
                      round(case["nll"], 4) if case.get("nll") is not None else float("nan"),
                      case.get("retrieval_rank") or 0, top, case.get("generated") or "",
@@ -736,6 +741,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--serve", type=int, default=None, metavar="PORT",
                         help="also serve the dashboard on 127.0.0.1:PORT (implies --follow)")
     args = parser.parse_args(argv)
+    sys.stdout.reconfigure(line_buffering=True)  # progress is visible under nohup/tmux logs
 
     if args.trackio_dir:
         already = sys.modules.get("trackio.utils")
