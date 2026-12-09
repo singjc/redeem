@@ -107,15 +107,18 @@ def test_fragment_ions_match_known_b_and_y_masses():
     assert ions["y2++"] == pytest.approx(138.5813, abs=1e-3)
 
 
-def run_sync(args):
+def run_sync(args, storage_mode):
     """Each sync in a fresh interpreter: trackio fixes TRACKIO_DIR at import."""
+    env = dict(os.environ, TRACKIO_STORAGE_MODE=storage_mode)
     result = subprocess.run([sys.executable, str(HERE / "foundation_trackio_sync.py"), *args],
-                            capture_output=True, text=True, timeout=300)
+                            capture_output=True, text=True, timeout=300, env=env)
     assert result.returncode == 0, result.stderr[-3000:]
     return 0
 
 
-def test_backfill_then_incremental_sync(tmp_path):
+# "jsonl" is what Trackio picks on NFS/GPFS: fragments that the sync script must import.
+@pytest.mark.parametrize("storage_mode", ["sqlite", "jsonl"])
+def test_backfill_then_incremental_sync(tmp_path, storage_mode):
     trackio_dir = tmp_path / "trackio"
     run = tmp_path / "run_demo_1" / "model"
     plain = tmp_path / "plain"
@@ -123,7 +126,7 @@ def test_backfill_then_incremental_sync(tmp_path):
     write_run(plain, epochs=3, telemetry=False)
     args = ["--project", "demo", "--trackio-dir", str(trackio_dir), "--projector-dir",
             str(tmp_path / "projector"), str(run), f"legacy={plain}"]
-    assert run_sync(args) == 0
+    assert run_sync(args, storage_mode) == 0
     names = metric_names(trackio_dir, "demo")
     assert set(names) == {"run_demo_1", "legacy"}
     for key in ("loss/train_total", "metrics/rt_mae_native", "weights/global_l2",
@@ -139,10 +142,10 @@ def test_backfill_then_incremental_sync(tmp_path):
     # A rerun logs nothing new; a new epoch logs exactly that epoch.
     database = sqlite3.connect(trackio_dir / "demo.db")
     before = database.execute("SELECT COUNT(*) FROM metrics").fetchone()[0]
-    assert run_sync(args) == 0
+    assert run_sync(args, storage_mode) == 0
     assert database.execute("SELECT COUNT(*) FROM metrics").fetchone()[0] == before
     write_run(run, epochs=3, telemetry=True)
-    assert run_sync(args) == 0
+    assert run_sync(args, storage_mode) == 0
     steps = {row[0] for row in database.execute(
         "SELECT step FROM metrics WHERE run_name='run_demo_1'")}
     assert steps == {1, 2, 3}

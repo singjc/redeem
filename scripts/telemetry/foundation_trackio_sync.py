@@ -686,6 +686,20 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     return logged
 
 
+def import_inbox() -> None:
+    """On network filesystems (NFS, GPFS, Lustre) Trackio logs to append-only JSONL
+    fragments that only a dashboard imports. Import them here too, so the project
+    database is current even when no dashboard is running. Imports are idempotent."""
+    try:
+        from trackio import fragments
+
+        imported = fragments.import_inbox_dir()
+        if imported:
+            print(f"imported {imported} record(s) from the trackio inbox")
+    except Exception as error:  # the dashboard importer will retry
+        print(f"trackio inbox import failed: {error!r}", file=sys.stderr)
+
+
 def parse_runs(values: list[str]) -> list[tuple[str, Path]]:
     runs = []
     for value in values:
@@ -752,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{name}] sync failed: {error!r}", file=sys.stderr)
                 if not args.follow:
                     raise
+        import_inbox()
         if not args.follow:
             return 0
         time.sleep(args.interval)
