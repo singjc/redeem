@@ -431,10 +431,12 @@ fn load_foundation_run(
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
-    let corpus = load_foundation_corpus(&source.corpus)?;
+    let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
+    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    corpus.apply_acquisition_context();
     Ok((benchmark, corpus.records))
 }
 
@@ -562,10 +564,12 @@ pub fn train_foundation_model(
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
-    let corpus = load_foundation_corpus(&source.corpus)?;
+    let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
+    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    corpus.apply_acquisition_context();
 
     let train_indices = partition_indices(&benchmark, FoundationPartition::Train);
     let validation_indices = partition_indices(&benchmark, FoundationPartition::Validation);
