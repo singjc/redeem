@@ -7,7 +7,9 @@ use super::config::{
     FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
 };
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, GraphMessageLayer, PeptideTransformerBlock, Linear, linear};
+use super::layers::{
+    linear, FoundationLayerNorm, GraphMessageLayer, Linear, PeptideTransformerBlock,
+};
 use candle_core::{DType, Module, Result, Tensor};
 use candle_nn::{self as nn, Embedding, VarBuilder};
 
