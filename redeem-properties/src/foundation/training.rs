@@ -713,14 +713,12 @@ pub fn train_foundation_model(
         let mut fitted =
             build_train_consensus_supervision(&corpus.records, &corpus.provenance, &eligible)?;
         // Consensus targets are fitted on every eligible TRAIN record; examples whose
-        // representative peptide cannot be featurized are dropped.
-        let before = fitted.examples.len();
-        fitted
-            .examples
-            .retain(|example| fits_encoder(example.representative_index));
+        // representative peptide cannot be featurized are dropped and the example metadata
+        // (summary counts, mean weight, fingerprint) is recomputed for the retained set.
+        fitted.retain_examples(&fits_encoder);
         eprintln!(
             "foundation_mobility_consensus_overlength_skipped examples={}",
-            before - fitted.examples.len()
+            fitted.dropped_examples
         );
         if fitted.examples.is_empty() {
             anyhow::bail!("TRAIN produced no source-aware mobility consensus examples");
@@ -762,10 +760,13 @@ pub fn train_foundation_model(
         )?),
         FoundationTrainingStrategy::Joint => None,
     };
+    // Execution planning counts only records the encoder can featurize: the live epoch order
+    // has `live_train_indices.len()` entries, so cycles, exposure reporting, the LR schedule and
+    // resume replay must not expect batches that filtering removed.
     let train_batches_per_epoch = match training.strategy {
-        FoundationTrainingStrategy::Joint => train_indices.len().div_ceil(training.batch_size),
+        FoundationTrainingStrategy::Joint => live_train_indices.len().div_ceil(training.batch_size),
         FoundationTrainingStrategy::ResearchCurriculum => {
-            research_curriculum_cycles(train_indices.len(), &training)
+            research_curriculum_cycles(live_train_indices.len(), &training)
         }
     }
     .min(training.max_train_batches_per_epoch.unwrap_or(usize::MAX));
@@ -1647,7 +1648,7 @@ fn write_mobility_consensus_provenance(
     fs::write(
         output_dir.join("mobility_consensus_summary.tsv"),
         format!(
-            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
+            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\ndropped_examples\t{}\n",
             supervision.raw_records,
             supervision.examples.len(),
             supervision.multisource_examples,
@@ -1655,6 +1656,7 @@ fn write_mobility_consensus_provenance(
             supervision.mean_weight,
             supervision.mean_abs_adjusted_delta_to_consensus,
             supervision.fingerprint,
+            supervision.dropped_examples,
         ),
     )?;
     Ok(())
