@@ -13,7 +13,19 @@
 //! usage:
 //!   foundation_f2_scorecard select RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV SEED PER_TASK > cohort.tsv
 //!   foundation_f2_scorecard score  RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv LABEL=CKPT...
+//!   foundation_f2_scorecard meta   RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv > meta.tsv
 //!   foundation_f2_scorecard --self-test
+//!
+//! `F2_STRATIFY=family`: `select` samples PER_TASK records per (dataset family, task), where the
+//! family is the source id without a trailing `_<rt|ms2|ccs>_<16 hex>` per-run suffix. Corpora with
+//! thousands of per-run sources then get one stratum per dataset. Unset = per source (historical).
+//!
+//! `F2_REMAP_INSTRUMENTS=1`: `score` maps each record's instrument to the checkpoint's own
+//! instrument vocabulary by name (unknown names -> id 0), so checkpoints trained on a different
+//! corpus are not fed untrained embedding rows. Unset = corpus ids as-is (historical).
+//!
+//! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
+//! instrument and precursor m/z, for stratified analysis of `score` output.
 //!
 //! `score` writes one row per (checkpoint, record, task).
 //! RT is reported in the harmonized coordinate (source-native models are mapped with the
@@ -28,7 +40,7 @@ use redeem_properties::foundation::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const EXCLUDED_PREFIX: usize = 2048;
 const MS2_CHANNELS: usize = 4;
@@ -75,6 +87,33 @@ fn sample(mut items: Vec<usize>, k: usize, rng: &mut Rng) -> Vec<usize> {
     items.truncate(k);
     items.sort_unstable();
     items
+}
+
+/// Dataset family of a source id: strips a trailing `_<rt|ms2|ccs>_<16 hex>` per-run suffix.
+fn source_family(source: &str) -> &str {
+    for kind in ["_rt_", "_ms2_", "_ccs_"] {
+        if let Some(pos) = source.rfind(kind) {
+            let tail = &source[pos + kind.len()..];
+            if tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return &source[..pos];
+            }
+        }
+    }
+    source
+}
+
+fn family_stratified() -> bool {
+    std::env::var("F2_STRATIFY").is_ok_and(|v| v == "family")
+}
+
+fn remap_instruments() -> bool {
+    std::env::var("F2_REMAP_INSTRUMENTS").is_ok_and(|v| v == "1")
+}
+
+/// Model instrument id for a corpus instrument name; 0 (unknown) when the model lacks it.
+fn model_instrument_id(model_names: &[String], name: Option<&str>) -> u32 {
+    name.and_then(|n| model_names.iter().position(|k| k.eq_ignore_ascii_case(n)))
+        .map_or(0, |i| i as u32)
 }
 
 fn has_rt(r: &FoundationTrainingRecord) -> bool {
@@ -186,7 +225,12 @@ fn select(args: &[String]) -> Result<()> {
     for &i in &validation[prefix..] {
         let r = &l.corpus.records[i];
         let source = l.corpus.provenance[i].source_id.clone();
-        let entry = pool.entry(source.clone()).or_default();
+        let stratum = if family_stratified() {
+            source_family(&source).to_string()
+        } else {
+            source.clone()
+        };
+        let entry = pool.entry(stratum).or_default();
         if has_rt(r) && l.transforms.contains_key(&source) {
             entry[0].push(i);
         }
@@ -204,6 +248,9 @@ fn select(args: &[String]) -> Result<()> {
     } else {
         println!("#seed\t{seed}\n#per_task\t{per_task}\n#partition\t{partition_name}");
     }
+    if family_stratified() {
+        println!("#stratify\tfamily");
+    }
     println!("#pool\tsource\trt\tccs\tms2");
     for (s, p) in &pool {
         println!("#pool\t{s}\t{}\t{}\t{}", p[0].len(), p[1].len(), p[2].len());
@@ -217,7 +264,7 @@ fn select(args: &[String]) -> Result<()> {
                 h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
             }
             for i in sample(p[t].clone(), per_task, &mut Rng(h)) {
-                println!("{name}\t{s}\t{i}");
+                println!("{name}\t{}\t{i}", l.corpus.provenance[i].source_id);
             }
         }
     }
@@ -225,14 +272,9 @@ fn select(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn score(args: &[String]) -> Result<()> {
-    anyhow::ensure!(
-        args.len() >= 6,
-        "score needs RUN SHA CORPUS BENCH COHORT LABEL=CKPT..."
-    );
-    let l = load(args)?;
-    let cohort_sha = sha256_file(&args[4])?;
-    println!("#cohort_sha256\t{cohort_sha}");
+/// Parse and validate a cohort file: every record must be in the scored partition, match its
+/// source and carry the task prerequisites. Returns task -> record indices in file order.
+fn read_cohort(l: &Loaded, path: &str) -> Result<BTreeMap<&'static str, Vec<usize>>> {
     let (partition, prefix, partition_name) = cohort_partition();
     if partition_name != "validation" {
         println!("#partition\t{partition_name}");
@@ -244,7 +286,7 @@ fn score(args: &[String]) -> Result<()> {
         .skip(prefix)
         .collect();
     let mut tasks: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
-    let text = std::fs::read_to_string(&args[4])?;
+    let text = std::fs::read_to_string(path)?;
     for line in text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.starts_with("task\t"))
@@ -278,6 +320,18 @@ fn score(args: &[String]) -> Result<()> {
         );
         tasks.entry(task).or_default().push(i);
     }
+    Ok(tasks)
+}
+
+fn score(args: &[String]) -> Result<()> {
+    anyhow::ensure!(
+        args.len() >= 6,
+        "score needs RUN SHA CORPUS BENCH COHORT LABEL=CKPT..."
+    );
+    let l = load(args)?;
+    let cohort_sha = sha256_file(&args[4])?;
+    println!("#cohort_sha256\t{cohort_sha}");
+    let tasks = read_cohort(&l, &args[4])?;
     println!("label\ttask\tsource\tcorpus_record_index\ttarget\tprediction\tn_fragments");
     for spec in &args[5..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
@@ -294,11 +348,35 @@ fn score(args: &[String]) -> Result<()> {
             (m, o)
         };
         println!("#checkpoint\t{label}\t{ckpt}\t{objective:?}");
+        // Corpus instrument id -> this checkpoint's id (by name), when remapping is enabled.
+        let instrument_map: Option<Vec<u32>> = remap_instruments().then(|| {
+            l.corpus
+                .instrument_names
+                .iter()
+                .map(|n| model_instrument_id(model.instrument_names(), Some(n)))
+                .collect()
+        });
+        if let Some(map) = &instrument_map {
+            let known = map.iter().filter(|&&id| id != 0).count();
+            println!(
+                "#instrument_remap\t{label}\tcorpus_names={}\tknown_to_model={known}",
+                map.len()
+            );
+        }
         let mut predict_seconds = 0.0f64;
         let mut predicted_records = 0usize;
         for (task, indices) in &tasks {
             for chunk in indices.chunks(BATCH) {
-                let records: Vec<_> = chunk.iter().map(|&i| l.corpus.records[i].clone()).collect();
+                let mut records: Vec<_> =
+                    chunk.iter().map(|&i| l.corpus.records[i].clone()).collect();
+                if instrument_map.is_some() {
+                    for r in &mut records {
+                        r.context.instrument_id = Some(model_instrument_id(
+                            model.instrument_names(),
+                            r.context.instrument_name.as_deref(),
+                        ));
+                    }
+                }
                 let predict_start = std::time::Instant::now();
                 // (rt, ccs, ms2) per record
                 let preds: Vec<(Option<f32>, Option<f32>, Option<Vec<Vec<f32>>>)> = model
@@ -343,7 +421,80 @@ fn timing_enabled() -> bool {
     std::env::var("F2_TIMING").is_ok_and(|v| v == "1")
 }
 
+/// Per-record context for every cohort record (one row per record, not per task).
+fn meta(args: &[String]) -> Result<()> {
+    anyhow::ensure!(args.len() == 5, "meta needs RUN SHA CORPUS BENCH COHORT");
+    let l = load(args)?;
+    let tasks = read_cohort(&l, &args[4])?;
+    let records: BTreeSet<usize> = tasks.values().flatten().copied().collect();
+    println!("corpus_record_index\tsource\tsequence\tlength\tmodifications\tn_mods\tcharge\tnce\tinstrument\tprecursor_mz");
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "NA".to_string());
+    for i in records {
+        let r = &l.corpus.records[i];
+        let mods: Vec<String> = r
+            .peptidoform
+            .modifications
+            .iter()
+            .map(|m| {
+                let site = match m.site {
+                    redeem_properties::foundation::FoundationModificationSite::Residue(k) => {
+                        let aa = r
+                            .peptidoform
+                            .sequence
+                            .as_bytes()
+                            .get(k)
+                            .map_or('?', |&b| b as char);
+                        format!("{aa}{}", k + 1)
+                    }
+                    redeem_properties::foundation::FoundationModificationSite::NTerm => {
+                        "Nterm".to_string()
+                    }
+                    redeem_properties::foundation::FoundationModificationSite::CTerm => {
+                        "Cterm".to_string()
+                    }
+                };
+                match m.unimod_id {
+                    Some(u) => format!("{site}:UniMod:{u}"),
+                    None => format!("{site}:{:+.4}", m.mass_delta),
+                }
+            })
+            .collect();
+        println!(
+            "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            l.corpus.provenance[i].source_id,
+            r.peptidoform.sequence,
+            r.peptidoform.sequence.len(),
+            if mods.is_empty() {
+                "-".to_string()
+            } else {
+                mods.join(";")
+            },
+            mods.len(),
+            opt(r.context.charge.map(|v| v.to_string())),
+            opt(r.context.nce.map(|v| format!("{v:.2}"))),
+            opt(r.context.instrument_name.clone()),
+            opt(r.context.precursor_mz.map(|v| format!("{v:.5}"))),
+        );
+    }
+    println!("#F2_SCORECARD_META=COMPLETE");
+    Ok(())
+}
+
 fn self_test() {
+    assert_eq!(
+        source_family("v4_pxd030983_rt_0123456789abcdef"),
+        "v4_pxd030983"
+    );
+    assert_eq!(
+        source_family("v4_pxd004732_ms2_5f0f5d6fe376fe27"),
+        "v4_pxd004732"
+    );
+    assert_eq!(source_family("pxd058337_15spd_gpf"), "pxd058337_15spd_gpf");
+    assert_eq!(source_family("x_rt_short"), "x_rt_short");
+    let names = vec!["unknown".to_string(), "Q Exactive".to_string()];
+    assert_eq!(model_instrument_id(&names, Some("q exactive")), 1);
+    assert_eq!(model_instrument_id(&names, Some("Orbitrap Astral")), 0);
+    assert_eq!(model_instrument_id(&names, None), 0);
     let a = sample((0..100).collect(), 10, &mut Rng(7));
     let b = sample((0..100).collect(), 10, &mut Rng(7));
     assert_eq!(a, b);
@@ -392,6 +543,7 @@ fn main() -> Result<()> {
         }
         Some("select") => select(&args[1..]),
         Some("score") => score(&args[1..]),
-        _ => anyhow::bail!("usage: foundation_f2_scorecard select|score|--self-test ..."),
+        Some("meta") => meta(&args[1..]),
+        _ => anyhow::bail!("usage: foundation_f2_scorecard select|score|meta|--self-test ..."),
     }
 }
