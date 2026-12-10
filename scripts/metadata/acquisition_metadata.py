@@ -47,6 +47,8 @@ VENDOR_PATTERNS = [
     (re.compile(r"\bwaters\b"), "waters"),
     (re.compile(r"\bagilent\b"), "agilent"),
 ]
+# PSI-MS terms that name an instrument line rather than one model; resolved at series level.
+GENERIC_MODELS = {"Bruker Daltonics timsTOF series"}
 
 
 def normalize(name: str) -> str:
@@ -133,6 +135,8 @@ class Ontology:
         if is_missing(name):
             return Resolution()
         exact = self._match_one(name)
+        if exact and exact.model in GENERIC_MODELS:
+            return Resolution(None, exact.series, exact.vendor, (), "generic_series")
         if exact:
             return Resolution(exact, exact.series, exact.vendor, (exact.model,), "exact")
         parts = [p for p in re.split(r"\s*[/;,|]\s*|\s+and\s+", re.sub(r"NT=|AC=[^;]*", "", name)) if p.strip()]
@@ -179,9 +183,11 @@ FILENAME_RULES = [  # (regex on lowercase stem with separators kept, model or se
     (r"exploris|(?:^|[^a-z])expl\d*(?:[^a-z]|$)", "series:exploris"),
     (r"fusion", "series:tribrid"),
     (r"(?:^|[^a-z])elite(?:[^a-z]|$)", "Orbitrap Elite"),
-    (r"velos", "series:ltq_orbitrap"),
-    (r"timstof|tims[-_]?tof|\.d$|pasef", "series:timstof"),
-    (r"zenotof|zeno", "series:zenotof"),
+    (r"velos[-_ ]?pro", "Orbitrap Velos Pro"),
+    (r"velos", "LTQ Orbitrap Velos"),
+    (r"timstof|tims[-_]?tof|(?:^|[^a-z])tims\d|\.d$|pasef", "series:timstof"),
+    (r"zenotof|zeno|(?:^|[^0-9])7600(?:[^0-9]|$)", "series:zenotof"),
+    (r"(?:^|[^0-9])6600(?:[^0-9]|$)", "series:tripletof"),
     (r"tripletof|ttof", "series:tripletof"),
 ]
 
@@ -199,7 +205,9 @@ def filename_hint(ontology: Ontology, raw: str) -> Resolution:
 
 
 def consistent(hint: Resolution, project: list[Resolution]) -> bool:
-    """A filename hint is used only if it agrees with at least one PRIDE project instrument."""
+    """A filename hint is used only if it agrees with at least one PRIDE project instrument.
+
+    Vendor-only project entries (e.g. 'SCIEX instrument model') accept hints from that vendor."""
     if not project:
         return True
     for p in project:
@@ -207,14 +215,16 @@ def consistent(hint: Resolution, project: list[Resolution]) -> bool:
             return True
         if hint.series and p.series and hint.series == p.series:
             return True
+        if not p.model and not p.series and p.vendor and hint.vendor == p.vendor:
+            return True
     return False
 
 
-def refine(hint: Resolution, project: list[Resolution]) -> Resolution:
-    """Series-level hint + exactly one project model in that series -> that model."""
+def refine(hint: Resolution, project: list[Resolution], mentioned: list[Resolution] = ()) -> Resolution:
+    """Series-level hint + exactly one project/protocol-mentioned model in that series -> that model."""
     if hint.model or not hint.series:
         return hint
-    inside = {p.model.model: p for p in project if p.model and p.series == hint.series}
+    inside = {p.model.model: p for p in list(project) + list(mentioned) if p.model and p.series == hint.series}
     if len(inside) == 1:
         p = next(iter(inside.values()))
         return Resolution(p.model, p.series, p.vendor, p.candidates, hint.how + "+project")
@@ -248,10 +258,16 @@ def normalize_activation(value: str, ms2_analyzer: str = "") -> str:
     return ""
 
 
-def resolve_cid(activation: str, ms2_analyzer: str) -> str:
+def resolve_cid(activation: str, ms2_analyzer: str, vendor: str = "") -> str:
+    """Plain 'CID' -> beam_cid on TOF instruments; resonance_cid on Thermo (ion-trap CID; Orbitrap-only
+    Thermo instruments have no CID mode, so CID there always means the linear trap)."""
     if activation != "cid":
         return activation
-    return {"tof": "beam_cid", "ion_trap": "resonance_cid"}.get(ms2_analyzer, "cid")
+    if ms2_analyzer == "tof":
+        return "beam_cid"
+    if ms2_analyzer == "ion_trap" or vendor == "thermo":
+        return "resonance_cid"
+    return "cid"
 
 
 NCE_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)")
@@ -412,11 +428,13 @@ def majority(counter: Counter, index: int) -> tuple[str, float]:
 
 
 OUT_COLUMNS = [
-    "accession", "role", "raw_file", "rows", "instrument_model", "psi_ms", "vendor", "series", "ms2_analyzer",
+    "accession", "role", "raw_file", "rows", "fragment_rows", "instrument_model", "psi_ms", "vendor", "series",
+    "ms2_analyzer",
     "activation", "mobility", "faims", "nce", "nce_unit", "acquisition",
     "instrument_source", "instrument_confidence", "activation_source", "activation_confidence",
     "nce_source", "acquisition_source", "instrument_candidates", "evidence",
 ]
+DERIVED_COLUMNS = ["instrument", "acquisition", "fragmentation", "nce"]  # tuple layout of column_counts
 
 
 def survey_accession(args) -> tuple[list[dict], dict]:
@@ -437,10 +455,8 @@ def survey_accession(args) -> tuple[list[dict], dict]:
     text = " ".join(str(meta.get(k, "")) for k in ("sampleProcessingProtocol", "dataProcessingProtocol", "projectDescription"))
     proto = protocol_evidence(text, ontology)
     sdrf = read_sdrf(sorted((d / "reports").glob("*sdrf*"))) if (d / "reports").exists() else {}
-    prec = column_counts(d / "derived" / "training_precursors.tsv.gz",
-                         ["instrument", "acquisition", "fragmentation", "nce"])
-    frag = column_counts(d / "derived" / "training_fragments.tsv.gz", ["instrument", "fragmentation", "nce"]) \
-        if with_fragments else {}
+    prec = column_counts(d / "derived" / "training_precursors.tsv.gz", DERIVED_COLUMNS)
+    frag = column_counts(d / "derived" / "training_fragments.tsv.gz", DERIVED_COLUMNS) if with_fragments else {}
     raws = sorted(set(prec) | set(frag) | set(sdrf))
     summary = {
         "accession": accession, "role": role, "project_instruments": project_names,
@@ -479,7 +495,8 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     derived_inst, share = majority(prec + frag, 0)
     if derived_inst:
         ev.append(f"derived_instrument={derived_inst}({share:.2f})")
-    hint = refine(filename_hint(ontology, raw), project) if raw else Resolution()
+    mentioned = [m for m in (ontology.resolve(n) for n in proto["models"]) if m.resolved]
+    hint = refine(filename_hint(ontology, raw), project, mentioned) if raw else Resolution()
     if hint.resolved:
         ev.append(f"filename={hint.model.model if hint.model else hint.series}")
     if (sdrf_suspect and inst_src == "sdrf" and hint.resolved and project
@@ -497,8 +514,7 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         res, inst_src, inst_conf = project[0], "project_single", "medium"
     if not res.model and project_all.resolved and not res.resolved:
         res, inst_src, inst_conf = project_all, project_all.how, "low"
-    if not res.model and proto["models"]:
-        mentioned = [ontology.resolve(m) for m in proto["models"]]
+    if not res.model and mentioned:
         if project:
             mentioned = [m for m in mentioned if consistent(m, project)]
         if len(mentioned) == 1 and mentioned[0].model and not res.model and not res.series:
@@ -523,7 +539,8 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         ev.append(f"sdrf_activation={sd['activation']}")
         if act:
             act_src, act_conf = "sdrf", "high"
-    frag_act, frag_share = majority(frag + prec, 1 if frag else 2)
+    # Fragment tables carry per-spectrum activation; they come first when present.
+    frag_act, frag_share = majority(frag if majority(frag, 2)[0] else prec, 2)
     if frag_act:
         ev.append(f"derived_fragmentation={frag_act}({frag_share:.2f})")
     if not act and frag_act:
@@ -531,11 +548,11 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         if act:
             act_src, act_conf = "derived", "high" if frag_share > 0.95 else "medium"
     if not act and len(proto["activation"]) == 1:
-        act, act_src, act_conf = resolve_cid(proto["activation"][0], analyzer), "protocol_text", "low"
+        act, act_src, act_conf = resolve_cid(proto["activation"][0], analyzer, vendor), "protocol_text", "low"
     default_act = (model.activation if model else "") or attrs.get("activation", "")
     if not act and default_act:
         act, act_src, act_conf = default_act, "ontology_default", "low"
-    act = resolve_cid(act, analyzer)
+    act = resolve_cid(act, analyzer, vendor)
     if analyzer == "tof" and act == "hcd":
         act = "beam_cid"  # engines label Q-TOF/timsTOF collision-cell spectra 'HCD'; same physics
     # NCE.
@@ -544,7 +561,7 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         nce, unit = parse_nce(sd["nce"])
         ev.append(f"sdrf_nce={sd['nce']}")
         nce_src = "sdrf" if nce else ""
-    derived_nce, _ = majority(frag + prec, 2 if frag else 3)
+    derived_nce, _ = majority(frag + prec, 3)
     if not nce and derived_nce:
         nce, unit = parse_nce(derived_nce)
         nce_src = "derived" if nce else ""
@@ -552,7 +569,8 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         nce, unit, nce_src = proto["nce"], "nce", "protocol_text"
     # Acquisition.
     acq, acq_src = "", ""
-    for value, src in ((sd.get("acquisition", ""), "sdrf"), (majority(prec, 1)[0], "derived"),
+    for value, src in ((sd.get("acquisition", ""), "sdrf"), (majority(prec + frag, 1)[0], "derived"),
+                       (frag_act, "derived_fragmentation_column"),
                        (roles_row.get("acquisition", ""), "accession_roles")):
         a = normalize_acquisition(value)
         if a and "+" not in (value or "") and "+" not in a:
@@ -566,9 +584,9 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     faims = "yes" if sd.get("faims") or (proto["faims"] and analyzer in ("orbitrap", "astral")) else ""
     if faims and not sd.get("faims"):
         faims = "possible"  # protocol mentions FAIMS; not run-specific
-    rows = sum((prec + frag).values())
     return {
-        "accession": accession, "role": role, "raw_file": raw, "rows": rows,
+        "accession": accession, "role": role, "raw_file": raw, "rows": sum(prec.values()),
+        "fragment_rows": sum(frag.values()),
         "instrument_model": model.model if model else "", "psi_ms": model.psi_ms if model else "",
         "vendor": vendor, "series": series, "ms2_analyzer": analyzer, "activation": act, "mobility": mobility,
         "faims": faims, "nce": nce, "nce_unit": unit, "acquisition": acq,

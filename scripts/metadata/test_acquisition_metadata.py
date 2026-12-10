@@ -24,7 +24,8 @@ class ResolveNames(unittest.TestCase):
 
     def test_psi_ms_names_resolve_to_themselves(self):
         for model in ONT.models:
-            self.check(model, model)
+            if model not in am.GENERIC_MODELS:
+                self.check(model, model)
 
     def test_corpus_spellings(self):
         self.check("Q Exactive", "Q Exactive", "q_exactive", "thermo")
@@ -42,7 +43,7 @@ class ResolveNames(unittest.TestCase):
     def test_ambiguous_and_generic(self):
         self.check("Q Exactive/Q Exactive HF", None, "q_exactive", "thermo")
         self.check("SCIEX instrument model", None, "", "sciex")
-        self.check("Bruker Daltonics timsTOF series", "Bruker Daltonics timsTOF series", "timstof", "bruker")
+        self.check("Bruker Daltonics timsTOF series", None, "timstof", "bruker")
         self.check("Orbitrap Exploris 480; timsTOF Pro 2", None)
         for missing in ("", "NA", "not available", "instrument"):
             self.assertFalse(ONT.resolve(missing).model)
@@ -60,6 +61,11 @@ class Filenames(unittest.TestCase):
         self.assertEqual(self.hint("HeLa_200ng_Astral_nDIA"), "Orbitrap Astral")
         self.assertEqual(self.hint("20230101_E480_hela"), "Orbitrap Exploris 480")
         self.assertEqual(self.hint("sample_Slot1-1_1_123.d"), "timstof")
+        self.assertEqual(self.hint("20220917_TIMS01d_ErIt_SA_I943"), "timstof")
+        self.assertEqual(self.hint("fetal_gut_gel_velos_72.mgf"), "LTQ Orbitrap Velos")
+        self.assertEqual(self.hint("20220912_EMH_kidney_R2_7600_ZS_1_12"), "zenotof")
+        self.assertEqual(self.hint("20200903_EXPL7_LC12_f1"), "exploris")
+        self.assertEqual(self.hint("20200508_QE1_nLC1_GP"), "q_exactive")
         self.assertEqual(self.hint("plain_run_name"), "")
 
     def test_refine_with_project(self):
@@ -68,6 +74,14 @@ class Filenames(unittest.TestCase):
         self.assertEqual(r.model.model, "Q Exactive HF")
         self.assertTrue(am.consistent(r, project))
         self.assertFalse(am.consistent(am.filename_hint(ONT, "lumos_run"), project))
+        sciex = [ONT.resolve("SCIEX instrument model")]
+        zeno = am.refine(am.filename_hint(ONT, "x_7600_zs"), sciex, [ONT.resolve("ZenoTOF 7600")])
+        self.assertTrue(am.consistent(zeno, sciex))
+        self.assertEqual(zeno.model.model, "ZenoTOF 7600")
+        # Two candidate models in the hinted series: stay at series level.
+        tims = [ONT.resolve("Bruker Daltonics timsTOF series"), ONT.resolve("timsTOF SCP")]
+        r = am.refine(am.filename_hint(ONT, "tims01d_x"), tims, [ONT.resolve("timsTOF HT")])
+        self.assertEqual((r.model, r.series), (None, "timstof"))
 
 
 class Fields(unittest.TestCase):
@@ -80,6 +94,8 @@ class Fields(unittest.TestCase):
         self.assertEqual(am.normalize_activation("EThcD"), "ethcd")
         self.assertEqual(am.normalize_activation("ETD"), "etd")
         self.assertEqual(am.normalize_activation("not available"), "")
+        self.assertEqual(am.resolve_cid("cid", "orbitrap", "thermo"), "resonance_cid")
+        self.assertEqual(am.resolve_cid("cid", "", ""), "cid")
 
     def test_nce(self):
         self.assertEqual(am.parse_nce("25 NCE"), ("25", "nce"))
@@ -164,6 +180,23 @@ class Survey(unittest.TestCase):
             expl = by["20200903_expl7_lc12_f1"]
             self.assertEqual((expl["instrument_model"], expl["instrument_source"]),
                              ("Orbitrap Exploris 480", "filename_over_sdrf"))
+
+    def test_fragment_table_activation_and_row_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "PXD000003" / "derived"
+            d.mkdir(parents=True)
+            with gzip.open(d / "training_precursors.tsv.gz", "wt") as fh:
+                fh.write("raw_file\tinstrument\tacquisition\tfragmentation\tnce\n")
+                fh.write("r1\tOrbitrap Fusion Lumos\tDDA\t\t\n" * 2)
+            with gzip.open(d / "training_fragments.tsv.gz", "wt") as fh:
+                fh.write("scan\traw_file\tinstrument\tfragmentation\tnce\n")
+                fh.write("1\tr1\tOrbitrap Fusion Lumos\tCID\t35\n" * 3)
+            rows, _ = am.survey_accession(("PXD000003", "train", {}, tmp, True))
+            r = rows[0]
+            self.assertEqual((r["rows"], r["fragment_rows"]), (2, 3))
+            self.assertEqual((r["activation"], r["activation_source"], r["activation_confidence"]),
+                             ("resonance_cid", "derived", "high"))
+            self.assertEqual((r["nce"], r["acquisition"]), ("35", "DDA"))
 
     def test_tof_hcd_label_is_beam_cid(self):
         run = am.resolve_run(ONT, "A", "train", "x.d", {}, Counter({("timsTOF Pro", "DDA", "HCD", ""): 5}),
