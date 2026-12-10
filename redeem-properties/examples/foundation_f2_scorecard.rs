@@ -138,7 +138,14 @@ fn remap_instruments() -> bool {
 
 /// Model instrument id for a corpus instrument name; 0 (unknown) when the model lacks it.
 fn model_instrument_id(model_names: &[String], name: Option<&str>) -> u32 {
-    name.and_then(|n| model_names.iter().position(|k| k.eq_ignore_ascii_case(n)))
+    // Vocabulary ids are assigned to trimmed names (InstrumentVocabulary::id_for).
+    name.map(str::trim)
+        .filter(|n| !n.is_empty())
+        .and_then(|n| {
+            model_names
+                .iter()
+                .position(|k| k.trim().eq_ignore_ascii_case(n))
+        })
         .map_or(0, |i| i as u32)
 }
 
@@ -417,6 +424,7 @@ fn score(args: &[String]) -> Result<()> {
     if let Ok(path) = std::env::var("F2_META_OUT") {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
         write_meta(&l, &tasks, &mut f)?;
+        std::io::Write::flush(&mut f)?;
     }
     println!("label\ttask\tsource\tcorpus_record_index\ttarget\tprediction\tn_fragments");
     for spec in &args[5..] {
@@ -638,6 +646,8 @@ fn self_test() {
     assert_eq!(model_instrument_id(&names, Some("q exactive")), 1);
     assert_eq!(model_instrument_id(&names, Some("Orbitrap Astral")), 0);
     assert_eq!(model_instrument_id(&names, None), 0);
+    assert_eq!(model_instrument_id(&names, Some(" Q Exactive ")), 1);
+    assert_eq!(model_instrument_id(&names, Some("  ")), 0);
     let a = sample((0..100).collect(), 10, &mut Rng(7));
     let b = sample((0..100).collect(), 10, &mut Rng(7));
     assert_eq!(a, b);
