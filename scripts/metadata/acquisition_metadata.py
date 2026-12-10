@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""Structured acquisition metadata for ReDeeM foundation-model training data.
+
+Replaces free-text instrument names with structured, evidence-backed fields per raw file:
+
+    instrument_model (PSI-MS name), psi_ms, vendor, series, ms2_analyzer, activation,
+    mobility, faims, nce, nce_unit, acquisition
+
+each with the evidence source and a confidence level, so training can use coarse fields
+(vendor/series/analyzer/activation) when the exact model is unknown or ambiguous.
+
+Evidence, strongest first:
+  1. SDRF rows (comment[instrument], comment[dissociation method], comment[collision energy],
+     comment[ms2 mass analyzer], comment[proteomics data acquisition method]) per data file.
+  2. Per-row engine/derived columns of the PRIDE training views (instrument, fragmentation, nce,
+     acquisition) aggregated per raw file (MaxQuant msms.txt fragmentation is per scan).
+  3. Raw file name tokens (QE, HFX, Lumos, Exploris, Astral, timsTOF .d, ...), accepted only when
+     consistent with the PRIDE project instrument list.
+  4. PRIDE project metadata (instrument CV list) and protocol text (NCE, activation, FAIMS).
+  5. Ontology defaults for the resolved model/series (activation, analyzer, mobility).
+
+usage:
+  acquisition_metadata.py resolve NAME...                       # canonicalize instrument names
+  acquisition_metadata.py survey --pride-root DIR --roles TSV --out DIR [--workers N] [--no-fragments]
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ONTOLOGY_TSV = HERE / "instrument_ontology.tsv"
+MISSING = {"", "na", "n/a", "nan", "none", "not available", "not applicable", "unknown", "null"}
+VENDOR_PATTERNS = [
+    (re.compile(r"\b(thermo|finnigan)\b"), "thermo"),
+    (re.compile(r"\b(sciex|ab sciex|applied biosystems)\b"), "sciex"),
+    (re.compile(r"\bbruker\b"), "bruker"),
+    (re.compile(r"\bwaters\b"), "waters"),
+    (re.compile(r"\bagilent\b"), "agilent"),
+]
+
+
+def normalize(name: str) -> str:
+    """Lowercase, strip SDRF key=value wrappers, punctuation/underscores -> space."""
+    text = name or ""
+    m = re.search(r"NT=([^;]+)", text)
+    if m:
+        text = m.group(1)
+    text = text.lower().replace("+", " plus ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    text = re.sub(r"\bplus\b", "+", text)
+    return re.sub(r"\s+", " ", text).replace(" +", "+").strip()
+
+
+def is_missing(value) -> bool:
+    return value is None or normalize(str(value)) in MISSING or str(value).strip().lower() in MISSING
+
+
+@dataclass(frozen=True)
+class Model:
+    model: str
+    psi_ms: str
+    vendor: str
+    series: str
+    ms2_analyzer: str
+    activation: str
+    mobility: str
+
+
+@dataclass
+class Resolution:
+    """Instrument name resolution. model is None when only the series/vendor is known."""
+
+    model: Model | None = None
+    series: str = ""
+    vendor: str = ""
+    candidates: tuple[str, ...] = ()
+    how: str = "unresolved"
+
+    @property
+    def resolved(self) -> bool:
+        return self.model is not None or bool(self.series) or bool(self.vendor)
+
+
+class Ontology:
+    def __init__(self, path: Path = ONTOLOGY_TSV):
+        self.models: dict[str, Model] = {}
+        self.aliases: list[tuple[re.Pattern, Model, int]] = []
+        with open(path, encoding="utf-8") as fh:
+            rows = [l for l in fh if not l.startswith("#") and l.strip()]
+        reader = csv.DictReader(rows, delimiter="\t")
+        for r in reader:
+            m = Model(r["model"], r["psi_ms"], r["vendor"], r["series"], r["ms2_analyzer"],
+                      r["activation"], r["mobility"])
+            if m.model in self.models:
+                raise ValueError(f"duplicate model {m.model}")
+            self.models[m.model] = m
+            for alias in [re.escape(normalize(m.model))] + [a for a in r["aliases"].split("|") if a]:
+                self.aliases.append((re.compile(rf"^(?:{alias})$"), m, len(alias)))
+        self.by_series: dict[str, list[Model]] = defaultdict(list)
+        for m in self.models.values():
+            self.by_series[m.series].append(m)
+
+    def series_attrs(self, series: str) -> dict[str, str]:
+        """Attributes shared by every model of a series ('' when they differ)."""
+        models = self.by_series.get(series, [])
+        out = {}
+        for key in ("vendor", "ms2_analyzer", "activation", "mobility"):
+            values = {getattr(m, key) for m in models}
+            out[key] = values.pop() if len(values) == 1 else ""
+        return out
+
+    def _match_one(self, name: str) -> Model | None:
+        norm = normalize(name)
+        if not norm:
+            return None
+        best = None
+        for pattern, model, weight in self.aliases:
+            if pattern.match(norm) and (best is None or weight > best[1]):
+                best = (model, weight)
+        return best[0] if best else None
+
+    def resolve(self, name: str) -> Resolution:
+        if is_missing(name):
+            return Resolution()
+        exact = self._match_one(name)
+        if exact:
+            return Resolution(exact, exact.series, exact.vendor, (exact.model,), "exact")
+        parts = [p for p in re.split(r"\s*[/;,|]\s*|\s+and\s+", re.sub(r"NT=|AC=[^;]*", "", name)) if p.strip()]
+        if len(parts) > 1:
+            return self.combine([self.resolve(p) for p in parts], how="split")
+        norm = normalize(name)
+        for pattern, vendor in VENDOR_PATTERNS:
+            if pattern.search(norm):
+                series = "timstof" if "timstof" in norm else ""
+                return Resolution(None, series, vendor, (), "vendor_generic")
+        return Resolution(how="unresolved")
+
+    def combine(self, resolutions: list[Resolution], how: str) -> Resolution:
+        """Most specific common resolution of several candidates (same model > same series > vendor)."""
+        rs = [r for r in resolutions if r.resolved]
+        if not rs:
+            return Resolution(how="unresolved")
+        cands = tuple(sorted({c for r in rs for c in (r.candidates or ())}))
+        models = {r.model.model for r in rs if r.model}
+        if len(models) == 1 and all(r.model for r in rs):
+            m = rs[0].model
+            return Resolution(m, m.series, m.vendor, cands, how)
+        series = {r.series for r in rs}
+        vendors = {r.vendor for r in rs}
+        if len(series) == 1 and "" not in series:
+            s = series.pop()
+            return Resolution(None, s, vendors.pop() if len(vendors) == 1 else "", cands, how + ":series")
+        if len(vendors) == 1 and "" not in vendors:
+            return Resolution(None, "", vendors.pop(), cands, how + ":vendor")
+        return Resolution(None, "", "", cands, how + ":ambiguous")
+
+
+# ------------------------------------------------------------------ raw file name hints
+FILENAME_RULES = [  # (regex on lowercase stem with separators kept, model or series:<name>)
+    (r"(?:^|[^a-z])(?:qe[-_ ]?hf[-_ ]?x|hf[-_]?x|qehfx)(?:[^a-z]|$)", "Q Exactive HF-X"),
+    (r"(?:^|[^a-z])(?:qe[-_ ]?hf|qehf)(?:[^a-z]|$)", "Q Exactive HF"),
+    (r"(?:^|[^a-z])(?:qe[-_ ]?plus|qep)(?:[^a-z]|$)", "Q Exactive Plus"),
+    (r"(?:^|[^a-z])(?:exq\d*|qe\d*|qexactive)(?:[^a-z]|$)", "series:q_exactive"),
+    (r"lumos", "Orbitrap Fusion Lumos"),
+    (r"eclipse", "Orbitrap Eclipse"),
+    (r"ascend", "Orbitrap Ascend"),
+    (r"astral", "Orbitrap Astral"),
+    (r"exploris[-_ ]?480|(?:^|[^a-z0-9])e480(?:[^0-9]|$)", "Orbitrap Exploris 480"),
+    (r"exploris", "series:exploris"),
+    (r"fusion", "series:tribrid"),
+    (r"(?:^|[^a-z])elite(?:[^a-z]|$)", "Orbitrap Elite"),
+    (r"velos", "series:ltq_orbitrap"),
+    (r"timstof|tims[-_]?tof|\.d$|pasef", "series:timstof"),
+    (r"zenotof|zeno", "series:zenotof"),
+    (r"tripletof|ttof", "series:tripletof"),
+]
+
+
+def filename_hint(ontology: Ontology, raw: str) -> Resolution:
+    stem = (raw or "").lower()
+    for pattern, target in FILENAME_RULES:
+        if re.search(pattern, stem):
+            if target.startswith("series:"):
+                s = target.split(":", 1)[1]
+                return Resolution(None, s, ontology.series_attrs(s)["vendor"], (), "filename:series")
+            m = ontology.models[target]
+            return Resolution(m, m.series, m.vendor, (m.model,), "filename")
+    return Resolution()
+
+
+def consistent(hint: Resolution, project: list[Resolution]) -> bool:
+    """A filename hint is used only if it agrees with at least one PRIDE project instrument."""
+    if not project:
+        return True
+    for p in project:
+        if hint.model and p.model and hint.model.model == p.model.model:
+            return True
+        if hint.series and p.series and hint.series == p.series:
+            return True
+    return False
+
+
+def refine(hint: Resolution, project: list[Resolution]) -> Resolution:
+    """Series-level hint + exactly one project model in that series -> that model."""
+    if hint.model or not hint.series:
+        return hint
+    inside = {p.model.model: p for p in project if p.model and p.series == hint.series}
+    if len(inside) == 1:
+        p = next(iter(inside.values()))
+        return Resolution(p.model, p.series, p.vendor, p.candidates, hint.how + "+project")
+    return hint
+
+
+# ------------------------------------------------------------------ activation / NCE / acquisition
+def normalize_activation(value: str, ms2_analyzer: str = "") -> str:
+    """SDRF/engine activation -> hcd | beam_cid | resonance_cid | cid | etd | ethcd | etcid | ecd | uvpd."""
+    if is_missing(value):
+        return ""
+    v = normalize(value)
+    if "ethcd" in v or "electron transfer higher energy" in v:
+        return "ethcd"
+    if "etcid" in v or "etcad" in v:
+        return "etcid"
+    if "etd" in v or "electron transfer" in v:
+        return "etd"
+    if "ecd" == v or "electron capture" in v:
+        return "ecd"
+    if "uvpd" in v or "photodissociation" in v:
+        return "uvpd"
+    if "hcd" in v or "higher energy" in v or "beam type" in v or v == "ms 1000422":
+        return "hcd"
+    if "cid" in v or "collision induced" in v or "cad" == v or "collisionally activated" in v:
+        if ms2_analyzer == "tof":
+            return "beam_cid"
+        if ms2_analyzer == "ion_trap":
+            return "resonance_cid"
+        return "cid"
+    return ""
+
+
+def resolve_cid(activation: str, ms2_analyzer: str) -> str:
+    if activation != "cid":
+        return activation
+    return {"tof": "beam_cid", "ion_trap": "resonance_cid"}.get(ms2_analyzer, "cid")
+
+
+NCE_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)")
+
+
+def parse_nce(value: str) -> tuple[str, str]:
+    """'25 NCE' -> ('25','nce'); '25;30;35' -> ('25;30;35','nce'); '35 eV' -> ('35','ev')."""
+    if is_missing(value):
+        return "", ""
+    text = str(value)
+    unit = "ev" if re.search(r"\bev\b", text.lower()) else "nce"
+    numbers = [n for n in NCE_RE.findall(text) if 5 <= float(n) <= 200]
+    if not numbers:
+        return "", ""
+    return ";".join(dict.fromkeys(numbers)), unit
+
+
+def normalize_acquisition(value: str) -> str:
+    if is_missing(value):
+        return ""
+    v = normalize(value)
+    if "pasef" in v and "dia" in v:
+        return "diaPASEF"
+    if "pasef" in v:
+        return "ddaPASEF"
+    if "data independent" in v or re.search(r"\b(dia|swath|ndia)\b", v):
+        return "DIA"
+    if "data dependent" in v or re.search(r"\bdda\b", v):
+        return "DDA"
+    if "parallel reaction" in v or "prm" in v.split():
+        return "PRM"
+    return ""
+
+
+PROTOCOL_NCE_RE = re.compile(
+    r"(?:normali[sz]ed collision energ(?:y|ies)|\bnce\b|hcd collision energy|collision energy)"
+    r"[^.;]{0,60}?(\d{2}(?:\.\d)?(?:\s*(?:%|,|and|/|-)\s*\d{2}(?:\.\d)?)*)", re.I)
+PROTOCOL_NCE_BEFORE_RE = re.compile(r"(\d{2}(?:\.\d)?)\s*%?\s*(?:nce|normali[sz]ed collision energy)", re.I)
+
+
+def protocol_evidence(text: str, ontology: Ontology) -> dict:
+    """NCE values, activation words, FAIMS and instrument models mentioned in free text."""
+    text = text or ""
+    low = text.lower()
+    nces = []
+    for m in PROTOCOL_NCE_RE.finditer(text):
+        nces += [n for n in re.findall(r"\d{2}(?:\.\d)?", m.group(1)) if 10 <= float(n) <= 60]
+    for m in PROTOCOL_NCE_BEFORE_RE.finditer(text):
+        if 10 <= float(m.group(1)) <= 60:
+            nces.append(m.group(1))
+    acts = Counter()
+    for word, act in (("ethcd", "ethcd"), ("etd", "etd"), ("hcd", "hcd"), ("higher-energy", "hcd"),
+                      ("higher energy collision", "hcd"), ("cid", "cid"), ("collision-induced", "cid"),
+                      ("collision induced", "cid")):
+        n = len(re.findall(rf"\b{re.escape(word)}\b", low))
+        if n:
+            acts[act] += n
+    if acts.get("ethcd"):
+        acts["etd"] -= min(acts["etd"], acts["ethcd"])  # 'EThcD' also matched 'etd'? no, but guard
+    models = set()
+    norm = " " + normalize(text) + " "
+    for model in ontology.models.values():
+        alias = normalize(model.model)
+        if len(alias) >= 6 and f" {alias} " in norm:
+            models.add(model.model)
+    # Drop a model whose name is contained in a longer mentioned model name.
+    models = {m for m in models if not any(m != o and normalize(m) in normalize(o) for o in models)}
+    return {
+        "nce": ";".join(dict.fromkeys(nces)),
+        "activation": [a for a, n in acts.most_common() if n > 0],
+        "faims": bool(re.search(r"\bfaims\b", low)),
+        "models": sorted(models),
+    }
+
+
+# ------------------------------------------------------------------ per-accession survey
+def stem(path: str) -> str:
+    base = re.split(r"[\\/]", (path or "").strip())[-1]
+    base = re.sub(r"#scan=.*$", "", base)
+    return re.sub(r"\.(raw|d|wiff2?|mzml|mzxml|mgf|tdf|zip|gz)$", "", base, flags=re.I).lower()
+
+
+def read_sdrf(paths: list[Path]) -> dict[str, dict]:
+    runs = {}
+    keys = {
+        "instrument": ("comment[instrument]",),
+        "activation": ("comment[dissociation method]", "comment[fragmentation method]"),
+        "nce": ("comment[collision energy]",),
+        "ms2_analyzer": ("comment[ms2 mass analyzer]",),
+        "acquisition": ("comment[proteomics data acquisition method]",),
+        "faims": ("comment[faims compensation voltage]", "comment[ion mobility]"),
+    }
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+                r = csv.reader(fh, delimiter="\t")
+                hdr = [h.strip().lower() for h in next(r)]
+                if "comment[data file]" not in hdr:
+                    continue
+                fi = hdr.index("comment[data file]")
+                idx = {k: next((hdr.index(n) for n in names if n in hdr), None) for k, names in keys.items()}
+                for row in r:
+                    if len(row) <= fi or not row[fi].strip():
+                        continue
+                    rec = runs.setdefault(stem(row[fi]), {"sdrf_file": path.name})
+                    for k, i in idx.items():
+                        if i is not None and i < len(row) and not is_missing(row[i]) and not rec.get(k):
+                            rec[k] = row[i].strip()
+        except (OSError, StopIteration, ValueError):
+            continue
+    return runs
+
+
+def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict[str, Counter]:
+    """Per-key Counter of tuples of `columns` from a gzip TSV, streamed through zcat|cut."""
+    if not path.exists():
+        return {}
+    with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+    wanted = [key] + columns
+    if any(c not in header for c in wanted):
+        wanted = [c for c in wanted if c in header]
+        if key not in wanted:
+            return {}
+    fields = ",".join(str(header.index(c) + 1) for c in wanted)
+    # awk keeps one counter per distinct tuple, so multi-GB tables stream in constant memory.
+    count = "awk 'BEGIN{FS=OFS=\"\\t\"} {c[$0]++} END{for (k in c) print c[k], k}'"
+    proc = subprocess.Popen(f"zcat '{path}' | tail -n +2 | cut -f{fields} | {count}",
+                            shell=True, stdout=subprocess.PIPE, text=True, errors="replace")
+    out: dict[str, Counter] = defaultdict(Counter)
+    with proc.stdout:
+        lines = list(proc.stdout)
+    proc.wait()
+    for line in lines:
+        line = line.rstrip("\n")
+        m = re.match(r"(\d+)\t(.*)$", line)
+        if not m:
+            continue
+        parts = m.group(2).split("\t")
+        parts += [""] * (len(wanted) - len(parts))
+        rec = dict(zip(wanted, parts))
+        out[stem(rec[key])][tuple(rec.get(c, "") for c in columns)] += int(m.group(1))
+    return out
+
+
+def majority(counter: Counter, index: int) -> tuple[str, float]:
+    tally = Counter()
+    for k, n in counter.items():
+        v = k[index].strip()
+        if not is_missing(v):
+            tally[v] += n
+    if not tally:
+        return "", 0.0
+    value, n = tally.most_common(1)[0]
+    return value, n / sum(tally.values())
+
+
+OUT_COLUMNS = [
+    "accession", "role", "raw_file", "rows", "instrument_model", "psi_ms", "vendor", "series", "ms2_analyzer",
+    "activation", "mobility", "faims", "nce", "nce_unit", "acquisition",
+    "instrument_source", "instrument_confidence", "activation_source", "activation_confidence",
+    "nce_source", "acquisition_source", "instrument_candidates", "evidence",
+]
+
+
+def survey_accession(args) -> tuple[list[dict], dict]:
+    accession, role, roles_row, root, with_fragments = args
+    ontology = Ontology()
+    d = Path(root) / accession
+    meta = {}
+    if (d / "metadata.json").exists():
+        try:
+            meta = json.loads((d / "metadata.json").read_text())
+        except json.JSONDecodeError:
+            meta = {}
+    project_names = [i.get("name", "") for i in (meta.get("instruments") or []) if isinstance(i, dict)]
+    if not project_names and roles_row.get("instruments"):
+        project_names = [p.strip() for p in roles_row["instruments"].split(";") if p.strip()]
+    project = [r for r in (ontology.resolve(n) for n in project_names) if r.resolved]
+    project_all = ontology.combine(project, "project") if project else Resolution()
+    text = " ".join(str(meta.get(k, "")) for k in ("sampleProcessingProtocol", "dataProcessingProtocol", "projectDescription"))
+    proto = protocol_evidence(text, ontology)
+    sdrf = read_sdrf(sorted((d / "reports").glob("*sdrf*"))) if (d / "reports").exists() else {}
+    prec = column_counts(d / "derived" / "training_precursors.tsv.gz",
+                         ["instrument", "acquisition", "fragmentation", "nce"])
+    frag = column_counts(d / "derived" / "training_fragments.tsv.gz", ["instrument", "fragmentation", "nce"]) \
+        if with_fragments else {}
+    raws = sorted(set(prec) | set(frag) | set(sdrf))
+    summary = {
+        "accession": accession, "role": role, "project_instruments": project_names,
+        "project_resolution": project_all.model.model if project_all.model else (project_all.series or project_all.vendor),
+        "protocol": proto, "sdrf_runs": len(sdrf), "derived_raw_files": len(set(prec) | set(frag)),
+        "roles_acquisition": roles_row.get("acquisition", ""),
+    }
+    rows = []
+    for raw in raws or [""]:
+        rows.append(resolve_run(ontology, accession, role, raw, sdrf.get(raw, {}), prec.get(raw, Counter()),
+                                frag.get(raw, Counter()), project, project_all, proto, roles_row))
+    return rows, summary
+
+
+def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project_all, proto, roles_row) -> dict:
+    ev = []
+    res, inst_src, inst_conf = Resolution(), "", ""
+    if sd.get("instrument"):
+        r = ontology.resolve(sd["instrument"])
+        ev.append(f"sdrf_instrument={sd['instrument']}")
+        if r.resolved:
+            res, inst_src, inst_conf = r, "sdrf", "high"
+    derived_inst, share = majority(prec + frag, 0)
+    if derived_inst:
+        ev.append(f"derived_instrument={derived_inst}({share:.2f})")
+    hint = refine(filename_hint(ontology, raw), project) if raw else Resolution()
+    if hint.resolved:
+        ev.append(f"filename={hint.model.model if hint.model else hint.series}")
+    if not res.model:
+        r = ontology.resolve(derived_inst) if derived_inst else Resolution()
+        if r.model:
+            res, inst_src, inst_conf = r, "derived", "medium"
+    if not res.model and hint.resolved and consistent(hint, project):
+        if hint.model or not res.resolved:
+            res, inst_src, inst_conf = hint, hint.how, "medium" if hint.model else "low"
+    if not res.model and len({p.model.model for p in project if p.model}) == 1 and len(project) == 1:
+        res, inst_src, inst_conf = project[0], "project_single", "medium"
+    if not res.model and project_all.resolved and not res.resolved:
+        res, inst_src, inst_conf = project_all, project_all.how, "low"
+    if not res.model and proto["models"]:
+        mentioned = [ontology.resolve(m) for m in proto["models"]]
+        if project:
+            mentioned = [m for m in mentioned if consistent(m, project)]
+        if len(mentioned) == 1 and mentioned[0].model and not res.model and not res.series:
+            res, inst_src, inst_conf = mentioned[0], "protocol_text", "low"
+    model = res.model
+    series = res.series or (model.series if model else "")
+    attrs = ontology.series_attrs(series) if series else {}
+    vendor = (model.vendor if model else "") or res.vendor or attrs.get("vendor", "")
+    analyzer = (model.ms2_analyzer if model else "") or attrs.get("ms2_analyzer", "")
+    sd_analyzer = normalize(sd.get("ms2_analyzer", ""))
+    if sd_analyzer:
+        ev.append(f"sdrf_ms2_analyzer={sd['ms2_analyzer']}")
+        for key, val in (("orbitrap", "orbitrap"), ("astral", "astral"), ("ion trap", "ion_trap"),
+                         ("linear trap", "ion_trap"), ("time of flight", "tof"), ("tof", "tof")):
+            if key in sd_analyzer:
+                analyzer = "astral" if analyzer == "astral" and val == "orbitrap" else val
+                break
+    # Activation.
+    act, act_src, act_conf = "", "", ""
+    if sd.get("activation"):
+        act = normalize_activation(sd["activation"], analyzer)
+        ev.append(f"sdrf_activation={sd['activation']}")
+        if act:
+            act_src, act_conf = "sdrf", "high"
+    frag_act, frag_share = majority(frag + prec, 1 if frag else 2)
+    if frag_act:
+        ev.append(f"derived_fragmentation={frag_act}({frag_share:.2f})")
+    if not act and frag_act:
+        act = normalize_activation(frag_act, analyzer)
+        if act:
+            act_src, act_conf = "derived", "high" if frag_share > 0.95 else "medium"
+    if not act and len(proto["activation"]) == 1:
+        act, act_src, act_conf = resolve_cid(proto["activation"][0], analyzer), "protocol_text", "low"
+    default_act = (model.activation if model else "") or attrs.get("activation", "")
+    if not act and default_act:
+        act, act_src, act_conf = default_act, "ontology_default", "low"
+    act = resolve_cid(act, analyzer)
+    # NCE.
+    nce, unit, nce_src = "", "", ""
+    if sd.get("nce"):
+        nce, unit = parse_nce(sd["nce"])
+        ev.append(f"sdrf_nce={sd['nce']}")
+        nce_src = "sdrf" if nce else ""
+    derived_nce, _ = majority(frag + prec, 2 if frag else 3)
+    if not nce and derived_nce:
+        nce, unit = parse_nce(derived_nce)
+        nce_src = "derived" if nce else ""
+    if not nce and proto["nce"] and (analyzer in ("orbitrap", "astral", "ion_trap") or not analyzer):
+        nce, unit, nce_src = proto["nce"], "nce", "protocol_text"
+    # Acquisition.
+    acq, acq_src = "", ""
+    for value, src in ((sd.get("acquisition", ""), "sdrf"), (majority(prec, 1)[0], "derived"),
+                       (roles_row.get("acquisition", ""), "accession_roles")):
+        a = normalize_acquisition(value)
+        if a and "+" not in (value or "") and "+" not in a:
+            acq, acq_src = a, src
+            break
+    if acq == "DIA" and (model and model.mobility == "tims" or series == "timstof"):
+        acq = "diaPASEF"
+    if acq == "DDA" and (model and model.mobility == "tims" or series == "timstof"):
+        acq = "ddaPASEF"
+    mobility = (model.mobility if model else "") or attrs.get("mobility", "")
+    faims = "yes" if sd.get("faims") or (proto["faims"] and analyzer in ("orbitrap", "astral")) else ""
+    if faims and not sd.get("faims"):
+        faims = "possible"  # protocol mentions FAIMS; not run-specific
+    rows = sum((prec + frag).values())
+    return {
+        "accession": accession, "role": role, "raw_file": raw, "rows": rows,
+        "instrument_model": model.model if model else "", "psi_ms": model.psi_ms if model else "",
+        "vendor": vendor, "series": series, "ms2_analyzer": analyzer, "activation": act, "mobility": mobility,
+        "faims": faims, "nce": nce, "nce_unit": unit, "acquisition": acq,
+        "instrument_source": inst_src, "instrument_confidence": inst_conf,
+        "activation_source": act_src, "activation_confidence": act_conf, "nce_source": nce_src,
+        "acquisition_source": acq_src, "instrument_candidates": ";".join(res.candidates),
+        "evidence": "; ".join(ev),
+    }
+
+
+def read_roles(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
+def cmd_survey(a) -> int:
+    roles = read_roles(Path(a.roles))
+    if a.accessions:
+        keep = set(a.accessions.split(","))
+        roles = [r for r in roles if r["accession"] in keep]
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    jobs = [(r["accession"], r["role"], r, a.pride_root, not a.no_fragments) for r in roles]
+    all_rows, summaries = [], []
+    with ProcessPoolExecutor(max_workers=a.workers) as pool:
+        for rows, summary in pool.map(survey_accession, jobs):
+            all_rows += rows
+            summaries.append(summary)
+            print(f"{summary['accession']}: raw_files={len(rows)} sdrf_runs={summary['sdrf_runs']} "
+                  f"project={summary['project_instruments']}", flush=True)
+    with open(out / "run_acquisition_metadata.tsv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, OUT_COLUMNS, delimiter="\t", lineterminator="\n")
+        w.writeheader()
+        w.writerows(all_rows)
+    (out / "accession_summary.json").write_text(json.dumps(summaries, indent=1))
+    write_accession_table(all_rows, out / "accession_acquisition_metadata.tsv")
+    print("ACQUISITION_SURVEY=COMPLETE")
+    return 0
+
+
+def write_accession_table(rows: list[dict], path: Path) -> None:
+    by = defaultdict(list)
+    for r in rows:
+        by[r["accession"]].append(r)
+    cols = ["accession", "role", "raw_files", "rows", "models", "series", "vendors", "ms2_analyzers",
+            "activations", "nce", "acquisition", "faims", "model_resolved_share", "instrument_sources"]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\t".join(cols) + "\n")
+        for acc, rs in sorted(by.items()):
+            weight = lambda r: max(int(r["rows"] or 0), 1)  # noqa: E731
+            total = sum(weight(r) for r in rs)
+
+            def tally(key):
+                c = Counter()
+                for r in rs:
+                    c[r[key] or "?"] += weight(r)
+                return ";".join(f"{k}:{v / total:.2f}" for k, v in c.most_common())
+            resolved = sum(weight(r) for r in rs if r["instrument_model"]) / total
+            fh.write("\t".join([acc, rs[0]["role"], str(len(rs)), str(sum(int(r["rows"] or 0) for r in rs)),
+                                tally("instrument_model"), tally("series"), tally("vendor"), tally("ms2_analyzer"),
+                                tally("activation"), tally("nce"), tally("acquisition"), tally("faims"),
+                                f"{resolved:.2f}", tally("instrument_source")]) + "\n")
+
+
+def cmd_resolve(a) -> int:
+    ontology = Ontology()
+    for name in a.names:
+        r = ontology.resolve(name)
+        m = r.model
+        print("\t".join([name, m.model if m else "", r.series, r.vendor, m.ms2_analyzer if m else "",
+                         m.activation if m else "", r.how, ";".join(r.candidates)]))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("resolve")
+    r.add_argument("names", nargs="+")
+    s = sub.add_parser("survey")
+    s.add_argument("--pride-root", required=True)
+    s.add_argument("--roles", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--workers", type=int, default=4)
+    s.add_argument("--accessions", default="")
+    s.add_argument("--no-fragments", action="store_true")
+    a = p.parse_args(argv)
+    return cmd_resolve(a) if a.cmd == "resolve" else cmd_survey(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
