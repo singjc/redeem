@@ -13,6 +13,9 @@
 //!    `records_in_family ^ family_temperature` (1 = proportional, 0 = uniform),
 //! 3. the next record of that family's private seeded shuffle (reshuffled when exhausted).
 //!
+//! Buckets with no TRAIN records are dropped and the remaining shares renormalised. Records
+//! with fragments and CCS count as MS2, so CCS exposure also rises with the MS2 share.
+//!
 //! The order keeps the TRAIN partition's length, so the number of cycles per epoch is
 //! unchanged; only the consumed prefix differs. `None` keeps the historical order exactly.
 
