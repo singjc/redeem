@@ -118,7 +118,7 @@ impl FoundationTensorTable {
         spec: &crate::foundation::acquisition_context::FoundationInstrumentContextSpec,
     ) -> candle_core::Result<Self> {
         let mut tensors = self.tensors.clone();
-        crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec)?;
+        crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
         Ok(Self { tensors })
     }
 

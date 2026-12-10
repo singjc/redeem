@@ -750,6 +750,14 @@ pub fn train_foundation_model(
             corruption: training.corruption,
         },
     )?;
+    // Research-curriculum property/mobility/inverse stages: clean sequences, instrument dropout.
+    let property_collator = FoundationCollator::new(
+        model_config.peptide.clone(),
+        FoundationCollatorConfig {
+            retention_time_objective: rt_objective,
+            corruption: training.corruption.instrument_only(),
+        },
+    )?;
     let optimizer_config = FoundationAdamWConfig {
         learning_rate: training.learning_rate,
         ..FoundationAdamWConfig::default()
@@ -930,6 +938,7 @@ pub fn train_foundation_model(
                 &corpus.records,
                 &order,
                 &train_collator,
+                &property_collator,
                 &training,
                 mobility_consensus.as_ref(),
                 peptide_optimizer
@@ -1350,6 +1359,7 @@ fn run_epoch_research_curriculum(
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     collator: &FoundationCollator,
+    property_collator: &FoundationCollator,
     config: &FoundationTrainingConfig,
     mobility_consensus: Option<&MobilityConsensusSupervision>,
     peptide_optimizer: &mut FoundationAdamW,
@@ -1408,7 +1418,7 @@ fn run_epoch_research_curriculum(
             let staged = staged_training_config(config, stage);
             let stage_collator = match stage {
                 FoundationCurriculumStage::Representation => collator,
-                _ => model.peptide_collator(),
+                _ => property_collator,
             };
             let loss = if matches!(stage, FoundationCurriculumStage::Mobility)
                 && mobility_consensus.is_some()

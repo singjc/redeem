@@ -107,6 +107,19 @@ impl FoundationInstrumentContextSpec {
                 return Err(format!("instrument_context row {i} parent out of range"));
             }
         }
+        // Each parent must be strictly coarser: every component it sets equals the child's, and
+        // it sets fewer components. This also rules out cycles, so every chain reaches 0.
+        let set = |row: &[u32]| row.iter().filter(|&&v| v != 0).count();
+        for (i, row) in self.components.iter().enumerate().skip(1) {
+            let parent = &self.components[self.parents[i] as usize];
+            let agrees = parent.iter().zip(row).all(|(&p, &c)| p == 0 || p == c);
+            if self.parents[i] as usize == i || !agrees || set(parent) >= set(row) {
+                return Err(format!(
+                    "instrument_context row {i}: parent {} is not one level coarser",
+                    self.parents[i]
+                ));
+            }
+        }
         if !self.inference_ids.is_empty()
             && (self.inference_ids.len() != instrument_vocab_size
                 || self
@@ -288,17 +301,18 @@ impl AcquisitionContextTable {
             .with_context(|| format!("parse acquisition context {path:?}"))
     }
 
+    /// Parse the exporter's TSV (Python `csv` dialect: tab-delimited, double-quoted fields with
+    /// doubled quotes when a value needs quoting).
     pub fn from_reader(
         reader: impl BufRead,
         vocabulary: &InstrumentContextVocabulary,
     ) -> Result<Self> {
-        let mut lines = reader.lines();
-        let header: Vec<String> = lines
-            .next()
-            .ok_or_else(|| anyhow!("empty acquisition context table"))??
-            .split('\t')
-            .map(str::to_owned)
-            .collect();
+        let mut tsv = csv::ReaderBuilder::new()
+            .delimiter(b'\t')
+            .has_headers(true)
+            .flexible(true)
+            .from_reader(reader);
+        let header = tsv.headers()?.clone();
         let col = |name: &str| {
             header
                 .iter()
@@ -307,25 +321,24 @@ impl AcquisitionContextTable {
         };
         let (key_col, context_col, nce_col) = (col("key")?, col("context_key")?, col("nce")?);
         let mut entries = HashMap::new();
-        for (line_no, line) in lines.enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
+        for (row_no, row) in tsv.records().enumerate() {
+            let row = row?;
+            let get = |i: usize| row.get(i).unwrap_or("").trim();
+            if row.iter().all(|field| field.trim().is_empty()) {
                 continue;
             }
-            let fields: Vec<&str> = line.split('\t').collect();
-            let get = |i: usize| fields.get(i).copied().unwrap_or("").trim();
             let context_key = get(context_col);
             let context_id = vocabulary.id(context_key).ok_or_else(|| {
                 anyhow!(
                     "row {}: context_key '{context_key}' is not in the vocabulary",
-                    line_no + 2
+                    row_no + 2
                 )
             })?;
             let nce = match get(nce_col) {
                 "" => None,
                 text => Some(
                     text.parse::<f32>()
-                        .with_context(|| format!("row {}: bad nce", line_no + 2))?,
+                        .with_context(|| format!("row {}: bad nce", row_no + 2))?,
                 )
                 .filter(|v| v.is_finite()),
             };
@@ -345,7 +358,9 @@ impl AcquisitionContextTable {
         self.entries.is_empty()
     }
 
-    /// Resolve one record: run key, then `source:<id>`, then accession, then instrument label.
+    /// Resolve one record: accession-qualified run key (`<pxd>/<run>`, emitted for raw-file
+    /// names that independent datasets reuse), run key, `source:<id>`, accession, then
+    /// instrument label.
     pub fn lookup(
         &self,
         run_id: Option<&str>,
@@ -353,10 +368,14 @@ impl AcquisitionContextTable {
         accession: Option<&str>,
         instrument_label: Option<&str>,
     ) -> Option<(AcquisitionContextEntry, AcquisitionContextMatch)> {
-        if let Some(entry) = run_id
-            .map(acquisition_run_key)
-            .and_then(|k| self.entries.get(&k))
-        {
+        let run_key = run_id.map(acquisition_run_key);
+        if let Some(entry) = accession.zip(run_key.as_deref()).and_then(|(acc, run)| {
+            self.entries
+                .get(&format!("{}/{run}", acc.to_ascii_lowercase()))
+        }) {
+            return Some((*entry, AcquisitionContextMatch::Run));
+        }
+        if let Some(entry) = run_key.and_then(|k| self.entries.get(&k)) {
             return Some((*entry, AcquisitionContextMatch::Run));
         }
         if let Some(entry) = self.entries.get(source_key) {
@@ -390,11 +409,10 @@ pub fn acquisition_run_key(run_id: &str) -> String {
 
 /// First `PXD` + six digits in the text, uppercased.
 pub fn pride_accession(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    (0..bytes.len().saturating_sub(8)).find_map(|i| {
-        (lower[i..].starts_with("pxd") && bytes[i + 3..i + 9].iter().all(u8::is_ascii_digit))
-            .then(|| lower[i..i + 9].to_ascii_uppercase())
+    // Byte-level scan: the match is pure ASCII, so non-ASCII text never splits a character.
+    text.as_bytes().windows(9).find_map(|w| {
+        (w[..3].eq_ignore_ascii_case(b"pxd") && w[3..].iter().all(u8::is_ascii_digit))
+            .then(|| String::from_utf8_lossy(w).to_ascii_uppercase())
     })
 }
 
@@ -620,6 +638,110 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
     }
 
     #[test]
+    fn table_reads_quoted_fields_and_accession_qualified_runs() {
+        // Python csv quotes fields containing quotes and doubles the inner quote.
+        let table_text = "key\tcontext_key\tnce\n\
+\"source:test\"\"lib\"\tseries:q_exactive|hcd\t\n\
+pxd000001/run1\tQ Exactive HF|hcd\t28\n\
+pxd000002/run1\tvendor:thermo|hcd\t\n";
+        let table = AcquisitionContextTable::from_reader(table_text.as_bytes(), &vocab()).unwrap();
+        let hit = |run: Option<&str>, src: &str, acc: Option<&str>| {
+            table
+                .lookup(run, src, acc, None)
+                .map(|(e, how)| (e.context_id, how))
+        };
+        assert_eq!(
+            hit(None, "source:test\"lib", None),
+            Some((3, AcquisitionContextMatch::Source))
+        );
+        assert_eq!(
+            hit(Some("Run1.raw"), "source:x", Some("PXD000001")),
+            Some((4, AcquisitionContextMatch::Run))
+        );
+        assert_eq!(
+            hit(Some("run1"), "source:x", Some("PXD000002")),
+            Some((2, AcquisitionContextMatch::Run))
+        );
+        // A bare run key is never emitted for names reused by independent datasets.
+        assert_eq!(hit(Some("run1"), "source:x", Some("PXD000003")), None);
+    }
+
+    #[test]
+    fn accession_search_is_utf8_safe() {
+        assert_eq!(
+            pride_accession("é /PXD000001/lib.tsv"),
+            Some("PXD000001".into())
+        );
+        assert_eq!(pride_accession("éééééééé"), None);
+        assert_eq!(pride_accession("v4_pxd054343_rt"), Some("PXD054343".into()));
+        assert_eq!(pride_accession("pxd12345"), None);
+    }
+
+    #[test]
+    fn validation_rejects_non_coarser_parents_and_cycles() {
+        let mut spec = vocab().spec().clone();
+        assert!(spec.validate(5).is_ok());
+        // unknown|hcd pointing at the more specific vendor row.
+        spec.parents[1] = 2;
+        assert!(spec.validate(5).is_err());
+        let mut cycle = vocab().spec().clone();
+        cycle.parents[3] = 4;
+        cycle.parents[4] = 3;
+        assert!(cycle.validate(5).is_err());
+        let mut self_parent = vocab().spec().clone();
+        self_parent.parents[2] = 2;
+        assert!(self_parent.validate(5).is_err());
+    }
+
+    #[test]
+    fn fold_requires_factors_and_is_atomic() {
+        use crate::foundation::layers::fold_instrument_context_tensors;
+        use candle_core::{Device, Tensor};
+        let spec = vocab().spec().clone();
+        let dev = Device::Cpu;
+        let base = Tensor::zeros((5, 2), candle_core::DType::F32, &dev).unwrap();
+        // A structured table exported without any factors must not pass as a plain table.
+        let mut only_base: HashMap<String, Tensor> = [(
+            "peptide.context.instrument.weight".to_string(),
+            base.clone(),
+        )]
+        .into();
+        assert!(fold_instrument_context_tensors(&mut only_base, &spec, true).is_err());
+        // Missing factor 1: nothing is removed, so a corrected retry still works.
+        let mut partial: HashMap<String, Tensor> = [
+            (
+                "t.ms2_instrument_embedding.weight".to_string(),
+                base.clone(),
+            ),
+            (
+                "t.ms2_instrument_embedding.factor0.weight".to_string(),
+                Tensor::ones((3, 2), candle_core::DType::F32, &dev).unwrap(),
+            ),
+        ]
+        .into();
+        assert!(fold_instrument_context_tensors(&mut partial, &spec, true).is_err());
+        assert_eq!(partial.len(), 2);
+        for k in 1..4 {
+            let rows = spec.component_cardinalities[k];
+            partial.insert(
+                format!("t.ms2_instrument_embedding.factor{k}.weight"),
+                Tensor::ones((rows, 2), candle_core::DType::F32, &dev).unwrap(),
+            );
+        }
+        assert_eq!(
+            fold_instrument_context_tensors(&mut partial, &spec, false).unwrap(),
+            1
+        );
+        assert_eq!(partial.len(), 1);
+        let table = partial["t.ms2_instrument_embedding.weight"]
+            .to_vec2::<f32>()
+            .unwrap();
+        // Context 4 sets all four components; context 0 reads only the zero (unknown) rows.
+        assert_eq!(table[4], vec![4.0, 4.0]);
+        assert_eq!(table[0], vec![4.0, 4.0]);
+    }
+
+    #[test]
     fn factorized_embedding_matches_folded_table() {
         use crate::foundation::layers::{
             fold_instrument_context_tensors, InstrumentContextEmbedding,
@@ -645,7 +767,7 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
             .collect();
         assert_eq!(tensors.len(), 1 + spec.component_cardinalities.len());
         assert_eq!(
-            fold_instrument_context_tensors(&mut tensors, &spec).unwrap(),
+            fold_instrument_context_tensors(&mut tensors, &spec, true).unwrap(),
             1
         );
         assert_eq!(tensors.keys().collect::<Vec<_>>(), vec!["ctx.weight"]);
@@ -665,7 +787,7 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
             .iter()
             .map(|(name, var)| (name.clone(), var.as_tensor().clone()))
             .collect();
-        fold_instrument_context_tensors(&mut aliased, &aliased_spec).unwrap();
+        fold_instrument_context_tensors(&mut aliased, &aliased_spec, true).unwrap();
         let aliased = aliased["ctx.weight"].to_vec2::<f32>().unwrap();
         assert_eq!(aliased[2], table[4]);
         assert_eq!(aliased[3], table[3]);
