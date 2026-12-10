@@ -13,6 +13,7 @@ use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCor
 use super::corpus::{load_foundation_corpus, FoundationCorpusConfig};
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
+use super::epoch_sampling::{FoundationEpochSampler, FoundationEpochSamplingConfig};
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
@@ -133,6 +134,10 @@ pub struct FoundationTrainingConfig {
     /// spectrum-to-peptide cases. `None` = off (all historical runs).
     #[serde(default)]
     pub telemetry: Option<FoundationTelemetryConfig>,
+    /// Opt-in task- and dataset-balanced TRAIN epoch order (see `epoch_sampling`).
+    /// `None` = uniform shuffle of every TRAIN record (all historical runs).
+    #[serde(default)]
+    pub epoch_sampling: Option<FoundationEpochSamplingConfig>,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -199,6 +204,7 @@ impl Default for FoundationTrainingConfig {
             resume_from_epoch: None,
             term_gradient_probe_every: None,
             telemetry: None,
+            epoch_sampling: None,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -259,6 +265,9 @@ impl FoundationTrainingConfig {
             if !(max_norm > 0.0 && max_norm.is_finite()) {
                 anyhow::bail!("foundation max_gradient_norm must be positive and finite");
             }
+        }
+        if let Some(sampling) = &self.epoch_sampling {
+            sampling.validate()?;
         }
         if let Some(telemetry) = &self.telemetry {
             telemetry.validate()?;
@@ -797,13 +806,25 @@ pub fn train_foundation_model(
     let mut epochs_without_improvement = 0usize;
     let mut completed_epochs = 0usize;
 
+    let sampler = training
+        .epoch_sampling
+        .as_ref()
+        .map(|config| {
+            FoundationEpochSampler::new(config, &train_indices, &corpus.records, &corpus.provenance)
+        })
+        .transpose()?;
+    if let Some(sampler) = &sampler {
+        for (bucket, families, records) in &sampler.summary {
+            eprintln!("foundation_epoch_sampling bucket={bucket} families={families} train_records={records}");
+        }
+    }
+
     // Resume: replay the skipped epochs' data order (pure function of seed ^ epoch) so the
     // exposure report and seen-record set match an uninterrupted run, and continue the LR
     // schedule at the exact update index. No training happens for these epochs.
     for epoch in 0..start_epoch {
         if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
-            let mut order = train_indices.clone();
-            shuffle_indices(&mut order, training.seed ^ epoch as u64);
+            let order = epoch_order(&train_indices, sampler.as_ref(), &training, epoch);
             write_research_exposure(
                 &exposure_path,
                 epoch + 1,
@@ -826,8 +847,7 @@ pub fn train_foundation_model(
     }
 
     for epoch in start_epoch..training.epochs {
-        let mut order = train_indices.clone();
-        shuffle_indices(&mut order, training.seed ^ epoch as u64);
+        let order = epoch_order(&train_indices, sampler.as_ref(), &training, epoch);
         let train_losses = match training.strategy {
             FoundationTrainingStrategy::Joint => run_epoch_joint(
                 &model,
@@ -1928,6 +1948,45 @@ fn partition_indices(
         .collect()
 }
 
+/// TRAIN order for one epoch: the historical seeded shuffle, with the consumed prefix replaced
+/// by balanced draws when `epoch_sampling` is configured. A pure function of (seed, epoch), so
+/// resume replay reproduces it.
+fn epoch_order(
+    train_indices: &[usize],
+    sampler: Option<&FoundationEpochSampler>,
+    training: &FoundationTrainingConfig,
+    epoch: usize,
+) -> Vec<usize> {
+    let mut order = train_indices.to_vec();
+    shuffle_indices(&mut order, training.seed ^ epoch as u64);
+    if let Some(sampler) = sampler {
+        let needed = epoch_records_consumed(order.len(), training);
+        sampler.fill(
+            &mut order,
+            needed,
+            training.seed ^ (epoch as u64).wrapping_mul(0xa076_1d64_78bd_642f) ^ 0x5eed_ba1a,
+        );
+    }
+    order
+}
+
+/// Number of leading TRAIN-order entries one epoch consumes.
+fn epoch_records_consumed(records: usize, training: &FoundationTrainingConfig) -> usize {
+    let max = training.max_train_batches_per_epoch.unwrap_or(usize::MAX);
+    let consumed = match training.strategy {
+        FoundationTrainingStrategy::ResearchCurriculum => {
+            let per_cycle = training
+                .property_batch_size
+                .map_or(training.batch_size, |size| size * 2);
+            research_curriculum_cycles(records, training)
+                .min(max)
+                .saturating_mul(per_cycle)
+        }
+        FoundationTrainingStrategy::Joint => max.saturating_mul(training.batch_size),
+    };
+    consumed.min(records)
+}
+
 fn shuffle_indices(values: &mut [usize], seed: u64) {
     if values.len() < 2 {
         return;
@@ -2869,6 +2928,36 @@ mod tests {
         assert_eq!(first, second);
         first.sort_unstable();
         assert_eq!(first, (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn epoch_order_without_sampling_is_the_historical_shuffle() {
+        let train = (0..64).collect::<Vec<_>>();
+        let training = FoundationTrainingConfig::default();
+        assert!(training.epoch_sampling.is_none());
+        let mut expected = train.clone();
+        shuffle_indices(&mut expected, training.seed ^ 3);
+        assert_eq!(epoch_order(&train, None, &training, 3), expected);
+    }
+
+    #[test]
+    fn epoch_records_consumed_matches_the_curriculum_prefix() {
+        let mut training = FoundationTrainingConfig {
+            strategy: FoundationTrainingStrategy::ResearchCurriculum,
+            batch_size: 8,
+            property_batch_size: Some(16),
+            max_train_batches_per_epoch: Some(1024),
+            ..Default::default()
+        };
+        // 1,024 cycles x two property batches of 16 = the production retrain's 32,768.
+        assert_eq!(epoch_records_consumed(128_521_946, &training), 32_768);
+        assert_eq!(epoch_records_consumed(1_000, &training), 992);
+        training.max_train_batches_per_epoch = None;
+        assert_eq!(epoch_records_consumed(1_000, &training), 992);
+        training.strategy = FoundationTrainingStrategy::Joint;
+        assert_eq!(epoch_records_consumed(1_000, &training), 1_000);
+        training.max_train_batches_per_epoch = Some(10);
+        assert_eq!(epoch_records_consumed(1_000, &training), 80);
     }
 
     fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> FoundationModel {
