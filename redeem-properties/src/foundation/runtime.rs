@@ -315,6 +315,15 @@ impl FoundationCheckpointMetadata {
     }
 }
 
+/// Pooled per-record representations returned by [`FoundationModel::record_embeddings`].
+#[derive(Debug, Clone)]
+pub struct FoundationRecordEmbeddings {
+    /// Shared peptide embedding: the global token (pair backbone) or residue mean.
+    pub peptide: Vec<Vec<f32>>,
+    /// RT, CCS and MS2 task tokens, in that order (pair/task-token backbone only).
+    pub task_tokens: Option<[Vec<Vec<f32>>; 3]>,
+}
+
 /// Per-record forward and inverse inference result.
 #[derive(Debug, Clone)]
 pub struct FoundationRecordPrediction {
@@ -711,6 +720,69 @@ impl FoundationModel {
             ));
         };
         model.emit_encoder_graph(graph, context, tensors)
+    }
+
+    /// Pooled representations for embedding analysis, one row per record.
+    ///
+    /// The pair/task-token backbone returns its global token plus the RT, CCS and MS2 task
+    /// tokens. Precursor context (charge, m/z, NCE, instrument) enters the CCS and MS2 tokens
+    /// and, unless `charge_invariant_rt` isolates them, can reach every token through attention.
+    /// The residue-transformer backbone returns its residue-mean embedding and no task tokens.
+    pub fn record_embeddings(
+        &self,
+        records: &[FoundationTrainingRecord],
+    ) -> Result<FoundationRecordEmbeddings> {
+        if records.is_empty() {
+            anyhow::bail!("foundation record embeddings require at least one record");
+        }
+        let batch = self.peptide_collator.collate(records, &self.device, 0)?;
+        match &self.peptide {
+            FoundationPeptideModel::ResiduePairTaskTokens(model) => {
+                let (rt, ccs, ms2, peptide, _, _) =
+                    model.forward_representation_t(&batch.input, &batch.context, false)?;
+                Ok(FoundationRecordEmbeddings {
+                    peptide: peptide.to_dtype(DType::F32)?.to_vec2()?,
+                    task_tokens: Some([
+                        rt.to_dtype(DType::F32)?.to_vec2()?,
+                        ccs.to_dtype(DType::F32)?.to_vec2()?,
+                        ms2.to_dtype(DType::F32)?.to_vec2()?,
+                    ]),
+                })
+            }
+            FoundationPeptideModel::ResidueTransformer(_) => {
+                let output = self.forward_properties_t(&batch.input, &batch.context, false)?;
+                Ok(FoundationRecordEmbeddings {
+                    peptide: output
+                        .foundation
+                        .peptide_embedding
+                        .to_dtype(DType::F32)?
+                        .to_vec2()?,
+                    task_tokens: None,
+                })
+            }
+        }
+    }
+
+    /// Every learned instrument embedding table (`[instrument_vocab_size, dim]`), by variable
+    /// name in sorted order. Row `i` belongs to `instrument_names()[i]`.
+    pub fn instrument_embedding_tables(&self) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+        let data = self
+            .variables
+            .data()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("foundation variable map lock poisoned"))?;
+        let mut tables = data
+            .iter()
+            .filter(|(name, var)| name.contains("instrument") && var.as_tensor().rank() == 2)
+            .map(|(name, var)| {
+                Ok((
+                    name.clone(),
+                    var.as_tensor().to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tables.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(tables)
     }
 
     pub(crate) fn varmap(&self) -> &VarMap {
@@ -1583,6 +1655,42 @@ mod tests {
             inputs.push(input);
         }
         inputs
+    }
+
+    #[test]
+    fn record_embeddings_expose_instrument_dependence() {
+        let records = |model: &FoundationModel, instrument: u32| {
+            let mut input = PredictionInput::unmodified("PEPTMIDEK");
+            input.charge = Some(2);
+            input.nce = Some(28.0);
+            input.instrument_id = Some(instrument);
+            let record = prediction_record(&input).unwrap();
+            model.record_embeddings(&[record.clone(), record]).unwrap()
+        };
+        for charge_invariant_rt in [false, true] {
+            let model = deterministic_pair_model(charge_invariant_rt);
+            let a = records(&model, 1);
+            let b = records(&model, 5);
+            let dim = model.config().peptide.model_dim;
+            assert_eq!(a.peptide.len(), 2);
+            assert_eq!(a.peptide[0].len(), dim);
+            let [rt_a, _, ms2_a] = a.task_tokens.as_ref().unwrap();
+            let [rt_b, _, ms2_b] = b.task_tokens.as_ref().unwrap();
+            assert_eq!(ms2_a[0].len(), dim);
+            // The instrument enters through the MS2 task token.
+            assert_ne!(ms2_a[0], ms2_b[0]);
+            // Context isolation keeps the shared trunk instrument-free; without it the
+            // instrument reaches the global and RT tokens through attention.
+            assert_eq!(a.peptide[0] == b.peptide[0], charge_invariant_rt);
+            assert_eq!(rt_a[0] == rt_b[0], charge_invariant_rt);
+        }
+        let model = deterministic_pair_model(false);
+        let tables = model.instrument_embedding_tables().unwrap();
+        assert!(!tables.is_empty());
+        for (name, rows) in &tables {
+            assert!(name.contains("instrument"));
+            assert_eq!(rows.len(), model.config().peptide.instrument_vocab_size);
+        }
     }
 
     #[test]

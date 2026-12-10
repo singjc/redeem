@@ -5,8 +5,8 @@
 //! private compatibility details.
 
 pub mod andes;
-pub mod batch_prediction;
 mod auxiliary_supervision;
+pub mod batch_prediction;
 mod causal;
 pub mod ccs_physics;
 pub mod chemistry;
@@ -15,8 +15,8 @@ pub mod config;
 pub mod corpus;
 pub mod data;
 pub mod dataset;
-pub mod distill;
 pub mod diffusion;
+pub mod distill;
 pub mod epoch_sampling;
 pub mod experiment;
 pub mod export;
@@ -44,7 +44,9 @@ pub mod split;
 pub mod telemetry;
 pub mod training;
 
-pub use andes::{AndesFoundationBridgeError, AndesPeptideForm, foundation_peptidoform_from_andes_form};
+pub use andes::{
+    foundation_peptidoform_from_andes_form, AndesFoundationBridgeError, AndesPeptideForm,
+};
 
 pub use ccs_physics::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
@@ -227,11 +229,10 @@ pub use normalization::{
     FoundationTargetNormalizationConfig,
 };
 
-
 pub use runtime::{
     read_foundation_checkpoint_metadata, FoundationCheckpointMetadata, FoundationModel,
-    FoundationModelConfig, FoundationPeptideBackbone, FoundationRecordPrediction,
-    FoundationSpecialistConfig,
+    FoundationModelConfig, FoundationPeptideBackbone, FoundationRecordEmbeddings,
+    FoundationRecordPrediction, FoundationSpecialistConfig,
 };
 
 pub use training::{
