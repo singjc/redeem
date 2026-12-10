@@ -139,6 +139,27 @@ class Fields(unittest.TestCase):
                             am.Resolution(), am.protocol_evidence("", ONT), {})
         self.assertEqual(cv["faims"], "yes")
 
+    def test_hybrid_analyzer_only_from_evidence(self):
+        empty = am.protocol_evidence("", ONT)
+        elite = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Orbitrap Elite", "DDA", "HCD", ""): 5}),
+                               Counter(), [], am.Resolution(), empty, {})
+        self.assertEqual(am.context_key(am.settle_analyzer(elite)), "Orbitrap Elite|hcd")
+        lumos = am.resolve_run(ONT, "A", "train", "r",
+                               {"instrument": "Orbitrap Fusion Lumos", "ms2_analyzer": "ion trap",
+                                "activation": "CID"}, Counter(), Counter(), [], am.Resolution(), empty, {})
+        self.assertEqual(am.context_key(am.settle_analyzer(lumos)),
+                         "Orbitrap Fusion Lumos|resonance_cid|ms2=ion_trap")
+
+    def test_unitless_protocol_energy_is_nce_only_on_thermo_orbitrap_hcd(self):
+        proto = am.protocol_evidence("HCD fragmentation with stepped collision energy of 25.5, 27 and 30.", ONT)
+        self.assertEqual((proto["nce"], proto["energy_unitless"]), ("", "25.5;27;30"))
+        qe = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Q Exactive", "DDA", "HCD", ""): 5}),
+                            Counter(), [], am.Resolution(), proto, {})
+        self.assertEqual((qe["nce"], qe["nce_unit"]), ("25.5;27;30", "nce"))
+        tof = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("timsTOF Pro", "DDA", "CID", ""): 5}),
+                             Counter(), [], am.Resolution(), proto, {})
+        self.assertEqual(tof["nce"], "")
+
     def test_dotd_name_hint_survives_stem(self):
         run = am.resolve_run(ONT, "A", "train", am.stem("sample_Slot1-1_1_123.d"), {}, Counter(), Counter(), [],
                              am.Resolution(), am.protocol_evidence("", ONT), {}, raw_name="sample_Slot1-1_1_123.d")
