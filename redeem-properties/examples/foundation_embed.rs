@@ -10,7 +10,7 @@
 //!   checkpoint vocabulary by name, unknown names -> 0); `unknown` forces instrument id 0.
 //!   Comparing the two separates "the instrument token changes the embedding" from "datasets on
 //!   different instruments contain different peptides".
-//! - `swap.tsv`: for the first SWAP_N cohort records of each task, predictions and embedding
+//! - `swap.tsv`: for SWAP_N evenly spaced cohort records of each task, predictions and embedding
 //!   cosines with every instrument id of the checkpoint vocabulary: RT, CCS, MS2 cosine against
 //!   the observed spectrum, MS2 cosine against the natural-instrument prediction, and cosine of the
 //!   peptide/MS2-token embeddings against the natural-instrument embeddings.
@@ -289,7 +289,12 @@ fn main() -> Result<()> {
             .find(|(k, _)| *k == "ms2")
             .map(|(_, m)| m);
         for (task, indices) in &by_task {
-            let subset: Vec<usize> = indices.iter().take(swap_n).map(|i| position[i]).collect();
+            // Evenly spaced over the task's records so every dataset family contributes
+            // (the cohort file is grouped by family).
+            let step = (indices.len() as f64 / swap_n.max(1) as f64).max(1.0);
+            let subset: Vec<usize> = (0..swap_n.min(indices.len()))
+                .map(|k| position[&indices[((k as f64) * step) as usize]])
+                .collect();
             if subset.is_empty() {
                 continue;
             }
