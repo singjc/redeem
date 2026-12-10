@@ -784,22 +784,27 @@ impl FoundationModel {
     }
 
     /// Every learned instrument embedding table (`[instrument_vocab_size, dim]`), by variable
-    /// name in sorted order. Row `i` belongs to `instrument_names()[i]`.
+    /// name in sorted order. Row `i` belongs to `instrument_names()[i]`. Structured
+    /// instrument-context tables are returned as complete per-context embeddings (residual plus
+    /// component factors, no inference aliasing); component tables are not listed separately.
     pub fn instrument_embedding_tables(&self) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
         let data = self
             .variables
             .data()
             .lock()
             .map_err(|_| anyhow::anyhow!("foundation variable map lock poisoned"))?;
-        let mut tables = data
+        let mut tensors: std::collections::HashMap<String, Tensor> = data
             .iter()
             .filter(|(name, var)| name.contains("instrument") && var.as_tensor().rank() == 2)
-            .map(|(name, var)| {
-                Ok((
-                    name.clone(),
-                    var.as_tensor().to_dtype(DType::F32)?.to_vec2::<f32>()?,
-                ))
-            })
+            .map(|(name, var)| (name.clone(), var.as_tensor().clone()))
+            .collect();
+        drop(data);
+        if let Some(spec) = &self.config.peptide.instrument_context {
+            crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec, false)?;
+        }
+        let mut tables = tensors
+            .into_iter()
+            .map(|(name, tensor)| Ok((name, tensor.to_dtype(DType::F32)?.to_vec2::<f32>()?)))
             .collect::<Result<Vec<_>>>()?;
         tables.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(tables)
@@ -896,6 +901,11 @@ impl FoundationModel {
             .lock()
             .map_err(|_| candle_core::Error::Msg("foundation VarMap lock poisoned".into()))?;
         let current_names: HashSet<String> = data.keys().cloned().collect();
+        // Instrument tables are only interchangeable when both models factorize the same contexts
+        // the same way (component ids, cardinalities and parents); otherwise a factor row would be
+        // read under a different meaning, so those tensors keep their initialization.
+        let instrument_compatible =
+            metadata.model.peptide.instrument_context == self.config.peptide.instrument_context;
         let mut report = FoundationCompatibleWarmStartReport {
             loaded_variables: 0,
             missing_student_variables: 0,
@@ -907,7 +917,9 @@ impl FoundationModel {
                 report.missing_student_variables += 1;
                 continue;
             };
-            if variable.as_tensor().dims() != tensor.dims() {
+            if variable.as_tensor().dims() != tensor.dims()
+                || (!instrument_compatible && name.contains("instrument"))
+            {
                 report.shape_mismatches += 1;
                 continue;
             }
@@ -1344,6 +1356,12 @@ impl PredictionModel for FoundationModel {
                     if let Some(name) = resolved.instrument_name.as_deref() {
                         resolved.instrument_id = self.instrument_id_for_name(name);
                     }
+                } else if let (Some(id), Some(spec)) = (
+                    resolved.instrument_id,
+                    self.config.peptide.instrument_context.as_ref(),
+                ) {
+                    // Same contract as the exported table: a caller-named context reads its alias.
+                    resolved.instrument_id = Some(spec.inference_id(id));
                 }
                 prediction_record_with_charge_policy(&resolved, rt_only_without_charge)
             })

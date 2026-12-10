@@ -48,6 +48,16 @@ impl Default for FoundationCorruptionConfig {
 }
 
 impl FoundationCorruptionConfig {
+    /// Supervised property views: no residue/chemistry masking, but the configured instrument
+    /// context dropout, so RT/CCS/MS2 heads learn to predict from coarsened contexts.
+    pub fn instrument_only(self) -> Self {
+        Self {
+            residue_mask_probability: 0.0,
+            chemistry_mask_probability: 0.0,
+            ..self
+        }
+    }
+
     fn validate(self) -> Result<Self> {
         if !(0.0..=1.0).contains(&self.residue_mask_probability)
             || !(0.0..=1.0).contains(&self.chemistry_mask_probability)
@@ -625,9 +635,20 @@ mod tests {
     fn chain_spec() -> crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
         // unknown <- unknown|hcd <- vendor <- series <- model
         crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
-            component_names: vec!["model".into(), "activation".into()],
-            component_cardinalities: vec![2, 2],
-            components: vec![vec![0, 0], vec![0, 1], vec![0, 1], vec![0, 1], vec![1, 1]],
+            component_names: vec![
+                "model".into(),
+                "series".into(),
+                "vendor".into(),
+                "activation".into(),
+            ],
+            component_cardinalities: vec![2, 2, 2, 2],
+            components: vec![
+                vec![0, 0, 0, 0],
+                vec![0, 0, 0, 1],
+                vec![0, 0, 1, 1],
+                vec![0, 1, 1, 1],
+                vec![1, 1, 1, 1],
+            ],
             parents: vec![0, 0, 1, 2, 3],
             inference_ids: Vec::new(),
         }
@@ -688,5 +709,19 @@ mod tests {
         assert!((150..250).contains(&count(4)), "{}", count(4));
         assert!((60..140).contains(&count(3)), "{}", count(3));
         assert!(count(2) + count(1) + count(0) > 40);
+    }
+
+    #[test]
+    fn property_views_keep_instrument_dropout_only() {
+        let property = FoundationCorruptionConfig {
+            instrument_coarsen_probability: 0.3,
+            instrument_unknown_probability: 0.1,
+            ..FoundationCorruptionConfig::default()
+        }
+        .instrument_only();
+        assert_eq!(property.residue_mask_probability, 0.0);
+        assert_eq!(property.chemistry_mask_probability, 0.0);
+        assert_eq!(property.instrument_coarsen_probability, 0.3);
+        assert_eq!(property.instrument_unknown_probability, 0.1);
     }
 }
