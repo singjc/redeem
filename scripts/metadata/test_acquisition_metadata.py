@@ -203,6 +203,14 @@ class Survey(unittest.TestCase):
                              Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
         self.assertEqual((run["instrument_model"], run["activation"]), ("timsTOF Pro", "beam_cid"))
 
+    def test_orbitrap_only_cid_label_is_hcd(self):
+        run = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Orbitrap Exploris 480", "DDA", "CID", ""): 5}),
+                             Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
+        self.assertEqual(run["activation"], "hcd")
+        lumos = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Orbitrap Fusion Lumos", "DDA", "CID", ""): 5}),
+                               Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
+        self.assertEqual(lumos["activation"], "resonance_cid")
+
 
 class Export(unittest.TestCase):
     def test_export_run_accession_source_rows(self):
@@ -217,7 +225,7 @@ class Export(unittest.TestCase):
                      instrument_confidence="high"),
                 dict(base, accession="PXD000001", raw_file="run_b", rows="10", vendor="thermo",
                      activation="hcd", acquisition="DDA"),
-                # Same raw key in another accession with a different context: dropped as a collision.
+                # Same raw key in a later reanalysis accession: the original (lowest) accession wins.
                 dict(base, accession="PXD000002", raw_file="run_a", rows="5", instrument_model="timsTOF Pro",
                      series="timstof", vendor="bruker", ms2_analyzer="tof", activation="beam_cid",
                      mobility="tims", nce="20;59", nce_unit="ev"),
@@ -235,7 +243,8 @@ class Export(unittest.TestCase):
                      "--corpus", str(tmp / "corpus.yaml")])
             with open(tmp / "out" / "acquisition_context.tsv") as fh:
                 rows = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
-            self.assertNotIn("run_a", rows)
+            self.assertEqual((rows["run_a"]["instrument_model"], rows["run_a"]["accession"]),
+                             ("Q Exactive HF", "PXD000001;PXD000002"))
             self.assertEqual(rows["run_b"]["vendor"], "thermo")
             acc = rows["pxd000001"]
             self.assertEqual((acc["instrument_model"], acc["nce"], acc["nce_stepped"]), ("Q Exactive HF", "30", "1"))
@@ -245,7 +254,7 @@ class Export(unittest.TestCase):
             self.assertEqual(rows["source:v4_pxd000001_ms2_abc"]["accession"], "PXD000001")
             self.assertEqual(rows["source:mystery"]["vendor"], "")
             report = json.loads((tmp / "out" / "export_report.json").read_text())
-            self.assertEqual(report["dropped_key_collisions"], 1)
+            self.assertEqual(report["resolved_key_collisions"], 1)
             self.assertEqual(report["unresolved_sources"], [["mystery", ""]])
             vocab = json.loads((tmp / "out" / "acquisition_vocab.json").read_text())
             self.assertEqual(vocab["activation"][0], "unknown")

@@ -1,0 +1,4 @@
+# Curated per-source acquisition overrides for corpus sources without dataset metadata.
+# Only add rows backed by evidence in the source itself; note the evidence.
+source_id	series	vendor	ms2_analyzer	mobility	activation	note
+ip2_bruker_human	timstof	bruker	tof	tims	beam_cid	library carries 1/K0 (corpus ccs_derivation auto-bruker) and Bruker in the file name

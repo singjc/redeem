@@ -47,6 +47,8 @@ VENDOR_PATTERNS = [
     (re.compile(r"\bwaters\b"), "waters"),
     (re.compile(r"\bagilent\b"), "agilent"),
 ]
+# Thermo lines without a linear ion trap: only beam-type (HCD) activation exists.
+ORBITRAP_ONLY_SERIES = {"q_exactive", "exactive", "exploris", "astral"}
 # PSI-MS terms that name an instrument line rather than one model; resolved at series level.
 GENERIC_MODELS = {"Bruker Daltonics timsTOF series"}
 
@@ -553,6 +555,10 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if not act and default_act:
         act, act_src, act_conf = default_act, "ontology_default", "low"
     act = resolve_cid(act, analyzer, vendor)
+    if series in ORBITRAP_ONLY_SERIES and act in ("cid", "resonance_cid"):
+        # These instruments have no ion trap; engine 'CID' labels are HCD spectra.
+        ev.append("activation_relabel=cid->hcd")
+        act = "hcd"
     if analyzer == "tof" and act == "hcd":
         act = "beam_cid"  # engines label Q-TOF/timsTOF collision-cell spectra 'HCD'; same physics
     # NCE.
@@ -828,14 +834,17 @@ def cmd_export(a) -> int:
         by_acc[r["accession"]].append(r)
         if r["raw_file"]:
             by_key[r["raw_file"]].append(r)
-    # Run-level table. A raw-file key seen in several accessions with different contexts is dropped.
+    # Run-level table. A raw-file key in several accessions is a reanalysis of one deposited file;
+    # the lowest (original) accession's context wins because reanalysis projects often list only
+    # their own instruments.
     context_rows, collisions = [], []
     for key, rs in sorted(by_key.items()):
         signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
+        accessions = sorted({r["accession"] for r in rs}, key=lambda acc: int(re.sub(r"\D", "", acc) or 0))
+        chosen = [r for r in rs if r["accession"] == accessions[0]]
         if len(signatures) > 1:
-            collisions.append((key, sorted({r["accession"] for r in rs})))
-            continue
-        context_rows.append(context_row(key, ";".join(sorted({r["accession"] for r in rs})), rs[0],
+            collisions.append((key, accessions, accessions[0]))
+        context_rows.append(context_row(key, ";".join(accessions), chosen[0],
                                         sum(int(r["rows"] or 0) for r in rs)))
     # Accession-level fallbacks for rows whose raw file is not in the survey.
     accession_rows = []
@@ -931,13 +940,13 @@ def cmd_export(a) -> int:
     for row in context_rows:
         used[row["context_key"]] += int(row["rows"] or 0)
     with open(out / "key_collisions.tsv", "w", encoding="utf-8") as fh:
-        fh.write("key\taccessions\n")
-        fh.writelines(f"{k}\t{';'.join(v)}\n" for k, v in collisions)
+        fh.write("key\taccessions\tchosen_accession\n")
+        fh.writelines(f"{k}\t{';'.join(v)}\t{c}\n" for k, v, c in collisions)
     report = {
         "run_keys": len(context_rows), "accession_keys": len(accession_rows), "source_keys": len(source_rows),
         "label_keys": len(label_rows), "context_vocab_size": len(context_vocab),
         "context_keys_by_precursor_rows": dict(used.most_common()),
-        "dropped_key_collisions": len(collisions), "unresolved_sources": unresolved,
+        "resolved_key_collisions": len(collisions), "unresolved_sources": unresolved,
         "key_rule": "lowercase basename of raw file / run_id, '#scan=...' and .raw/.d/.wiff/.mzML/.mgf removed",
         "lookup_order": ["run key", "source:<source id>", "accession (lowercase pxd id)",
                          "label:<lowercase instrument label>", "unknown"],
