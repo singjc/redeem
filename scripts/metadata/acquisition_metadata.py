@@ -49,6 +49,8 @@ VENDOR_PATTERNS = [
 ]
 # Thermo lines without a linear ion trap: only beam-type (HCD) activation exists.
 ORBITRAP_ONLY_SERIES = {"q_exactive", "exactive", "exploris", "astral"}
+# Ion-trap/Orbitrap hybrids whose default MS2 analyzer depends on the activation.
+HYBRID_ORBITRAP_SERIES = {"ltq_orbitrap", "tribrid"}
 # PSI-MS terms that name an instrument line rather than one model; resolved at series level.
 GENERIC_MODELS = {"Bruker Daltonics timsTOF series"}
 
@@ -512,6 +514,12 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if not res.model and hint.resolved and consistent(hint, project):
         if hint.model or not res.resolved:
             res, inst_src, inst_conf = hint, hint.how, "medium" if hint.model else "low"
+    elif (inst_src == "derived" and hint.resolved and hint.series and res.series
+          and hint.series != res.series and (hint.model or hint.series in ("q_exactive", "timstof"))):
+        # Reanalysis projects copy their own instrument list onto every row; a raw file name naming
+        # a different instrument line (EXQ1, Elite, Velos, Lumos, timsTOF .d) is stronger evidence.
+        ev.append("conflict=filename_vs_project_instrument")
+        res, inst_src, inst_conf = hint, "filename_over_project", "medium" if hint.model else "low"
     if not res.model and len({p.model.model for p in project if p.model}) == 1 and len(project) == 1:
         res, inst_src, inst_conf = project[0], "project_single", "medium"
     if not res.model and project_all.resolved and not res.resolved:
@@ -731,6 +739,8 @@ def build_context_vocab(ontology: Ontology, vocab: dict[str, list[str]]) -> list
         for act in [""] + KEY_ACTIVATIONS:
             for faims in ("", "yes"):
                 attrs = dict(level_attrs(ontology, level), activation=act, faims=faims)
+                if attrs["series"] in HYBRID_ORBITRAP_SERIES and act in ("hcd", "ethcd"):
+                    attrs["ms2_analyzer"] = "orbitrap"  # HCD/EThcD on hybrids is read in the Orbitrap
                 key = context_key(dict(attrs, instrument_model=level if level in ontology.models else ""))
                 if key in ids:
                     continue
@@ -821,6 +831,51 @@ def read_overrides(path: Path | None) -> dict[str, dict]:
     return {r["source_id"]: r for r in csv.DictReader(rows, delimiter="\t")}
 
 
+def accession_number(accession: str) -> int:
+    return int(re.sub(r"\D", "", accession) or 0)
+
+
+CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
+
+
+def harmonize_activation(row: dict) -> dict:
+    """Make activation physically consistent with the instrument after fields are combined."""
+    act, analyzer = row.get("activation", ""), row.get("ms2_analyzer", "")
+    if analyzer == "tof" and act in ("hcd", "cid", "resonance_cid"):
+        act = "beam_cid"
+    elif analyzer and analyzer != "tof" and act == "beam_cid":
+        act = "hcd"
+    if row.get("series") in ORBITRAP_ONLY_SERIES and act in ("cid", "resonance_cid"):
+        act = "hcd"
+    return dict(row, activation=act)
+
+
+def merge_reanalysed_runs(rows: list[dict]) -> dict:
+    """Combine survey rows for one raw file seen in several accessions.
+
+    Instrument fields come from the row with the most confident instrument evidence, activation
+    from the row with the most confident activation evidence (ontology defaults rank last), NCE
+    from the first row that has one; ties go to the lowest (original) accession.
+    """
+    ordered = sorted(rows, key=lambda r: accession_number(r["accession"]))
+
+    def best(rank):
+        return max(ordered, key=lambda r: (rank(r), -accession_number(r["accession"])))
+    inst = best(lambda r: (CONFIDENCE_RANK.get(r.get("instrument_confidence", ""), 0), bool(r["instrument_model"])))
+    act = best(lambda r: (r.get("activation_source") not in ("", "ontology_default"),
+                          CONFIDENCE_RANK.get(r.get("activation_confidence", ""), 0)))
+    nce = next((r for r in ordered if r.get("nce")), ordered[0])
+    merged = dict(inst)
+    for f in ("activation", "activation_source", "activation_confidence"):
+        merged[f] = act.get(f, "")
+    for f in ("nce", "nce_unit", "nce_source"):
+        merged[f] = nce.get(f, "")
+    for f in ("acquisition", "faims"):
+        merged[f] = next((r[f] for r in ordered if r.get(f)), "")
+    merged["merged_from"] = f"instrument:{inst['accession']};activation:{act['accession']}"
+    return harmonize_activation(merged)
+
+
 def cmd_export(a) -> int:
     ontology = Ontology()
     survey = Path(a.survey)
@@ -834,17 +889,17 @@ def cmd_export(a) -> int:
         by_acc[r["accession"]].append(r)
         if r["raw_file"]:
             by_key[r["raw_file"]].append(r)
-    # Run-level table. A raw-file key in several accessions is a reanalysis of one deposited file;
-    # the lowest (original) accession's context wins because reanalysis projects often list only
-    # their own instruments.
+    # Run-level table. A raw-file key in several accessions is one deposited file reanalysed in
+    # several projects; reanalysis projects often list only their own instruments, so fields are
+    # merged from the strongest evidence (see merge_reanalysed_runs).
     context_rows, collisions = [], []
     for key, rs in sorted(by_key.items()):
         signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
-        accessions = sorted({r["accession"] for r in rs}, key=lambda acc: int(re.sub(r"\D", "", acc) or 0))
-        chosen = [r for r in rs if r["accession"] == accessions[0]]
+        accessions = sorted({r["accession"] for r in rs}, key=accession_number)
+        merged = merge_reanalysed_runs(rs) if len(rs) > 1 else rs[0]
         if len(signatures) > 1:
-            collisions.append((key, accessions, accessions[0]))
-        context_rows.append(context_row(key, ";".join(accessions), chosen[0],
+            collisions.append((key, accessions, merged["merged_from"]))
+        context_rows.append(context_row(key, ";".join(accessions), merged,
                                         sum(int(r["rows"] or 0) for r in rs)))
     # Accession-level fallbacks for rows whose raw file is not in the survey.
     accession_rows = []
@@ -940,7 +995,7 @@ def cmd_export(a) -> int:
     for row in context_rows:
         used[row["context_key"]] += int(row["rows"] or 0)
     with open(out / "key_collisions.tsv", "w", encoding="utf-8") as fh:
-        fh.write("key\taccessions\tchosen_accession\n")
+        fh.write("key\taccessions\tmerged_from\n")
         fh.writelines(f"{k}\t{';'.join(v)}\t{c}\n" for k, v, c in collisions)
     report = {
         "run_keys": len(context_rows), "accession_keys": len(accession_rows), "source_keys": len(source_rows),

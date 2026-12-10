@@ -203,6 +203,34 @@ class Survey(unittest.TestCase):
                              Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
         self.assertEqual((run["instrument_model"], run["activation"]), ("timsTOF Pro", "beam_cid"))
 
+    def test_filename_overrides_copied_project_instrument(self):
+        project = [ONT.resolve("Q Exactive")]
+        run = am.resolve_run(ONT, "A", "train", "adult_colon_brp_elite_50_f01", {},
+                             Counter({("Q Exactive", "DDA", "HCD", ""): 5}), Counter(), project,
+                             project[0], am.protocol_evidence("", ONT), {})
+        self.assertEqual((run["instrument_model"], run["instrument_source"], run["activation"]),
+                         ("Orbitrap Elite", "filename_over_project", "hcd"))
+        # A generic token ('fusion' in a sample name) does not override.
+        run = am.resolve_run(ONT, "A", "train", "gfp_fusion_r1", {},
+                             Counter({("Q Exactive", "DDA", "HCD", ""): 5}), Counter(), project,
+                             project[0], am.protocol_evidence("", ONT), {})
+        self.assertEqual(run["instrument_model"], "Q Exactive")
+
+    def test_merge_reanalysed_runs(self):
+        base = {c: "" for c in am.OUT_COLUMNS}
+        reanalysis = dict(base, accession="PXD004452", raw_file="x", instrument_model="Q Exactive",
+                          series="q_exactive", vendor="thermo", ms2_analyzer="orbitrap", activation="hcd",
+                          instrument_confidence="medium", activation_source="derived",
+                          activation_confidence="high")
+        original = dict(base, accession="PXD039339", raw_file="x", instrument_model="Orbitrap Elite",
+                        series="ltq_orbitrap", vendor="thermo", ms2_analyzer="ion_trap",
+                        activation="resonance_cid", instrument_confidence="high",
+                        activation_source="ontology_default", activation_confidence="low")
+        merged = am.merge_reanalysed_runs([reanalysis, original])
+        self.assertEqual((merged["instrument_model"], merged["activation"]), ("Orbitrap Elite", "hcd"))
+        tof = dict(original, instrument_model="TripleTOF 6600", series="tripletof", ms2_analyzer="tof")
+        self.assertEqual(am.merge_reanalysed_runs([reanalysis, tof])["activation"], "beam_cid")
+
     def test_orbitrap_only_cid_label_is_hcd(self):
         run = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Orbitrap Exploris 480", "DDA", "CID", ""): 5}),
                              Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
