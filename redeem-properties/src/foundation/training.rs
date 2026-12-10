@@ -569,13 +569,36 @@ pub fn train_foundation_model(
             validation_indices.len()
         );
     }
+    // TRAIN records longer than the encoder's max_sequence_len cannot be featurized (production
+    // run 49351856 failed in epoch 8 on a 70-residue peptide). They stay in the TRAIN partition
+    // for target normalization, the mobility consensus fit and the resume replay (so the target
+    // space and the historical shuffle are unchanged) and are only removed from each live epoch's
+    // order, from the balanced sampler's pool and from the mobility consensus examples.
+    let max_sequence_len = training.model.peptide.max_sequence_len;
+    let fits_encoder = |index: usize| {
+        corpus.records[index].peptidoform.sequence.chars().count() <= max_sequence_len
+    };
+    let live_train_indices: Vec<usize> = train_indices
+        .iter()
+        .copied()
+        .filter(|&index| fits_encoder(index))
+        .collect();
+    eprintln!(
+        "foundation_train_overlength_skipped records={} max_sequence_len={max_sequence_len}",
+        train_indices.len() - live_train_indices.len()
+    );
     // Built before any model or output initialisation so a share/partition mismatch fails
     // without leaving a non-empty output directory behind.
     let sampler = training
         .epoch_sampling
         .as_ref()
         .map(|config| {
-            FoundationEpochSampler::new(config, &train_indices, &corpus.records, &corpus.provenance)
+            FoundationEpochSampler::new(
+                config,
+                &live_train_indices,
+                &corpus.records,
+                &corpus.provenance,
+            )
         })
         .transpose()?;
     if let Some(sampler) = &sampler {
@@ -687,8 +710,16 @@ pub fn train_foundation_model(
                 "TRAIN contains no valid mobility/charge/mz records for curriculum mobility consensus"
             );
         }
-        let fitted =
+        let mut fitted =
             build_train_consensus_supervision(&corpus.records, &corpus.provenance, &eligible)?;
+        // Consensus targets are fitted on every eligible TRAIN record; examples whose
+        // representative peptide cannot be featurized are dropped and the example metadata
+        // (summary counts, mean weight, fingerprint) is recomputed for the retained set.
+        fitted.retain_examples(&fits_encoder);
+        eprintln!(
+            "foundation_mobility_consensus_overlength_skipped examples={}",
+            fitted.dropped_examples
+        );
         if fitted.examples.is_empty() {
             anyhow::bail!("TRAIN produced no source-aware mobility consensus examples");
         }
@@ -729,10 +760,13 @@ pub fn train_foundation_model(
         )?),
         FoundationTrainingStrategy::Joint => None,
     };
+    // Execution planning counts only records the encoder can featurize: the live epoch order
+    // has `live_train_indices.len()` entries, so cycles, exposure reporting, the LR schedule and
+    // resume replay must not expect batches that filtering removed.
     let train_batches_per_epoch = match training.strategy {
-        FoundationTrainingStrategy::Joint => train_indices.len().div_ceil(training.batch_size),
+        FoundationTrainingStrategy::Joint => live_train_indices.len().div_ceil(training.batch_size),
         FoundationTrainingStrategy::ResearchCurriculum => {
-            research_curriculum_cycles(train_indices.len(), &training)
+            research_curriculum_cycles(live_train_indices.len(), &training)
         }
     }
     .min(training.max_train_batches_per_epoch.unwrap_or(usize::MAX));
@@ -825,7 +859,13 @@ pub fn train_foundation_model(
     // schedule at the exact update index. No training happens for these epochs.
     for epoch in 0..start_epoch {
         if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
-            let order = epoch_order(&train_indices, sampler.as_ref(), &training, epoch);
+            let order = epoch_order(
+                &train_indices,
+                sampler.as_ref(),
+                &training,
+                epoch,
+                &fits_encoder,
+            );
             write_research_exposure(
                 &exposure_path,
                 epoch + 1,
@@ -848,7 +888,13 @@ pub fn train_foundation_model(
     }
 
     for epoch in start_epoch..training.epochs {
-        let order = epoch_order(&train_indices, sampler.as_ref(), &training, epoch);
+        let order = epoch_order(
+            &train_indices,
+            sampler.as_ref(),
+            &training,
+            epoch,
+            &fits_encoder,
+        );
         let train_losses = match training.strategy {
             FoundationTrainingStrategy::Joint => run_epoch_joint(
                 &model,
@@ -1602,7 +1648,7 @@ fn write_mobility_consensus_provenance(
     fs::write(
         output_dir.join("mobility_consensus_summary.tsv"),
         format!(
-            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\n",
+            "metric\tvalue\ntrain_valid_mobility_records\t{}\ntrain_consensus_examples\t{}\nmultisource_examples\t{}\nsingleton_examples\t{}\nmean_weight\t{:.8}\nmean_adjusted_delta\t{:.8}\nfingerprint\tfnv1a64:{:016x}\ndropped_examples\t{}\n",
             supervision.raw_records,
             supervision.examples.len(),
             supervision.multisource_examples,
@@ -1610,6 +1656,7 @@ fn write_mobility_consensus_provenance(
             supervision.mean_weight,
             supervision.mean_abs_adjusted_delta_to_consensus,
             supervision.fingerprint,
+            supervision.dropped_examples,
         ),
     )?;
     Ok(())
@@ -1949,17 +1996,20 @@ fn partition_indices(
         .collect()
 }
 
-/// TRAIN order for one epoch: the historical seeded shuffle, with the consumed prefix replaced
-/// by balanced draws when `epoch_sampling` is configured. A pure function of (seed, epoch), so
-/// resume replay reproduces it.
+/// TRAIN order for one epoch: the historical seeded shuffle with records the encoder cannot
+/// featurize removed (`keep`), and the consumed prefix replaced by balanced draws when
+/// `epoch_sampling` is configured. A pure function of (seed, epoch), so resume replay
+/// reproduces it.
 fn epoch_order(
     train_indices: &[usize],
     sampler: Option<&FoundationEpochSampler>,
     training: &FoundationTrainingConfig,
     epoch: usize,
+    keep: &dyn Fn(usize) -> bool,
 ) -> Vec<usize> {
     let mut order = train_indices.to_vec();
     shuffle_indices(&mut order, training.seed ^ epoch as u64);
+    order.retain(|&index| keep(index));
     if let Some(sampler) = sampler {
         let needed = epoch_records_consumed(order.len(), training);
         sampler.fill(
@@ -2938,7 +2988,12 @@ mod tests {
         assert!(training.epoch_sampling.is_none());
         let mut expected = train.clone();
         shuffle_indices(&mut expected, training.seed ^ 3);
-        assert_eq!(epoch_order(&train, None, &training, 3), expected);
+        assert_eq!(epoch_order(&train, None, &training, 3, &|_| true), expected);
+        // Over-length records are dropped after the shuffle, so the remaining order is the
+        // historical one (what production run 49531653 trained on).
+        let keep = |index: usize| index % 5 != 0;
+        let filtered: Vec<usize> = expected.iter().copied().filter(|&i| keep(i)).collect();
+        assert_eq!(epoch_order(&train, None, &training, 3, &keep), filtered);
     }
 
     #[test]

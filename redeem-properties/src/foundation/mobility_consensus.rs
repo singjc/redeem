@@ -64,6 +64,38 @@ pub(crate) struct MobilityConsensusSupervision {
     pub(crate) mean_weight: f64,
     pub(crate) mean_abs_adjusted_delta_to_consensus: f64,
     pub(crate) fingerprint: u64,
+    /// Examples removed after fitting by [`Self::retain_examples`] (for example over-length
+    /// peptides the encoder cannot featurize).
+    pub(crate) dropped_examples: usize,
+}
+
+impl MobilityConsensusSupervision {
+    /// Keep only examples whose representative record satisfies `keep`, and recompute the
+    /// example-level metadata (multisource/singleton counts, mean weight, fingerprint) so it
+    /// describes the retained examples. Source fits, `raw_records` and the observation-level
+    /// `mean_abs_adjusted_delta_to_consensus` stay those of the full TRAIN fit.
+    pub(crate) fn retain_examples(&mut self, keep: impl Fn(usize) -> bool) {
+        let before = self.examples.len();
+        self.examples
+            .retain(|example| keep(example.representative_index));
+        self.dropped_examples += before - self.examples.len();
+        self.singleton_examples = self
+            .examples
+            .iter()
+            .filter(|example| example.source_count == 1)
+            .count();
+        self.multisource_examples = self.examples.len() - self.singleton_examples;
+        self.mean_weight = if self.examples.is_empty() {
+            0.0
+        } else {
+            self.examples
+                .iter()
+                .map(|example| f64::from(example.weight))
+                .sum::<f64>()
+                / self.examples.len() as f64
+        };
+        self.fingerprint = consensus_fingerprint(&self.examples);
+    }
 }
 
 pub(crate) fn finite_mobility_ccs_indices(
@@ -240,6 +272,7 @@ pub(crate) fn build_train_consensus_supervision(
         mean_weight,
         mean_abs_adjusted_delta_to_consensus: mean_delta,
         fingerprint,
+        dropped_examples: 0,
     })
 }
 
@@ -637,6 +670,43 @@ mod tests {
             source_id: source_id.to_string(),
             source_record_index: index,
         }
+    }
+
+    #[test]
+    fn retained_examples_metadata_describes_the_kept_examples() -> Result<()> {
+        let records = vec![
+            example("PEPTIDE", 1.0),
+            example("PEPTIDE", 1.2),
+            example("LONGPEPTIDE", 2.0),
+        ];
+        let sources = vec![
+            provenance("source_a", 0),
+            provenance("source_b", 1),
+            provenance("source_a", 2),
+        ];
+        let full = build_train_consensus_supervision(&records, &sources, &[0, 1, 2])?;
+        assert_eq!(full.examples.len(), 2);
+        assert_eq!((full.multisource_examples, full.singleton_examples), (1, 1));
+        let mut kept = full.clone();
+        kept.retain_examples(|index| records[index].peptidoform.sequence.len() <= 7);
+        assert_eq!(kept.examples.len(), 1);
+        assert_eq!((kept.multisource_examples, kept.singleton_examples), (1, 0));
+        assert_eq!(kept.dropped_examples, 1);
+        assert_eq!(kept.mean_weight, f64::from(kept.examples[0].weight));
+        assert_eq!(kept.fingerprint, consensus_fingerprint(&kept.examples));
+        assert_ne!(kept.fingerprint, full.fingerprint);
+        // Source fits and observation counts stay those of the full TRAIN fit.
+        assert_eq!(kept.raw_records, full.raw_records);
+        assert_eq!(
+            kept.source_supervision["source_a"].affine_parameters(),
+            full.source_supervision["source_a"].affine_parameters()
+        );
+        // Keeping everything is a no-op.
+        let mut all = full.clone();
+        all.retain_examples(|_| true);
+        assert_eq!(all.fingerprint, full.fingerprint);
+        assert!((all.mean_weight - full.mean_weight).abs() < 1e-6);
+        Ok(())
     }
 
     #[test]
