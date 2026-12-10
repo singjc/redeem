@@ -176,7 +176,7 @@ FILENAME_RULES = [  # (regex on lowercase stem with separators kept, model or se
     (r"ascend", "Orbitrap Ascend"),
     (r"astral", "Orbitrap Astral"),
     (r"exploris[-_ ]?480|(?:^|[^a-z0-9])e480(?:[^0-9]|$)", "Orbitrap Exploris 480"),
-    (r"exploris", "series:exploris"),
+    (r"exploris|(?:^|[^a-z])expl\d*(?:[^a-z]|$)", "series:exploris"),
     (r"fusion", "series:tribrid"),
     (r"(?:^|[^a-z])elite(?:[^a-z]|$)", "Orbitrap Elite"),
     (r"velos", "series:ltq_orbitrap"),
@@ -366,7 +366,7 @@ def read_sdrf(paths: list[Path]) -> dict[str, dict]:
 
 
 def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict[str, Counter]:
-    """Per-key Counter of tuples of `columns` from a gzip TSV, streamed through zcat|cut."""
+    """Per-key Counter of tuples of `columns` from a gzip TSV, streamed through zcat|awk."""
     if not path.exists():
         return {}
     with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
@@ -376,10 +376,12 @@ def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict
         wanted = [c for c in wanted if c in header]
         if key not in wanted:
             return {}
-    fields = ",".join(str(header.index(c) + 1) for c in wanted)
-    # awk keeps one counter per distinct tuple, so multi-GB tables stream in constant memory.
-    count = "awk 'BEGIN{FS=OFS=\"\\t\"} {c[$0]++} END{for (k in c) print c[k], k}'"
-    proc = subprocess.Popen(f"zcat '{path}' | tail -n +2 | cut -f{fields} | {count}",
+    # awk keeps one counter per distinct tuple (in `wanted` order), so multi-GB tables stream in
+    # constant memory. Note `cut -f` would reorder fields to file order.
+    tuple_expr = ' "\\t" '.join(f"${header.index(c) + 1}" for c in wanted)
+    count = ("awk 'BEGIN{FS=OFS=\"\\t\"} NR>1 {sub(/\\r$/, \"\"); c[" + tuple_expr +
+             "]++} END{for (k in c) print c[k], k}'")
+    proc = subprocess.Popen(f"zcat '{path}' | {count}",
                             shell=True, stdout=subprocess.PIPE, text=True, errors="replace")
     out: dict[str, Counter] = defaultdict(Counter)
     with proc.stdout:
@@ -446,27 +448,44 @@ def survey_accession(args) -> tuple[list[dict], dict]:
         "protocol": proto, "sdrf_runs": len(sdrf), "derived_raw_files": len(set(prec) | set(frag)),
         "roles_acquisition": roles_row.get("acquisition", ""),
     }
+    # An SDRF that gives every run the same instrument while PRIDE lists several distinct models is
+    # often a copy of the first project instrument; such SDRF values may be overridden by file names.
+    sdrf_instruments = {normalize(r.get("instrument", "")) for r in sdrf.values()}
+    project_models = {p.model.model for p in project if p.model}
+    sdrf_suspect = len(sdrf_instruments) == 1 and len(project_models) > 1
+    summary["sdrf_uniform_instrument_suspect"] = sdrf_suspect
     rows = []
     for raw in raws or [""]:
         rows.append(resolve_run(ontology, accession, role, raw, sdrf.get(raw, {}), prec.get(raw, Counter()),
-                                frag.get(raw, Counter()), project, project_all, proto, roles_row))
+                                frag.get(raw, Counter()), project, project_all, proto, roles_row, sdrf_suspect))
     return rows, summary
 
 
-def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project_all, proto, roles_row) -> dict:
+def same_instrument(a: Resolution, b: Resolution) -> bool:
+    if a.model and b.model:
+        return a.model.model == b.model.model
+    return bool(a.series) and a.series == b.series
+
+
+def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project_all, proto, roles_row,
+                sdrf_suspect=False) -> dict:
     ev = []
     res, inst_src, inst_conf = Resolution(), "", ""
     if sd.get("instrument"):
         r = ontology.resolve(sd["instrument"])
         ev.append(f"sdrf_instrument={sd['instrument']}")
         if r.resolved:
-            res, inst_src, inst_conf = r, "sdrf", "high"
+            res, inst_src, inst_conf = r, "sdrf", "medium" if sdrf_suspect else "high"
     derived_inst, share = majority(prec + frag, 0)
     if derived_inst:
         ev.append(f"derived_instrument={derived_inst}({share:.2f})")
     hint = refine(filename_hint(ontology, raw), project) if raw else Resolution()
     if hint.resolved:
         ev.append(f"filename={hint.model.model if hint.model else hint.series}")
+    if (sdrf_suspect and inst_src == "sdrf" and hint.resolved and project
+            and consistent(hint, project) and not same_instrument(hint, res)):
+        ev.append("conflict=filename_vs_uniform_sdrf")
+        res, inst_src, inst_conf = hint, "filename_over_sdrf", "medium" if hint.model else "low"
     if not res.model:
         r = ontology.resolve(derived_inst) if derived_inst else Resolution()
         if r.model:
@@ -517,6 +536,8 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if not act and default_act:
         act, act_src, act_conf = default_act, "ontology_default", "low"
     act = resolve_cid(act, analyzer)
+    if analyzer == "tof" and act == "hcd":
+        act = "beam_cid"  # engines label Q-TOF/timsTOF collision-cell spectra 'HCD'; same physics
     # NCE.
     nce, unit, nce_src = "", "", ""
     if sd.get("nce"):

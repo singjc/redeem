@@ -121,14 +121,14 @@ class Survey(unittest.TestCase):
                 fh.write("source name\tcomment[instrument]\tcomment[dissociation method]\t"
                          "comment[collision energy]\tcomment[data file]\n")
                 fh.write("s1\tNT=Q Exactive;AC=MS:1001911\tNT=HCD;AC=MS:1000422\t25 NCE\trunA.raw\n")
-            header = ["raw_file", "instrument", "acquisition", "fragmentation", "nce", "sequence"]
+            header = ["sequence", "nce", "fragmentation", "instrument", "acquisition", "raw_file"]
             with gzip.open(d / "derived" / "training_precursors.tsv.gz", "wt") as fh:
                 w = csv.writer(fh, delimiter="\t")
                 w.writerow(header)
                 for _ in range(3):
-                    w.writerow(["runA", "", "DDA", "", "", "PEPTIDE"])
-                    w.writerow(["2019_Lumos_runB", "", "DDA", "", "", "PEPTIDE"])
-                w.writerow(["unknown_runC", "", "DDA", "", "", "PEPTIDE"])
+                    w.writerow(["PEPTIDE", "", "", "", "DDA", "runA"])
+                    w.writerow(["PEPTIDE", "", "", "", "DDA", "2019_Lumos_runB"])
+                w.writerow(["PEPTIDE", "", "", "Q Exactive", "DDA", "unknown_runC"])
             roles = {"accession": "PXD000001", "role": "train", "acquisition": "DDA", "instruments": ""}
             rows, summary = am.survey_accession(("PXD000001", "train", roles, str(root), False))
             by = {r["raw_file"]: r for r in rows}
@@ -142,9 +142,33 @@ class Survey(unittest.TestCase):
             self.assertEqual((b["activation"], b["activation_source"]), ("hcd", "protocol_text"))
             self.assertEqual((b["nce"], b["nce_source"]), ("27", "protocol_text"))
             c = by["unknown_runc"]
-            self.assertEqual(c["instrument_model"], "")
-            self.assertEqual((c["vendor"], c["series"]), ("thermo", ""))
+            self.assertEqual((c["instrument_model"], c["instrument_source"]), ("Q Exactive", "derived"))
             self.assertEqual(int(c["rows"]), 1)
+            self.assertEqual(int(b["rows"]), 3)
+
+    def test_uniform_sdrf_overridden_by_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "PXD000002"
+            (d / "reports").mkdir(parents=True)
+            (d / "metadata.json").write_text(json.dumps(
+                {"instruments": [{"name": "Q Exactive HF-X"}, {"name": "Orbitrap Exploris 480"}]}))
+            with open(d / "reports" / "x_community_annotated.sdrf.tsv", "w") as fh:
+                fh.write("comment[instrument]\tcomment[data file]\n")
+                fh.write("NT=q exactive hf-x;AC=MS:1002877\t20200114_QE6_LC6_r2.raw\n")
+                fh.write("NT=q exactive hf-x;AC=MS:1002877\t20200903_EXPL7_LC12_f1.raw\n")
+            roles = {"accession": "PXD000002", "role": "train"}
+            rows, summary = am.survey_accession(("PXD000002", "train", roles, tmp, False))
+            by = {r["raw_file"]: r for r in rows}
+            self.assertTrue(summary["sdrf_uniform_instrument_suspect"])
+            self.assertEqual(by["20200114_qe6_lc6_r2"]["instrument_model"], "Q Exactive HF-X")
+            expl = by["20200903_expl7_lc12_f1"]
+            self.assertEqual((expl["instrument_model"], expl["instrument_source"]),
+                             ("Orbitrap Exploris 480", "filename_over_sdrf"))
+
+    def test_tof_hcd_label_is_beam_cid(self):
+        run = am.resolve_run(ONT, "A", "train", "x.d", {}, Counter({("timsTOF Pro", "DDA", "HCD", ""): 5}),
+                             Counter(), [], am.Resolution(), am.protocol_evidence("", ONT), {})
+        self.assertEqual((run["instrument_model"], run["activation"]), ("timsTOF Pro", "beam_cid"))
 
 
 if __name__ == "__main__":
