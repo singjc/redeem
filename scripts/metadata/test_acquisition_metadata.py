@@ -103,6 +103,8 @@ class Fields(unittest.TestCase):
         self.assertEqual(am.parse_nce("NCE=25;30;35"), ("25;30;35", "nce"))
         self.assertEqual(am.parse_nce("35 eV"), ("35", "ev"))
         self.assertEqual(am.parse_nce("not available"), ("", ""))
+        self.assertEqual(am.parse_nce("NT=30 eV;AC=UO:0000266"), ("30", "ev"))
+        self.assertEqual(am.parse_nce("NT=27;AC=MS:1000045"), ("27", "nce"))
 
     def test_acquisition(self):
         self.assertEqual(am.normalize_acquisition("NT=Data-dependent acquisition;AC=PRIDE:0000627"), "DDA")
@@ -120,6 +122,43 @@ class Fields(unittest.TestCase):
         self.assertEqual(ev["models"], ["Orbitrap Fusion Lumos"])
         stepped = am.protocol_evidence("stepped NCE of 25, 30 and 35", ONT)
         self.assertEqual(stepped["nce"], "25;30;35")
+        ev = am.protocol_evidence("fragmented with a collision energy of 35 eV.", ONT)
+        self.assertEqual((ev["nce"], ev["energy_ev"]), ("", "35"))
+        bare = am.protocol_evidence("HCD with a collision energy of 30.", ONT)
+        self.assertEqual((bare["nce"], bare["energy_ev"]), ("", ""))
+        self.assertEqual(am.protocol_evidence("HCD collision energy of 28%.", ONT)["nce"], "28")
+
+    def test_faims_requires_faims_evidence(self):
+        self.assertFalse(am.faims_from_mobility_text("trapped ion mobility spectrometry"))
+        self.assertTrue(am.faims_from_mobility_text("FAIMS"))
+        self.assertTrue(am.faims_from_mobility_text("high-field asymmetric waveform ion mobility spectrometry"))
+        tims = am.resolve_run(ONT, "A", "train", "r", {"ion_mobility": "TIMS"}, Counter(), Counter(), [],
+                              am.Resolution(), am.protocol_evidence("", ONT), {})
+        self.assertEqual(tims["faims"], "")
+        cv = am.resolve_run(ONT, "A", "train", "r", {"faims_cv": "-45"}, Counter(), Counter(), [],
+                            am.Resolution(), am.protocol_evidence("", ONT), {})
+        self.assertEqual(cv["faims"], "yes")
+
+    def test_dotd_name_hint_survives_stem(self):
+        run = am.resolve_run(ONT, "A", "train", am.stem("sample_Slot1-1_1_123.d"), {}, Counter(), Counter(), [],
+                             am.Resolution(), am.protocol_evidence("", ONT), {}, raw_name="sample_Slot1-1_1_123.d")
+        self.assertEqual(run["series"], "timstof")
+
+    def test_column_counts_paths_and_truncation(self):
+        import gzip as gz
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "operator's data"
+            d.mkdir()
+            path = d / "t.tsv.gz"
+            with gz.open(path, "wt") as fh:
+                fh.write("raw_file\tinstrument\nA.d\tX\nA.d\tX\n")
+            names = {}
+            counts = am.column_counts(path, ["instrument"], names=names)
+            self.assertEqual(counts["a"][("X",)], 2)
+            self.assertEqual(names["a"], "A.d")
+            path.write_bytes(path.read_bytes()[:-8])  # drop the gzip footer
+            with self.assertRaises(RuntimeError):
+                am.column_counts(path, ["instrument"])
 
 
 class Survey(unittest.TestCase):
@@ -247,16 +286,21 @@ class Export(unittest.TestCase):
             (tmp / "survey").mkdir()
             base = {c: "" for c in am.OUT_COLUMNS}
             runs = [
-                dict(base, accession="PXD000001", raw_file="run_a", rows="90", instrument_model="Q Exactive HF",
+                dict(base, accession="PXD000001", raw_file="20120611_exq1_run_a", rows="190", instrument_model="Q Exactive HF",
                      series="q_exactive", vendor="thermo", ms2_analyzer="orbitrap", activation="hcd",
                      mobility="none", nce="25;30;35", nce_unit="nce", acquisition="DDA",
                      instrument_confidence="high"),
                 dict(base, accession="PXD000001", raw_file="run_b", rows="10", vendor="thermo",
                      activation="hcd", acquisition="DDA"),
                 # Same raw key in a later reanalysis accession: the original (lowest) accession wins.
-                dict(base, accession="PXD000002", raw_file="run_a", rows="5", instrument_model="timsTOF Pro",
-                     series="timstof", vendor="bruker", ms2_analyzer="tof", activation="beam_cid",
-                     mobility="tims", nce="20;59", nce_unit="ev"),
+                dict(base, accession="PXD000002", raw_file="20120611_exq1_run_a", rows="5",
+                     instrument_model="timsTOF Pro", series="timstof", vendor="bruker", ms2_analyzer="tof",
+                     activation="beam_cid", mobility="tims", nce="20;59", nce_unit="ev"),
+                # A generic name reused by two independent datasets is never merged.
+                dict(base, accession="PXD000001", raw_file="run1", rows="1", instrument_model="Q Exactive",
+                     series="q_exactive", vendor="thermo", ms2_analyzer="orbitrap", activation="hcd"),
+                dict(base, accession="PXD000002", raw_file="run1", rows="1", instrument_model="timsTOF Pro",
+                     series="timstof", vendor="bruker", ms2_analyzer="tof", activation="beam_cid"),
             ]
             with open(tmp / "survey" / "run_acquisition_metadata.tsv", "w") as fh:
                 w = csv.DictWriter(fh, am.OUT_COLUMNS, delimiter="\t")
@@ -271,8 +315,12 @@ class Export(unittest.TestCase):
                      "--corpus", str(tmp / "corpus.yaml")])
             with open(tmp / "out" / "acquisition_context.tsv") as fh:
                 rows = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
-            self.assertEqual((rows["run_a"]["instrument_model"], rows["run_a"]["accession"]),
+            run_a = rows["20120611_exq1_run_a"]
+            self.assertEqual((run_a["instrument_model"], run_a["accession"]),
                              ("Q Exactive HF", "PXD000001;PXD000002"))
+            self.assertNotIn("run1", rows)
+            self.assertEqual(rows["pxd000001/run1"]["context_key"], "Q Exactive|hcd")
+            self.assertEqual(rows["pxd000002/run1"]["context_key"], "timsTOF Pro|beam_cid")
             self.assertEqual(rows["run_b"]["vendor"], "thermo")
             acc = rows["pxd000001"]
             self.assertEqual((acc["instrument_model"], acc["nce"], acc["nce_stepped"]), ("Q Exactive HF", "30", "1"))
@@ -280,9 +328,13 @@ class Export(unittest.TestCase):
             self.assertEqual((phl["instrument_model"], phl["activation"], phl["mobility"]),
                              ("TripleTOF 5600+", "beam_cid", "none"))
             self.assertEqual(rows["source:v4_pxd000001_ms2_abc"]["accession"], "PXD000001")
-            self.assertEqual(rows["source:mystery"]["vendor"], "")
+            # Evidence-free source rows stay in the audit but never shadow labels in the lookup.
+            self.assertNotIn("source:mystery", rows)
+            with open(tmp / "out" / "source_context_audit.tsv") as fh:
+                audit = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(audit["source:mystery"]["context_key"], "unknown")
             report = json.loads((tmp / "out" / "export_report.json").read_text())
-            self.assertEqual(report["resolved_key_collisions"], 1)
+            self.assertEqual(report["resolved_key_collisions"], 2)
             self.assertEqual(report["unresolved_sources"], [["mystery", ""]])
             vocab = json.loads((tmp / "out" / "acquisition_vocab.json").read_text())
             self.assertEqual(vocab["activation"][0], "unknown")
@@ -311,6 +363,47 @@ class Export(unittest.TestCase):
             self.assertEqual(vocab["series"][int(qe["series_id"])], "q_exactive")
             self.assertEqual(vocab["activation"][int(qe["activation_id"])], "hcd")
             self.assertEqual(int(by_key["Q Exactive HF"]["activation_id"]), 0)
+            # Hybrid analyzer variants: appended after base rows, parent keeps the analyzer.
+            variant = by_key["Orbitrap Fusion Lumos|resonance_cid|ms2=ion_trap"]
+            self.assertGreater(int(variant["id"]), int(by_key["Orbitrap Fusion Lumos|resonance_cid"]["id"]))
+            self.assertEqual(vocab["ms2_analyzer"][int(variant["ms2_analyzer_id"])], "ion_trap")
+            self.assertEqual(chain("Orbitrap Fusion Lumos|resonance_cid|ms2=ion_trap"),
+                             ["Orbitrap Fusion Lumos|resonance_cid|ms2=ion_trap",
+                              "series:tribrid|resonance_cid|ms2=ion_trap", "vendor:thermo|resonance_cid",
+                              "unknown|resonance_cid", "unknown"])
+            self.assertNotIn("Orbitrap Fusion Lumos|hcd|ms2=orbitrap", by_key)
+            # Every parent is strictly coarser (the Rust loader enforces this).
+            comps = [c for c in cv[0] if c.endswith("_id") and c not in ("parent_id", "inference_id")]
+            for r in cv[1:]:
+                p = cv[int(r["parent_id"])]
+                self.assertTrue(all(p[c] in ("0", r[c]) for c in comps), r["key"])
+                self.assertLess(sum(p[c] != "0" for c in comps), sum(r[c] != "0" for c in comps), r["key"])
+
+    def test_source_name_alias_and_energy_pair_consensus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "survey").mkdir()
+            base = {c: "" for c in am.OUT_COLUMNS}
+            runs = [dict(base, accession="PXD000003", raw_file="a", rows="1", vendor="thermo", nce="30", nce_unit="ev"),
+                    dict(base, accession="PXD000003", raw_file="b", rows="1", vendor="thermo", nce="30", nce_unit="nce")]
+            with open(tmp / "survey" / "run_acquisition_metadata.tsv", "w") as fh:
+                w = csv.DictWriter(fh, am.OUT_COLUMNS, delimiter="\t")
+                w.writeheader()
+                w.writerows(runs)
+            (tmp / "corpus.yaml").write_text(
+                "corpus:\n  sources:\n  - name: openswath\n    path: /x/a.tsv\n"
+                "    metadata: {instrument: Q Exactive}\n")
+            am.main(["export", "--survey", str(tmp / "survey"), "--out", str(tmp / "out"),
+                     "--corpus", str(tmp / "corpus.yaml")])
+            with open(tmp / "out" / "acquisition_context.tsv") as fh:
+                rows = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertEqual(rows["source:openswath"]["instrument_model"], "Q Exactive")
+            acc = rows["pxd000003"]
+            self.assertEqual((acc["nce"], acc["collision_energy_ev"]), ("", ""))
+            (tmp / "corpus.yaml").write_text("corpus:\n  sources:\n  - path: /x/a.tsv\n")
+            with self.assertRaises(SystemExit):
+                am.main(["export", "--survey", str(tmp / "survey"), "--out", str(tmp / "out2"),
+                         "--corpus", str(tmp / "corpus.yaml")])
 
 
 if __name__ == "__main__":

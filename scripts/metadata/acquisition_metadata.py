@@ -275,15 +275,21 @@ def resolve_cid(activation: str, ms2_analyzer: str, vendor: str = "") -> str:
 
 
 NCE_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)")
+# SDRF ontology annotations ('AC=UO:0000266', 'MS:1000045'): carry units, never values.
+CV_ANNOTATION_RE = re.compile(r"\b(?:AC|CV)\s*=\s*[^;]*|\b[A-Z]{2,}:\d+", re.I)
 
 
 def parse_nce(value: str) -> tuple[str, str]:
-    """'25 NCE' -> ('25','nce'); '25;30;35' -> ('25;30;35','nce'); '35 eV' -> ('35','ev')."""
+    """'25 NCE' -> ('25','nce'); '25;30;35' -> ('25;30;35','nce'); '35 eV' -> ('35','ev').
+
+    SDRF key=value annotations are honoured: 'NT=30 eV;AC=UO:0000266' -> ('30','ev')."""
     if is_missing(value):
         return "", ""
     text = str(value)
-    unit = "ev" if re.search(r"\bev\b", text.lower()) else "nce"
-    numbers = [n for n in NCE_RE.findall(text) if 5 <= float(n) <= 200]
+    is_ev = re.search(r"\bev\b|electronvolt|uo:0000266", text.lower())
+    unit = "ev" if is_ev else "nce"
+    values = re.sub(r"\bNT\s*=", " ", CV_ANNOTATION_RE.sub(" ", text), flags=re.I)
+    numbers = [n for n in NCE_RE.findall(values) if 5 <= float(n) <= 200]
     if not numbers:
         return "", ""
     return ";".join(dict.fromkeys(numbers)), unit
@@ -307,18 +313,26 @@ def normalize_acquisition(value: str) -> str:
 
 
 PROTOCOL_NCE_RE = re.compile(
-    r"(?:normali[sz]ed collision energ(?:y|ies)|\bnce\b|hcd collision energy|collision energy)"
-    r"[^.;]{0,60}?(\d{2}(?:\.\d)?(?:\s*(?:%|,|and|/|-)\s*\d{2}(?:\.\d)?)*)", re.I)
+    r"(normali[sz]ed collision energ(?:y|ies)|\bnce\b|hcd collision energy|collision energy)"
+    r"[^.;]{0,60}?(\d{2}(?:\.\d)?(?:\s*(?:%|,|and|/|-)\s*\d{2}(?:\.\d)?)*)(\s*(?:%|e\s?v\b)?)", re.I)
 PROTOCOL_NCE_BEFORE_RE = re.compile(r"(\d{2}(?:\.\d)?)\s*%?\s*(?:nce|normali[sz]ed collision energy)", re.I)
 
 
 def protocol_evidence(text: str, ontology: Ontology) -> dict:
-    """NCE values, activation words, FAIMS and instrument models mentioned in free text."""
+    """NCE values, activation words, FAIMS and instrument models mentioned in free text.
+
+    Collision energies count as NCE only when the text says so (normalized / NCE / %); values
+    stated in eV go to `energy_ev`; a bare 'collision energy of 30' is ambiguous and dropped."""
     text = text or ""
     low = text.lower()
-    nces = []
+    nces, evs = [], []
     for m in PROTOCOL_NCE_RE.finditer(text):
-        nces += [n for n in re.findall(r"\d{2}(?:\.\d)?", m.group(1)) if 10 <= float(n) <= 60]
+        values = [n for n in re.findall(r"\d{2}(?:\.\d)?", m.group(2)) if 10 <= float(n) <= 60]
+        stated = (m.group(2) + m.group(3)).lower()
+        if re.search(r"e\s?v\b", stated):
+            evs += values
+        elif "normali" in m.group(1).lower() or "nce" in m.group(1).lower() or "%" in stated:
+            nces += values
     for m in PROTOCOL_NCE_BEFORE_RE.finditer(text):
         if 10 <= float(m.group(1)) <= 60:
             nces.append(m.group(1))
@@ -341,6 +355,7 @@ def protocol_evidence(text: str, ontology: Ontology) -> dict:
     models = {m for m in models if not any(m != o and normalize(m) in normalize(o) for o in models)}
     return {
         "nce": ";".join(dict.fromkeys(nces)),
+        "energy_ev": ";".join(dict.fromkeys(evs)),
         "activation": [a for a, n in acts.most_common() if n > 0],
         "faims": bool(re.search(r"\bfaims\b", low)),
         "models": sorted(models),
@@ -349,9 +364,20 @@ def protocol_evidence(text: str, ontology: Ontology) -> dict:
 
 # ------------------------------------------------------------------ per-accession survey
 def stem(path: str) -> str:
-    base = re.split(r"[\\/]", (path or "").strip())[-1]
-    base = re.sub(r"#scan=.*$", "", base)
+    base = basename(path)
     return re.sub(r"\.(raw|d|wiff2?|mzml|mzxml|mgf|tdf|zip|gz)$", "", base, flags=re.I).lower()
+
+
+def basename(path: str) -> str:
+    """Raw file name with directories and '#scan=' removed, extension kept (for name hints)."""
+    base = re.split(r"[\\/]", (path or "").strip())[-1]
+    return re.sub(r"#scan=.*$", "", base)
+
+
+def faims_from_mobility_text(value: str) -> bool:
+    """A generic SDRF ion-mobility value names FAIMS only when it says so (not TIMS/TWIMS/DTIMS)."""
+    v = normalize(value)
+    return bool(v) and bool(re.search(r"\bfaims\b|high field asymmetric|compensation voltage", v))
 
 
 def read_sdrf(paths: list[Path]) -> dict[str, dict]:
@@ -362,7 +388,8 @@ def read_sdrf(paths: list[Path]) -> dict[str, dict]:
         "nce": ("comment[collision energy]",),
         "ms2_analyzer": ("comment[ms2 mass analyzer]",),
         "acquisition": ("comment[proteomics data acquisition method]",),
-        "faims": ("comment[faims compensation voltage]", "comment[ion mobility]"),
+        "faims_cv": ("comment[faims compensation voltage]", "comment[compensation voltage]"),
+        "ion_mobility": ("comment[ion mobility]",),
     }
     for path in paths:
         try:
@@ -376,7 +403,8 @@ def read_sdrf(paths: list[Path]) -> dict[str, dict]:
                 for row in r:
                     if len(row) <= fi or not row[fi].strip():
                         continue
-                    rec = runs.setdefault(stem(row[fi]), {"sdrf_file": path.name})
+                    rec = runs.setdefault(stem(row[fi]), {"sdrf_file": path.name,
+                                                         "raw_name": basename(row[fi])})
                     for k, i in idx.items():
                         if i is not None and i < len(row) and not is_missing(row[i]) and not rec.get(k):
                             rec[k] = row[i].strip()
@@ -385,8 +413,12 @@ def read_sdrf(paths: list[Path]) -> dict[str, dict]:
     return runs
 
 
-def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict[str, Counter]:
-    """Per-key Counter of tuples of `columns` from a gzip TSV, streamed through zcat|awk."""
+def column_counts(path: Path, columns: list[str], key: str = "raw_file",
+                  names: dict[str, str] | None = None) -> dict[str, Counter]:
+    """Per-key Counter of tuples of `columns` from a gzip TSV, streamed through zcat|awk.
+
+    `names`, when given, receives the original raw file name (extension kept) per key. Raises
+    when decompression or counting fails, so a truncated table never yields partial counts."""
     if not path.exists():
         return {}
     with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
@@ -399,14 +431,22 @@ def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict
     # awk keeps one counter per distinct tuple (in `wanted` order), so multi-GB tables stream in
     # constant memory. Note `cut -f` would reorder fields to file order.
     tuple_expr = ' "\\t" '.join(f"${header.index(c) + 1}" for c in wanted)
-    count = ("awk 'BEGIN{FS=OFS=\"\\t\"} NR>1 {sub(/\\r$/, \"\"); c[" + tuple_expr +
-             "]++} END{for (k in c) print c[k], k}'")
-    proc = subprocess.Popen(f"zcat '{path}' | {count}",
-                            shell=True, stdout=subprocess.PIPE, text=True, errors="replace")
+    program = ("BEGIN{FS=OFS=\"\\t\"} NR>1 {sub(/\\r$/, \"\"); c[" + tuple_expr +
+               "]++} END{for (k in c) print c[k], k}")
+    unzip = subprocess.Popen(["gzip", "-dc", "--", str(path)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+    proc = subprocess.Popen(["awk", program], stdin=unzip.stdout, stdout=subprocess.PIPE,
+                            text=True, errors="replace")
+    unzip.stdout.close()  # awk owns the pipe; gzip gets SIGPIPE if awk exits early
     out: dict[str, Counter] = defaultdict(Counter)
     with proc.stdout:
         lines = list(proc.stdout)
-    proc.wait()
+    awk_status = proc.wait()
+    unzip_error = unzip.stderr.read().decode(errors="replace").strip()
+    unzip.stderr.close()
+    unzip_status = unzip.wait()
+    if unzip_status != 0 or awk_status != 0:
+        raise RuntimeError(f"reading {path} failed (gzip={unzip_status}, awk={awk_status}): {unzip_error}")
     for line in lines:
         line = line.rstrip("\n")
         m = re.match(r"(\d+)\t(.*)$", line)
@@ -415,7 +455,10 @@ def column_counts(path: Path, columns: list[str], key: str = "raw_file") -> dict
         parts = m.group(2).split("\t")
         parts += [""] * (len(wanted) - len(parts))
         rec = dict(zip(wanted, parts))
-        out[stem(rec[key])][tuple(rec.get(c, "") for c in columns)] += int(m.group(1))
+        run = stem(rec[key])
+        out[run][tuple(rec.get(c, "") for c in columns)] += int(m.group(1))
+        if names is not None and run:
+            names.setdefault(run, basename(rec[key]))
     return out
 
 
@@ -459,8 +502,10 @@ def survey_accession(args) -> tuple[list[dict], dict]:
     text = " ".join(str(meta.get(k, "")) for k in ("sampleProcessingProtocol", "dataProcessingProtocol", "projectDescription"))
     proto = protocol_evidence(text, ontology)
     sdrf = read_sdrf(sorted((d / "reports").glob("*sdrf*"))) if (d / "reports").exists() else {}
-    prec = column_counts(d / "derived" / "training_precursors.tsv.gz", DERIVED_COLUMNS)
-    frag = column_counts(d / "derived" / "training_fragments.tsv.gz", DERIVED_COLUMNS) if with_fragments else {}
+    raw_names = {raw: rec["raw_name"] for raw, rec in sdrf.items() if rec.get("raw_name")}
+    prec = column_counts(d / "derived" / "training_precursors.tsv.gz", DERIVED_COLUMNS, names=raw_names)
+    frag = (column_counts(d / "derived" / "training_fragments.tsv.gz", DERIVED_COLUMNS, names=raw_names)
+            if with_fragments else {})
     raws = sorted(set(prec) | set(frag) | set(sdrf))
     summary = {
         "accession": accession, "role": role, "project_instruments": project_names,
@@ -477,7 +522,8 @@ def survey_accession(args) -> tuple[list[dict], dict]:
     rows = []
     for raw in raws or [""]:
         rows.append(resolve_run(ontology, accession, role, raw, sdrf.get(raw, {}), prec.get(raw, Counter()),
-                                frag.get(raw, Counter()), project, project_all, proto, roles_row, sdrf_suspect))
+                                frag.get(raw, Counter()), project, project_all, proto, roles_row, sdrf_suspect,
+                                raw_name=raw_names.get(raw, raw)))
     return rows, summary
 
 
@@ -488,7 +534,8 @@ def same_instrument(a: Resolution, b: Resolution) -> bool:
 
 
 def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project_all, proto, roles_row,
-                sdrf_suspect=False) -> dict:
+                sdrf_suspect=False, raw_name=None) -> dict:
+    """`raw` is the join key (lowercase stem); `raw_name` keeps the extension (e.g. '.d') for hints."""
     ev = []
     res, inst_src, inst_conf = Resolution(), "", ""
     if sd.get("instrument"):
@@ -500,7 +547,7 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if derived_inst:
         ev.append(f"derived_instrument={derived_inst}({share:.2f})")
     mentioned = [m for m in (ontology.resolve(n) for n in proto["models"]) if m.resolved]
-    hint = refine(filename_hint(ontology, raw), project, mentioned) if raw else Resolution()
+    hint = refine(filename_hint(ontology, raw_name or raw), project, mentioned) if raw else Resolution()
     if hint.resolved:
         ev.append(f"filename={hint.model.model if hint.model else hint.series}")
     if (sdrf_suspect and inst_src == "sdrf" and hint.resolved and project
@@ -580,7 +627,9 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         nce, unit = parse_nce(derived_nce)
         nce_src = "derived" if nce else ""
     if not nce and proto["nce"] and (analyzer in ("orbitrap", "astral", "ion_trap") or not analyzer):
-        nce, unit, nce_src = proto["nce"], "nce", "protocol_text"
+        nce, unit, nce_src = proto["nce"], "nce", "protocol_text"  # explicitly normalized in the text
+    if not nce and proto.get("energy_ev"):
+        nce, unit, nce_src = proto["energy_ev"], "ev", "protocol_text"
     # Acquisition.
     acq, acq_src = "", ""
     for value, src in ((sd.get("acquisition", ""), "sdrf"), (majority(prec + frag, 1)[0], "derived"),
@@ -595,8 +644,11 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if acq == "DDA" and (model and model.mobility == "tims" or series == "timstof"):
         acq = "ddaPASEF"
     mobility = (model.mobility if model else "") or attrs.get("mobility", "")
-    faims = "yes" if sd.get("faims") or (proto["faims"] and analyzer in ("orbitrap", "astral")) else ""
-    if faims and not sd.get("faims"):
+    sdrf_faims = bool(sd.get("faims_cv")) or faims_from_mobility_text(sd.get("ion_mobility", ""))
+    if sd.get("ion_mobility"):
+        ev.append(f"sdrf_ion_mobility={sd['ion_mobility']}")
+    faims = "yes" if sdrf_faims or (proto["faims"] and analyzer in ("orbitrap", "astral")) else ""
+    if faims and not sdrf_faims:
         faims = "possible"  # protocol mentions FAIMS; not run-specific
     return {
         "accession": accession, "role": role, "raw_file": raw, "rows": sum(prec.values()),
@@ -713,7 +765,31 @@ def level_attrs(ontology: Ontology, level: str) -> dict:
     return {"instrument_model": "", "series": "", "vendor": "", "ms2_analyzer": "", "mobility": ""}
 
 
-def context_key(row: dict) -> str:
+_ONTOLOGY: "Ontology | None" = None
+
+
+def default_ontology() -> "Ontology":
+    global _ONTOLOGY
+    if _ONTOLOGY is None:
+        _ONTOLOGY = Ontology()
+    return _ONTOLOGY
+
+
+# MS2 analyzers a hybrid ion-trap/Orbitrap can read out; a non-default one is part of the key.
+ANALYZER_VARIANTS = ("orbitrap", "ion_trap")
+
+
+def default_analyzer(ontology: "Ontology", level: str, activation: str) -> str:
+    """MS2 analyzer implied by an instrument level and activation (the vocabulary's base rows)."""
+    attrs = level_attrs(ontology, level)
+    if attrs["series"] in HYBRID_ORBITRAP_SERIES and activation in ("hcd", "ethcd"):
+        return "orbitrap"  # HCD/EThcD on hybrids is read in the Orbitrap
+    return attrs["ms2_analyzer"]
+
+
+def context_key(row: dict, ontology: "Ontology | None" = None) -> str:
+    """'<level>[|<activation>][|ms2=<analyzer>][|faims]'. The analyzer part appears only on
+    ion-trap/Orbitrap hybrids whose evidenced MS2 analyzer differs from the level's default."""
     if row.get("instrument_model"):
         level = row["instrument_model"]
     elif row.get("series"):
@@ -725,35 +801,51 @@ def context_key(row: dict) -> str:
     key = level
     if row.get("activation"):
         key += f"|{row['activation']}"
+    analyzer = row.get("ms2_analyzer", "")
+    if (row.get("series") in HYBRID_ORBITRAP_SERIES and analyzer in ANALYZER_VARIANTS
+            and not level.startswith(("vendor:", "unknown"))
+            and analyzer != default_analyzer(ontology or default_ontology(), level, row.get("activation", ""))):
+        key += f"|ms2={analyzer}"
     if row.get("faims") == "yes":
         key += "|faims"
     return key
 
 
 def build_context_vocab(ontology: Ontology, vocab: dict[str, list[str]]) -> list[dict]:
-    """Every (level, activation, faims) combination with component ids and a coarser parent id."""
+    """Every (level, activation, faims) combination with component ids and a coarser parent id.
+
+    Hybrid ion-trap/Orbitrap model and series levels also get rows for the non-default MS2
+    analyzer, appended after the base rows so base ids stay stable across exports."""
     levels = ["unknown"] + [f"vendor:{v}" for v in vocab["vendor"][1:]] + \
         [f"series:{s}" for s in vocab["series"][1:]] + vocab["instrument_model"][1:]
     rows, ids = [], {}
+
+    def add(level, act, faims, analyzer=None):
+        attrs = dict(level_attrs(ontology, level), activation=act, faims=faims)
+        attrs["ms2_analyzer"] = analyzer or default_analyzer(ontology, level, act)
+        key = context_key(dict(attrs, instrument_model=level if level in ontology.models else ""), ontology)
+        if key not in ids:
+            ids[key] = len(rows)
+            rows.append({"id": len(rows), "key": key, "level": level, **attrs})
     for level in levels:
         for act in [""] + KEY_ACTIVATIONS:
             for faims in ("", "yes"):
-                attrs = dict(level_attrs(ontology, level), activation=act, faims=faims)
-                if attrs["series"] in HYBRID_ORBITRAP_SERIES and act in ("hcd", "ethcd"):
-                    attrs["ms2_analyzer"] = "orbitrap"  # HCD/EThcD on hybrids is read in the Orbitrap
-                key = context_key(dict(attrs, instrument_model=level if level in ontology.models else ""))
-                if key in ids:
-                    continue
-                ids[key] = len(rows)
-                rows.append({"id": len(rows), "key": key, "level": level, **attrs})
+                add(level, act, faims)
+    for level in levels:
+        if level.startswith(("vendor:", "unknown")) or level_attrs(ontology, level)["series"] not in HYBRID_ORBITRAP_SERIES:
+            continue
+        for act in [""] + KEY_ACTIVATIONS:
+            for faims in ("", "yes"):
+                for analyzer in ANALYZER_VARIANTS:
+                    add(level, act, faims, analyzer)
     for r in rows:
         if r["level"] in ontology.models:
-            coarser = {"series": r["series"], "vendor": r["vendor"]}
+            coarser = {"series": r["series"], "vendor": r["vendor"], "ms2_analyzer": r["ms2_analyzer"]}
         elif r["level"].startswith("series:"):
             coarser = {"vendor": r["vendor"]}
         else:
             coarser = {}
-        parent = context_key(dict(coarser, activation=r["activation"], faims=r["faims"]))
+        parent = context_key(dict(coarser, activation=r["activation"], faims=r["faims"]), ontology)
         if r["level"] == "unknown":
             parent = "unknown"
         r["parent_id"] = ids[parent]
@@ -765,7 +857,7 @@ def build_context_vocab(ontology: Ontology, vocab: dict[str, list[str]]) -> list
             # so a bare instrument name at inference maps to its default-activation context.
             default = level_default_activation(ontology, r["level"])
             if default:
-                key = context_key(dict(r, activation=default))
+                key = context_key(dict(r, activation=default), ontology)
                 r["inference_id"] = ids.get(key, r["id"])
     return rows
 
@@ -800,18 +892,23 @@ def context_row(key: str, accession: str, row: dict, rows: int) -> dict:
 
 
 def accession_consensus(runs: list[dict], threshold: float) -> dict:
-    """Per-field row-weighted majority over an accession's runs; blank unless share >= threshold."""
+    """Per-field row-weighted majority over an accession's runs; blank unless share >= threshold.
+
+    Collision energy votes as an (energy, unit) pair, so '30 eV' and '30 NCE' never combine."""
     out = {}
     weights = [max(int(r.get("rows") or 0), 1) for r in runs]
     total = sum(weights)
-    for f in CATEGORICAL_FIELDS + ["nce", "nce_unit", "instrument_confidence"]:
+    for f in CATEGORICAL_FIELDS + ["instrument_confidence"]:
         c = Counter()
         for r, w in zip(runs, weights):
             c[r.get(f, "") or ""] += w
         value, n = c.most_common(1)[0]
         out[f] = value if n / total >= threshold else ""
-    if not out["nce"]:
-        out["nce_unit"] = ""
+    energy = Counter()
+    for r, w in zip(runs, weights):
+        energy[(r.get("nce", "") or "", (r.get("nce_unit", "") or "") if r.get("nce") else "")] += w
+    (nce, unit), n = energy.most_common(1)[0]
+    out["nce"], out["nce_unit"] = (nce, unit) if n / total >= threshold and nce else ("", "")
     if not out["instrument_model"]:
         out["instrument_confidence"] = "low"
     return out
@@ -849,6 +946,14 @@ def read_overrides(path: Path | None) -> dict[str, dict]:
 
 def accession_number(accession: str) -> int:
     return int(re.sub(r"\D", "", accession) or 0)
+
+
+def distinctive_raw_name(key: str) -> bool:
+    """Raw-file names specific enough that the same name in two accessions is the same deposited
+    file (reanalysis), e.g. '20120611_exq1_miba_sa_hct116_silac_1'; 'run1' or 'sample_01' is not."""
+    tokens = [t for t in re.split(r"[_\-. ]+", key) if t]
+    return (len(key) >= 16 and len(tokens) >= 3 and any(c.isdigit() for c in key)
+            and sum(any(c.isalpha() for c in t) for t in tokens) >= 2)
 
 
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
@@ -905,13 +1010,21 @@ def cmd_export(a) -> int:
         by_acc[r["accession"]].append(r)
         if r["raw_file"]:
             by_key[r["raw_file"]].append(r)
-    # Run-level table. A raw-file key in several accessions is one deposited file reanalysed in
-    # several projects; reanalysis projects often list only their own instruments, so fields are
-    # merged from the strongest evidence (see merge_reanalysed_runs).
+    # Run-level table. A distinctive raw-file name in several accessions is one deposited file
+    # reanalysed in several projects; reanalysis projects often list only their own instruments,
+    # so fields are merged from the strongest evidence (see merge_reanalysed_runs). A generic name
+    # reused by independent datasets gets accession-qualified keys ('<pxd>/<run>') only.
     context_rows, collisions = [], []
     for key, rs in sorted(by_key.items()):
         signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
         accessions = sorted({r["accession"] for r in rs}, key=accession_number)
+        if len(accessions) > 1 and not distinctive_raw_name(key):
+            for r in rs:
+                context_rows.append(context_row(f"{r['accession'].lower()}/{key}", r["accession"], r,
+                                                int(r["rows"] or 0)))
+            if len(signatures) > 1:
+                collisions.append((key, accessions, "accession_qualified"))
+            continue
         merged = merge_reanalysed_runs(rs) if len(rs) > 1 else rs[0]
         if len(signatures) > 1:
             collisions.append((key, accessions, merged["merged_from"]))
@@ -927,7 +1040,9 @@ def cmd_export(a) -> int:
     source_rows, unresolved = [], []
     overrides = read_overrides(Path(a.source_overrides) if a.source_overrides else None)
     for src in load_sources(Path(a.corpus)) if a.corpus else []:
-        sid = src.get("id", "")
+        sid = str(src.get("id") or src.get("name") or "").strip()  # Rust accepts `name:` as an alias
+        if not sid:
+            raise SystemExit(f"corpus source without id/name: {src.get('path', '')}")
         label = ((src.get("metadata") or {}).get("instrument") or "").strip()
         m = ACCESSION_RE.search(f"{sid} {src.get('path', '')}")
         acc = m.group(0).upper() if m else ""
@@ -982,7 +1097,11 @@ def cmd_export(a) -> int:
     vocab = build_vocab(ontology)
     context_vocab = build_context_vocab(ontology, vocab)
     known_keys = {r["key"] for r in context_vocab}
-    all_rows = context_rows + accession_rows + source_rows + label_rows
+    # A source row without any instrument, activation or energy evidence would shadow the record's
+    # own instrument label in the loader (source keys are tried first); keep it in the audit only.
+    lookup_source_rows = [r for r in source_rows
+                          if r["context_key"] != "unknown" or r["nce"] or r["collision_energy_ev"]]
+    all_rows = context_rows + accession_rows + lookup_source_rows + label_rows
     unknown_values = Counter()
     for row in all_rows:
         for f in CATEGORICAL_FIELDS:
