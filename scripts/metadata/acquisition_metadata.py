@@ -651,6 +651,303 @@ def write_accession_table(rows: list[dict], path: Path) -> None:
                                 f"{resolved:.2f}", tally("instrument_source")]) + "\n")
 
 
+# ------------------------------------------------------------------ training-context export
+CATEGORICAL_FIELDS = ["instrument_model", "series", "vendor", "ms2_analyzer", "activation", "mobility",
+                      "faims", "acquisition"]
+CONTEXT_COLUMNS = ["key", "accession", "context_key"] + CATEGORICAL_FIELDS + [
+    "nce", "nce_stepped", "collision_energy_ev", "instrument_confidence", "rows"]
+FIXED_VOCAB = {  # id 0 is always 'unknown'; append-only so ids stay stable across corpus versions
+    "ms2_analyzer": ["orbitrap", "astral", "ion_trap", "tof"],
+    "activation": ["hcd", "beam_cid", "resonance_cid", "cid", "etd", "ethcd", "etcid", "ecd", "uvpd"],
+    "mobility": ["none", "tims", "twims", "dtims"],
+    "faims": ["yes", "possible"],
+    "acquisition": ["DDA", "DIA", "ddaPASEF", "diaPASEF", "PRM"],
+    "vendor": ["thermo", "bruker", "sciex", "waters", "agilent"],
+}
+ACCESSION_RE = re.compile(r"pxd\d{6}", re.I)
+
+
+def build_vocab(ontology: Ontology) -> dict[str, list[str]]:
+    """Deterministic vocabularies: ontology order for models/series, fixed lists otherwise."""
+    vocab = {k: ["unknown"] + v for k, v in FIXED_VOCAB.items()}
+    vocab["instrument_model"] = ["unknown"] + [m for m in ontology.models if m not in GENERIC_MODELS]
+    vocab["series"] = ["unknown"] + list(dict.fromkeys(m.series for m in ontology.models.values()))
+    return vocab
+
+
+# Model-facing instrument-context key: '<level>[|<activation>][|faims]' where level is a PSI-MS model
+# name, 'series:<series>', 'vendor:<vendor>' or 'unknown'. A plain model name is a valid key, so
+# inference callers can keep passing instrument names.
+CONTEXT_COMPONENTS = ["instrument_model", "series", "vendor", "ms2_analyzer", "mobility", "activation", "faims"]
+KEY_ACTIVATIONS = FIXED_VOCAB["activation"]
+
+
+def level_attrs(ontology: Ontology, level: str) -> dict:
+    """Component values implied by an instrument level."""
+    if level in ontology.models:
+        m = ontology.models[level]
+        return {"instrument_model": m.model, "series": m.series, "vendor": m.vendor,
+                "ms2_analyzer": m.ms2_analyzer, "mobility": m.mobility}
+    if level.startswith("series:"):
+        s = level.split(":", 1)[1]
+        attrs = ontology.series_attrs(s)
+        return {"instrument_model": "", "series": s, "vendor": attrs["vendor"],
+                "ms2_analyzer": attrs["ms2_analyzer"], "mobility": attrs["mobility"]}
+    if level.startswith("vendor:"):
+        return {"instrument_model": "", "series": "", "vendor": level.split(":", 1)[1],
+                "ms2_analyzer": "", "mobility": ""}
+    return {"instrument_model": "", "series": "", "vendor": "", "ms2_analyzer": "", "mobility": ""}
+
+
+def context_key(row: dict) -> str:
+    if row.get("instrument_model"):
+        level = row["instrument_model"]
+    elif row.get("series"):
+        level = f"series:{row['series']}"
+    elif row.get("vendor"):
+        level = f"vendor:{row['vendor']}"
+    else:
+        level = "unknown"
+    key = level
+    if row.get("activation"):
+        key += f"|{row['activation']}"
+    if row.get("faims") == "yes":
+        key += "|faims"
+    return key
+
+
+def build_context_vocab(ontology: Ontology, vocab: dict[str, list[str]]) -> list[dict]:
+    """Every (level, activation, faims) combination with component ids and a coarser parent id."""
+    levels = ["unknown"] + [f"vendor:{v}" for v in vocab["vendor"][1:]] + \
+        [f"series:{s}" for s in vocab["series"][1:]] + vocab["instrument_model"][1:]
+    rows, ids = [], {}
+    for level in levels:
+        for act in [""] + KEY_ACTIVATIONS:
+            for faims in ("", "yes"):
+                attrs = dict(level_attrs(ontology, level), activation=act, faims=faims)
+                key = context_key(dict(attrs, instrument_model=level if level in ontology.models else ""))
+                if key in ids:
+                    continue
+                ids[key] = len(rows)
+                rows.append({"id": len(rows), "key": key, "level": level, **attrs})
+    for r in rows:
+        if r["level"] in ontology.models:
+            coarser = {"series": r["series"], "vendor": r["vendor"]}
+        elif r["level"].startswith("series:"):
+            coarser = {"vendor": r["vendor"]}
+        else:
+            coarser = {}
+        parent = context_key(dict(coarser, activation=r["activation"], faims=r["faims"]))
+        if r["level"] == "unknown":
+            parent = "unknown"
+        r["parent_id"] = ids[parent]
+        for c in CONTEXT_COMPONENTS:
+            r[f"{c}_id"] = vocab[c].index(r[c]) if r[c] else 0
+    return rows
+
+
+def nce_fields(row: dict) -> tuple[str, str, str]:
+    """(nce mean for NCE units, stepped flag, eV values) from a survey row."""
+    values = [float(v) for v in (row.get("nce") or "").split(";") if v]
+    if not values:
+        return "", "", ""
+    if row.get("nce_unit") == "ev":
+        return "", "", row["nce"]
+    mean = sum(values) / len(values)
+    return f"{mean:g}", "1" if len(values) > 1 else "0", ""
+
+
+def context_row(key: str, accession: str, row: dict, rows: int) -> dict:
+    nce, stepped, ev = nce_fields(row)
+    out = {"key": key, "accession": accession, "nce": nce, "nce_stepped": stepped, "collision_energy_ev": ev,
+           "instrument_confidence": row.get("instrument_confidence", ""), "rows": str(rows)}
+    for f in CATEGORICAL_FIELDS:
+        out[f] = row.get(f, "") or ""
+    out["context_key"] = context_key(out)
+    return out
+
+
+def accession_consensus(runs: list[dict], threshold: float) -> dict:
+    """Per-field row-weighted majority over an accession's runs; blank unless share >= threshold."""
+    out = {}
+    weights = [max(int(r.get("rows") or 0), 1) for r in runs]
+    total = sum(weights)
+    for f in CATEGORICAL_FIELDS + ["nce", "nce_unit", "instrument_confidence"]:
+        c = Counter()
+        for r, w in zip(runs, weights):
+            c[r.get(f, "") or ""] += w
+        value, n = c.most_common(1)[0]
+        out[f] = value if n / total >= threshold else ""
+    if not out["nce"]:
+        out["nce_unit"] = ""
+    if not out["instrument_model"]:
+        out["instrument_confidence"] = "low"
+    return out
+
+
+def resolution_row(ontology: Ontology, name: str) -> dict:
+    r = ontology.resolve(name)
+    m = r.model
+    attrs = ontology.series_attrs(r.series) if r.series else {}
+    return {
+        "instrument_model": m.model if m else "", "series": r.series, "vendor": r.vendor,
+        "ms2_analyzer": (m.ms2_analyzer if m else "") or attrs.get("ms2_analyzer", ""),
+        "activation": (m.activation if m else "") or attrs.get("activation", ""),
+        "mobility": (m.mobility if m else "") or attrs.get("mobility", ""),
+        "instrument_confidence": "high" if m else ("low" if r.resolved else ""),
+    }
+
+
+def load_sources(corpus_yaml: Path) -> list[dict]:
+    import yaml  # only needed for corpus export
+
+    data = yaml.safe_load(corpus_yaml.read_text())
+    corpus = data.get("corpus", data)
+    return corpus.get("sources") or []
+
+
+def read_overrides(path: Path | None) -> dict[str, dict]:
+    """Curated per-source overrides: TSV with source_id plus any CATEGORICAL_FIELDS/nce/note columns."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        rows = [l for l in fh if not l.startswith("#") and l.strip()]
+    return {r["source_id"]: r for r in csv.DictReader(rows, delimiter="\t")}
+
+
+def cmd_export(a) -> int:
+    ontology = Ontology()
+    survey = Path(a.survey)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    with open(survey / "run_acquisition_metadata.tsv", encoding="utf-8") as fh:
+        runs = list(csv.DictReader(fh, delimiter="\t"))
+    by_acc = defaultdict(list)
+    by_key = defaultdict(list)
+    for r in runs:
+        by_acc[r["accession"]].append(r)
+        if r["raw_file"]:
+            by_key[r["raw_file"]].append(r)
+    # Run-level table. A raw-file key seen in several accessions with different contexts is dropped.
+    context_rows, collisions = [], []
+    for key, rs in sorted(by_key.items()):
+        signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
+        if len(signatures) > 1:
+            collisions.append((key, sorted({r["accession"] for r in rs})))
+            continue
+        context_rows.append(context_row(key, ";".join(sorted({r["accession"] for r in rs})), rs[0],
+                                        sum(int(r["rows"] or 0) for r in rs)))
+    # Accession-level fallbacks for rows whose raw file is not in the survey.
+    accession_rows = []
+    for acc, rs in sorted(by_acc.items()):
+        consensus = accession_consensus(rs, a.consensus_threshold)
+        accession_rows.append(context_row(acc.lower(), acc, consensus, sum(int(r["rows"] or 0) for r in rs)))
+    acc_context = {r["accession"]: r for r in accession_rows}
+    # Source-level rows for the corpus YAML (legacy libraries carry a source-level instrument label).
+    source_rows, unresolved = [], []
+    overrides = read_overrides(Path(a.source_overrides) if a.source_overrides else None)
+    for src in load_sources(Path(a.corpus)) if a.corpus else []:
+        sid = src.get("id", "")
+        label = ((src.get("metadata") or {}).get("instrument") or "").strip()
+        m = ACCESSION_RE.search(f"{sid} {src.get('path', '')}")
+        acc = m.group(0).upper() if m else ""
+        row = {f: "" for f in CONTEXT_COLUMNS}
+        how = []
+        if acc in acc_context:
+            row.update({k: v for k, v in acc_context[acc].items() if v})
+            how.append("accession_consensus")
+        if label:
+            resolved = resolution_row(ontology, label)
+            if resolved["vendor"]:
+                # A source label overrides instrument fields; keep per-accession activation/NCE/acquisition.
+                for f in ("instrument_model", "series", "vendor", "ms2_analyzer", "mobility",
+                          "instrument_confidence"):
+                    row[f] = resolved[f]
+                row["activation"] = row["activation"] or resolved["activation"]
+                how.append("source_label")
+        if sid in overrides:
+            for f, v in overrides[sid].items():
+                if f in row and v:
+                    row[f] = v
+            how.append("override")
+        if row["activation"] in ("hcd", "cid") and row["ms2_analyzer"] == "tof":
+            row["activation"] = "beam_cid"
+        row.update({"key": f"source:{sid}", "accession": acc, "rows": ""})
+        row["context_key"] = context_key(row)
+        row["how"] = "+".join(how)
+        row["label"] = label
+        if not row["vendor"]:
+            unresolved.append((sid, label))
+        source_rows.append(row)
+    # Label rows: canonicalize free-text instrument labels seen anywhere (rows without run/source match).
+    labels = set()
+    for r in runs:
+        m = re.search(r"derived_instrument=([^;(]+)\(", r.get("evidence", ""))
+        if m:
+            labels.add(m.group(1).strip())
+    labels |= {row["label"] for row in source_rows if row["label"]}
+    labels |= {m for m in ontology.models}
+    label_rows = []
+    for label in sorted(labels, key=str.lower):
+        resolved = resolution_row(ontology, label)
+        if not resolved["vendor"]:
+            continue
+        row = {f: "" for f in CONTEXT_COLUMNS}
+        row.update(resolved, key=f"label:{label.strip().lower()}")
+        if row["activation"] in ("hcd", "cid") and row["ms2_analyzer"] == "tof":
+            row["activation"] = "beam_cid"
+        row["context_key"] = context_key(row)
+        label_rows.append(row)
+    label_rows = list({r["key"]: r for r in label_rows}.values())
+    vocab = build_vocab(ontology)
+    context_vocab = build_context_vocab(ontology, vocab)
+    known_keys = {r["key"] for r in context_vocab}
+    all_rows = context_rows + accession_rows + source_rows + label_rows
+    unknown_values = Counter()
+    for row in all_rows:
+        for f in CATEGORICAL_FIELDS:
+            if row.get(f) and row[f] not in vocab[f]:
+                unknown_values[(f, row[f])] += 1
+        if row["context_key"] not in known_keys:
+            unknown_values[("context_key", row["context_key"])] += 1
+    if unknown_values:
+        raise SystemExit(f"values missing from vocabulary: {dict(unknown_values)}")
+
+    def write(path, rows, extra=()):
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, CONTEXT_COLUMNS + list(extra), delimiter="\t", lineterminator="\n",
+                               extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+    write(out / "acquisition_context.tsv", all_rows)
+    write(out / "source_context_audit.tsv", source_rows, ("how", "label"))
+    (out / "acquisition_vocab.json").write_text(json.dumps(vocab, indent=1))
+    vocab_cols = ["id", "key", "parent_id"] + [f"{c}_id" for c in CONTEXT_COMPONENTS] + ["level"] + CONTEXT_COMPONENTS
+    with open(out / "instrument_context_vocab.tsv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, vocab_cols, delimiter="\t", lineterminator="\n")
+        w.writeheader()
+        w.writerows(context_vocab)
+    used = Counter()
+    for row in context_rows:
+        used[row["context_key"]] += int(row["rows"] or 0)
+    with open(out / "key_collisions.tsv", "w", encoding="utf-8") as fh:
+        fh.write("key\taccessions\n")
+        fh.writelines(f"{k}\t{';'.join(v)}\n" for k, v in collisions)
+    report = {
+        "run_keys": len(context_rows), "accession_keys": len(accession_rows), "source_keys": len(source_rows),
+        "label_keys": len(label_rows), "context_vocab_size": len(context_vocab),
+        "context_keys_by_precursor_rows": dict(used.most_common()),
+        "dropped_key_collisions": len(collisions), "unresolved_sources": unresolved,
+        "key_rule": "lowercase basename of raw file / run_id, '#scan=...' and .raw/.d/.wiff/.mzML/.mgf removed",
+        "lookup_order": ["run key", "source:<source id>", "accession (lowercase pxd id)",
+                         "label:<lowercase instrument label>", "unknown"],
+    }
+    (out / "export_report.json").write_text(json.dumps(report, indent=1))
+    print(json.dumps(report, indent=1))
+    print("ACQUISITION_EXPORT=COMPLETE")
+    return 0
+
+
 def cmd_resolve(a) -> int:
     ontology = Ontology()
     for name in a.names:
@@ -673,8 +970,14 @@ def main(argv=None) -> int:
     s.add_argument("--workers", type=int, default=4)
     s.add_argument("--accessions", default="")
     s.add_argument("--no-fragments", action="store_true")
+    e = sub.add_parser("export", help="training-context sidecar from a survey (+ corpus YAML sources)")
+    e.add_argument("--survey", required=True)
+    e.add_argument("--out", required=True)
+    e.add_argument("--corpus", default="")
+    e.add_argument("--source-overrides", default="")
+    e.add_argument("--consensus-threshold", type=float, default=0.9)
     a = p.parse_args(argv)
-    return cmd_resolve(a) if a.cmd == "resolve" else cmd_survey(a)
+    return {"resolve": cmd_resolve, "survey": cmd_survey, "export": cmd_export}[a.cmd](a)
 
 
 if __name__ == "__main__":

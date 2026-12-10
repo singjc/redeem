@@ -204,5 +204,77 @@ class Survey(unittest.TestCase):
         self.assertEqual((run["instrument_model"], run["activation"]), ("timsTOF Pro", "beam_cid"))
 
 
+class Export(unittest.TestCase):
+    def test_export_run_accession_source_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "survey").mkdir()
+            base = {c: "" for c in am.OUT_COLUMNS}
+            runs = [
+                dict(base, accession="PXD000001", raw_file="run_a", rows="90", instrument_model="Q Exactive HF",
+                     series="q_exactive", vendor="thermo", ms2_analyzer="orbitrap", activation="hcd",
+                     mobility="none", nce="25;30;35", nce_unit="nce", acquisition="DDA",
+                     instrument_confidence="high"),
+                dict(base, accession="PXD000001", raw_file="run_b", rows="10", vendor="thermo",
+                     activation="hcd", acquisition="DDA"),
+                # Same raw key in another accession with a different context: dropped as a collision.
+                dict(base, accession="PXD000002", raw_file="run_a", rows="5", instrument_model="timsTOF Pro",
+                     series="timstof", vendor="bruker", ms2_analyzer="tof", activation="beam_cid",
+                     mobility="tims", nce="20;59", nce_unit="ev"),
+            ]
+            with open(tmp / "survey" / "run_acquisition_metadata.tsv", "w") as fh:
+                w = csv.DictWriter(fh, am.OUT_COLUMNS, delimiter="\t")
+                w.writeheader()
+                w.writerows(runs)
+            (tmp / "corpus.yaml").write_text(
+                "corpus:\n  sources:\n"
+                "  - id: phl\n    path: /x/phl004_s32.csv\n    metadata: {instrument: SCIEX TripleTOF 5600+}\n"
+                "  - id: v4_pxd000001_ms2_abc\n    path: /x/v4_pxd000001_ms2_abc.tsv.gz\n    metadata: {}\n"
+                "  - id: mystery\n    path: /x/lib.tsv\n    metadata: {instrument: null}\n")
+            am.main(["export", "--survey", str(tmp / "survey"), "--out", str(tmp / "out"),
+                     "--corpus", str(tmp / "corpus.yaml")])
+            with open(tmp / "out" / "acquisition_context.tsv") as fh:
+                rows = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
+            self.assertNotIn("run_a", rows)
+            self.assertEqual(rows["run_b"]["vendor"], "thermo")
+            acc = rows["pxd000001"]
+            self.assertEqual((acc["instrument_model"], acc["nce"], acc["nce_stepped"]), ("Q Exactive HF", "30", "1"))
+            phl = rows["source:phl"]
+            self.assertEqual((phl["instrument_model"], phl["activation"], phl["mobility"]),
+                             ("TripleTOF 5600+", "beam_cid", "none"))
+            self.assertEqual(rows["source:v4_pxd000001_ms2_abc"]["accession"], "PXD000001")
+            self.assertEqual(rows["source:mystery"]["vendor"], "")
+            report = json.loads((tmp / "out" / "export_report.json").read_text())
+            self.assertEqual(report["dropped_key_collisions"], 1)
+            self.assertEqual(report["unresolved_sources"], [["mystery", ""]])
+            vocab = json.loads((tmp / "out" / "acquisition_vocab.json").read_text())
+            self.assertEqual(vocab["activation"][0], "unknown")
+            self.assertNotIn("Bruker Daltonics timsTOF series", vocab["instrument_model"])
+            self.assertEqual(acc["context_key"], "Q Exactive HF|hcd")
+            self.assertEqual(rows["run_b"]["context_key"], "vendor:thermo|hcd")
+            self.assertEqual(phl["context_key"], "TripleTOF 5600+|beam_cid")
+            self.assertEqual(rows["label:sciex tripletof 5600+"]["context_key"], "TripleTOF 5600+|beam_cid")
+            self.assertEqual(rows["label:bruker daltonics timstof series"]["context_key"],
+                             "series:timstof|beam_cid")
+            with open(tmp / "out" / "instrument_context_vocab.tsv") as fh:
+                cv = list(csv.DictReader(fh, delimiter="\t"))
+            by_key = {r["key"]: r for r in cv}
+            self.assertEqual(cv[0]["key"], "unknown")
+            self.assertEqual([int(r["id"]) for r in cv], list(range(len(cv))))
+
+            def chain(key):
+                out = [key]
+                while out[-1] != "unknown":
+                    out.append(cv[int(by_key[out[-1]]["parent_id"])]["key"])
+                return out
+            self.assertEqual(chain("Q Exactive HF|hcd|faims"),
+                             ["Q Exactive HF|hcd|faims", "series:q_exactive|hcd|faims", "vendor:thermo|hcd|faims",
+                              "unknown|hcd|faims", "unknown"])
+            qe = by_key["Q Exactive HF|hcd"]
+            self.assertEqual(vocab["series"][int(qe["series_id"])], "q_exactive")
+            self.assertEqual(vocab["activation"][int(qe["activation_id"])], "hcd")
+            self.assertEqual(int(by_key["Q Exactive HF"]["activation_id"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
