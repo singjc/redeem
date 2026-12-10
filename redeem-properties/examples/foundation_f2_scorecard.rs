@@ -17,12 +17,16 @@
 //!   foundation_f2_scorecard --self-test
 //!
 //! `F2_STRATIFY=family`: `select` samples PER_TASK records per (dataset family, task), where the
-//! family is the source id without a trailing `_<rt|ms2|ccs>_<16 hex>` per-run suffix. Corpora with
+//! family is `v4_pxd<digits>` for imported sources, else the source id without a trailing
+//! `_<rt|ms2|ccs>_<16 hex>` per-run suffix. Corpora with
 //! thousands of per-run sources then get one stratum per dataset. Unset = per source (historical).
 //!
 //! `F2_REMAP_INSTRUMENTS=1`: `score` maps each record's instrument to the checkpoint's own
 //! instrument vocabulary by name (unknown names -> id 0), so checkpoints trained on a different
 //! corpus are not fed untrained embedding rows. Unset = corpus ids as-is (historical).
+//!
+//! `F2_META_OUT=PATH`: `score` also writes the `meta` table for its cohort to PATH (one corpus
+//! load). `F2_SKIP_UNLOADABLE=1`: unloadable checkpoints are reported and skipped.
 //!
 //! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
 //! instrument and precursor m/z, for stratified analysis of `score` output.
@@ -89,8 +93,15 @@ fn sample(mut items: Vec<usize>, k: usize, rng: &mut Rng) -> Vec<usize> {
     items
 }
 
-/// Dataset family of a source id: strips a trailing `_<rt|ms2|ccs>_<16 hex>` per-run suffix.
+/// Dataset family of a source id: `v4_pxd<digits>` for imported per-run sources (whatever follows),
+/// else the id without a trailing `_<rt|ms2|ccs>_<16 hex>` per-run suffix, else the id itself.
 fn source_family(source: &str) -> &str {
+    if let Some(rest) = source.strip_prefix("v4_pxd") {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            return &source[..6 + digits];
+        }
+    }
     for kind in ["_rt_", "_ms2_", "_ccs_"] {
         if let Some(pos) = source.rfind(kind) {
             let tail = &source[pos + kind.len()..];
@@ -104,6 +115,12 @@ fn source_family(source: &str) -> &str {
 
 fn family_stratified() -> bool {
     std::env::var("F2_STRATIFY").is_ok_and(|v| v == "family")
+}
+
+/// `F2_SKIP_UNLOADABLE=1`: a checkpoint that fails to load is reported as
+/// `#checkpoint_load_failed` and skipped instead of aborting the whole run.
+fn skip_unloadable() -> bool {
+    std::env::var("F2_SKIP_UNLOADABLE").is_ok_and(|v| v == "1")
 }
 
 fn remap_instruments() -> bool {
@@ -332,12 +349,24 @@ fn score(args: &[String]) -> Result<()> {
     let cohort_sha = sha256_file(&args[4])?;
     println!("#cohort_sha256\t{cohort_sha}");
     let tasks = read_cohort(&l, &args[4])?;
+    if let Ok(path) = std::env::var("F2_META_OUT") {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        write_meta(&l, &tasks, &mut f)?;
+    }
     println!("label\ttask\tsource\tcorpus_record_index\ttarget\tprediction\tn_fragments");
     for spec in &args[5..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let (model, objective) = {
             let load_start = std::time::Instant::now();
-            let m = FoundationModel::load(ckpt, Device::Cpu)?;
+            let m = match FoundationModel::load(ckpt, Device::Cpu) {
+                Ok(m) => m,
+                Err(e) if skip_unloadable() => {
+                    let msg = format!("{e:#}").replace(['\t', '\n'], " ");
+                    println!("#checkpoint_load_failed\t{label}\t{ckpt}\t{msg}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let o = m.config().rt_objective;
             if timing_enabled() {
                 eprintln!(
@@ -426,8 +455,16 @@ fn meta(args: &[String]) -> Result<()> {
     anyhow::ensure!(args.len() == 5, "meta needs RUN SHA CORPUS BENCH COHORT");
     let l = load(args)?;
     let tasks = read_cohort(&l, &args[4])?;
+    write_meta(&l, &tasks, &mut std::io::stdout().lock())
+}
+
+fn write_meta(
+    l: &Loaded,
+    tasks: &BTreeMap<&'static str, Vec<usize>>,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
     let records: BTreeSet<usize> = tasks.values().flatten().copied().collect();
-    println!("corpus_record_index\tsource\tsequence\tlength\tmodifications\tn_mods\tcharge\tnce\tinstrument\tprecursor_mz");
+    writeln!(out, "corpus_record_index\tsource\tsequence\tlength\tmodifications\tn_mods\tcharge\tnce\tinstrument\tprecursor_mz")?;
     let opt = |v: Option<String>| v.unwrap_or_else(|| "NA".to_string());
     for i in records {
         let r = &l.corpus.records[i];
@@ -459,7 +496,8 @@ fn meta(args: &[String]) -> Result<()> {
                 }
             })
             .collect();
-        println!(
+        writeln!(
+            out,
             "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             l.corpus.provenance[i].source_id,
             r.peptidoform.sequence,
@@ -474,9 +512,9 @@ fn meta(args: &[String]) -> Result<()> {
             opt(r.context.nce.map(|v| format!("{v:.2}"))),
             opt(r.context.instrument_name.clone()),
             opt(r.context.precursor_mz.map(|v| format!("{v:.5}"))),
-        );
+        )?;
     }
-    println!("#F2_SCORECARD_META=COMPLETE");
+    writeln!(out, "#F2_SCORECARD_META=COMPLETE")?;
     Ok(())
 }
 
@@ -491,6 +529,13 @@ fn self_test() {
     );
     assert_eq!(source_family("pxd058337_15spd_gpf"), "pxd058337_15spd_gpf");
     assert_eq!(source_family("x_rt_short"), "x_rt_short");
+    assert_eq!(
+        source_family(
+            "v4_pxd004732_rt_maxquant_1_5_3_30_maxquant_evidence_native_00212c91795bbbf3"
+        ),
+        "v4_pxd004732"
+    );
+    assert_eq!(source_family("y_ms2_0123456789abcdef"), "y");
     let names = vec!["unknown".to_string(), "Q Exactive".to_string()];
     assert_eq!(model_instrument_id(&names, Some("q exactive")), 1);
     assert_eq!(model_instrument_id(&names, Some("Orbitrap Astral")), 0);
