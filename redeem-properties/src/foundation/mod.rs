@@ -4,6 +4,7 @@
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
+pub mod acquisition_context;
 pub mod andes;
 mod auxiliary_supervision;
 pub mod batch_prediction;

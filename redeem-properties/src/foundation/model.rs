@@ -8,7 +8,8 @@ use super::config::{
 };
 use super::featurize::FoundationBatch;
 use super::layers::{
-    linear, FoundationLayerNorm, GraphMessageLayer, Linear, PeptideTransformerBlock,
+    linear, FoundationLayerNorm, GraphMessageLayer, InstrumentContextEmbedding, Linear,
+    PeptideTransformerBlock,
 };
 use candle_core::{DType, Module, Result, Tensor};
 use candle_nn::{self as nn, Embedding, VarBuilder};
@@ -252,7 +253,7 @@ pub struct PeptideFoundationMultiTaskModel {
     encoder: PeptideFoundationEncoder,
     rt_head: Linear,
     ccs_head: Linear,
-    instrument_embedding: Embedding,
+    instrument_embedding: InstrumentContextEmbedding,
     ms2_head: Linear,
     residue_head: Linear,
     chemistry_head: Linear,
@@ -268,9 +269,10 @@ impl PeptideFoundationMultiTaskModel {
         Ok(Self {
             rt_head: zero_initialized_regression_linear(config.model_dim, vb.pp("heads.rt"))?,
             ccs_head: zero_initialized_regression_linear(config.model_dim + 2, vb.pp("heads.ccs"))?,
-            instrument_embedding: nn::embedding(
+            instrument_embedding: InstrumentContextEmbedding::new(
                 config.instrument_vocab_size,
                 16,
+                config.instrument_context.as_ref(),
                 vb.pp("context.instrument"),
             )?,
             ms2_head: linear(

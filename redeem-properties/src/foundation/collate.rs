@@ -22,6 +22,18 @@ pub struct FoundationCorruptionConfig {
     pub residue_mask_probability: f32,
     /// Fraction of valid residue-local atom features zeroed for reconstruction.
     pub chemistry_mask_probability: f32,
+    /// Hierarchical instrument-context dropout: each step replaces a record's instrument context
+    /// with its coarser parent (model -> series -> vendor -> unknown) with this probability,
+    /// repeated geometrically. Requires a structured `instrument_context`; ignored otherwise.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub instrument_coarsen_probability: f32,
+    /// Probability of replacing a record's instrument context with `unknown` outright.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub instrument_unknown_probability: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 impl Default for FoundationCorruptionConfig {
@@ -29,14 +41,28 @@ impl Default for FoundationCorruptionConfig {
         Self {
             residue_mask_probability: 0.15,
             chemistry_mask_probability: 0.15,
+            instrument_coarsen_probability: 0.0,
+            instrument_unknown_probability: 0.0,
         }
     }
 }
 
 impl FoundationCorruptionConfig {
+    /// Supervised property views: no residue/chemistry masking, but the configured instrument
+    /// context dropout, so RT/CCS/MS2 heads learn to predict from coarsened contexts.
+    pub fn instrument_only(self) -> Self {
+        Self {
+            residue_mask_probability: 0.0,
+            chemistry_mask_probability: 0.0,
+            ..self
+        }
+    }
+
     fn validate(self) -> Result<Self> {
         if !(0.0..=1.0).contains(&self.residue_mask_probability)
             || !(0.0..=1.0).contains(&self.chemistry_mask_probability)
+            || !(0.0..1.0).contains(&self.instrument_coarsen_probability)
+            || !(0.0..=1.0).contains(&self.instrument_unknown_probability)
         {
             candle_core::bail!("foundation corruption probabilities must be in [0, 1]");
         }
@@ -123,7 +149,7 @@ impl FoundationCollator {
             self.corrupt(clean, records, device, seed)?;
         // Token id zero acts as a mask token only where `residue_mask` remains
         // one, so padding and masked residues stay distinguishable.
-        let context = self.context_tensors(records, device)?;
+        let context = self.context_tensors(records, device, seed)?;
         let targets = self.target_tensors(
             records,
             chemistry_targets,
@@ -258,6 +284,7 @@ impl FoundationCollator {
         &self,
         records: &[FoundationTrainingRecord],
         device: &Device,
+        seed: u64,
     ) -> Result<PrecursorContextBatch> {
         let charge: Vec<f32> = records
             .iter()
@@ -301,25 +328,10 @@ impl FoundationCollator {
                 }
             })
             .collect();
-        let instrument_ids: Vec<u32> = records
+        let instrument_ids = self.instrument_ids_with_dropout(records, seed);
+        let instrument_present: Vec<f32> = instrument_ids
             .iter()
-            .map(|record| {
-                record
-                    .context
-                    .instrument_id
-                    .unwrap_or(0)
-                    .min(self.model_config.instrument_vocab_size.saturating_sub(1) as u32)
-            })
-            .collect();
-        let instrument_present: Vec<f32> = records
-            .iter()
-            .map(|record| {
-                if record.context.instrument_id.is_some_and(|id| id > 0) {
-                    1.0
-                } else {
-                    0.0
-                }
-            })
+            .map(|&id| if id > 0 { 1.0 } else { 0.0 })
             .collect();
         Ok(PrecursorContextBatch {
             charge: Tensor::from_vec(charge, records.len(), device)?,
@@ -332,6 +344,42 @@ impl FoundationCollator {
                 .to_dtype(DType::U32)?,
             instrument_present: Tensor::from_vec(instrument_present, records.len(), device)?,
         })
+    }
+
+    /// Instrument ids clamped to the vocabulary, with hierarchical instrument-context dropout for
+    /// training views. The RNG stream is independent of residue/chemistry corruption.
+    fn instrument_ids_with_dropout(
+        &self,
+        records: &[FoundationTrainingRecord],
+        seed: u64,
+    ) -> Vec<u32> {
+        let max_id = self.model_config.instrument_vocab_size.saturating_sub(1) as u32;
+        let corruption = self.config.corruption;
+        let parents = self
+            .model_config
+            .instrument_context
+            .as_ref()
+            .map(|spec| spec.parents.as_slice())
+            .filter(|_| {
+                corruption.instrument_coarsen_probability > 0.0
+                    || corruption.instrument_unknown_probability > 0.0
+            });
+        let mut rng = DeterministicRng::new(seed ^ 0x1f83_d9ab_fb41_bd6b);
+        records
+            .iter()
+            .map(|record| {
+                let mut id = record.context.instrument_id.unwrap_or(0).min(max_id);
+                if let Some(parents) = parents {
+                    if rng.next_f32() < corruption.instrument_unknown_probability {
+                        id = 0;
+                    }
+                    while id != 0 && rng.next_f32() < corruption.instrument_coarsen_probability {
+                        id = parents[id as usize];
+                    }
+                }
+                id
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,6 +520,7 @@ mod tests {
                 corruption: FoundationCorruptionConfig {
                     residue_mask_probability: 1.0,
                     chemistry_mask_probability: 1.0,
+                    ..FoundationCorruptionConfig::default()
                 },
                 ..FoundationCollatorConfig::default()
             },
@@ -550,6 +599,7 @@ mod tests {
                 corruption: FoundationCorruptionConfig {
                     residue_mask_probability: 0.0,
                     chemistry_mask_probability: 0.0,
+                    ..FoundationCorruptionConfig::default()
                 },
             },
         )
@@ -580,5 +630,98 @@ mod tests {
                 .unwrap(),
             vec![52.5]
         );
+    }
+
+    fn chain_spec() -> crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
+        // unknown <- unknown|hcd <- vendor <- series <- model
+        crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
+            component_names: vec![
+                "model".into(),
+                "series".into(),
+                "vendor".into(),
+                "activation".into(),
+            ],
+            component_cardinalities: vec![2, 2, 2, 2],
+            components: vec![
+                vec![0, 0, 0, 0],
+                vec![0, 0, 0, 1],
+                vec![0, 0, 1, 1],
+                vec![0, 1, 1, 1],
+                vec![1, 1, 1, 1],
+            ],
+            parents: vec![0, 0, 1, 2, 3],
+            inference_ids: Vec::new(),
+        }
+    }
+
+    fn dropout_ids(coarsen: f32, unknown: f32, spec: bool) -> Vec<u32> {
+        let config = FoundationConfig {
+            max_sequence_len: 12,
+            transformer_layers: 1,
+            instrument_vocab_size: 5,
+            instrument_context: spec.then(chain_spec),
+            ..FoundationConfig::default()
+        };
+        let collator = FoundationCollator::new(
+            config,
+            FoundationCollatorConfig {
+                corruption: FoundationCorruptionConfig {
+                    residue_mask_probability: 0.0,
+                    chemistry_mask_probability: 0.0,
+                    instrument_coarsen_probability: coarsen,
+                    instrument_unknown_probability: unknown,
+                },
+                ..FoundationCollatorConfig::default()
+            },
+        )
+        .unwrap();
+        let record = FoundationTrainingRecord {
+            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            retention_time: RetentionTimeLabels::default(),
+            ccs: None,
+            fragments: Vec::new(),
+            observed_spectrum_peaks: Vec::new(),
+            context: TrainingContext {
+                instrument_id: Some(4),
+                ..TrainingContext::default()
+            },
+            run_id: None,
+        };
+        let records = vec![record; 400];
+        let batch = collator.collate(&records, &Device::Cpu, 7).unwrap();
+        let ids = batch.context.instrument_ids.to_vec1::<u32>().unwrap();
+        let present = batch.context.instrument_present.to_vec1::<f32>().unwrap();
+        for (id, p) in ids.iter().zip(&present) {
+            assert_eq!(*p, if *id > 0 { 1.0 } else { 0.0 });
+        }
+        ids
+    }
+
+    #[test]
+    fn instrument_context_dropout_walks_parent_chain() {
+        assert!(dropout_ids(0.0, 0.0, true).iter().all(|&id| id == 4));
+        assert!(dropout_ids(0.0, 1.0, true).iter().all(|&id| id == 0));
+        // Without a structured spec the probabilities are ignored.
+        assert!(dropout_ids(0.5, 0.5, false).iter().all(|&id| id == 4));
+        let ids = dropout_ids(0.5, 0.0, true);
+        let count = |v: u32| ids.iter().filter(|&&id| id == v).count();
+        // Geometric coarsening: about half stay at the model, a quarter reach the series, ...
+        assert!((150..250).contains(&count(4)), "{}", count(4));
+        assert!((60..140).contains(&count(3)), "{}", count(3));
+        assert!(count(2) + count(1) + count(0) > 40);
+    }
+
+    #[test]
+    fn property_views_keep_instrument_dropout_only() {
+        let property = FoundationCorruptionConfig {
+            instrument_coarsen_probability: 0.3,
+            instrument_unknown_probability: 0.1,
+            ..FoundationCorruptionConfig::default()
+        }
+        .instrument_only();
+        assert_eq!(property.residue_mask_probability, 0.0);
+        assert_eq!(property.chemistry_mask_probability, 0.0);
+        assert_eq!(property.instrument_coarsen_probability, 0.3);
+        assert_eq!(property.instrument_unknown_probability, 0.1);
     }
 }

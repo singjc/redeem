@@ -187,7 +187,14 @@ fn main() -> Result<()> {
     }
     eprintln!("cohort records={} tasks={:?}", order.len(), by_task.keys());
 
-    let corpus = load_foundation_corpus(&run.corpus)?;
+    let mut corpus = load_foundation_corpus(&run.corpus)?;
+    // Source-native cohort records for free-text checkpoints; with `corpus.acquisition_context`,
+    // a second copy carries the structured context keys and sidecar NCE used in training.
+    let raw_cohort: Vec<FoundationTrainingRecord> =
+        order.iter().map(|&i| corpus.records[i].clone()).collect();
+    let context_cohort: Option<Vec<FoundationTrainingRecord>> = corpus
+        .apply_acquisition_context()
+        .map(|_| order.iter().map(|&i| corpus.records[i].clone()).collect());
     let device = if std::env::var("EMBED_CPU").is_ok_and(|v| v == "1") {
         Device::Cpu
     } else {
@@ -204,14 +211,27 @@ fn main() -> Result<()> {
         let start = std::time::Instant::now();
         let model = FoundationModel::load(ckpt, device.clone())?;
         let names = model.instrument_names().to_vec();
-        let natural: Vec<FoundationTrainingRecord> = order
+        let structured = model.config().peptide.instrument_context.is_some();
+        let cohort = match (structured, &context_cohort) {
+            (false, _) => &raw_cohort,
+            (true, Some(records)) => records,
+            (true, None) => anyhow::bail!(
+                "{label} uses structured acquisition context: the run YAML needs corpus.acquisition_context"
+            ),
+        };
+        let natural: Vec<FoundationTrainingRecord> = cohort
             .iter()
-            .map(|&i| {
-                let mut r = corpus.records[i].clone();
-                r.context.instrument_id = Some(model_instrument_id(
-                    &names,
-                    r.context.instrument_name.as_deref(),
-                ));
+            .map(|r| {
+                let mut r = r.clone();
+                r.context.instrument_id = Some(if structured {
+                    r.context
+                        .instrument_name
+                        .as_deref()
+                        .and_then(|n| model.instrument_id_for_name(n))
+                        .unwrap_or(0)
+                } else {
+                    model_instrument_id(&names, r.context.instrument_name.as_deref())
+                });
                 r
             })
             .collect();

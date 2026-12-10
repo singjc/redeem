@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::acquisition_context::FoundationInstrumentContextSpec;
+
 /// Non-negative output activation used by the forward MS2 intensity head.
 ///
 /// Historical checkpoints/configs default to [`Self::Relu`]. The v0.13.8
@@ -139,6 +141,14 @@ pub struct FoundationConfig {
     /// serialized configs while it is `false`, so legacy checkpoint metadata stays byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub charge_invariant_rt: bool,
+    /// Factorized structured instrument context (see `foundation::acquisition_context`).
+    ///
+    /// When present, instrument id `i` names one (instrument level, activation, FAIMS) context and
+    /// every instrument embedding is the sum of a per-context residual and per-component tables
+    /// (model, series, vendor, analyzer, mobility, activation, FAIMS). Filled by training from the
+    /// corpus `acquisition_context` vocabulary; omitted from serialized configs when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_context: Option<FoundationInstrumentContextSpec>,
 }
 
 impl Default for FoundationConfig {
@@ -161,6 +171,7 @@ impl Default for FoundationConfig {
             ccs_context_mode: FoundationCcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
             charge_invariant_rt: false,
+            instrument_context: None,
         }
     }
 }
@@ -203,6 +214,9 @@ impl FoundationConfig {
         }
         if !(0.0..1.0).contains(&self.dropout) {
             return Err("dropout must be in [0, 1)".into());
+        }
+        if let Some(spec) = &self.instrument_context {
+            spec.validate(self.instrument_vocab_size)?;
         }
         if let Some(baseline) = &self.ccs_physics_baseline {
             if !baseline.target_mean_native.is_finite() {

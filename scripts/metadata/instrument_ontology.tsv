@@ -1,0 +1,73 @@
+# Curated instrument ontology for ReDeeM foundation-model acquisition context.
+# model/psi_ms/vendor follow the PSI-MS CV (psi-ms.obo data-version 4.2.21, MS:1000031 subtree).
+# series: physically similar instrument line (shares ion optics/fragmentation behaviour).
+# ms2_analyzer: default analyzer for MS2 (orbitrap | astral | ion_trap | tof).
+# activation: default MS2 activation (hcd = beam-type in HCD cell; beam_cid = Q-TOF/timsTOF collision cell;
+#   resonance_cid = ion-trap CID). Per-run evidence (SDRF, engine output) overrides the default.
+# mobility: built-in ion mobility separation (tims | twims | none). FAIMS is an accessory, detected per run.
+# aliases: case-insensitive regular expressions matched against the whole normalized name
+#   (lowercase, punctuation/underscores -> space, collapsed whitespace).
+model	psi_ms	vendor	series	ms2_analyzer	activation	mobility	aliases
+Q Exactive	MS:1001911	thermo	q_exactive	orbitrap	hcd	none	q exactive|qexactive|qe|thermo q exactive|q exactive orbitrap
+Q Exactive Plus	MS:1002634	thermo	q_exactive	orbitrap	hcd	none	q exactive plus|qe plus|qeplus|q exactive plus orbitrap
+Q Exactive HF	MS:1002523	thermo	q_exactive	orbitrap	hcd	none	q exactive hf|qe hf|qehf|q exactive hf orbitrap
+Q Exactive HF-X	MS:1002877	thermo	q_exactive	orbitrap	hcd	none	q exactive hf x|qe hf x|qehfx|hfx|hf x|q exactive hf x orbitrap
+Exactive	MS:1000649	thermo	exactive	orbitrap	hcd	none	exactive
+Exactive Plus	MS:1002526	thermo	exactive	orbitrap	hcd	none	exactive plus
+Orbitrap Exploris 480	MS:1003028	thermo	exploris	orbitrap	hcd	none	orbitrap exploris 480|exploris 480|exploris480|e480
+Orbitrap Exploris 240	MS:1003094	thermo	exploris	orbitrap	hcd	none	orbitrap exploris 240|exploris 240|exploris240|e240
+Orbitrap Exploris 120	MS:1003095	thermo	exploris	orbitrap	hcd	none	orbitrap exploris 120|exploris 120|exploris120|e120
+Orbitrap Astral	MS:1003378	thermo	astral	astral	hcd	none	orbitrap astral|astral
+Orbitrap Astral Zoom	MS:1003442	thermo	astral	astral	hcd	none	orbitrap astral zoom|astral zoom
+Orbitrap Fusion	MS:1002416	thermo	tribrid	orbitrap	hcd	none	orbitrap fusion|fusion
+Orbitrap Fusion ETD	MS:1002417	thermo	tribrid	orbitrap	hcd	none	orbitrap fusion etd|fusion etd
+Orbitrap Fusion Lumos	MS:1002732	thermo	tribrid	orbitrap	hcd	none	orbitrap fusion lumos|fusion lumos|lumos|orbitrap lumos
+Orbitrap Eclipse	MS:1003029	thermo	tribrid	orbitrap	hcd	none	orbitrap eclipse|eclipse
+Orbitrap Ascend	MS:1003356	thermo	tribrid	orbitrap	hcd	none	orbitrap ascend|ascend
+Orbitrap ID-X	MS:1003112	thermo	tribrid	orbitrap	hcd	none	orbitrap id x|id x
+Orbitrap Elite	MS:1001910	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	orbitrap elite|ltq orbitrap elite|elite
+LTQ Orbitrap	MS:1000449	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap|ltq orbitrap classic
+LTQ Orbitrap Discovery	MS:1000555	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap discovery
+LTQ Orbitrap XL	MS:1000556	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap xl|orbitrap xl
+LTQ Orbitrap XL ETD	MS:1000639	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap xl etd
+LTQ Orbitrap Velos	MS:1001742	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap velos|orbitrap velos|velos
+Orbitrap Velos Pro	MS:1003096	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	orbitrap velos pro|ltq orbitrap velos pro|velos pro
+LTQ Orbitrap Velos/ETD	MS:1003499	thermo	ltq_orbitrap	ion_trap	resonance_cid	none	ltq orbitrap velos etd
+LTQ	MS:1000447	thermo	ion_trap	ion_trap	resonance_cid	none	ltq
+LTQ Velos	MS:1000855	thermo	ion_trap	ion_trap	resonance_cid	none	ltq velos
+LTQ FT	MS:1000448	thermo	ltq_ft	ion_trap	resonance_cid	none	ltq ft
+LTQ FT Ultra	MS:1000557	thermo	ltq_ft	ion_trap	resonance_cid	none	ltq ft ultra
+Stellar	MS:1003409	thermo	ion_trap	ion_trap	resonance_cid	none	stellar
+timsTOF	MS:1003229	bruker	timstof	tof	beam_cid	tims	timstof|tims tof|bruker timstof
+timsTOF Pro	MS:1003005	bruker	timstof	tof	beam_cid	tims	timstof pro|bruker timstof pro|tims tof pro
+timsTOF Pro 2	MS:1003230	bruker	timstof	tof	beam_cid	tims	timstof pro 2|bruker timstof pro 2|timstof pro2
+timsTOF SCP	MS:1003231	bruker	timstof	tof	beam_cid	tims	timstof scp|bruker timstof scp
+timsTOF HT	MS:1003404	bruker	timstof	tof	beam_cid	tims	timstof ht|bruker timstof ht
+timsTOF Ultra	MS:1003383	bruker	timstof	tof	beam_cid	tims	timstof ultra|bruker timstof ultra
+timsTOF Ultra 2	MS:1003412	bruker	timstof	tof	beam_cid	tims	timstof ultra 2|bruker timstof ultra 2
+timsTOF fleX	MS:1003124	bruker	timstof	tof	beam_cid	tims	timstof flex
+Bruker Daltonics timsTOF series	MS:1003123	bruker	timstof	tof	beam_cid	tims	bruker daltonics timstof series|timstof series
+maXis	MS:1001541	bruker	bruker_qtof	tof	beam_cid	none	maxis
+maXis 4G	MS:1002279	bruker	bruker_qtof	tof	beam_cid	none	maxis 4g
+maXis II	MS:1003004	bruker	bruker_qtof	tof	beam_cid	none	maxis ii
+impact II	MS:1002666	bruker	bruker_qtof	tof	beam_cid	none	impact ii
+micrOTOF-Q II	MS:1000704	bruker	bruker_qtof	tof	beam_cid	none	microtof q ii
+TripleTOF 5600	MS:1000932	sciex	tripletof	tof	beam_cid	none	tripletof 5600|triple tof 5600|ttof 5600|5600
+TripleTOF 5600+	MS:1002584	sciex	tripletof	tof	beam_cid	none	tripletof 5600\+|triple tof 5600\+|sciex tripletof 5600\+|5600\+|tripletof 5600 plus
+TripleTOF 6600	MS:1002533	sciex	tripletof	tof	beam_cid	none	tripletof 6600|triple tof 6600|ttof 6600|6600
+TripleTOF 6600+	MS:1003456	sciex	tripletof	tof	beam_cid	none	tripletof 6600\+|triple tof 6600\+|6600\+
+TripleTOF 4600	MS:1002583	sciex	tripletof	tof	beam_cid	none	tripletof 4600
+ZenoTOF 7600	MS:1003293	sciex	zenotof	tof	beam_cid	none	zenotof 7600|zeno tof 7600|7600
+ZenoTOF 7600+	MS:1003444	sciex	zenotof	tof	beam_cid	none	zenotof 7600\+|7600\+
+ZenoTOF 8600	MS:1003443	sciex	zenotof	tof	beam_cid	none	zenotof 8600|8600
+X500R QTOF	MS:1002674	sciex	sciex_qtof	tof	beam_cid	none	x500r qtof|x500r
+Synapt MS	MS:1001782	waters	synapt	tof	beam_cid	twims	synapt ms|synapt
+Synapt HDMS	MS:1001781	waters	synapt	tof	beam_cid	twims	synapt hdms
+Synapt G2 HDMS	MS:1001777	waters	synapt	tof	beam_cid	twims	synapt g2 hdms
+Synapt G2-S HDMS	MS:1001779	waters	synapt	tof	beam_cid	twims	synapt g2 s hdms
+SYNAPT G2-Si	MS:1002726	waters	synapt	tof	beam_cid	twims	synapt g2 si|synapt g2si
+Synapt XS	MS:1003183	waters	synapt	tof	beam_cid	twims	synapt xs
+Vion IMS QTof	MS:1002728	waters	vion	tof	beam_cid	twims	vion ims qtof|vion
+6520A Quadrupole Time-of-Flight LC/MS	MS:1000677	agilent	agilent_qtof	tof	beam_cid	none	6520a quadrupole time of flight lc ms|agilent 6520a|6520a
+6550 iFunnel Q-TOF LC/MS	MS:1002783	agilent	agilent_qtof	tof	beam_cid	none	6550 ifunnel q tof lc ms|agilent 6550
+6560 Q-TOF LC/MS	MS:1002792	agilent	agilent_qtof	tof	beam_cid	dtims	6560 q tof lc ms|agilent 6560

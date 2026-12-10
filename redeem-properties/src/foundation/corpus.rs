@@ -6,6 +6,11 @@
 //! manifests are then generated over the *combined* record collection so a
 //! sequence cannot leak across sources.
 
+use super::acquisition_context::{
+    apply_acquisition_context, AcquisitionContextApplyStats, AcquisitionContextTable,
+    FoundationAcquisitionContextConfig, FoundationInstrumentContextSpec,
+    InstrumentContextVocabulary,
+};
 use super::dataset::{
     FoundationCcsDerivationMode, FoundationDatasetLoader, FoundationTableLoadStats,
     FoundationTableLoaderConfig,
@@ -147,6 +152,11 @@ pub struct FoundationCorpusConfig {
     pub loader: FoundationTableLoaderConfig,
     /// Source tables in deterministic configuration order.
     pub sources: Vec<FoundationCorpusSourceSpec>,
+    /// Optional structured acquisition context (instrument/activation/FAIMS + NCE) derived from
+    /// dataset metadata. When set, instrument ids come from its fixed vocabulary instead of the
+    /// first-come free-text vocabulary, and `instrument_vocab_size` is the vocabulary length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquisition_context: Option<FoundationAcquisitionContextConfig>,
 }
 
 impl Default for FoundationCorpusConfig {
@@ -155,6 +165,7 @@ impl Default for FoundationCorpusConfig {
             instrument_vocab_size: 16,
             loader: FoundationTableLoaderConfig::default(),
             sources: Vec::new(),
+            acquisition_context: None,
         }
     }
 }
@@ -210,11 +221,71 @@ pub struct FoundationCorpus {
     pub sources: Vec<FoundationCorpusSourceSummary>,
     /// Shared instrument labels in model-id order.
     pub instrument_names: Vec<String>,
+    /// Factorized structure of `instrument_names` when the corpus uses structured acquisition context.
+    pub instrument_context: Option<FoundationInstrumentContextSpec>,
     /// Stable fingerprint over content plus source assignment.
     pub corpus_fingerprint: u64,
+    /// Parsed acquisition-context sidecar, applied by [`FoundationCorpus::apply_acquisition_context`].
+    pending_acquisition: Option<PendingAcquisitionContext>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAcquisitionContext {
+    fill_missing_nce: bool,
+    vocabulary: InstrumentContextVocabulary,
+    table: AcquisitionContextTable,
 }
 
 impl FoundationCorpus {
+    /// Annotate records with the configured structured acquisition context and switch the
+    /// instrument vocabulary to the context keys. A no-op without `corpus.acquisition_context`.
+    ///
+    /// Call this after benchmark-manifest validation: manifests fingerprint the records as loaded
+    /// from the sources (free-text instrument, reported NCE), and the corpus fingerprint stays the
+    /// source-content fingerprint. Returns the summed match statistics.
+    pub fn apply_acquisition_context(&mut self) -> Option<AcquisitionContextApplyStats> {
+        let pending = self.pending_acquisition.take()?;
+        let mut total = AcquisitionContextApplyStats::default();
+        for source in &self.sources {
+            let range = source.record_start..source.record_start + source.record_count;
+            let stats = apply_acquisition_context(
+                &mut self.records[range],
+                &source.id,
+                &source.path,
+                &pending.table,
+                &pending.vocabulary,
+                pending.fill_missing_nce,
+            );
+            total.run += stats.run;
+            total.source += stats.source;
+            total.accession += stats.accession;
+            total.label += stats.label;
+            total.unknown += stats.unknown;
+            total.nce_filled += stats.nce_filled;
+            if stats.label + stats.unknown == 0 {
+                continue;
+            }
+            // Only sources that fall back to the free-text label or to unknown are listed.
+            eprintln!(
+                "foundation_acquisition_context source={} run={} source_level={} accession={} label={} unknown={} nce_filled={}",
+                source.id,
+                stats.run,
+                stats.source,
+                stats.accession,
+                stats.label,
+                stats.unknown,
+                stats.nce_filled
+            );
+        }
+        eprintln!(
+            "foundation_acquisition_context_total run={} source_level={} accession={} label={} unknown={} nce_filled={}",
+            total.run, total.source, total.accession, total.label, total.unknown, total.nce_filled
+        );
+        self.instrument_names = pending.vocabulary.keys().to_vec();
+        self.instrument_context = Some(pending.vocabulary.spec().clone());
+        Some(total)
+    }
+
     /// Build a benchmark over the combined corpus. Sequence mode is therefore
     /// automatically sequence-disjoint across all sources.
     pub fn build_benchmark_manifest(
@@ -286,6 +357,24 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
     }
 
     let mut loader = FoundationDatasetLoader::new(config.instrument_vocab_size);
+    let acquisition = config
+        .acquisition_context
+        .as_ref()
+        .map(|ac| -> Result<_> {
+            let vocabulary = InstrumentContextVocabulary::from_tsv(&ac.vocabulary)?;
+            let table = AcquisitionContextTable::from_tsv(&ac.table, &vocabulary)?;
+            eprintln!(
+                "foundation_acquisition_context contexts={} table_keys={}",
+                vocabulary.keys().len(),
+                table.len()
+            );
+            Ok(PendingAcquisitionContext {
+                fill_missing_nce: ac.fill_missing_nce,
+                vocabulary,
+                table,
+            })
+        })
+        .transpose()?;
     let mut records = Vec::<FoundationTrainingRecord>::new();
     let mut provenance = Vec::<FoundationRecordProvenance>::new();
     let mut summaries = Vec::<FoundationCorpusSourceSummary>::new();
@@ -369,14 +458,15 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
         });
     }
 
-    let instrument_names = loader.instruments().names().to_vec();
     let corpus_fingerprint = corpus_fingerprint(&records, &provenance, &summaries)?;
     Ok(FoundationCorpus {
         records,
         provenance,
         sources: summaries,
-        instrument_names,
+        instrument_names: loader.instruments().names().to_vec(),
+        instrument_context: None,
         corpus_fingerprint,
+        pending_acquisition: acquisition,
     })
 }
 
@@ -538,5 +628,80 @@ impl StableFnv64 {
 
     fn finish(self) -> u64 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquisition_context_is_applied_after_load_without_changing_fingerprints() {
+        let dir = std::env::temp_dir().join(format!("redeem_corpus_acq_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("PXD000001_lib.tsv");
+        std::fs::write(
+            &source,
+            concat!(
+                "ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\tInstrument\tRun\n",
+                "PEPTIDEK\t2\t31.5\tq exactive hf\tRun_A.raw\n",
+                "PEPTIDER\t2\t20.0\tq exactive hf\tRun_B.raw\n",
+            ),
+        )
+        .unwrap();
+        let vocabulary = dir.join("vocab.tsv");
+        std::fs::write(
+            &vocabulary,
+            "id\tkey\tparent_id\tinstrument_model_id\tactivation_id\n\
+0\tunknown\t0\t0\t0\n\
+1\tunknown|hcd\t0\t0\t1\n\
+2\tQ Exactive HF|hcd\t1\t1\t1\n",
+        )
+        .unwrap();
+        let table = dir.join("context.tsv");
+        std::fs::write(
+            &table,
+            "key\tcontext_key\tnce\nrun_a\tQ Exactive HF|hcd\t28\npxd000001\tunknown|hcd\t\n",
+        )
+        .unwrap();
+        let spec = FoundationCorpusSourceSpec {
+            id: "lib".into(),
+            path: source,
+            ..FoundationCorpusSourceSpec::default()
+        };
+        let mut config = FoundationCorpusConfig {
+            sources: vec![spec],
+            ..FoundationCorpusConfig::default()
+        };
+        let plain = load_foundation_corpus(&config).unwrap();
+        config.acquisition_context = Some(FoundationAcquisitionContextConfig {
+            table,
+            vocabulary,
+            fill_missing_nce: true,
+        });
+        let mut corpus = load_foundation_corpus(&config).unwrap();
+        // Loaded records (what benchmark manifests fingerprint) are untouched until applied.
+        assert_eq!(corpus.corpus_fingerprint, plain.corpus_fingerprint);
+        assert_eq!(corpus.instrument_names, plain.instrument_names);
+        assert!(corpus.instrument_context.is_none());
+
+        let stats = corpus.apply_acquisition_context().unwrap();
+        assert_eq!((stats.run, stats.accession, stats.nce_filled), (1, 1, 1));
+        assert_eq!(corpus.instrument_names[2], "Q Exactive HF|hcd");
+        assert!(corpus.instrument_context.is_some());
+        let by_seq = |seq: &str| {
+            corpus
+                .records
+                .iter()
+                .find(|r| r.peptidoform.sequence == seq)
+                .unwrap()
+                .context
+                .clone()
+        };
+        let a = by_seq("PEPTIDEK");
+        assert_eq!((a.instrument_id, a.nce), (Some(2), Some(28.0)));
+        assert_eq!(by_seq("PEPTIDER").instrument_id, Some(1));
+        assert!(corpus.apply_acquisition_context().is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

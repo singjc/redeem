@@ -344,10 +344,17 @@ impl FoundationTrainingConfig {
                 "chemistry_mask_probability",
                 self.corruption.chemistry_mask_probability,
             ),
+            (
+                "instrument_unknown_probability",
+                self.corruption.instrument_unknown_probability,
+            ),
         ] {
             if !(0.0..=1.0).contains(&value) {
                 anyhow::bail!("foundation corruption {name} must be in [0, 1]");
             }
+        }
+        if !(0.0..1.0).contains(&self.corruption.instrument_coarsen_probability) {
+            anyhow::bail!("foundation corruption instrument_coarsen_probability must be in [0, 1)");
         }
         for (name, value) in [
             ("pair_auxiliary_weight", self.pair_auxiliary_weight),
@@ -424,10 +431,12 @@ fn load_foundation_run(
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
-    let corpus = load_foundation_corpus(&source.corpus)?;
+    let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
+    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    corpus.apply_acquisition_context();
     Ok((benchmark, corpus.records))
 }
 
@@ -555,10 +564,12 @@ pub fn train_foundation_model(
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
-    let corpus = load_foundation_corpus(&source.corpus)?;
+    let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
+    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    corpus.apply_acquisition_context();
 
     let train_indices = partition_indices(&benchmark, FoundationPartition::Train);
     let validation_indices = partition_indices(&benchmark, FoundationPartition::Validation);
@@ -621,7 +632,7 @@ pub fn train_foundation_model(
     normalization.resolve_from_training_partition(&corpus.records, &train_indices, rt_objective)?;
 
     let mut model_config = training.model.clone();
-    model_config.peptide.instrument_vocab_size = source.corpus.instrument_vocab_size;
+    apply_corpus_instrument_vocabulary(&mut model_config.peptide, &source.corpus, &corpus);
     if let Some(init_seed) = training.init_seed {
         if !device.is_cuda() {
             anyhow::bail!("foundation init_seed is supported on CUDA only");
@@ -652,7 +663,11 @@ pub fn train_foundation_model(
             .teacher_model
             .clone()
             .unwrap_or_else(|| model_config.clone());
-        teacher_model_config.peptide.instrument_vocab_size = source.corpus.instrument_vocab_size;
+        apply_corpus_instrument_vocabulary(
+            &mut teacher_model_config.peptide,
+            &source.corpus,
+            &corpus,
+        );
         let mut teacher = FoundationModel::new(
             teacher_model_config,
             normalization.clone(),
@@ -733,6 +748,14 @@ pub fn train_foundation_model(
         FoundationCollatorConfig {
             retention_time_objective: rt_objective,
             corruption: training.corruption,
+        },
+    )?;
+    // Research-curriculum property/mobility/inverse stages: clean sequences, instrument dropout.
+    let property_collator = FoundationCollator::new(
+        model_config.peptide.clone(),
+        FoundationCollatorConfig {
+            retention_time_objective: rt_objective,
+            corruption: training.corruption.instrument_only(),
         },
     )?;
     let optimizer_config = FoundationAdamWConfig {
@@ -915,6 +938,7 @@ pub fn train_foundation_model(
                 &corpus.records,
                 &order,
                 &train_collator,
+                &property_collator,
                 &training,
                 mobility_consensus.as_ref(),
                 peptide_optimizer
@@ -1216,6 +1240,25 @@ enum FoundationCurriculumStage {
     Inverse,
 }
 
+/// Size the model's instrument vocabulary from the corpus. A structured acquisition-context corpus
+/// fixes the vocabulary (one id per instrument context) and supplies its factorization.
+fn apply_corpus_instrument_vocabulary(
+    peptide: &mut super::config::FoundationConfig,
+    corpus_config: &FoundationCorpusConfig,
+    corpus: &super::corpus::FoundationCorpus,
+) {
+    match &corpus.instrument_context {
+        Some(spec) => {
+            peptide.instrument_vocab_size = spec.len();
+            peptide.instrument_context = Some(spec.clone());
+        }
+        None => {
+            peptide.instrument_vocab_size = corpus_config.instrument_vocab_size;
+            peptide.instrument_context = None;
+        }
+    }
+}
+
 // The opt-in research schedule consumes two *different* property batches per
 // cycle, as v0.51/v0.52 did. Missing config preserves the unified trainer's
 // original same-batch schedule for existing experiments and small fixtures.
@@ -1316,6 +1359,7 @@ fn run_epoch_research_curriculum(
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     collator: &FoundationCollator,
+    property_collator: &FoundationCollator,
     config: &FoundationTrainingConfig,
     mobility_consensus: Option<&MobilityConsensusSupervision>,
     peptide_optimizer: &mut FoundationAdamW,
@@ -1374,7 +1418,7 @@ fn run_epoch_research_curriculum(
             let staged = staged_training_config(config, stage);
             let stage_collator = match stage {
                 FoundationCurriculumStage::Representation => collator,
-                _ => model.peptide_collator(),
+                _ => property_collator,
             };
             let loss = if matches!(stage, FoundationCurriculumStage::Mobility)
                 && mobility_consensus.is_some()

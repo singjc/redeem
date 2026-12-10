@@ -227,11 +227,7 @@ impl BatchPredictionRequest {
             {
                 let mut inverse_input = input.clone();
                 if let (Some(model), Some(name)) = (inverse, row.instrument.as_deref()) {
-                    inverse_input.instrument_id = model
-                        .instrument_names()
-                        .iter()
-                        .position(|known| known.eq_ignore_ascii_case(name))
-                        .map(|index| index as u32);
+                    inverse_input.instrument_id = model.instrument_id_for_name(name);
                 }
                 // Inverse scoring needs a precursor, so RT-only rows without charge skip it.
                 let inverse_score = match inverse {
