@@ -561,6 +561,20 @@ impl FoundationModel {
         &self.instrument_names
     }
 
+    /// Resolve an instrument name (case-insensitive) to the id the model should embed. With a
+    /// structured acquisition context, a bare instrument name maps to its default-activation
+    /// context, matching how training records without reported activation were labelled.
+    pub fn instrument_id_for_name(&self, name: &str) -> Option<u32> {
+        let id = self
+            .instrument_names
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(name))? as u32;
+        Some(match &self.config.peptide.instrument_context {
+            Some(spec) => spec.inference_id(id),
+            None => id,
+        })
+    }
+
     /// Return the deployment manifest owned by this model instance.
     ///
     /// The manifest records that `rt`/`ccs` are emitted train-standardized and carries the
@@ -615,6 +629,12 @@ impl FoundationModel {
         self.export_manifest()
             .and_then(|manifest| manifest.validate_against(&metadata))
             .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        if let Some(spec) = &self.config.peptide.instrument_context {
+            let folded = tensors
+                .with_folded_instrument_context(spec)
+                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            return build_foundation_forward_graph_from_tensors(&metadata, &folded);
+        }
         build_foundation_forward_graph_from_tensors(&metadata, tensors)
     }
 
@@ -1322,11 +1342,7 @@ impl PredictionModel for FoundationModel {
                 let mut resolved = input.clone();
                 if resolved.instrument_id.is_none() {
                     if let Some(name) = resolved.instrument_name.as_deref() {
-                        resolved.instrument_id = self
-                            .instrument_names
-                            .iter()
-                            .position(|known| known.eq_ignore_ascii_case(name))
-                            .map(|index| index as u32);
+                        resolved.instrument_id = self.instrument_id_for_name(name);
                     }
                 }
                 prediction_record_with_charge_policy(&resolved, rt_only_without_charge)
@@ -1472,6 +1488,7 @@ fn no_corruption() -> FoundationCorruptionConfig {
     FoundationCorruptionConfig {
         residue_mask_probability: 0.0,
         chemistry_mask_probability: 0.0,
+        ..FoundationCorruptionConfig::default()
     }
 }
 

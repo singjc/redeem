@@ -344,10 +344,17 @@ impl FoundationTrainingConfig {
                 "chemistry_mask_probability",
                 self.corruption.chemistry_mask_probability,
             ),
+            (
+                "instrument_unknown_probability",
+                self.corruption.instrument_unknown_probability,
+            ),
         ] {
             if !(0.0..=1.0).contains(&value) {
                 anyhow::bail!("foundation corruption {name} must be in [0, 1]");
             }
+        }
+        if !(0.0..1.0).contains(&self.corruption.instrument_coarsen_probability) {
+            anyhow::bail!("foundation corruption instrument_coarsen_probability must be in [0, 1)");
         }
         for (name, value) in [
             ("pair_auxiliary_weight", self.pair_auxiliary_weight),
@@ -621,7 +628,7 @@ pub fn train_foundation_model(
     normalization.resolve_from_training_partition(&corpus.records, &train_indices, rt_objective)?;
 
     let mut model_config = training.model.clone();
-    model_config.peptide.instrument_vocab_size = source.corpus.instrument_vocab_size;
+    apply_corpus_instrument_vocabulary(&mut model_config.peptide, &source.corpus, &corpus);
     if let Some(init_seed) = training.init_seed {
         if !device.is_cuda() {
             anyhow::bail!("foundation init_seed is supported on CUDA only");
@@ -652,7 +659,11 @@ pub fn train_foundation_model(
             .teacher_model
             .clone()
             .unwrap_or_else(|| model_config.clone());
-        teacher_model_config.peptide.instrument_vocab_size = source.corpus.instrument_vocab_size;
+        apply_corpus_instrument_vocabulary(
+            &mut teacher_model_config.peptide,
+            &source.corpus,
+            &corpus,
+        );
         let mut teacher = FoundationModel::new(
             teacher_model_config,
             normalization.clone(),
@@ -1214,6 +1225,25 @@ enum FoundationCurriculumStage {
     Representation,
     Mobility,
     Inverse,
+}
+
+/// Size the model's instrument vocabulary from the corpus. A structured acquisition-context corpus
+/// fixes the vocabulary (one id per instrument context) and supplies its factorization.
+fn apply_corpus_instrument_vocabulary(
+    peptide: &mut super::config::FoundationConfig,
+    corpus_config: &FoundationCorpusConfig,
+    corpus: &super::corpus::FoundationCorpus,
+) {
+    match &corpus.instrument_context {
+        Some(spec) => {
+            peptide.instrument_vocab_size = spec.len();
+            peptide.instrument_context = Some(spec.clone());
+        }
+        None => {
+            peptide.instrument_vocab_size = corpus_config.instrument_vocab_size;
+            peptide.instrument_context = None;
+        }
+    }
 }
 
 // The opt-in research schedule consumes two *different* property batches per

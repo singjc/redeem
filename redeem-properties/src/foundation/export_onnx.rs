@@ -111,6 +111,17 @@ impl FoundationTensorTable {
         Self { tensors }
     }
 
+    /// Fold factorized structured instrument-context tables into the plain embedding tables the
+    /// graph builders read (see [`crate::foundation::layers::fold_instrument_context_tensors`]).
+    pub fn with_folded_instrument_context(
+        &self,
+        spec: &crate::foundation::acquisition_context::FoundationInstrumentContextSpec,
+    ) -> candle_core::Result<Self> {
+        let mut tensors = self.tensors.clone();
+        crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec)?;
+        Ok(Self { tensors })
+    }
+
     pub fn tensor(&self, name: &str) -> candle_core::Result<&Tensor> {
         self.tensors.get(name).ok_or_else(|| {
             candle_core::Error::Msg(format!("missing Foundation checkpoint tensor `{name}`"))

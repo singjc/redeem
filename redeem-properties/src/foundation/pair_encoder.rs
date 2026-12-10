@@ -10,7 +10,9 @@
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{FoundationCcsContextMode, FoundationConfig};
 use super::featurize::FoundationBatch;
-use super::layers::{FoundationLayerNorm, GraphMessageLayer, PeptideTransformerBlock};
+use super::layers::{
+    FoundationLayerNorm, GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock,
+};
 use super::model::{
     apply_ms2_output_activation, standardized_ccs_physics_baseline, FoundationMultiTaskOutput,
     FoundationOutput, PrecursorContextBatch,
@@ -437,7 +439,7 @@ struct ProductionPairEncoder {
     residue_input_norm: FoundationLayerNorm,
     task_embedding: Embedding,
     ccs_context_projection: Linear,
-    task_instrument_embedding: Embedding,
+    task_instrument_embedding: InstrumentContextEmbedding,
     ms2_context_projection: Linear,
     pair_left: Linear,
     pair_right: Linear,
@@ -490,9 +492,10 @@ impl ProductionPairEncoder {
             config.model_dim,
             vb.pp("task.ccs_context"),
         )?;
-        let task_instrument_embedding = nn::embedding(
+        let task_instrument_embedding = InstrumentContextEmbedding::new(
             config.instrument_vocab_size,
             MS2_TASK_INSTRUMENT_DIM,
+            config.instrument_context.as_ref(),
             vb.pp("task.ms2_instrument_embedding"),
         )?;
         let ms2_context_projection = nn::linear(
@@ -837,7 +840,7 @@ impl NativeRtSpecialist {
 
 #[derive(Clone)]
 struct NativeMs2Specialist {
-    instrument_embedding: Embedding,
+    instrument_embedding: InstrumentContextEmbedding,
     context_projection: Linear,
     input_norm: FoundationLayerNorm,
     context_blocks: Vec<PeptideTransformerBlock>,
@@ -1001,9 +1004,10 @@ impl NativeMs2Specialist {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            instrument_embedding: nn::embedding(
+            instrument_embedding: InstrumentContextEmbedding::new(
                 config.instrument_vocab_size,
                 32,
+                config.instrument_context.as_ref(),
                 vb.pp("instrument_embedding"),
             )?,
             context_projection: nn::linear(38, config.model_dim, vb.pp("context_projection"))?,

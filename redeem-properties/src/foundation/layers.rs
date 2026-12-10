@@ -3,6 +3,8 @@
 use candle_core::{Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, VarBuilder};
 
+use super::acquisition_context::FoundationInstrumentContextSpec;
+
 /// Drop-in for `candle_nn::Linear` (same constructors, same `weight`/`bias` names).
 ///
 /// candle's 3D/4D path broadcasts the weight per batch item and repacks it on every
@@ -70,6 +72,129 @@ pub fn linear(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
 pub fn linear_no_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
     let l = nn::linear_no_bias(in_dim, out_dim, vb)?;
     Ok(Linear::new(l.weight().clone(), None))
+}
+
+/// Instrument embedding, optionally factorized over structured instrument-context components.
+///
+/// Without a [`FoundationInstrumentContextSpec`] this is the historical `nn::embedding` with the
+/// same `weight` variable. With a spec, `weight` becomes a zero-initialized per-context residual
+/// and each component `k` (model, series, vendor, analyzer, ...) owns `factor{k}.weight`; the
+/// embedding of context `i` is `weight[i] + sum_k factor{k}.weight[components[i][k]]`. Related
+/// contexts therefore share parameters, and [`fold_instrument_context_tensors`] collapses the
+/// factors back into one plain table for export.
+#[derive(Clone)]
+pub struct InstrumentContextEmbedding {
+    base: nn::Embedding,
+    factors: Vec<nn::Embedding>,
+    index: Option<Tensor>,
+}
+
+impl InstrumentContextEmbedding {
+    pub fn new(
+        vocab_size: usize,
+        dim: usize,
+        spec: Option<&FoundationInstrumentContextSpec>,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let Some(spec) = spec else {
+            return Ok(Self {
+                base: nn::embedding(vocab_size, dim, vb)?,
+                factors: Vec::new(),
+                index: None,
+            });
+        };
+        spec.validate(vocab_size).map_err(candle_core::Error::Msg)?;
+        let base = vb.get_with_hints((vocab_size, dim), "weight", nn::Init::Const(0.0))?;
+        let stdev = (1.0 / spec.component_cardinalities.len() as f64).sqrt();
+        let factors = spec
+            .component_cardinalities
+            .iter()
+            .enumerate()
+            .map(|(k, &cardinality)| {
+                let weight = vb.pp(format!("factor{k}")).get_with_hints(
+                    (cardinality, dim),
+                    "weight",
+                    nn::Init::Randn { mean: 0.0, stdev },
+                )?;
+                Ok(nn::Embedding::new(weight, dim))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let flat: Vec<u32> = spec.components.iter().flatten().copied().collect();
+        let index = Tensor::from_vec(flat, (vocab_size, factors.len()), vb.device())?;
+        Ok(Self {
+            base: nn::Embedding::new(base, dim),
+            factors,
+            index: Some(index),
+        })
+    }
+}
+
+impl Module for InstrumentContextEmbedding {
+    fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        let mut out = self.base.forward(ids)?;
+        if let Some(index) = &self.index {
+            let rows = index.index_select(&ids.flatten_all()?, 0)?;
+            for (k, factor) in self.factors.iter().enumerate() {
+                let component = rows.narrow(1, k, 1)?.flatten_all()?.reshape(ids.shape())?;
+                out = (out + factor.forward(&component)?)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Collapse factorized instrument-context tables into their plain base tables.
+///
+/// For every `<base>.factor{k}[.weight]` present, the base table (`<base>.weight`, or `<base>` in
+/// exporter namespaces that drop the suffix) gets `base[i] += factor_k[components[i][k]]` and the
+/// factor tensors are removed, so exporters see the historical single-table layout. Returns the
+/// number of folded tables.
+pub fn fold_instrument_context_tensors(
+    tensors: &mut std::collections::HashMap<String, Tensor>,
+    spec: &FoundationInstrumentContextSpec,
+) -> Result<usize> {
+    let bases: std::collections::BTreeSet<String> = tensors
+        .keys()
+        .filter_map(|name| {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            let (base, k) = stem.rsplit_once(".factor")?;
+            k.parse::<usize>().ok().map(|_| base.to_owned())
+        })
+        .collect();
+    let flat: Vec<u32> = spec.components.iter().flatten().copied().collect();
+    let k_count = spec.component_cardinalities.len();
+    for base in &bases {
+        let base_name = [format!("{base}.weight"), base.clone()]
+            .into_iter()
+            .find(|name| tensors.contains_key(name))
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!("missing base table `{base}` for factor fold"))
+            })?;
+        let mut folded = tensors[&base_name].clone();
+        let index = Tensor::from_vec(
+            flat.clone(),
+            (spec.components.len(), k_count),
+            folded.device(),
+        )?;
+        for k in 0..k_count {
+            let factor = [
+                format!("{base}.factor{k}.weight"),
+                format!("{base}.factor{k}"),
+            ]
+            .into_iter()
+            .find_map(|name| tensors.remove(&name))
+            .ok_or_else(|| candle_core::Error::Msg(format!("missing `{base}.factor{k}`")))?;
+            let component = index.narrow(1, k, 1)?.flatten_all()?;
+            folded = (folded + factor.index_select(&component, 0)?)?;
+        }
+        if !spec.inference_ids.is_empty() {
+            // Exported tables are indexed by name; bare instrument names read their alias row.
+            let alias = Tensor::new(spec.inference_ids.as_slice(), folded.device())?;
+            folded = folded.index_select(&alias, 0)?;
+        }
+        tensors.insert(base_name, folded);
+    }
+    Ok(bases.len())
 }
 
 /// Opt-in for [`FoundationLayerNorm`]'s fused inference kernel. Off by default so

@@ -1,0 +1,681 @@
+//! Structured acquisition context for foundation training records.
+//!
+//! Free-text instrument labels are replaced by a fixed, ontology-derived *instrument context*
+//! vocabulary. Each id names one `(instrument level, MS2 activation, FAIMS)` combination, where the
+//! level is a PSI-MS instrument model, an instrument series (`series:q_exactive`), a vendor
+//! (`vendor:thermo`) or `unknown`. Every id also carries the ids of its structured components
+//! (model, series, vendor, MS2 analyzer, ion mobility, activation, FAIMS) and of a one-step coarser
+//! parent (model -> series -> vendor -> unknown).
+//!
+//! The vocabulary and the per-run lookup table are produced from the datasets' own metadata
+//! (SDRF, PRIDE project metadata, search-engine output, raw file names) by
+//! `scripts/metadata/acquisition_metadata.py export`. The loader attaches a context id to every
+//! record by looking up, in order: the run key (raw file stem), `source:<source id>`, the PRIDE
+//! accession found in the source id/path, and `label:<instrument label>`. Missing NCE values are
+//! filled from the same table when it knows the run's collision energy.
+//!
+//! The model consumes the components through a factorized embedding
+//! ([`crate::foundation::layers::InstrumentContextEmbedding`]), so contexts that were rare or unseen
+//! in training still share the series/vendor/analyzer/activation parameters of related contexts.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use super::data::FoundationTrainingRecord;
+
+/// Corpus-level acquisition-context configuration (`corpus.acquisition_context` in YAML).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FoundationAcquisitionContextConfig {
+    /// `acquisition_context.tsv`: `key`, `context_key` and `nce` columns.
+    pub table: PathBuf,
+    /// `instrument_context_vocab.tsv`: fixed context ids, component ids and parent ids.
+    pub vocabulary: PathBuf,
+    /// Fill a record's missing NCE from the table. Measured NCE values are never overwritten.
+    #[serde(default = "default_true")]
+    pub fill_missing_nce: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Factorized instrument-context structure stored in the model config and checkpoint metadata.
+///
+/// Row `i` of `components` lists the component ids of instrument context `i`; component `k` has
+/// `component_cardinalities[k]` categories with id zero meaning unknown. `parents[i]` is the
+/// one-step coarser context used by hierarchical context dropout; `parents[0] == 0`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoundationInstrumentContextSpec {
+    pub component_names: Vec<String>,
+    pub component_cardinalities: Vec<usize>,
+    pub components: Vec<Vec<u32>>,
+    pub parents: Vec<u32>,
+    /// Context used when a caller names context `i` directly at inference. Bare instrument names
+    /// (no activation) map to the instrument's default-activation context, which is what training
+    /// records without reported activation carry. Empty means identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inference_ids: Vec<u32>,
+}
+
+impl FoundationInstrumentContextSpec {
+    /// Number of instrument contexts (must equal `instrument_vocab_size`).
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    pub fn validate(&self, instrument_vocab_size: usize) -> std::result::Result<(), String> {
+        let k = self.component_names.len();
+        if k == 0 || self.component_cardinalities.len() != k {
+            return Err("instrument_context needs one cardinality per component".into());
+        }
+        if self.components.len() != instrument_vocab_size
+            || self.parents.len() != instrument_vocab_size
+        {
+            return Err(format!(
+                "instrument_context has {} contexts but instrument_vocab_size is {}",
+                self.components.len(),
+                instrument_vocab_size
+            ));
+        }
+        if self.parents.first() != Some(&0) {
+            return Err("instrument_context context 0 must be its own (unknown) parent".into());
+        }
+        for (i, row) in self.components.iter().enumerate() {
+            if row.len() != k {
+                return Err(format!(
+                    "instrument_context row {i} has {} components, expected {k}",
+                    row.len()
+                ));
+            }
+            for (value, cardinality) in row.iter().zip(&self.component_cardinalities) {
+                if *value as usize >= *cardinality {
+                    return Err(format!(
+                        "instrument_context row {i} component id {value} >= {cardinality}"
+                    ));
+                }
+            }
+            if self.parents[i] as usize >= instrument_vocab_size {
+                return Err(format!("instrument_context row {i} parent out of range"));
+            }
+        }
+        if !self.inference_ids.is_empty()
+            && (self.inference_ids.len() != instrument_vocab_size
+                || self
+                    .inference_ids
+                    .iter()
+                    .any(|&id| id as usize >= instrument_vocab_size))
+        {
+            return Err("instrument_context inference_ids must map every context in range".into());
+        }
+        Ok(())
+    }
+
+    /// Context id to embed when an inference caller names context `id`.
+    pub fn inference_id(&self, id: u32) -> u32 {
+        self.inference_ids.get(id as usize).copied().unwrap_or(id)
+    }
+}
+
+/// Fixed instrument-context vocabulary loaded from `instrument_context_vocab.tsv`.
+#[derive(Debug, Clone)]
+pub struct InstrumentContextVocabulary {
+    keys: Vec<String>,
+    by_key: HashMap<String, u32>,
+    spec: FoundationInstrumentContextSpec,
+}
+
+impl InstrumentContextVocabulary {
+    /// Parse the vocabulary TSV. Component columns are the `*_id` columns after `parent_id`.
+    pub fn from_tsv(path: &Path) -> Result<Self> {
+        let reader = BufReader::new(
+            File::open(path)
+                .with_context(|| format!("open instrument context vocabulary {path:?}"))?,
+        );
+        Self::from_reader(reader)
+            .with_context(|| format!("parse instrument context vocabulary {path:?}"))
+    }
+
+    pub fn from_reader(reader: impl BufRead) -> Result<Self> {
+        let mut lines = reader.lines();
+        let header: Vec<String> = lines
+            .next()
+            .ok_or_else(|| anyhow!("empty vocabulary"))??
+            .split('\t')
+            .map(str::to_owned)
+            .collect();
+        let col = |name: &str| {
+            header
+                .iter()
+                .position(|h| h == name)
+                .ok_or_else(|| anyhow!("vocabulary is missing column '{name}'"))
+        };
+        let (id_col, key_col, parent_col) = (col("id")?, col("key")?, col("parent_id")?);
+        let inference_col = header.iter().position(|h| h == "inference_id");
+        let component_cols: Vec<(usize, String)> = header
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| *i > parent_col && h.ends_with("_id") && *h != "inference_id")
+            .map(|(i, h)| (i, h.trim_end_matches("_id").to_owned()))
+            .collect();
+        if component_cols.is_empty() {
+            anyhow::bail!("vocabulary has no component id columns");
+        }
+        let mut keys = Vec::new();
+        let mut components = Vec::new();
+        let mut parents = Vec::new();
+        let mut inference_ids = Vec::new();
+        for (line_no, line) in lines.enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            let get = |i: usize| fields.get(i).copied().unwrap_or("");
+            let id: usize = get(id_col)
+                .parse()
+                .with_context(|| format!("row {}: bad id", line_no + 2))?;
+            if id != keys.len() {
+                anyhow::bail!(
+                    "row {}: ids must be dense and ordered (got {id})",
+                    line_no + 2
+                );
+            }
+            keys.push(get(key_col).to_owned());
+            parents.push(
+                get(parent_col)
+                    .parse::<u32>()
+                    .with_context(|| format!("row {}: bad parent_id", line_no + 2))?,
+            );
+            if let Some(col) = inference_col {
+                inference_ids.push(
+                    get(col)
+                        .parse::<u32>()
+                        .with_context(|| format!("row {}: bad inference_id", line_no + 2))?,
+                );
+            }
+            components.push(
+                component_cols
+                    .iter()
+                    .map(|(i, _)| {
+                        get(*i)
+                            .parse::<u32>()
+                            .with_context(|| format!("row {}: bad component id", line_no + 2))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        let component_cardinalities = (0..component_cols.len())
+            .map(|k| {
+                components
+                    .iter()
+                    .map(|row: &Vec<u32>| row[k] as usize + 1)
+                    .max()
+                    .unwrap_or(1)
+            })
+            .collect();
+        let spec = FoundationInstrumentContextSpec {
+            component_names: component_cols.into_iter().map(|(_, name)| name).collect(),
+            component_cardinalities,
+            components,
+            parents,
+            inference_ids,
+        };
+        spec.validate(keys.len()).map_err(|e| anyhow!(e))?;
+        if keys.first().map(String::as_str) != Some("unknown") {
+            anyhow::bail!("instrument context id 0 must be 'unknown'");
+        }
+        let by_key = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect::<HashMap<_, _>>();
+        if by_key.len() != keys.len() {
+            anyhow::bail!("instrument context keys must be unique");
+        }
+        Ok(Self { keys, by_key, spec })
+    }
+
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    pub fn id(&self, key: &str) -> Option<u32> {
+        self.by_key.get(key).copied()
+    }
+
+    pub fn spec(&self) -> &FoundationInstrumentContextSpec {
+        &self.spec
+    }
+}
+
+/// One resolved table entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcquisitionContextEntry {
+    pub context_id: u32,
+    pub nce: Option<f32>,
+}
+
+/// Lookup table from run/source/accession/label keys to instrument contexts.
+#[derive(Debug, Clone, Default)]
+pub struct AcquisitionContextTable {
+    entries: HashMap<String, AcquisitionContextEntry>,
+}
+
+/// Which key level matched a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquisitionContextMatch {
+    Run,
+    Source,
+    Accession,
+    Label,
+}
+
+impl AcquisitionContextTable {
+    pub fn from_tsv(path: &Path, vocabulary: &InstrumentContextVocabulary) -> Result<Self> {
+        let reader = BufReader::new(
+            File::open(path).with_context(|| format!("open acquisition context {path:?}"))?,
+        );
+        Self::from_reader(reader, vocabulary)
+            .with_context(|| format!("parse acquisition context {path:?}"))
+    }
+
+    pub fn from_reader(
+        reader: impl BufRead,
+        vocabulary: &InstrumentContextVocabulary,
+    ) -> Result<Self> {
+        let mut lines = reader.lines();
+        let header: Vec<String> = lines
+            .next()
+            .ok_or_else(|| anyhow!("empty acquisition context table"))??
+            .split('\t')
+            .map(str::to_owned)
+            .collect();
+        let col = |name: &str| {
+            header
+                .iter()
+                .position(|h| h == name)
+                .ok_or_else(|| anyhow!("acquisition context table is missing column '{name}'"))
+        };
+        let (key_col, context_col, nce_col) = (col("key")?, col("context_key")?, col("nce")?);
+        let mut entries = HashMap::new();
+        for (line_no, line) in lines.enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            let get = |i: usize| fields.get(i).copied().unwrap_or("").trim();
+            let context_key = get(context_col);
+            let context_id = vocabulary.id(context_key).ok_or_else(|| {
+                anyhow!(
+                    "row {}: context_key '{context_key}' is not in the vocabulary",
+                    line_no + 2
+                )
+            })?;
+            let nce = match get(nce_col) {
+                "" => None,
+                text => Some(
+                    text.parse::<f32>()
+                        .with_context(|| format!("row {}: bad nce", line_no + 2))?,
+                )
+                .filter(|v| v.is_finite()),
+            };
+            entries.insert(
+                get(key_col).to_owned(),
+                AcquisitionContextEntry { context_id, nce },
+            );
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Resolve one record: run key, then `source:<id>`, then accession, then instrument label.
+    pub fn lookup(
+        &self,
+        run_id: Option<&str>,
+        source_key: &str,
+        accession: Option<&str>,
+        instrument_label: Option<&str>,
+    ) -> Option<(AcquisitionContextEntry, AcquisitionContextMatch)> {
+        if let Some(entry) = run_id
+            .map(acquisition_run_key)
+            .and_then(|k| self.entries.get(&k))
+        {
+            return Some((*entry, AcquisitionContextMatch::Run));
+        }
+        if let Some(entry) = self.entries.get(source_key) {
+            return Some((*entry, AcquisitionContextMatch::Source));
+        }
+        if let Some(entry) = accession.and_then(|a| self.entries.get(&a.to_ascii_lowercase())) {
+            return Some((*entry, AcquisitionContextMatch::Accession));
+        }
+        instrument_label
+            .map(|label| format!("label:{}", label.trim().to_lowercase()))
+            .and_then(|k| self.entries.get(&k))
+            .map(|entry| (*entry, AcquisitionContextMatch::Label))
+    }
+}
+
+/// Run key shared with the Python exporter: lowercase basename, `#scan=...` and one vendor/
+/// open-format extension removed.
+pub fn acquisition_run_key(run_id: &str) -> String {
+    let base = run_id.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let base = base.split("#scan=").next().unwrap_or(base);
+    let lower = base.to_lowercase();
+    for ext in [
+        ".raw", ".d", ".wiff", ".wiff2", ".mzml", ".mzxml", ".mgf", ".tdf", ".zip", ".gz",
+    ] {
+        if let Some(stem) = lower.strip_suffix(ext) {
+            return stem.to_owned();
+        }
+    }
+    lower
+}
+
+/// First `PXD` + six digits in the text, uppercased.
+pub fn pride_accession(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    (0..bytes.len().saturating_sub(8)).find_map(|i| {
+        (lower[i..].starts_with("pxd") && bytes[i + 3..i + 9].iter().all(u8::is_ascii_digit))
+            .then(|| lower[i..i + 9].to_ascii_uppercase())
+    })
+}
+
+/// Per-source counts of how records were matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquisitionContextApplyStats {
+    pub run: usize,
+    pub source: usize,
+    pub accession: usize,
+    pub label: usize,
+    pub unknown: usize,
+    pub nce_filled: usize,
+}
+
+/// Replace each record's instrument id/name with its structured context and fill missing NCE.
+pub fn apply_acquisition_context(
+    records: &mut [FoundationTrainingRecord],
+    source_id: &str,
+    source_path: &Path,
+    table: &AcquisitionContextTable,
+    vocabulary: &InstrumentContextVocabulary,
+    fill_missing_nce: bool,
+) -> AcquisitionContextApplyStats {
+    let source_key = format!("source:{source_id}");
+    let accession = pride_accession(&format!("{source_id} {}", source_path.display()));
+    let mut stats = AcquisitionContextApplyStats::default();
+    for record in records {
+        let found = table.lookup(
+            record.run_id.as_deref(),
+            &source_key,
+            accession.as_deref(),
+            record.context.instrument_name.as_deref(),
+        );
+        let (context_id, nce) = match found {
+            Some((entry, how)) => {
+                match how {
+                    AcquisitionContextMatch::Run => stats.run += 1,
+                    AcquisitionContextMatch::Source => stats.source += 1,
+                    AcquisitionContextMatch::Accession => stats.accession += 1,
+                    AcquisitionContextMatch::Label => stats.label += 1,
+                }
+                (entry.context_id, entry.nce)
+            }
+            None => {
+                stats.unknown += 1;
+                (0, None)
+            }
+        };
+        record.context.instrument_id = Some(context_id);
+        record.context.instrument_name = Some(vocabulary.keys()[context_id as usize].clone());
+        if fill_missing_nce && record.context.nce.is_none() {
+            if let Some(nce) = nce {
+                record.context.nce = Some(nce);
+                stats.nce_filled += 1;
+            }
+        }
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) const VOCAB: &str =
+        "id\tkey\tparent_id\tinstrument_model_id\tseries_id\tvendor_id\tactivation_id\tlevel\n\
+0\tunknown\t0\t0\t0\t0\t0\tunknown\n\
+1\tunknown|hcd\t0\t0\t0\t0\t1\tunknown\n\
+2\tvendor:thermo|hcd\t1\t0\t0\t1\t1\tvendor:thermo\n\
+3\tseries:q_exactive|hcd\t2\t0\t1\t1\t1\tseries:q_exactive\n\
+4\tQ Exactive HF|hcd\t3\t2\t1\t1\t1\tQ Exactive HF\n";
+
+    fn vocab() -> InstrumentContextVocabulary {
+        InstrumentContextVocabulary::from_reader(VOCAB.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn vocabulary_parses_components_and_parents() {
+        let v = vocab();
+        assert_eq!(v.keys().len(), 5);
+        assert_eq!(v.id("Q Exactive HF|hcd"), Some(4));
+        let spec = v.spec();
+        assert_eq!(
+            spec.component_names,
+            ["instrument_model", "series", "vendor", "activation"]
+        );
+        assert_eq!(spec.component_cardinalities, [3, 2, 2, 2]);
+        assert_eq!(spec.components[4], [2, 1, 1, 1]);
+        assert_eq!(spec.parents, [0, 0, 1, 2, 3]);
+        assert!(spec.validate(5).is_ok());
+        assert!(spec.validate(6).is_err());
+    }
+
+    #[test]
+    fn vocabulary_rejects_sparse_ids() {
+        let bad = VOCAB.replace("\n4\t", "\n7\t");
+        assert!(InstrumentContextVocabulary::from_reader(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn inference_ids_are_read_and_not_treated_as_components() {
+        let with_alias = "id\tkey\tparent_id\tinference_id\tinstrument_model_id\tactivation_id\n\
+0\tunknown\t0\t0\t0\t0\n\
+1\tQ Exactive HF\t0\t2\t1\t0\n\
+2\tQ Exactive HF|hcd\t0\t2\t1\t1\n";
+        let v = InstrumentContextVocabulary::from_reader(with_alias.as_bytes()).unwrap();
+        let spec = v.spec();
+        assert_eq!(spec.component_names, ["instrument_model", "activation"]);
+        assert_eq!(spec.inference_ids, [0, 2, 2]);
+        assert_eq!(spec.inference_id(1), 2);
+        assert_eq!(vocab().spec().inference_id(3), 3);
+        let bad = with_alias.replace("\t2\t1\t0\n", "\t9\t1\t0\n");
+        assert!(InstrumentContextVocabulary::from_reader(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn run_keys_match_python_exporter() {
+        assert_eq!(
+            acquisition_run_key("20120611_EXQ1_MiBa_SA_HCT116_SILAC_1#scan=63508"),
+            "20120611_exq1_miba_sa_hct116_silac_1"
+        );
+        assert_eq!(acquisition_run_key("C:\\data\\Run_A.raw"), "run_a");
+        assert_eq!(acquisition_run_key("/x/y/sample_1_123.d"), "sample_1_123");
+        assert_eq!(
+            acquisition_run_key("fetal_gut_gel_velos_72.mgf"),
+            "fetal_gut_gel_velos_72"
+        );
+        assert_eq!(
+            pride_accession("v4_pxd000394_ms2_b77c"),
+            Some("PXD000394".into())
+        );
+        assert_eq!(
+            pride_accession("/datasets/PXD034128/11min_lib.tsv"),
+            Some("PXD034128".into())
+        );
+        assert_eq!(pride_accession("phl004_s32.csv"), None);
+    }
+
+    #[test]
+    fn lookup_order_and_application() {
+        let v = vocab();
+        let table_text = "key\taccession\tcontext_key\tnce\n\
+run_a\tPXD000001\tQ Exactive HF|hcd\t27\n\
+source:lib\t\tseries:q_exactive|hcd\t\n\
+pxd000002\tPXD000002\tvendor:thermo|hcd\t30\n\
+label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
+        let table = AcquisitionContextTable::from_reader(table_text.as_bytes(), &v).unwrap();
+        let hit = |run: Option<&str>, src: &str, acc: Option<&str>, label: Option<&str>| {
+            table
+                .lookup(run, src, acc, label)
+                .map(|(e, how)| (e.context_id, how))
+        };
+        assert_eq!(
+            hit(Some("Run_A#scan=1"), "source:lib", None, None),
+            Some((4, AcquisitionContextMatch::Run))
+        );
+        assert_eq!(
+            hit(Some("other"), "source:lib", None, None),
+            Some((3, AcquisitionContextMatch::Source))
+        );
+        assert_eq!(
+            hit(None, "source:x", Some("PXD000002"), None),
+            Some((2, AcquisitionContextMatch::Accession))
+        );
+        assert_eq!(
+            hit(None, "source:x", None, Some(" Q Exactive HF ")),
+            Some((4, AcquisitionContextMatch::Label))
+        );
+        assert_eq!(hit(None, "source:x", None, Some("mystery")), None);
+
+        let mut record = FoundationTrainingRecord {
+            peptidoform: crate::foundation::PeptidoformInput::unmodified("PEPTIDE"),
+            retention_time: Default::default(),
+            ccs: None,
+            fragments: Vec::new(),
+            observed_spectrum_peaks: Vec::new(),
+            context: Default::default(),
+            run_id: Some("run_a".into()),
+        };
+        record.context.instrument_name = Some("raw label".into());
+        let mut unknown = record.clone();
+        unknown.run_id = Some("zzz".into());
+        let mut measured = record.clone();
+        measured.context.nce = Some(33.0);
+        let mut records = vec![record, unknown, measured];
+        let stats = apply_acquisition_context(
+            &mut records,
+            "v4_pxd000009_rt",
+            Path::new("/x"),
+            &table,
+            &v,
+            true,
+        );
+        assert_eq!(
+            stats,
+            AcquisitionContextApplyStats {
+                run: 2,
+                unknown: 1,
+                nce_filled: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(records[0].context.instrument_id, Some(4));
+        assert_eq!(
+            records[0].context.instrument_name.as_deref(),
+            Some("Q Exactive HF|hcd")
+        );
+        assert_eq!(records[0].context.nce, Some(27.0));
+        assert_eq!(
+            (
+                records[1].context.instrument_id,
+                records[1].context.instrument_name.as_deref()
+            ),
+            (Some(0), Some("unknown"))
+        );
+        assert_eq!(records[2].context.nce, Some(33.0));
+    }
+
+    #[test]
+    fn unknown_context_key_is_an_error() {
+        let table_text = "key\tcontext_key\tnce\nrun_a\tNot A Key\t\n";
+        assert!(AcquisitionContextTable::from_reader(table_text.as_bytes(), &vocab()).is_err());
+    }
+
+    #[test]
+    fn factorized_embedding_matches_folded_table() {
+        use crate::foundation::layers::{
+            fold_instrument_context_tensors, InstrumentContextEmbedding,
+        };
+        use candle_core::{DType, Device, Module, Tensor};
+        use candle_nn::{VarBuilder, VarMap};
+
+        let spec = vocab().spec().clone();
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
+        let embedding = InstrumentContextEmbedding::new(5, 3, Some(&spec), vb.pp("ctx")).unwrap();
+        // Shared components: contexts 3 and 4 differ only in the model component.
+        let ids = Tensor::new(&[4u32, 3, 0, 4], &Device::Cpu).unwrap();
+        let out = embedding.forward(&ids).unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(out[0], out[3]);
+        assert_ne!(out[0], out[1]);
+        let mut tensors: HashMap<String, Tensor> = varmap
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, var)| (name.clone(), var.as_tensor().clone()))
+            .collect();
+        assert_eq!(tensors.len(), 1 + spec.component_cardinalities.len());
+        assert_eq!(
+            fold_instrument_context_tensors(&mut tensors, &spec).unwrap(),
+            1
+        );
+        assert_eq!(tensors.keys().collect::<Vec<_>>(), vec!["ctx.weight"]);
+        let table = tensors["ctx.weight"].to_vec2::<f32>().unwrap();
+        for (row, id) in out.iter().zip([4usize, 3, 0, 4]) {
+            for (a, b) in row.iter().zip(&table[id]) {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+        // Inference aliases are baked into the exported table: row 2 reads context 4.
+        let mut aliased_spec = spec.clone();
+        aliased_spec.inference_ids = vec![0, 1, 4, 3, 4];
+        let mut aliased: HashMap<String, Tensor> = varmap
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, var)| (name.clone(), var.as_tensor().clone()))
+            .collect();
+        fold_instrument_context_tensors(&mut aliased, &aliased_spec).unwrap();
+        let aliased = aliased["ctx.weight"].to_vec2::<f32>().unwrap();
+        assert_eq!(aliased[2], table[4]);
+        assert_eq!(aliased[3], table[3]);
+        // Without a spec the layer is the historical single table.
+        let plain_map = VarMap::new();
+        let vb = VarBuilder::from_varmap(&plain_map, DType::F32, &Device::Cpu);
+        InstrumentContextEmbedding::new(5, 3, None, vb.pp("ctx")).unwrap();
+        assert_eq!(
+            plain_map.data().lock().unwrap().keys().collect::<Vec<_>>(),
+            vec!["ctx.weight"]
+        );
+    }
+}

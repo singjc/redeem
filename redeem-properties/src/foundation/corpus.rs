@@ -6,6 +6,10 @@
 //! manifests are then generated over the *combined* record collection so a
 //! sequence cannot leak across sources.
 
+use super::acquisition_context::{
+    apply_acquisition_context, AcquisitionContextTable, FoundationAcquisitionContextConfig,
+    FoundationInstrumentContextSpec, InstrumentContextVocabulary,
+};
 use super::dataset::{
     FoundationCcsDerivationMode, FoundationDatasetLoader, FoundationTableLoadStats,
     FoundationTableLoaderConfig,
@@ -147,6 +151,11 @@ pub struct FoundationCorpusConfig {
     pub loader: FoundationTableLoaderConfig,
     /// Source tables in deterministic configuration order.
     pub sources: Vec<FoundationCorpusSourceSpec>,
+    /// Optional structured acquisition context (instrument/activation/FAIMS + NCE) derived from
+    /// dataset metadata. When set, instrument ids come from its fixed vocabulary instead of the
+    /// first-come free-text vocabulary, and `instrument_vocab_size` is the vocabulary length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquisition_context: Option<FoundationAcquisitionContextConfig>,
 }
 
 impl Default for FoundationCorpusConfig {
@@ -155,6 +164,7 @@ impl Default for FoundationCorpusConfig {
             instrument_vocab_size: 16,
             loader: FoundationTableLoaderConfig::default(),
             sources: Vec::new(),
+            acquisition_context: None,
         }
     }
 }
@@ -210,6 +220,8 @@ pub struct FoundationCorpus {
     pub sources: Vec<FoundationCorpusSourceSummary>,
     /// Shared instrument labels in model-id order.
     pub instrument_names: Vec<String>,
+    /// Factorized structure of `instrument_names` when the corpus uses structured acquisition context.
+    pub instrument_context: Option<FoundationInstrumentContextSpec>,
     /// Stable fingerprint over content plus source assignment.
     pub corpus_fingerprint: u64,
 }
@@ -286,6 +298,20 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
     }
 
     let mut loader = FoundationDatasetLoader::new(config.instrument_vocab_size);
+    let acquisition = config
+        .acquisition_context
+        .as_ref()
+        .map(|ac| -> Result<_> {
+            let vocabulary = InstrumentContextVocabulary::from_tsv(&ac.vocabulary)?;
+            let table = AcquisitionContextTable::from_tsv(&ac.table, &vocabulary)?;
+            eprintln!(
+                "foundation_acquisition_context contexts={} table_keys={}",
+                vocabulary.keys().len(),
+                table.len()
+            );
+            Ok((ac.fill_missing_nce, vocabulary, table))
+        })
+        .transpose()?;
     let mut records = Vec::<FoundationTrainingRecord>::new();
     let mut provenance = Vec::<FoundationRecordProvenance>::new();
     let mut summaries = Vec::<FoundationCorpusSourceSummary>::new();
@@ -313,6 +339,26 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
         }
 
         let mut report = load_source(&mut loader, source, &loader_config)?;
+        if let Some((fill_nce, vocabulary, table)) = &acquisition {
+            let stats = apply_acquisition_context(
+                &mut report.records,
+                &source.id,
+                &source.path,
+                table,
+                vocabulary,
+                *fill_nce,
+            );
+            eprintln!(
+                "foundation_acquisition_context source={} run={} source_level={} accession={} label={} unknown={} nce_filled={}",
+                source.id,
+                stats.run,
+                stats.source,
+                stats.accession,
+                stats.label,
+                stats.unknown,
+                stats.nce_filled
+            );
+        }
         if let Some(transform) = &source.rt_harmonization {
             for record in &mut report.records {
                 apply_foundation_rt_harmonization(record, transform)?;
@@ -369,13 +415,17 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
         });
     }
 
-    let instrument_names = loader.instruments().names().to_vec();
+    let (instrument_names, instrument_context) = match &acquisition {
+        Some((_, vocabulary, _)) => (vocabulary.keys().to_vec(), Some(vocabulary.spec().clone())),
+        None => (loader.instruments().names().to_vec(), None),
+    };
     let corpus_fingerprint = corpus_fingerprint(&records, &provenance, &summaries)?;
     Ok(FoundationCorpus {
         records,
         provenance,
         sources: summaries,
         instrument_names,
+        instrument_context,
         corpus_fingerprint,
     })
 }

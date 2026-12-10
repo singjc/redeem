@@ -292,6 +292,7 @@ pub fn distill_from_records(
             corruption: FoundationCorruptionConfig {
                 residue_mask_probability: 0.0,
                 chemistry_mask_probability: 0.0,
+                ..FoundationCorruptionConfig::default()
             },
         },
     )?;

@@ -759,7 +759,23 @@ def build_context_vocab(ontology: Ontology, vocab: dict[str, list[str]]) -> list
         r["parent_id"] = ids[parent]
         for c in CONTEXT_COMPONENTS:
             r[f"{c}_id"] = vocab[c].index(r[c]) if r[c] else 0
+        r["inference_id"] = r["id"]
+        if not r["activation"] and r["level"] != "unknown":
+            # Training rows always carry an activation (the ontology default when unreported),
+            # so a bare instrument name at inference maps to its default-activation context.
+            default = level_default_activation(ontology, r["level"])
+            if default:
+                key = context_key(dict(r, activation=default))
+                r["inference_id"] = ids.get(key, r["id"])
     return rows
+
+
+def level_default_activation(ontology: Ontology, level: str) -> str:
+    if level in ontology.models:
+        return ontology.models[level].activation
+    if level.startswith("series:"):
+        return ontology.series_attrs(level.split(":", 1)[1])["activation"]
+    return ""
 
 
 def nce_fields(row: dict) -> tuple[str, str, str]:
@@ -986,7 +1002,7 @@ def cmd_export(a) -> int:
     write(out / "acquisition_context.tsv", all_rows)
     write(out / "source_context_audit.tsv", source_rows, ("how", "label"))
     (out / "acquisition_vocab.json").write_text(json.dumps(vocab, indent=1))
-    vocab_cols = ["id", "key", "parent_id"] + [f"{c}_id" for c in CONTEXT_COMPONENTS] + ["level"] + CONTEXT_COMPONENTS
+    vocab_cols = ["id", "key", "parent_id", "inference_id"] + [f"{c}_id" for c in CONTEXT_COMPONENTS] + ["level"] + CONTEXT_COMPONENTS
     with open(out / "instrument_context_vocab.tsv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, vocab_cols, delimiter="\t", lineterminator="\n")
         w.writeheader()
