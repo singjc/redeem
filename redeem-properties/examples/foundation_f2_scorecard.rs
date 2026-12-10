@@ -28,6 +28,12 @@
 //! `F2_META_OUT=PATH`: `score` also writes the `meta` table for its cohort to PATH (one corpus
 //! load). `F2_SKIP_UNLOADABLE=1`: unloadable checkpoints are reported and skipped.
 //!
+//! Structured acquisition context: when the run YAML has `corpus.acquisition_context`, or env
+//! `F2_ACQ_CONTEXT=EXPORT_DIR` names an `acquisition_metadata.py export` directory, checkpoints
+//! whose config carries an `instrument_context` are fed each record's context key (and the
+//! sidecar NCE where the record has none), exactly as in training. Other checkpoints keep the
+//! source-native instrument labels. `meta` gains `context_key`/`context_nce` columns.
+//!
 //! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
 //! instrument and precursor m/z, for stratified analysis of `score` output.
 //!
@@ -37,6 +43,9 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
+use redeem_properties::foundation::acquisition_context::{
+    apply_acquisition_context, AcquisitionContextTable, InstrumentContextVocabulary,
+};
 use redeem_properties::foundation::{
     load_foundation_corpus, FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel,
     FoundationPartition, FoundationRtHarmonizationTransform, FoundationTrainingRecord,
@@ -199,6 +208,60 @@ struct Loaded {
     corpus: redeem_properties::foundation::FoundationCorpus,
     benchmark: FoundationBenchmarkManifest,
     transforms: BTreeMap<String, FoundationRtHarmonizationTransform>,
+    acquisition: Option<Acquisition>,
+}
+
+struct Acquisition {
+    vocabulary: InstrumentContextVocabulary,
+    table: AcquisitionContextTable,
+    fill_missing_nce: bool,
+}
+
+fn load_acquisition(run: &Run) -> Result<Option<Acquisition>> {
+    let (vocabulary, table, fill_missing_nce) = match (
+        &run.corpus.acquisition_context,
+        std::env::var("F2_ACQ_CONTEXT"),
+    ) {
+        (Some(ac), _) => (ac.vocabulary.clone(), ac.table.clone(), ac.fill_missing_nce),
+        (None, Ok(dir)) => {
+            let dir = PathBuf::from(dir);
+            (
+                dir.join("instrument_context_vocab.tsv"),
+                dir.join("acquisition_context.tsv"),
+                true,
+            )
+        }
+        (None, Err(_)) => return Ok(None),
+    };
+    let vocabulary = InstrumentContextVocabulary::from_tsv(&vocabulary)?;
+    let table = AcquisitionContextTable::from_tsv(&table, &vocabulary)?;
+    println!(
+        "#acquisition_context	contexts={}	table_keys={}",
+        vocabulary.keys().len(),
+        table.len()
+    );
+    Ok(Some(Acquisition {
+        vocabulary,
+        table,
+        fill_missing_nce,
+    }))
+}
+
+/// Corpus record `i` with its structured acquisition context applied (as in training).
+fn with_acquisition_context(l: &Loaded, i: usize) -> Option<FoundationTrainingRecord> {
+    let acq = l.acquisition.as_ref()?;
+    let source = &l.corpus.sources[l.corpus.provenance[i].source_index];
+    let mut record = [l.corpus.records[i].clone()];
+    apply_acquisition_context(
+        &mut record,
+        &source.id,
+        &source.path,
+        &acq.table,
+        &acq.vocabulary,
+        acq.fill_missing_nce,
+    );
+    let [record] = record;
+    Some(record)
 }
 
 fn load(args: &[String]) -> Result<Loaded> {
@@ -211,6 +274,7 @@ fn load(args: &[String]) -> Result<Loaded> {
         .iter()
         .filter_map(|s| s.rt_harmonization.clone().map(|t| (s.id.clone(), t)))
         .collect();
+    let acquisition = load_acquisition(&run)?;
     let corpus = load_foundation_corpus(&run.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&run.benchmark_manifest)?;
     benchmark.validate_against_records(&corpus.records)?;
@@ -223,6 +287,7 @@ fn load(args: &[String]) -> Result<Loaded> {
         corpus,
         benchmark,
         transforms,
+        acquisition,
     })
 }
 
@@ -377,6 +442,18 @@ fn score(args: &[String]) -> Result<()> {
             (m, o)
         };
         println!("#checkpoint\t{label}\t{ckpt}\t{objective:?}");
+        // Structured-context checkpoints read context keys; free-text ones keep corpus labels.
+        let use_context = model.config().peptide.instrument_context.is_some();
+        anyhow::ensure!(
+            !use_context || l.acquisition.is_some(),
+            "{label} was trained with structured acquisition context: set F2_ACQ_CONTEXT or corpus.acquisition_context"
+        );
+        if use_context {
+            println!(
+                "#instrument_context\t{label}\tcontexts={}",
+                model.instrument_names().len()
+            );
+        }
         // Corpus instrument id -> this checkpoint's id (by name), when remapping is enabled.
         let instrument_map: Option<Vec<u32>> = remap_instruments().then(|| {
             l.corpus
@@ -396,9 +473,24 @@ fn score(args: &[String]) -> Result<()> {
         let mut predicted_records = 0usize;
         for (task, indices) in &tasks {
             for chunk in indices.chunks(BATCH) {
-                let mut records: Vec<_> =
-                    chunk.iter().map(|&i| l.corpus.records[i].clone()).collect();
-                if instrument_map.is_some() {
+                let mut records: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| match use_context {
+                        true => with_acquisition_context(&l, i).expect("checked above"),
+                        false => l.corpus.records[i].clone(),
+                    })
+                    .collect();
+                if use_context {
+                    for r in &mut records {
+                        r.context.instrument_id = Some(
+                            r.context
+                                .instrument_name
+                                .as_deref()
+                                .and_then(|n| model.instrument_id_for_name(n))
+                                .unwrap_or(0),
+                        );
+                    }
+                } else if instrument_map.is_some() {
                     for r in &mut records {
                         r.context.instrument_id = Some(model_instrument_id(
                             model.instrument_names(),
@@ -464,10 +556,11 @@ fn write_meta(
     out: &mut impl std::io::Write,
 ) -> Result<()> {
     let records: BTreeSet<usize> = tasks.values().flatten().copied().collect();
-    writeln!(out, "corpus_record_index\tsource\tsequence\tlength\tmodifications\tn_mods\tcharge\tnce\tinstrument\tprecursor_mz")?;
+    writeln!(out, "corpus_record_index\tsource\tsequence\tlength\tmodifications\tn_mods\tcharge\tnce\tinstrument\tprecursor_mz\tcontext_key\tcontext_nce")?;
     let opt = |v: Option<String>| v.unwrap_or_else(|| "NA".to_string());
     for i in records {
         let r = &l.corpus.records[i];
+        let ctx = with_acquisition_context(l, i);
         let mods: Vec<String> = r
             .peptidoform
             .modifications
@@ -498,7 +591,7 @@ fn write_meta(
             .collect();
         writeln!(
             out,
-            "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             l.corpus.provenance[i].source_id,
             r.peptidoform.sequence,
             r.peptidoform.sequence.len(),
@@ -512,6 +605,11 @@ fn write_meta(
             opt(r.context.nce.map(|v| format!("{v:.2}"))),
             opt(r.context.instrument_name.clone()),
             opt(r.context.precursor_mz.map(|v| format!("{v:.5}"))),
+            opt(ctx.as_ref().and_then(|c| c.context.instrument_name.clone())),
+            opt(ctx
+                .as_ref()
+                .and_then(|c| c.context.nce)
+                .map(|v| format!("{v:.2}"))),
         )?;
     }
     writeln!(out, "#F2_SCORECARD_META=COMPLETE")?;
