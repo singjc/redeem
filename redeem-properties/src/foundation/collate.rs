@@ -636,7 +636,7 @@ mod tests {
         // unknown <- unknown|hcd <- vendor <- series <- model
         crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
             component_names: vec![
-                "model".into(),
+                "instrument_model".into(),
                 "series".into(),
                 "vendor".into(),
                 "activation".into(),

@@ -109,11 +109,25 @@ impl FoundationInstrumentContextSpec {
         }
         // Each parent must be strictly coarser: every component it sets equals the child's, and
         // it sets fewer components. This also rules out cycles, so every chain reaches 0.
+        // It must also be one hierarchy level up: it drops only the child's finest set level
+        // (model, series, vendor) and keeps every coarser level the child sets, so a level is
+        // skipped only when the child has no value for it (e.g. a model without a series).
         let set = |row: &[u32]| row.iter().filter(|&&v| v != 0).count();
+        let hierarchy: Vec<usize> = ["instrument_model", "series", "vendor"]
+            .iter()
+            .filter_map(|name| self.component_names.iter().position(|c| c == name))
+            .collect();
         for (i, row) in self.components.iter().enumerate().skip(1) {
             let parent = &self.components[self.parents[i] as usize];
             let agrees = parent.iter().zip(row).all(|(&p, &c)| p == 0 || p == c);
-            if self.parents[i] as usize == i || !agrees || set(parent) >= set(row) {
+            let one_level = match hierarchy.iter().position(|&h| row[h] != 0) {
+                Some(finest) => {
+                    parent[hierarchy[finest]] == 0
+                        && hierarchy[finest + 1..].iter().all(|&h| parent[h] == row[h])
+                }
+                None => true,
+            };
+            if self.parents[i] as usize == i || !agrees || !one_level || set(parent) >= set(row) {
                 return Err(format!(
                     "instrument_context row {i}: parent {} is not one level coarser",
                     self.parents[i]
@@ -691,6 +705,15 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
         let mut self_parent = vocab().spec().clone();
         self_parent.parents[2] = 2;
         assert!(self_parent.validate(5).is_err());
+        // Q Exactive HF|hcd skipping series:q_exactive|hcd straight to vendor:thermo|hcd.
+        let mut skip = vocab().spec().clone();
+        skip.parents[4] = 2;
+        assert!(skip.validate(5).is_err());
+        // A model without a series may coarsen straight to its vendor.
+        let mut no_series = vocab().spec().clone();
+        no_series.components[4][1] = 0;
+        no_series.parents[4] = 2;
+        assert!(no_series.validate(5).is_ok());
     }
 
     #[test]
