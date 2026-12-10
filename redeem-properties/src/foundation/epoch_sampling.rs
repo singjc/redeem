@@ -8,7 +8,8 @@
 //!
 //! With `epoch_sampling` set, the records an epoch actually consumes are drawn instead:
 //! 1. a task bucket by its configured share (`ms2`, `ccs`, `rt`; a record belongs to the first
-//!    of MS2 > CCS > RT for which it carries a label, so mixed records count once),
+//!    of MS2 > CCS > RT for which it carries a label, so mixed records count once; raw observed
+//!    spectra with no other label join the MS2 bucket for the inverse lane),
 //! 2. a dataset family within that bucket with probability proportional to
 //!    `records_in_family ^ family_temperature` (1 = proportional, 0 = uniform),
 //! 3. the next record of that family's private seeded shuffle (reshuffled when exhausted).
@@ -58,8 +59,12 @@ impl FoundationEpochSamplingConfig {
                 anyhow::bail!("epoch_sampling.{name} must be finite and non-negative");
             }
         }
-        if self.ms2 + self.ccs + self.rt <= 0.0 {
+        let total = self.ms2 + self.ccs + self.rt;
+        if total <= 0.0 {
             anyhow::bail!("epoch_sampling task shares must not all be zero");
+        }
+        if !total.is_finite() {
+            anyhow::bail!("epoch_sampling task shares must have a finite sum");
         }
         if !(0.0..=1.0).contains(&self.family_temperature) {
             anyhow::bail!("epoch_sampling.family_temperature must be in [0, 1]");
@@ -89,6 +94,9 @@ pub fn source_family(source: &str) -> &str {
 }
 
 /// Task bucket of a record: 0 = MS2, 1 = CCS, 2 = RT-only, `None` = no supervised label.
+/// Raw observed spectra without annotated fragments, CCS or RT (MSP-style inverse-only records)
+/// fall into the MS2 bucket: they are sampled with the spectrum lanes but carry no forward-MS2
+/// target, so the forward loss ignores them as it does in the historical order.
 fn primary_bucket(record: &FoundationTrainingRecord) -> Option<usize> {
     if !record.fragments.is_empty() {
         return Some(0);
@@ -97,10 +105,13 @@ fn primary_bucket(record: &FoundationTrainingRecord) -> Option<usize> {
         return Some(1);
     }
     let rt = &record.retention_time;
-    (rt.normalized.is_some_and(f32::is_finite)
+    if rt.normalized.is_some_and(f32::is_finite)
         || rt.harmonized.is_some_and(f32::is_finite)
-        || rt.observed_seconds.is_some_and(f32::is_finite))
-    .then_some(2)
+        || rt.observed_seconds.is_some_and(f32::is_finite)
+    {
+        return Some(2);
+    }
+    (!record.observed_spectrum_peaks.is_empty()).then_some(0)
 }
 
 /// SplitMix64: small, dependency-free, deterministic.
@@ -381,6 +392,23 @@ mod tests {
     }
 
     #[test]
+    fn raw_spectrum_records_stay_eligible() {
+        use super::super::data::ObservedSpectrumPeak;
+        let mut raw = record(2);
+        raw.retention_time = RetentionTimeLabels::default();
+        assert_eq!(primary_bucket(&raw), None);
+        raw.observed_spectrum_peaks = vec![ObservedSpectrumPeak {
+            mz: 500.0,
+            intensity: 1.0,
+        }];
+        assert_eq!(primary_bucket(&raw), Some(0));
+        // A labelled record keeps its forward bucket even when it also has peaks.
+        let mut rt = record(2);
+        rt.observed_spectrum_peaks = raw.observed_spectrum_peaks.clone();
+        assert_eq!(primary_bucket(&rt), Some(2));
+    }
+
+    #[test]
     fn invalid_configs_are_rejected() {
         let ok = FoundationEpochSamplingConfig::default();
         assert!(ok.validate().is_ok());
@@ -401,6 +429,12 @@ mod tests {
             },
             FoundationEpochSamplingConfig {
                 rt: f64::NAN,
+                ..ok.clone()
+            },
+            FoundationEpochSamplingConfig {
+                ms2: 1e308,
+                ccs: 1e308,
+                rt: 0.0,
                 ..ok.clone()
             },
         ] {

@@ -569,6 +569,20 @@ pub fn train_foundation_model(
             validation_indices.len()
         );
     }
+    // Built before any model or output initialisation so a share/partition mismatch fails
+    // without leaving a non-empty output directory behind.
+    let sampler = training
+        .epoch_sampling
+        .as_ref()
+        .map(|config| {
+            FoundationEpochSampler::new(config, &train_indices, &corpus.records, &corpus.provenance)
+        })
+        .transpose()?;
+    if let Some(sampler) = &sampler {
+        for (bucket, families, records) in &sampler.summary {
+            eprintln!("foundation_epoch_sampling bucket={bucket} families={families} train_records={records}");
+        }
+    }
 
     let mut normalization = FoundationTargetNormalizationConfig {
         rt: FoundationRegressionNormalization {
@@ -805,19 +819,6 @@ pub fn train_foundation_model(
     let mut best_inverse_nll = f64::INFINITY;
     let mut epochs_without_improvement = 0usize;
     let mut completed_epochs = 0usize;
-
-    let sampler = training
-        .epoch_sampling
-        .as_ref()
-        .map(|config| {
-            FoundationEpochSampler::new(config, &train_indices, &corpus.records, &corpus.provenance)
-        })
-        .transpose()?;
-    if let Some(sampler) = &sampler {
-        for (bucket, families, records) in &sampler.summary {
-            eprintln!("foundation_epoch_sampling bucket={bucket} families={families} train_records={records}");
-        }
-    }
 
     // Resume: replay the skipped epochs' data order (pure function of seed ^ epoch) so the
     // exposure report and seen-record set match an uninterrupted run, and continue the LR
