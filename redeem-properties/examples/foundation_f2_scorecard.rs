@@ -34,6 +34,12 @@
 //! sidecar NCE where the record has none), exactly as in training. Other checkpoints keep the
 //! source-native instrument labels. `meta` gains `context_key`/`context_nce` columns.
 //!
+//! `F2_CONTEXT_ABLATION=full,no_nce,series,vendor,unknown`: `score` predicts every checkpoint once
+//! per listed mode, hiding what a caller may not know: `no_nce` drops the NCE, `series`/`vendor`
+//! coarsen a structured context along its parent chain, and `unknown` sends only the peptide and
+//! charge. Rows of mode M are labelled `LABEL@M` (`full` keeps `LABEL`). Series/vendor are
+//! skipped for free-text checkpoints. Unset = `full` (historical).
+//!
 //! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
 //! instrument and precursor m/z, for stratified analysis of `score` output.
 //!
@@ -44,7 +50,8 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::acquisition_context::{
-    apply_acquisition_context, AcquisitionContextTable, InstrumentContextVocabulary,
+    apply_acquisition_context, AcquisitionContextTable, FoundationInstrumentContextSpec,
+    InstrumentContextVocabulary,
 };
 use redeem_properties::foundation::{
     load_foundation_corpus, FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel,
@@ -147,6 +154,93 @@ fn model_instrument_id(model_names: &[String], name: Option<&str>) -> u32 {
                 .position(|k| k.trim().eq_ignore_ascii_case(n))
         })
         .map_or(0, |i| i as u32)
+}
+
+/// What the caller supplies at prediction time (`F2_CONTEXT_ABLATION`, comma separated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ablation {
+    /// Everything the corpus knows (instrument context and NCE). Rows keep the plain label.
+    Full,
+    /// Instrument known, NCE not.
+    NoNce,
+    /// Only the instrument series (e.g. "timsTOF", "Q Exactive") and activation; NCE kept.
+    Series,
+    /// Only the vendor and activation; NCE kept.
+    Vendor,
+    /// Peptide and charge only: no instrument, no NCE.
+    Unknown,
+}
+
+impl Ablation {
+    const ALL: [Ablation; 5] = [
+        Ablation::Full,
+        Ablation::NoNce,
+        Ablation::Series,
+        Ablation::Vendor,
+        Ablation::Unknown,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Ablation::Full => "full",
+            Ablation::NoNce => "no_nce",
+            Ablation::Series => "series",
+            Ablation::Vendor => "vendor",
+            Ablation::Unknown => "unknown",
+        }
+    }
+
+    /// Coarsen/hide `r`'s acquisition context. `r.context.instrument_id` is already the
+    /// checkpoint's id. Series/Vendor walk the context's parent chain until the dropped
+    /// hierarchy components are unset, exactly as training-time coarsening does.
+    fn apply(
+        self,
+        r: &mut FoundationTrainingRecord,
+        spec: Option<&FoundationInstrumentContextSpec>,
+    ) {
+        let drop: &[&str] = match self {
+            Ablation::Full => return,
+            Ablation::NoNce => {
+                r.context.nce = None;
+                return;
+            }
+            Ablation::Unknown => {
+                r.context.instrument_id = Some(0);
+                r.context.instrument_name = None;
+                r.context.nce = None;
+                return;
+            }
+            Ablation::Series => &["instrument_model"],
+            Ablation::Vendor => &["instrument_model", "series"],
+        };
+        let spec = spec.expect("series/vendor ablations need a structured context");
+        let columns: Vec<usize> = drop
+            .iter()
+            .filter_map(|d| spec.component_names.iter().position(|c| c == d))
+            .collect();
+        let mut id = r.context.instrument_id.unwrap_or(0) as usize;
+        while id != 0 && columns.iter().any(|&c| spec.components[id][c] != 0) {
+            id = spec.parents[id] as usize;
+        }
+        r.context.instrument_id = Some(id as u32);
+    }
+}
+
+fn context_ablations() -> Result<Vec<Ablation>> {
+    let Ok(value) = std::env::var("F2_CONTEXT_ABLATION") else {
+        return Ok(vec![Ablation::Full]);
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            Ablation::ALL
+                .into_iter()
+                .find(|a| a.name() == v)
+                .with_context(|| format!("unknown F2_CONTEXT_ABLATION mode {v:?}"))
+        })
+        .collect()
 }
 
 fn has_rt(r: &FoundationTrainingRecord) -> bool {
@@ -427,6 +521,7 @@ fn score(args: &[String]) -> Result<()> {
         std::io::Write::flush(&mut f)?;
     }
     println!("label\ttask\tsource\tcorpus_record_index\ttarget\tprediction\tn_fragments");
+    let ablations = context_ablations()?;
     for spec in &args[5..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let (model, objective) = {
@@ -479,58 +574,75 @@ fn score(args: &[String]) -> Result<()> {
         }
         let mut predict_seconds = 0.0f64;
         let mut predicted_records = 0usize;
-        for (task, indices) in &tasks {
-            for chunk in indices.chunks(BATCH) {
-                let mut records: Vec<_> = chunk
-                    .iter()
-                    .map(|&i| match use_context {
-                        true => with_acquisition_context(&l, i).expect("checked above"),
-                        false => l.corpus.records[i].clone(),
-                    })
-                    .collect();
-                if use_context {
-                    for r in &mut records {
-                        r.context.instrument_id = Some(
-                            r.context
-                                .instrument_name
-                                .as_deref()
-                                .and_then(|n| model.instrument_id_for_name(n))
-                                .unwrap_or(0),
-                        );
+        let spec = model.config().peptide.instrument_context.as_ref();
+        for &mode in &ablations {
+            if matches!(mode, Ablation::Series | Ablation::Vendor) && spec.is_none() {
+                println!(
+                    "#ablation_skipped\t{label}\t{}\tno structured instrument context",
+                    mode.name()
+                );
+                continue;
+            }
+            let row_label = match mode {
+                Ablation::Full => label.to_string(),
+                other => format!("{label}@{}", other.name()),
+            };
+            for (task, indices) in &tasks {
+                for chunk in indices.chunks(BATCH) {
+                    let mut records: Vec<_> = chunk
+                        .iter()
+                        .map(|&i| match use_context {
+                            true => with_acquisition_context(&l, i).expect("checked above"),
+                            false => l.corpus.records[i].clone(),
+                        })
+                        .collect();
+                    if use_context {
+                        for r in &mut records {
+                            r.context.instrument_id = Some(
+                                r.context
+                                    .instrument_name
+                                    .as_deref()
+                                    .and_then(|n| model.instrument_id_for_name(n))
+                                    .unwrap_or(0),
+                            );
+                        }
+                    } else if instrument_map.is_some() {
+                        for r in &mut records {
+                            r.context.instrument_id = Some(model_instrument_id(
+                                model.instrument_names(),
+                                r.context.instrument_name.as_deref(),
+                            ));
+                        }
                     }
-                } else if instrument_map.is_some() {
                     for r in &mut records {
-                        r.context.instrument_id = Some(model_instrument_id(
-                            model.instrument_names(),
-                            r.context.instrument_name.as_deref(),
-                        ));
+                        mode.apply(r, spec);
                     }
-                }
-                let predict_start = std::time::Instant::now();
-                // (rt, ccs, ms2) per record
-                let preds: Vec<(Option<f32>, Option<f32>, Option<Vec<Vec<f32>>>)> = model
-                    .predict_records(&records)?
-                    .into_iter()
-                    .map(|p| (p.rt, p.ccs, p.ms2))
-                    .collect();
-                predict_seconds += predict_start.elapsed().as_secs_f64();
-                predicted_records += records.len();
-                for ((&i, r), (rt, ccs, ms2)) in chunk.iter().zip(&records).zip(preds) {
-                    let source = &l.corpus.provenance[i].source_id;
-                    let (target, prediction, n) = match *task {
-                        "rt" => (
-                            f64::from(r.retention_time.harmonized.unwrap()),
-                            rt.and_then(|p| to_harmonized(objective, p, &l.transforms[source])),
-                            1,
-                        ),
-                        "ccs" => (f64::from(r.ccs.unwrap()), ccs.map(f64::from), 1),
-                        _ => match ms2.as_deref().and_then(|p| ms2_cosine(r, p)) {
-                            Some((c, n)) => (1.0, Some(c), n),
-                            None => (1.0, None, 0),
-                        },
-                    };
-                    let p = prediction.map_or("NA".to_string(), |v| format!("{v:.6}"));
-                    println!("{label}\t{task}\t{source}\t{i}\t{target:.6}\t{p}\t{n}");
+                    let predict_start = std::time::Instant::now();
+                    // (rt, ccs, ms2) per record
+                    let preds: Vec<(Option<f32>, Option<f32>, Option<Vec<Vec<f32>>>)> = model
+                        .predict_records(&records)?
+                        .into_iter()
+                        .map(|p| (p.rt, p.ccs, p.ms2))
+                        .collect();
+                    predict_seconds += predict_start.elapsed().as_secs_f64();
+                    predicted_records += records.len();
+                    for ((&i, r), (rt, ccs, ms2)) in chunk.iter().zip(&records).zip(preds) {
+                        let source = &l.corpus.provenance[i].source_id;
+                        let (target, prediction, n) = match *task {
+                            "rt" => (
+                                f64::from(r.retention_time.harmonized.unwrap()),
+                                rt.and_then(|p| to_harmonized(objective, p, &l.transforms[source])),
+                                1,
+                            ),
+                            "ccs" => (f64::from(r.ccs.unwrap()), ccs.map(f64::from), 1),
+                            _ => match ms2.as_deref().and_then(|p| ms2_cosine(r, p)) {
+                                Some((c, n)) => (1.0, Some(c), n),
+                                None => (1.0, None, 0),
+                            },
+                        };
+                        let p = prediction.map_or("NA".to_string(), |v| format!("{v:.6}"));
+                        println!("{row_label}\t{task}\t{source}\t{i}\t{target:.6}\t{p}\t{n}");
+                    }
                 }
             }
         }
@@ -684,6 +796,55 @@ fn self_test() {
         Some(v) => std::env::set_var("F2_PARTITION", v),
         None => std::env::remove_var("F2_PARTITION"),
     }
+    // unknown <- unknown|hcd <- vendor:thermo|hcd <- series:q_exactive|hcd <- Q Exactive HF|hcd
+    let spec = FoundationInstrumentContextSpec {
+        component_names: vec![
+            "instrument_model".into(),
+            "series".into(),
+            "vendor".into(),
+            "activation".into(),
+        ],
+        component_cardinalities: vec![2, 2, 2, 2],
+        components: vec![
+            vec![0, 0, 0, 0],
+            vec![0, 0, 0, 1],
+            vec![0, 0, 1, 1],
+            vec![0, 1, 1, 1],
+            vec![1, 1, 1, 1],
+        ],
+        parents: vec![0, 0, 1, 2, 3],
+        inference_ids: Vec::new(),
+    };
+    let mut base = FoundationTrainingRecord {
+        peptidoform: redeem_properties::foundation::PeptidoformInput::unmodified("PEPTIDEK"),
+        retention_time: Default::default(),
+        ccs: None,
+        fragments: Vec::new(),
+        observed_spectrum_peaks: Vec::new(),
+        context: Default::default(),
+        run_id: None,
+    };
+    base.context.instrument_id = Some(4);
+    base.context.nce = Some(27.0);
+    let ablated = |mode: Ablation| {
+        let mut r = base.clone();
+        mode.apply(&mut r, Some(&spec));
+        (r.context.instrument_id, r.context.nce)
+    };
+    assert_eq!(ablated(Ablation::Full), (Some(4), Some(27.0)));
+    assert_eq!(ablated(Ablation::NoNce), (Some(4), None));
+    assert_eq!(ablated(Ablation::Series), (Some(3), Some(27.0)));
+    assert_eq!(ablated(Ablation::Vendor), (Some(2), Some(27.0)));
+    assert_eq!(ablated(Ablation::Unknown), (Some(0), None));
+    std::env::set_var("F2_CONTEXT_ABLATION", "full, unknown,no_nce");
+    assert_eq!(
+        context_ablations().unwrap(),
+        [Ablation::Full, Ablation::Unknown, Ablation::NoNce]
+    );
+    std::env::set_var("F2_CONTEXT_ABLATION", "blind");
+    assert!(context_ablations().is_err());
+    std::env::remove_var("F2_CONTEXT_ABLATION");
+    assert_eq!(context_ablations().unwrap(), [Ablation::Full]);
     println!("F2_SCORECARD_SELF_TEST=PASS");
 }
 
