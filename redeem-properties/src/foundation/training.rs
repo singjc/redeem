@@ -148,6 +148,13 @@ pub struct FoundationTrainingConfig {
     /// that only knows the peptide and charge sends) into `validation_metrics_blind.tsv`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blind_validation: bool,
+    /// Opt-in: with `max_validation_batches`, the per-epoch native-unit metrics (and blind
+    /// metrics) use `max_validation_batches * batch_size` Validation records spread evenly over
+    /// the whole partition instead of its first records. Validation is in corpus order, so the
+    /// historical prefix covers only the first one or two sources (e.g. `openswath_finetuning`).
+    /// The validation loss keeps the historical prefix. `false` = historical behaviour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spread_validation_metrics: bool,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -217,6 +224,7 @@ impl Default for FoundationTrainingConfig {
             epoch_sampling: None,
             holdout_accessions: Vec::new(),
             blind_validation: false,
+            spread_validation_metrics: false,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -612,6 +620,21 @@ pub fn train_foundation_model(
         .copied()
         .filter(|&index| fits_encoder(index))
         .collect();
+    // Records for the per-epoch native-unit (and blind) metrics.
+    let metric_indices: Vec<usize> = match (
+        training.spread_validation_metrics,
+        training.max_validation_batches,
+    ) {
+        (true, Some(batches)) => {
+            let fitting: Vec<usize> = validation_indices
+                .iter()
+                .copied()
+                .filter(|&index| fits_encoder(index))
+                .collect();
+            spread_sample(&fitting, batches.saturating_mul(training.batch_size))
+        }
+        _ => validation_indices.clone(),
+    };
     eprintln!(
         "foundation_train_overlength_skipped records={} max_sequence_len={max_sequence_len}",
         train_indices.len() - live_train_indices.len()
@@ -1018,7 +1041,7 @@ pub fn train_foundation_model(
         let validation_metrics = evaluate_partition(
             &model,
             &corpus.records,
-            &validation_indices,
+            &metric_indices,
             training.batch_size,
             training.max_validation_batches,
             training.inverse_evaluation_records,
@@ -1036,7 +1059,7 @@ pub fn train_foundation_model(
             let blind = evaluate_partition(
                 &model,
                 &corpus.records,
-                &validation_indices,
+                &metric_indices,
                 training.batch_size,
                 training.max_validation_batches,
                 training.inverse_evaluation_records,
@@ -2253,6 +2276,14 @@ fn holdout_train_records(
     Ok(held_out)
 }
 
+/// `n` indices spread evenly over `indices` (all of them when `n >= len`), in order.
+fn spread_sample(indices: &[usize], n: usize) -> Vec<usize> {
+    if n >= indices.len() {
+        return indices.to_vec();
+    }
+    (0..n).map(|i| indices[i * indices.len() / n]).collect()
+}
+
 /// The record as a caller that only knows the peptide and charge would send it.
 fn blind_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
     record.context.instrument_id = None;
@@ -2761,6 +2792,11 @@ mod tests {
             (None, None, None)
         );
         assert_eq!(blind.context.charge, Some(2));
+
+        let all: Vec<usize> = (100..110).collect();
+        assert_eq!(spread_sample(&all, 3), [100, 103, 106]);
+        assert_eq!(spread_sample(&all, 50), all);
+        assert!(spread_sample(&all, 0).is_empty());
     }
 
     #[test]
