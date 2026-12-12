@@ -19,7 +19,25 @@ pub const MS1_CHANNELS: usize = 3;
 pub const EMBEDDING: usize = 32;
 
 #[derive(Debug, Clone)]
-pub struct TraceExample { pub window: u32, pub features: Vec<f32>, pub target: bool, pub decoy: bool }
+pub struct TraceExample {
+    pub window: u32,
+    pub features: Vec<f32>,
+    /// The final two v1 fields are the MS1/MS2 scan masks, not labels.
+    pub ms1_mask: u32,
+    pub ms2_mask: u32,
+    pub label: Option<TraceLabel>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TraceLabel {
+    pub decoy: bool,
+    pub q_value: f32,
+    pub chosen: bool,
+    pub score: f32,
+    pub network_score: f32,
+    pub precursor_id: String,
+    pub pair_seed: u64,
+}
 
 /// Memory mapped v1 records: u32 window, f32[272], u32 target/decoy.
 pub struct V1Dump { mmap: Mmap, pub records: usize }
@@ -37,7 +55,7 @@ impl V1Dump {
         let u32le = |o| u32::from_le_bytes(self.mmap[p+o..p+o+4].try_into().unwrap());
         let mut features = Vec::with_capacity(272);
         for j in 0..272 { let o=p+4+j*4; features.push(f32::from_le_bytes(self.mmap[o..o+4].try_into().unwrap())); }
-        Ok(TraceExample { window:u32le(0), features, target:u32le(4+272*4)!=0, decoy:u32le(8+272*4)!=0 })
+        Ok(TraceExample { window:u32le(0), features, ms1_mask:u32le(4+272*4), ms2_mask:u32le(8+272*4), label:None })
     }
 }
 
@@ -55,7 +73,7 @@ pub fn augment(features:&mut [f32], cfg:Augment, rng:&mut ChaCha8Rng) {
     for x in features.iter_mut() { if cfg.thinning<1.0 { let keep: f32=rng.gen(); if keep>cfg.thinning {*x=0.0;} else {*x*=cfg.thinning;} } *x += rng.gen_range(-cfg.noise..=cfg.noise); }
     if cfg.fragment_dropout>0.0 { for frag in 0..FRAGMENTS { if rng.gen::<f32>()<cfg.fragment_dropout { let end=frag*32; for x in &mut features[end..end+32] {*x=0.0;} } } }
 }
-pub fn balanced_indices(labels:&[TraceExample], per_class:usize, seed:u64)->Vec<usize>{ let mut pos=Vec::new();let mut neg=Vec::new(); for (i,x) in labels.iter().enumerate(){if x.target{pos.push(i)}else{neg.push(i)}} let mut r=ChaCha8Rng::seed_from_u64(seed); pos.shuffle(&mut r);neg.shuffle(&mut r); pos.truncate(per_class);neg.truncate(per_class);pos.extend(neg);pos }
+pub fn balanced_indices(labels:&[TraceExample], per_class:usize, seed:u64)->Vec<usize>{ let mut pos=Vec::new();let mut neg=Vec::new(); for (i,x) in labels.iter().enumerate(){if x.label.as_ref().map(is_positive).unwrap_or(false){pos.push(i)}else if x.label.as_ref().map(|l| l.decoy).unwrap_or(false){neg.push(i)}} let mut r=ChaCha8Rng::seed_from_u64(seed); pos.shuffle(&mut r);neg.shuffle(&mut r); pos.truncate(per_class);neg.truncate(per_class);pos.extend(neg);pos }
 
 #[derive(Debug, Clone)] pub struct TraceBatch { pub frag:Tensor,pub ms1:Tensor,pub fmeta:Tensor,pub scalars:Tensor,pub run:Tensor }
 #[derive(Clone)] pub struct TraceModel { frag_conv: nn::Conv1d, frag_proj: Linear, meta: Linear, q:Linear,k:Linear,v:Linear, out:Linear, ms1:Linear, context:Linear, film:Linear, head:Linear, embed:Linear }
@@ -72,3 +90,26 @@ pub fn ranking_loss(logits:&Tensor, labels:&Tensor, pair_target:&Tensor, pair_de
     let total=(bce+own*0.25)?; Ok((total+peak*0.25)?)
 }
 pub fn load_v1(path: impl AsRef<Path>)->Result<Vec<TraceExample>>{let d=V1Dump::open(path)?;(0..d.records).map(|i|d.get(i)).collect()}
+
+/// Join v1 records to the matching labels.tsv by the `window` index.  The dump and labels are
+/// intentionally separate because the masks are acquisition metadata, while decoy/chosen/q are
+/// scorer labels and must never be inferred from the binary record.
+pub fn join_labels(mut examples: Vec<TraceExample>, labels_path: impl AsRef<Path>) -> Result<Vec<TraceExample>> {
+    let mut reader = csv::ReaderBuilder::new().delimiter(b'\t').from_path(labels_path)?;
+    let headers = reader.headers()?.clone();
+    let col = |name: &str| headers.iter().position(|x| x == name).with_context(|| format!("missing labels.tsv column {name}"));
+    let window = col("window")?; let decoy = col("decoy")?; let q_value = col("q_value")?;
+    let chosen = col("chosen")?; let score = col("score")?; let network_score = col("network_score")?;
+    let precursor = col("precursor_id")?; let pair_seed = col("pair_seed")?;
+    let mut by_window = std::collections::HashMap::new();
+    for row in reader.records() {
+        let row = row?;
+        let parse = |i: usize| row.get(i).unwrap_or("");
+        let w: u32 = parse(window).parse()?;
+        by_window.insert(w, TraceLabel { decoy: parse(decoy).parse::<u8>()? != 0, q_value: parse(q_value).parse()?, chosen: parse(chosen).parse::<u8>()? != 0, score: parse(score).parse()?, network_score: parse(network_score).parse()?, precursor_id: parse(precursor).to_owned(), pair_seed: parse(pair_seed).parse().unwrap_or(0) });
+    }
+    for ex in &mut examples { ex.label = by_window.remove(&ex.window); }
+    Ok(examples)
+}
+
+pub fn is_positive(label: &TraceLabel) -> bool { !label.decoy && label.chosen && label.q_value <= 0.01 }
