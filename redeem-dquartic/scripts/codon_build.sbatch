@@ -1,17 +1,23 @@
 #!/bin/bash
-#SBATCH -t 01:00:00
-#SBATCH --mem=24G
+#SBATCH -t 01:30:00
+#SBATCH --mem=32G
 #SBATCH -c 16
 #SBATCH -J dquartic-build
 #SBATCH -o logs/build.%j.out
-# Build + test redeem-dquartic on Codon. Submit from /nfs/research/juan/singj/dquartic.
+# Build + test redeem-dquartic on Codon (CPU), then a CUDA build for A100/H200 (sm_80 PTX).
+# Submit from /nfs/research/juan/singj/dquartic.
 # Toolchain: rustup 1.92.0 installed under $W (RUSTUP_HOME=$W/rustup, CARGO_HOME=$W/cargo-home).
 set -euo pipefail
 W=/nfs/research/juan/singj/dquartic
-export RUSTUP_HOME=$W/rustup CARGO_HOME=$W/cargo-home CARGO_TARGET_DIR=$W/target
+export RUSTUP_HOME=$W/rustup CARGO_HOME=$W/cargo-home
 export PATH=$CARGO_HOME/bin:$PATH
 cd "$W/redeem"
-cargo test -p redeem-dquartic -j 16
-cargo build --release -p redeem-dquartic -j 16
+CARGO_TARGET_DIR=$W/target cargo test -p redeem-dquartic -j 16
+CARGO_TARGET_DIR=$W/target cargo build --release -p redeem-dquartic -j 16
 mkdir -p "$W/bin" && cp "$W/target/release/dquartic" "$W/bin/"
-echo built
+echo built cpu
+module load cuda/12.2.0
+CUDA_COMPUTE_CAP=80 CARGO_TARGET_DIR=$W/target-cuda \
+  cargo build --release -p redeem-dquartic --features cuda -j 16
+cp "$W/target-cuda/release/dquartic" "$W/bin/dquartic-cuda"
+echo built cuda

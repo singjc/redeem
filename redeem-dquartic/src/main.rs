@@ -1,4 +1,4 @@
-//! dquartic: raw DIA run -> run store (`extract`), and on-the-fly training pairs (`pairs`).
+//! dquartic: raw DIA run -> run store (`extract`), training pairs (`pairs`), model (`train`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ enum Cmd {
         #[command(flatten)]
         opts: PairOpts,
     },
+    /// Train the deconvolution model on narrow-to-wide pairs.
+    Train(redeem_dquartic::train::TrainArgs),
 }
 
 #[derive(clap::Args)]
@@ -72,6 +74,7 @@ fn main() -> Result<()> {
     match Cmd::parse() {
         Cmd::Extract { raw, out, ppm, min_points } => run_extract(&raw, &out, ppm, min_points),
         Cmd::Pairs { store, queries, merge, opts } => run_pairs(&store, &queries, merge, &opts),
+        Cmd::Train(args) => redeem_dquartic::train::train(&args),
     }
 }
 

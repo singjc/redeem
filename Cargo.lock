@@ -4031,12 +4031,15 @@ dependencies = [
  "anyhow",
  "arrow",
  "candle-core 0.8.4",
+ "candle-nn 0.8.4",
  "clap",
  "csv",
  "input",
  "parquet",
+ "rand 0.8.8",
  "rayon",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

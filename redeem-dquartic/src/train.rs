@@ -1,0 +1,279 @@
+//! Training loop: narrow-to-wide pairs built per batch on a background thread, a
+//! [`DeconvModel`] trained with AdamW, and validation against the no-deconvolution baseline.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+use anyhow::Result;
+use candle_core::{DType, Device};
+use candle_nn::{ops::sigmoid, AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rayon::prelude::*;
+
+use crate::batch::{collate, Batch};
+use crate::extract::Run;
+use crate::model::{loss, DeconvModel, ModelConfig};
+use crate::window::{pair, Params, Query, Sample};
+
+#[derive(clap::Args, Debug)]
+pub struct TrainArgs {
+    /// Run store of a narrow-window DIA run.
+    #[arg(long)]
+    pub store: PathBuf,
+    /// TSV with columns precursor_id, mz, charge, rt (seconds), e.g. 1% FDR identifications.
+    #[arg(long)]
+    pub queries: PathBuf,
+    /// Output directory (config.json, best/last.safetensors, metrics.tsv).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Narrow windows merged per pair; each sample draws one of these.
+    #[arg(long, value_delimiter = ',', default_value = "4,8,12")]
+    pub merge: Vec<usize>,
+    #[arg(long, default_value_t = 32)]
+    pub scans: usize,
+    #[arg(long, default_value_t = 10.0)]
+    pub ppm: f64,
+    #[arg(long, default_value_t = 3)]
+    pub min_points: usize,
+    #[arg(long, default_value_t = 32)]
+    pub batch: usize,
+    #[arg(long, default_value_t = 2048)]
+    pub max_tracks: usize,
+    #[arg(long, default_value_t = 10)]
+    pub epochs: usize,
+    #[arg(long, default_value_t = 3e-4)]
+    pub lr: f64,
+    #[arg(long, default_value_t = 500)]
+    pub warmup: usize,
+    #[arg(long, default_value_t = 128)]
+    pub dim: usize,
+    #[arg(long, default_value_t = 4)]
+    pub layers: usize,
+    #[arg(long, default_value_t = 4)]
+    pub heads: usize,
+    /// Fraction of peptides held out for validation.
+    #[arg(long, default_value_t = 0.1)]
+    pub val_frac: f64,
+    /// Validation samples evaluated per epoch.
+    #[arg(long, default_value_t = 2048)]
+    pub val_max: usize,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// "cpu" or a CUDA ordinal ("0").
+    #[arg(long, default_value = "0")]
+    pub device: String,
+    #[arg(long, default_value_t = 100)]
+    pub log_every: usize,
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Builds collated CPU batches on a background thread, a few batches ahead.
+#[derive(Clone)]
+struct Loader {
+    run: Arc<Run>,
+    queries: Arc<Vec<Query>>,
+    merges: Vec<usize>,
+    params: Params,
+    batch: usize,
+    max_tracks: usize,
+}
+
+impl Loader {
+    fn batches(&self, order: Vec<usize>, seed: u64) -> mpsc::Receiver<Batch> {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let l = self.clone();
+        std::thread::spawn(move || {
+            for chunk in order.chunks(l.batch) {
+                let samples: Vec<Sample> = chunk
+                    .par_iter()
+                    .filter_map(|&i| {
+                        let h = (i as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+                        let merge = l.merges[h as usize % l.merges.len()];
+                        pair(&l.run, &l.queries[i], &l.params, merge).filter(|s| !s.ms2.mz.is_empty())
+                    })
+                    .collect();
+                if samples.is_empty() {
+                    continue;
+                }
+                match collate(&samples, l.max_tracks, &Device::Cpu) {
+                    Ok(b) => {
+                        if tx.send(b).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => return eprintln!("collate failed: {e}"),
+                }
+            }
+        });
+        rx
+    }
+}
+
+#[derive(Debug, Default)]
+struct Metrics {
+    loss: f64,
+    /// Share of MS2 intensity assigned to the wrong side: sum I |p - y| / sum I.
+    misassigned: f64,
+    /// The same with no deconvolution (p = 1).
+    misassigned_raw: f64,
+    /// Mean cosine of the predicted own spectrum (sum over cycles of I * p) to the target.
+    cosine: f64,
+    cosine_raw: f64,
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let d = norm(a) * norm(b);
+    if d > 0.0 { dot / d } else { 0.0 }
+}
+
+fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<Metrics> {
+    let mut m = Metrics::default();
+    let (mut total, mut samples) = (0.0, 0usize);
+    for b in val {
+        let b = b.to_device(dev)?;
+        let logits = model.forward(&b)?;
+        m.loss += loss(&logits, &b)?.to_scalar::<f32>()? as f64 / val.len() as f64;
+        let p: Vec<Vec<Vec<f32>>> = sigmoid(&logits)?.to_vec3()?;
+        let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
+        let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
+        let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
+        for s in 0..x.len() {
+            let n = mask[s].iter().filter(|&&v| v > 0.0).count();
+            let (mut own, mut pred, mut raw) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            for k in 0..n {
+                for c in 0..x[s][k].len() {
+                    let (i, p, y) = (x[s][k][c].exp_m1() as f64, p[s][k][c] as f64, y[s][k][c] as f64);
+                    m.misassigned += i * (p - y).abs();
+                    m.misassigned_raw += i * (1.0 - y);
+                    total += i;
+                    own[k] += i * y;
+                    pred[k] += i * p;
+                    raw[k] += i;
+                }
+            }
+            m.cosine += cosine(&pred, &own);
+            m.cosine_raw += cosine(&raw, &own);
+            samples += 1;
+        }
+    }
+    m.misassigned /= total.max(f64::MIN_POSITIVE);
+    m.misassigned_raw /= total.max(f64::MIN_POSITIVE);
+    m.cosine /= samples.max(1) as f64;
+    m.cosine_raw /= samples.max(1) as f64;
+    Ok(m)
+}
+
+/// Linear warm-up, then cosine decay to 10 % of `lr`.
+fn lr_at(step: usize, warmup: usize, total: usize, lr: f64) -> f64 {
+    if step < warmup {
+        return lr * step as f64 / warmup as f64;
+    }
+    let progress = (step - warmup) as f64 / (total.saturating_sub(warmup)).max(1) as f64;
+    lr * (0.1 + 0.45 * (1.0 + (std::f64::consts::PI * progress.min(1.0)).cos()))
+}
+
+pub fn train(a: &TrainArgs) -> Result<()> {
+    let dev = if a.device == "cpu" { Device::Cpu } else { Device::new_cuda(a.device.parse()?)? };
+    std::fs::create_dir_all(&a.out)?;
+    let t = Instant::now();
+    let run = Arc::new(Run::load(&a.store)?);
+    let queries: Vec<Query> = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .from_path(&a.queries)?
+        .deserialize()
+        .collect::<Result<_, _>>()?;
+    // Split by peptide so charge states of one peptide stay on one side.
+    let is_val = |q: &Query| {
+        let peptide = q.precursor_id.split('/').next().unwrap_or("");
+        (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
+    };
+    let (val_idx, train_idx): (Vec<usize>, Vec<usize>) =
+        (0..queries.len()).partition(|&i| is_val(&queries[i]));
+    eprintln!(
+        "loaded store, {} train / {} val precursors ({:.1}s)",
+        train_idx.len(),
+        val_idx.len(),
+        t.elapsed().as_secs_f64()
+    );
+
+    let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads };
+    std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    let vm = VarMap::new();
+    let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
+    let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
+    let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
+
+    let loader = Loader {
+        run,
+        queries: Arc::new(queries),
+        merges: a.merge.clone(),
+        params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
+        batch: a.batch,
+        max_tracks: a.max_tracks,
+    };
+    let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
+    let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tcosine\tcosine_raw\tseconds")?;
+    let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
+        eprintln!(
+            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%), cosine {:.3} (raw {:.3}) [{secs:.0}s]",
+            m.loss,
+            100.0 * m.misassigned,
+            100.0 * m.misassigned_raw,
+            m.cosine,
+            m.cosine_raw
+        );
+        writeln!(
+            log,
+            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}",
+            m.loss, m.misassigned, m.misassigned_raw, m.cosine, m.cosine_raw
+        )?;
+        Ok(())
+    };
+    eprintln!("{n_params} parameters, {} val batches, device {dev:?}", val.len());
+    report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev)?, 0.0)?;
+
+    let total = a.epochs * train_idx.len().div_ceil(a.batch);
+    let (mut step, mut best) = (0, f64::INFINITY);
+    let mut rng = StdRng::seed_from_u64(a.seed);
+    let t = Instant::now();
+    for epoch in 1..=a.epochs {
+        let mut order = train_idx.clone();
+        order.shuffle(&mut rng);
+        let (mut acc, mut k, mut epoch_loss, mut epoch_k) = (0.0, 0, 0.0, 0);
+        let mut tick = Instant::now();
+        for b in loader.batches(order, epoch as u64) {
+            step += 1;
+            opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
+            let b = b.to_device(&dev)?;
+            let l = loss(&model.forward(&b)?, &b)?;
+            opt.backward_step(&l)?;
+            let l = l.to_scalar::<f32>()? as f64;
+            (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
+            if step % a.log_every == 0 {
+                eprintln!(
+                    "epoch {epoch} step {step}/{total}: loss {:.4}, {:.1} steps/s",
+                    acc / k as f64,
+                    k as f64 / tick.elapsed().as_secs_f64().max(1e-9)
+                );
+                (acc, k, tick) = (0.0, 0, Instant::now());
+            }
+        }
+        let m = evaluate(&model, &val, &dev)?;
+        report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
+        vm.save(a.out.join("last.safetensors"))?;
+        if m.loss < best {
+            best = m.loss;
+            vm.save(a.out.join("best.safetensors"))?;
+        }
+    }
+    Ok(())
+}

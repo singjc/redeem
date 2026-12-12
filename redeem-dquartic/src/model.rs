@@ -1,0 +1,238 @@
+//! Track-set transformer that predicts, for every MS2 (track, cycle), the share of signal that
+//! belongs to the query precursor.
+//!
+//! Tokens: one per MS2 track and one per MS1 track (features: ln intensity profile, relative
+//! profile, its product and cosine with the precursor isotope XIC, m/z; MS1 also its isotope
+//! offset), plus one precursor token carrying the XIC.
+//! Each block lets the context (precursor + MS1) attend to itself and to the MS2 tracks, then
+//! the MS2 tracks attend to the context. Attention cost is O(M^2 + N*M), never O(N^2).
+//! The head emits T logits per MS2 track.
+
+use candle_core::{DType, Module, Result, Tensor, D};
+use candle_nn::{layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
+use serde::{Deserialize, Serialize};
+
+use crate::batch::Batch;
+
+const ISOTOPE_DA: f64 = 1.003_355;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelConfig {
+    /// Cycles per window (T).
+    pub scans: usize,
+    pub dim: usize,
+    pub layers: usize,
+    pub heads: usize,
+}
+
+struct Mlp(Linear, Linear);
+
+impl Mlp {
+    fn new(i: usize, h: usize, o: usize, vb: VarBuilder) -> Result<Self> {
+        Ok(Self(linear(i, h, vb.pp("a"))?, linear(h, o, vb.pp("b"))?))
+    }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.1.forward(&self.0.forward(x)?.gelu()?)
+    }
+}
+
+struct Attention {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    o: Linear,
+    heads: usize,
+}
+
+impl Attention {
+    fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
+        Ok(Self {
+            q: linear(d, d, vb.pp("q"))?,
+            k: linear(d, d, vb.pp("k"))?,
+            v: linear(d, d, vb.pp("v"))?,
+            o: linear(d, d, vb.pp("o"))?,
+            heads,
+        })
+    }
+
+    /// `x` `[B, N, D]` attends to `ctx` `[B, M, D]`; `mask` `[B, M]` is 1 for real tokens.
+    fn forward(&self, x: &Tensor, ctx: &Tensor, mask: &Tensor) -> Result<Tensor> {
+        let (b, n, d) = x.dims3()?;
+        let m = ctx.dim(1)?;
+        let (h, dh) = (self.heads, d / self.heads);
+        let split = |t: Tensor, len: usize| t.reshape((b, len, h, dh))?.transpose(1, 2)?.contiguous();
+        let q = split(self.q.forward(x)?, n)?;
+        let k = split(self.k.forward(ctx)?, m)?;
+        let v = split(self.v.forward(ctx)?, m)?;
+        let att = (q.matmul(&k.t()?.contiguous()?)? / (dh as f64).sqrt())?;
+        let bias = ((mask - 1.0)? * 1e9)?.reshape((b, 1, 1, m))?;
+        let att = softmax(&att.broadcast_add(&bias)?, D::Minus1)?;
+        let y = att.matmul(&v)?.transpose(1, 2)?.reshape((b, n, d))?;
+        self.o.forward(&y)
+    }
+}
+
+struct Block {
+    ln: Vec<LayerNorm>,
+    ctx_self: Attention,
+    ctx_from_ms2: Attention,
+    ms2_from_ctx: Attention,
+    ff_ms2: Mlp,
+    ff_ctx: Mlp,
+}
+
+impl Block {
+    fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
+        Ok(Self {
+            ln: (0..7).map(|i| layer_norm(d, 1e-5, vb.pp(format!("ln{i}")))).collect::<Result<_>>()?,
+            ctx_self: Attention::new(d, heads, vb.pp("ctx_self"))?,
+            ctx_from_ms2: Attention::new(d, heads, vb.pp("ctx_from_ms2"))?,
+            ms2_from_ctx: Attention::new(d, heads, vb.pp("ms2_from_ctx"))?,
+            ff_ms2: Mlp::new(d, 4 * d, d, vb.pp("ff_ms2"))?,
+            ff_ctx: Mlp::new(d, 4 * d, d, vb.pp("ff_ctx"))?,
+        })
+    }
+
+    fn forward(&self, h: &Tensor, c: &Tensor, h_mask: &Tensor, c_mask: &Tensor) -> Result<(Tensor, Tensor)> {
+        let ln = |i: usize, x: &Tensor| self.ln[i].forward(x);
+        let x = ln(0, c)?;
+        let c = (c + self.ctx_self.forward(&x, &x, c_mask)?)?;
+        let c = (&c + self.ctx_from_ms2.forward(&ln(1, &c)?, &ln(2, h)?, h_mask)?)?;
+        let h = (h + self.ms2_from_ctx.forward(&ln(3, h)?, &ln(4, &c)?, c_mask)?)?;
+        let h = (&h + self.ff_ms2.forward(&ln(5, &h)?)?)?;
+        let c = (&c + self.ff_ctx.forward(&ln(6, &c)?)?)?;
+        Ok((h, c))
+    }
+}
+
+pub struct DeconvModel {
+    ms2_in: Mlp,
+    ms1_in: Mlp,
+    prec_in: Mlp,
+    blocks: Vec<Block>,
+    ln_out: LayerNorm,
+    head: Linear,
+}
+
+/// Per-track features from `[B, N, T]` ln(1 + I): `[ln / 16, I / max_t I]`.
+fn profile(x: &Tensor) -> Result<Tensor> {
+    Tensor::cat(&[(x / 16.0)?, relative(x)?], D::Minus1)
+}
+
+/// `I / max_t I` from ln(1 + I).
+fn relative(x: &Tensor) -> Result<Tensor> {
+    let lin = (x.exp()? - 1.0)?;
+    lin.broadcast_div(&(lin.max_keepdim(D::Minus1)? + 1.0)?)
+}
+
+/// Precursor XIC `[B, T]` (max 1): MS1 tracks within 0.05 isotope units of isotopes 0..=3.
+fn precursor_xic(b: &Batch, iso: &Tensor) -> Result<Tensor> {
+    let near = (iso.round()? - iso)?.abs()?.lt(0.05)?;
+    let range = iso.ge(-0.05)?.mul(&iso.le(3.05)?)?;
+    let w = (near.mul(&range)?.to_dtype(DType::F32)? * &b.ms1_mask)?;
+    let xic = (b.ms1.exp()? - 1.0)?.broadcast_mul(&w.unsqueeze(2)?)?.sum(1)?;
+    xic.broadcast_div(&(xic.max_keepdim(D::Minus1)? + 1.0)?)
+}
+
+impl DeconvModel {
+    pub fn new(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
+        let (t, d) = (cfg.scans, cfg.dim);
+        Ok(Self {
+            ms2_in: Mlp::new(3 * t + 2, d, d, vb.pp("ms2_in"))?,
+            ms1_in: Mlp::new(3 * t + 3, d, d, vb.pp("ms1_in"))?,
+            prec_in: Mlp::new(t + 2, d, d, vb.pp("prec_in"))?,
+            blocks: (0..cfg.layers)
+                .map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}"))))
+                .collect::<Result<_>>()?,
+            ln_out: layer_norm(d, 1e-5, vb.pp("ln_out"))?,
+            head: linear(d, t, vb.pp("head"))?,
+        })
+    }
+
+    /// Logits `[B, N, T]` of the share of each MS2 value that belongs to the precursor.
+    pub fn forward(&self, b: &Batch) -> Result<Tensor> {
+        let pmz = b.precursor.narrow(1, 0, 1)?;
+        let z = b.precursor.narrow(1, 1, 1)?;
+        let iso = (b.ms1_mz.broadcast_sub(&pmz)?.broadcast_mul(&z)? / ISOTOPE_DA)?;
+        let xic = precursor_xic(b, &iso)?;
+        // Elementwise and cosine match of each track's profile to the precursor XIC.
+        let matched = |x: &Tensor| -> Result<Tensor> {
+            let rel = relative(x)?;
+            let prod = rel.broadcast_mul(&xic.unsqueeze(1)?)?;
+            let norm = rel.sqr()?.sum_keepdim(2)?.sqrt()?.broadcast_mul(&xic.sqr()?.sum_keepdim(1)?.sqrt()?.unsqueeze(1)?)?;
+            let cos = prod.sum_keepdim(2)?.broadcast_div(&(norm + 1e-6)?)?;
+            Tensor::cat(&[profile(x)?, prod, cos], 2)
+        };
+        let ms2 = Tensor::cat(&[matched(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?], 2)?;
+        let iso = (iso.clamp(-5f32, 10f32)? / 5.0)?;
+        let ms1 = Tensor::cat(
+            &[matched(&b.ms1)?, iso.unsqueeze(2)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?],
+            2,
+        )?;
+        let prec = Tensor::cat(&[(pmz / 1000.0)?, (z / 4.0)?, xic], 1)?.unsqueeze(1)?;
+
+        let mut h = self.ms2_in.forward(&ms2)?;
+        let mut c = Tensor::cat(&[self.prec_in.forward(&prec)?, self.ms1_in.forward(&ms1)?], 1)?;
+        let ones = Tensor::ones((b.ms1_mask.dim(0)?, 1), DType::F32, b.ms1_mask.device())?;
+        let c_mask = Tensor::cat(&[&ones, &b.ms1_mask], 1)?;
+        for blk in &self.blocks {
+            (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask)?;
+        }
+        self.head.forward(&self.ln_out.forward(&h)?)
+    }
+}
+
+/// Binary cross-entropy against the target share, weighted by ln(1 + I) of each observed,
+/// unpadded MS2 value.
+pub fn loss(logits: &Tensor, b: &Batch) -> Result<Tensor> {
+    let w = b.ms2.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+    let softplus = (logits.relu()? + (logits.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+    let bce = (softplus - (&b.target * logits)?)?;
+    (bce * &w)?.sum_all()?.broadcast_div(&w.sum_all()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::collate;
+    use crate::window::{Query, Sample, Tracks};
+    use candle_core::Device;
+    use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarMap};
+
+    #[test]
+    fn learns_a_toy_split() {
+        // The MS2 track that co-elutes with the precursor's MS1 has share 1, the other 0.
+        // Which m/z carries the precursor varies, so only elution matching solves it.
+        let t: usize = 8;
+        let peak = |apex: usize| (0..t).map(move |c| if c.abs_diff(apex) <= 1 { 1e5f32 } else { 0.0 });
+        let sample = |a: usize, b: usize, swap: bool| {
+            let (x, y) = if swap { (b, a) } else { (a, b) };
+            Sample {
+                query: Query { precursor_id: "x".into(), mz: 500.0, charge: 2, rt: 0.0 },
+                lo: 496.0,
+                hi: 504.0,
+                rt: vec![0.0; t],
+                ms1: Tracks { mz: vec![500.0, 502.0], int: peak(a).chain(peak(b)).collect() },
+                ms2: Tracks { mz: vec![300.0, 400.0], int: peak(x).chain(peak(y)).collect() },
+                ms2_target: (0..2 * t).map(|i| ((i < t) != swap) as u8 as f32).collect(),
+            }
+        };
+        let samples: Vec<Sample> = (1..t - 1)
+            .flat_map(|a| (1..t - 1).filter(move |b| a.abs_diff(*b) >= 3).map(move |b| (a, b)))
+            .enumerate()
+            .map(|(i, (a, b))| sample(a, b, i % 2 == 1))
+            .collect();
+        let b = collate(&samples, 16, &Device::Cpu).unwrap();
+        let cfg = ModelConfig { scans: t, dim: 32, layers: 2, heads: 2 };
+        let vm = VarMap::new();
+        let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 3e-3, ..Default::default() }).unwrap();
+        let first = loss(&model.forward(&b).unwrap(), &b).unwrap().to_scalar::<f32>().unwrap();
+        for _ in 0..300 {
+            opt.backward_step(&loss(&model.forward(&b).unwrap(), &b).unwrap()).unwrap();
+        }
+        let last = loss(&model.forward(&b).unwrap(), &b).unwrap().to_scalar::<f32>().unwrap();
+        assert_eq!(model.forward(&b).unwrap().dims(), &[samples.len(), 2, t]);
+        assert!(last < 0.25 * first, "{first} -> {last}");
+    }
+}

@@ -22,6 +22,21 @@ pub struct Batch {
     pub precursor: Tensor,
 }
 
+impl Batch {
+    pub fn to_device(&self, d: &Device) -> Result<Self> {
+        Ok(Self {
+            ms2: self.ms2.to_device(d)?,
+            ms2_mz: self.ms2_mz.to_device(d)?,
+            ms2_mask: self.ms2_mask.to_device(d)?,
+            target: self.target.to_device(d)?,
+            ms1: self.ms1.to_device(d)?,
+            ms1_mz: self.ms1_mz.to_device(d)?,
+            ms1_mask: self.ms1_mask.to_device(d)?,
+            precursor: self.precursor.to_device(d)?,
+        })
+    }
+}
+
 /// Collates samples that share the same cycle count T.
 pub fn collate(samples: &[Sample], max_tracks: usize, device: &Device) -> Result<Batch> {
     let t = samples[0].rt.len();
