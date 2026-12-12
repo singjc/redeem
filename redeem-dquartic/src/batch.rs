@@ -1,0 +1,123 @@
+//! Pads [`Sample`]s into candle tensors for training and inference.
+
+use candle_core::{Device, Result, Tensor};
+
+use crate::window::{Sample, Tracks};
+
+/// One padded batch. `N` / `M` are the largest MS2 / MS1 track counts in the batch, capped.
+pub struct Batch {
+    /// `[B, N, T]` ln(1 + I).
+    pub ms2: Tensor,
+    /// `[B, N]` track m/z.
+    pub ms2_mz: Tensor,
+    /// `[B, N]` 1 for real tracks, 0 for padding.
+    pub ms2_mask: Tensor,
+    /// `[B, N, T]` share of each MS2 value from the precursor's own window(s).
+    pub target: Tensor,
+    /// `[B, M, T]` ln(1 + I).
+    pub ms1: Tensor,
+    pub ms1_mz: Tensor,
+    pub ms1_mask: Tensor,
+    /// `[B, 2]` precursor m/z and charge.
+    pub precursor: Tensor,
+}
+
+/// Collates samples that share the same cycle count T.
+pub fn collate(samples: &[Sample], max_tracks: usize, device: &Device) -> Result<Batch> {
+    let t = samples[0].rt.len();
+    let [ms2, ms2_mz, ms2_mask, target] =
+        pad(samples, |s| (&s.ms2, Some(&s.ms2_target[..])), max_tracks, t, device)?;
+    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| (&s.ms1, None), max_tracks, t, device)?;
+    let precursor: Vec<f32> =
+        samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
+    let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
+    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, precursor })
+}
+
+/// Keeps each sample's `cap` most intense tracks (in m/z order) and zero-pads to the batch max.
+/// Returns `[int, mz, mask, target]`.
+// ponytail: hard top-N cut by total intensity; revisit if dropped weak tracks matter.
+fn pad<'a>(
+    samples: &'a [Sample],
+    tracks: impl Fn(&'a Sample) -> (&'a Tracks, Option<&'a [f32]>),
+    cap: usize,
+    t: usize,
+    device: &Device,
+) -> Result<[Tensor; 4]> {
+    let keep: Vec<Vec<usize>> = samples
+        .iter()
+        .map(|s| {
+            let tr = tracks(s).0;
+            let mut idx: Vec<usize> = (0..tr.mz.len()).collect();
+            if idx.len() > cap {
+                let total = |i: usize| tr.int[i * t..(i + 1) * t].iter().sum::<f32>();
+                idx.select_nth_unstable_by(cap, |&a, &b| total(b).total_cmp(&total(a)));
+                idx.truncate(cap);
+                idx.sort_unstable();
+            }
+            idx
+        })
+        .collect();
+    let (b, n) = (samples.len(), keep.iter().map(Vec::len).max().unwrap_or(0).max(1));
+    let (mut int, mut tgt) = (vec![0f32; b * n * t], vec![0f32; b * n * t]);
+    let (mut mz, mut mask) = (vec![0f32; b * n], vec![0f32; b * n]);
+    for (bi, (s, idx)) in samples.iter().zip(&keep).enumerate() {
+        let (tr, target) = tracks(s);
+        for (k, &i) in idx.iter().enumerate() {
+            let (dst, src) = ((bi * n + k) * t, i * t);
+            for c in 0..t {
+                int[dst + c] = tr.int[src + c].ln_1p();
+            }
+            if let Some(target) = target {
+                tgt[dst..dst + t].copy_from_slice(&target[src..src + t]);
+            }
+            mz[bi * n + k] = tr.mz[i];
+            mask[bi * n + k] = 1.0;
+        }
+    }
+    Ok([
+        Tensor::from_vec(int, (b, n, t), device)?,
+        Tensor::from_vec(mz, (b, n), device)?,
+        Tensor::from_vec(mask, (b, n), device)?,
+        Tensor::from_vec(tgt, (b, n, t), device)?,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::Query;
+
+    fn sample(n: usize, t: usize) -> Sample {
+        // Track i has intensity i + 1 in every cycle and target share 0.5.
+        let tracks = Tracks {
+            mz: (0..n).map(|i| 100.0 + i as f32).collect(),
+            int: (0..n).flat_map(|i| vec![i as f32 + 1.0; t]).collect(),
+        };
+        Sample {
+            query: Query { precursor_id: "x".into(), mz: 500.0, charge: 2, rt: 0.0 },
+            lo: 499.0,
+            hi: 501.0,
+            rt: vec![0.0; t],
+            ms2_target: vec![0.5; n * t],
+            ms1: Tracks { mz: vec![500.0], int: vec![1.0; t] },
+            ms2: tracks,
+        }
+    }
+
+    #[test]
+    fn pads_and_caps() {
+        let b = collate(&[sample(5, 4), sample(2, 4)], 3, &Device::Cpu).unwrap();
+        assert_eq!(b.ms2.dims(), &[2, 3, 4]);
+        assert_eq!(b.ms1.dims(), &[2, 1, 4]);
+        // Sample 0 keeps its 3 most intense tracks (m/z 102..104), in m/z order.
+        let mz: Vec<Vec<f32>> = b.ms2_mz.to_vec2().unwrap();
+        assert_eq!(mz, vec![vec![102.0, 103.0, 104.0], vec![100.0, 101.0, 0.0]]);
+        let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2().unwrap();
+        assert_eq!(mask[1], vec![1.0, 1.0, 0.0]);
+        let tgt: Vec<Vec<Vec<f32>>> = b.target.to_vec3().unwrap();
+        assert_eq!((tgt[0][0][0], tgt[1][2][0]), (0.5, 0.0));
+        let int: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3().unwrap();
+        assert!((int[0][2][0] - 5f32.ln_1p()).abs() < 1e-6);
+    }
+}

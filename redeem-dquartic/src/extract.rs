@@ -17,8 +17,7 @@
 //! | `mz` | list<f32> | track m/z, ascending; equal values across scans = same track |
 //! | `int` | list<u16> | `q = round(log2(1 + I) * 1024)`, decode `2^(q / 1024) - 1` (< 0.07 % error) |
 //!
-//! [`Run::load`] reads the store back and [`extract`] assembles, for one query precursor, the
-//! dense `[track, scan]` MS1 and MS2 matrices that the model consumes, on the fly.
+//! [`Run::load`] reads the store back; [`crate::window`] assembles model inputs from it.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -38,11 +37,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
-use serde::Deserialize;
 
 pub const FORMAT: &str = "2";
-/// Extra m/z kept on each side of the co-isolated range for MS1 (covers M-1 isotopes at z = 1).
-pub const MS1_MARGIN_TH: f64 = 1.1;
 /// Scans per Parquet row group.
 const ROW_GROUP: usize = 4096;
 
@@ -285,134 +281,12 @@ fn snap(scans: &mut [Scan], ppm: f64, min_points: usize) {
     // Groups were visited in ascending m/z, so every scan's peaks stay sorted.
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Query {
-    pub precursor_id: String,
-    pub mz: f64,
-    pub charge: i32,
-    /// Seconds.
-    pub rt: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct Params {
-    /// Scans per trace (T).
-    pub scans: usize,
-    /// Maximum m/z width of one track in ppm; 0 on a snapped store (tracks are exact m/z values).
-    pub ppm: f64,
-    /// Minimum non-zero scans for a track to be kept in the window.
-    pub min_points: usize,
-}
-
-#[derive(Debug, Default)]
-pub struct Tracks {
-    pub mz: Vec<f32>,
-    /// Row-major `[track, scan]`.
-    pub int: Vec<f32>,
-}
-
-/// The model input for one query precursor.
-pub struct Row {
-    pub query: Query,
-    pub ms1_rt: Vec<f32>,
-    pub ms1: Tracks,
-    pub win_lo: Vec<f32>,
-    pub win_hi: Vec<f32>,
-    /// Row-major `[window, scan]`.
-    pub ms2_rt: Vec<f32>,
-    /// Window index of each MS2 track.
-    pub ms2_win: Vec<u8>,
-    pub ms2: Tracks,
-}
-
 pub fn quantize(x: f32) -> u16 {
     ((x.max(0.0) as f64 + 1.0).log2() * 1024.0).round().min(65535.0) as u16
 }
 
 pub fn dequantize(q: u16) -> f32 {
     ((q as f64 / 1024.0).exp2() - 1.0) as f32
-}
-
-/// The `n` scans closest to `rt`, shifted inwards at the run edges.
-fn centred(scans: &[Scan], rt: f64, n: usize) -> &[Scan] {
-    let n = n.min(scans.len());
-    let start = scans
-        .partition_point(|s| s.rt < rt)
-        .saturating_sub(n / 2)
-        .min(scans.len() - n);
-    &scans[start..start + n]
-}
-
-/// Groups the centroids of `scans` within `[lo, hi]` into m/z tracks appended to `out`.
-/// Returns the number of tracks added.
-fn push_tracks(out: &mut Tracks, scans: &[Scan], lo: f64, hi: f64, p: &Params) -> usize {
-    let mut pts: Vec<(f64, usize, f32)> = Vec::new();
-    for (j, s) in scans.iter().enumerate() {
-        let a = s.peaks.partition_point(|x| x.0 < lo);
-        let b = s.peaks.partition_point(|x| x.0 <= hi);
-        pts.extend(s.peaks[a..b].iter().filter(|x| x.1 > 0.0).map(|&(mz, i)| (mz, j, i)));
-    }
-    pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut row = vec![0f32; scans.len()];
-    let mut added = 0;
-    let mut i = 0;
-    while i < pts.len() {
-        let end = pts[i].0 * (1.0 + p.ppm * 1e-6);
-        let j = i + pts[i..].partition_point(|x| x.0 <= end);
-        row.fill(0.0);
-        let (mut mz_sum, mut int_sum) = (0.0, 0.0);
-        for &(mz, s, int) in &pts[i..j] {
-            row[s] += int;
-            mz_sum += mz * int as f64;
-            int_sum += int as f64;
-        }
-        if row.iter().filter(|&&x| x > 0.0).count() >= p.min_points {
-            out.mz.push((mz_sum / int_sum) as f32);
-            out.int.extend_from_slice(&row);
-            added += 1;
-        }
-        i = j;
-    }
-    added
-}
-
-/// Assembles the trace window of one query. `None` when no DIA window covers it.
-// ponytail: ion mobility is only used through the diaPASEF window scan ranges; add per-peak
-// mobility once timsTOF training needs it.
-pub fn extract(run: &Run, q: &Query, p: &Params) -> Option<Row> {
-    let wins: Vec<&Window> = run
-        .windows
-        .iter()
-        .filter(|w| w.lo <= q.mz && q.mz <= w.hi && w.scans.len() >= p.scans)
-        .collect();
-    if wins.is_empty() || run.ms1.len() < p.scans {
-        return None;
-    }
-    let lo = wins.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min) - MS1_MARGIN_TH;
-    let hi = wins.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max) + MS1_MARGIN_TH;
-
-    let ms1 = centred(&run.ms1, q.rt, p.scans);
-    let mut row = Row {
-        query: q.clone(),
-        ms1_rt: ms1.iter().map(|s| s.rt as f32).collect(),
-        ms1: Tracks::default(),
-        win_lo: Vec::new(),
-        win_hi: Vec::new(),
-        ms2_rt: Vec::new(),
-        ms2_win: Vec::new(),
-        ms2: Tracks::default(),
-    };
-    push_tracks(&mut row.ms1, ms1, lo, hi, p);
-    for (i, w) in wins.iter().enumerate() {
-        let scans = centred(&w.scans, q.rt, p.scans);
-        row.win_lo.push(w.lo as f32);
-        row.win_hi.push(w.hi as f32);
-        row.ms2_rt.extend(scans.iter().map(|s| s.rt as f32));
-        let n = push_tracks(&mut row.ms2, scans, 0.0, f64::INFINITY, p);
-        row.ms2_win.extend(std::iter::repeat_n(i as u8, n));
-    }
-    Some(row)
 }
 
 fn item<T: ArrowPrimitiveType>() -> FieldRef {
@@ -429,27 +303,17 @@ fn list<T: ArrowPrimitiveType>(rows: &[Vec<T::Native>]) -> ArrayRef {
 mod tests {
     use super::*;
 
-    /// Gaussian elution over 40 scans, apex at `apex`.
-    fn elution(apex: f64, scale: f32) -> Vec<f32> {
-        (0..40).map(|i| scale * (-((i as f64 - apex).powi(2)) / 8.0).exp() as f32).collect()
-    }
-
     #[test]
-    fn store_round_trip_and_window() {
-        // Precursors A (500.0) and B (500.5) share one window and elute 4 scans apart.
-        let (a, b) = (elution(18.0, 1e6), elution(22.0, 5e5));
-        let rt = |i: usize| i as f64 * 2.0;
-        let ms1 = (0..40)
-            .map(|i| Scan::new(rt(i), vec![(500.0, a[i]), (500.5, b[i]), (900.0, 1e4)]))
-            .collect();
+    fn snap_and_store_round_trip() {
         // 300.1/300.1001 are one fragment with m/z scatter; 450.0 is a single-scan noise spike.
-        let scans = (0..40)
+        let scans = (0..10)
             .map(|i| {
-                let noise = if i == 7 { 1e5 } else { 0.0 };
                 let mz = if i % 2 == 0 { 300.1 } else { 300.1001 };
-                Scan::new(rt(i) + 0.5, vec![(mz, a[i]), (400.2, b[i]), (450.0, noise)])
+                let noise = if i == 7 { 1e5 } else { 0.0 };
+                Scan::new(i as f64, vec![(mz, 1e6), (450.0, noise)])
             })
             .collect();
+        let ms1 = (0..10).map(|i| Scan::new(i as f64, vec![(500.0, 1e4)])).collect();
         let mut run = Run::sorted(
             ms1,
             vec![
@@ -458,26 +322,16 @@ mod tests {
             ],
         );
         run.snap_tracks(20.0, 2);
-        assert_eq!(run.windows[0].scans[7].peaks.len(), 2, "noise spike dropped");
+        let peaks = &run.windows[0].scans[7].peaks;
+        assert_eq!(peaks.len(), 1, "noise spike dropped");
+        assert!((peaks[0].0 - 300.10005).abs() < 1e-6, "snapped to track centroid");
 
         let path = std::env::temp_dir().join("dquartic_store_test.parquet");
         run.write(&path, HashMap::new()).unwrap();
-        let run = Run::load(&path).unwrap();
-        assert_eq!((run.ms1.len(), run.windows.len()), (40, 1));
-
-        let p = Params { scans: 16, ppm: 0.0, min_points: 3 };
-        let q = Query { precursor_id: "A".into(), mz: 500.0, charge: 2, rt: rt(18) };
-        let row = extract(&run, &q, &p).unwrap();
-        // Centred on scan 18; the 900 m/z peak is outside the co-isolated MS1 range.
-        assert_eq!(row.ms1_rt.len(), 16);
-        assert_eq!(row.ms1_rt[8], rt(18) as f32);
-        assert_eq!(row.ms1.mz, vec![500.0, 500.5]);
-        assert_eq!(row.ms1.int.len(), 2 * 16);
-        assert_eq!(row.ms2.mz.len(), 2);
-        assert_eq!(row.ms2_win, vec![0, 0]);
-        let apex = row.ms2.int[8];
-        assert!((apex - 1e6).abs() / 1e6 < 7e-4, "{apex}");
-        assert!(extract(&run, &Query { mz: 700.0, ..q.clone() }, &p).is_none());
+        let back = Run::load(&path).unwrap();
+        assert_eq!((back.ms1.len(), back.windows.len()), (10, 1), "empty window dropped");
+        let (q, orig) = (back.windows[0].scans[3].peaks[0], run.windows[0].scans[3].peaks[0]);
+        assert!((q.1 - orig.1).abs() / orig.1 < 7e-4 && (q.0 - orig.0).abs() < 1e-4);
         assert_eq!(dequantize(quantize(0.0)), 0.0);
     }
 }

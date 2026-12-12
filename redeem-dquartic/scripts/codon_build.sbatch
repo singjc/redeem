@@ -13,5 +13,5 @@ export PATH=$CARGO_HOME/bin:$PATH
 cd "$W/redeem"
 cargo test -p redeem-dquartic -j 16
 cargo build --release -p redeem-dquartic -j 16
-mkdir -p "$W/bin" && cp "$W/target/release/dquartic-extract" "$W/bin/"
+mkdir -p "$W/bin" && cp "$W/target/release/dquartic" "$W/bin/"
 echo built
