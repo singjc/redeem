@@ -181,7 +181,7 @@ def scatter_panels(xy, rows, title, path):
         ax.set_xticks([])
         ax.set_yticks([])
     fig.suptitle(title, fontsize=14)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
