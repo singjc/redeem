@@ -261,18 +261,25 @@ impl TraceModel {
         let q = x.apply(&self.q)?;
         let k = x.apply(&self.k)?.transpose(1, 2)?;
         let v = x.apply(&self.v)?;
-        let scores = q
+        let mut scores = q
             .matmul(&k)?
             .broadcast_div(&Tensor::new(8f32, b.frag.device())?)?;
+        // fmeta[..., 0] is the library intensity.  Add it to every query's key
+        // score so low-library fragments do not dominate the fragment set.
+        // Empty slots carry zero metadata and therefore receive no positive bias.
+        let library_bias = b.fmeta.narrow(2, 0, 1)?.squeeze(2)?.unsqueeze(1)?;
+        scores = scores.broadcast_add(&library_bias)?;
         let a = nn::ops::softmax(&scores, 2)?;
         let h = a.matmul(&v)?.apply(&self.out)?;
         let h = (h.clone() + h.apply(&self.ff1a)?.gelu()?.apply(&self.ff2a)?)?;
         let q = h.apply(&self.q2)?;
         let k = h.apply(&self.k2)?.transpose(1, 2)?;
         let v = h.apply(&self.v2)?;
-        let scores = q
+        let mut scores = q
             .matmul(&k)?
             .broadcast_div(&Tensor::new(8f32, b.frag.device())?)?;
+        let library_bias = b.fmeta.narrow(2, 0, 1)?.squeeze(2)?.unsqueeze(1)?;
+        scores = scores.broadcast_add(&library_bias)?;
         let a = nn::ops::softmax(&scores, 2)?;
         let h = a.matmul(&v)?.apply(&self.out2)?;
         let h = (h.clone() + h.apply(&self.ff1b)?.gelu()?.apply(&self.ff2b)?)?.mean(1)?;
