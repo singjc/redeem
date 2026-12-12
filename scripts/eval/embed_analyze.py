@@ -121,15 +121,21 @@ def composition(rows, corpus_seq=None):
 def probe(x, y, groups):
     """Linear probe and kNN accuracy: stratified random 5-fold and family-grouped 5-fold."""
     out = {}
+    strat = list(StratifiedKFold(5, shuffle=True, random_state=SEED).split(x, y))
+    grouped = list(GroupKFold(5).split(x, y, groups))
+    # PCA and kNN are fitted on each training fold, so bound them by the smallest one.
+    smallest_train = min(len(train) for train, _ in strat + grouped)
     # PCA(64) keeps the probe fast on 320-d embeddings; low-dim baselines pass through.
-    k = min(64, x.shape[1])
+    k = min(64, x.shape[1], smallest_train)
     lr = make_pipeline(StandardScaler(), PCA(k, random_state=SEED), LogisticRegression(max_iter=1000, C=0.5))
-    knn = make_pipeline(StandardScaler(), PCA(k, random_state=SEED), KNeighborsClassifier(n_neighbors=15))
-    strat = StratifiedKFold(5, shuffle=True, random_state=SEED)
-    gk = GroupKFold(5)
+    knn = make_pipeline(StandardScaler(), PCA(k, random_state=SEED),
+                        KNeighborsClassifier(n_neighbors=min(15, smallest_train)))
     for name, model in (("linear", lr), ("knn15", knn)):
-        out[f"{name}_random"] = cross_val_score(model, x, y, cv=strat, n_jobs=5).mean()
-        out[f"{name}_grouped"] = cross_val_score(model, x, y, cv=gk, groups=groups, n_jobs=5).mean()
+        for split, cv in (("random", strat), ("grouped", grouped)):
+            try:
+                out[f"{name}_{split}"] = cross_val_score(model, x, y, cv=cv, n_jobs=5).mean()
+            except ValueError:  # every fold failed, e.g. a training fold with one class
+                out[f"{name}_{split}"] = np.nan
     return out
 
 
@@ -212,9 +218,10 @@ def dataset_clustering(x, rows, k=15):
     k = min(k, len(z) - 1)
     if k < 1:
         return pd.DataFrame(columns=["dataset", "split", "n", "same", "enrich"])
-    _, idx = NearestNeighbors(n_neighbors=k + 1).fit(z).kneighbors(z)
+    # kneighbors() without X excludes each record by identity, also when vectors tie.
+    _, idx = NearestNeighbors(n_neighbors=k).fit(z).kneighbors()
     ds = rows["dataset"].to_numpy(dtype=object)
-    same = (ds[idx[:, 1:]] == ds[:, None]).mean(1)
+    same = (ds[idx] == ds[:, None]).mean(1)
     share = rows["dataset"].map(rows["dataset"].value_counts(normalize=True)).values
     df = pd.DataFrame({"dataset": ds, "split": rows["split"].to_numpy(dtype=object), "enrich": same / share, "same": same})
     return df.groupby(["dataset", "split"], as_index=False).agg(n=("same", "size"), same=("same", "mean"), enrich=("enrich", "mean"))
@@ -303,6 +310,9 @@ def swap_analysis(out, label, rows):
 def probe_lines(rows, mats, label):
     """Instrument-class separability on records with a known instrument class."""
     known = ~rows["iclass"].isin(["unknown", "other"])
+    # Stratified 5-fold CV needs at least 5 records per class: drop rarer classes.
+    counts = rows.loc[known, "iclass"].value_counts()
+    known &= rows["iclass"].isin(counts[counts >= 5].index)
     y = rows.loc[known, "iclass"].values
     groups = rows.loc[known, "family"].values
     if len(set(y)) < 2 or len(set(groups)) < 5:
@@ -359,6 +369,11 @@ def main():
         "",
     ]
     for label in labels:
+        # Drop this label's assets from an earlier run: a rerun may skip some of them (few
+        # records, SWAP_N=0) and the Trackio uploader would log the stale files as current.
+        for f in os.listdir(report_dir):
+            if re.fullmatch(rf"{re.escape(label)}_((tsne|umap|table)_.*\.png|swap_ms2\.tsv|dataset_clustering\.tsv)", f):
+                os.remove(os.path.join(report_dir, f))
         rows, mats = load(out, label, holdout, vocab)
         n = len(rows)
         md += [f"## {label}", "", f"Records: {n}. Instrument classes: " + ", ".join(
@@ -390,10 +405,14 @@ def main():
                     # Every record may map to instrument id 0 (no known instrument).
                     cells.append(f"{np.median(c):.4f} | {np.quantile(c, 0.05):.4f}" if c.size else "n/a | n/a")
                 md.append(f"| {kind} | " + " | ".join(cells) + " |")
-        rng = np.random.default_rng(SEED)
-        a, b = rng.integers(0, n, 3000), rng.integers(0, n, 3000)
-        ref = cos_rows(mats[("natural", "peptide")][a], mats[("natural", "peptide")][b])
-        md += ["", f"Reference: median cosine between random different records' peptide embeddings = {np.median(ref):.4f}.", ""]
+        if n >= 2:
+            rng = np.random.default_rng(SEED)
+            a = rng.integers(0, n, 3000)
+            b = (a + rng.integers(1, n, 3000)) % n  # never a itself
+            ref = f"{np.median(cos_rows(mats[('natural', 'peptide')][a], mats[('natural', 'peptide')][b])):.4f}"
+        else:
+            ref = "n/a (fewer than two records)"
+        md += ["", f"Reference: median cosine between random different records' peptide embeddings = {ref}.", ""]
 
         # Dataset clustering: seen vs held-out datasets.
         md += [
