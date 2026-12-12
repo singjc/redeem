@@ -38,7 +38,7 @@ features = []
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda", "redeem-tracescore/cuda"]
 svm = ["redeem-classifiers/svm"]
 xgboost = ["redeem-classifiers/xgboost"]
 
