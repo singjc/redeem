@@ -179,6 +179,14 @@ pub struct TraceModel {
     k: Linear,
     v: Linear,
     out: Linear,
+    q2: Linear,
+    k2: Linear,
+    v2: Linear,
+    out2: Linear,
+    ff1a: Linear,
+    ff2a: Linear,
+    ff1b: Linear,
+    ff2b: Linear,
     ms1: Linear,
     context: Linear,
     film: Linear,
@@ -196,7 +204,8 @@ pub fn parameter_count(run_dim: usize, scalar_dim: usize) -> usize {
         + 32
         + linear(32 * RT_BINS, d)
         + linear(5, d)
-        + 4 * linear(d, d)
+        + 8 * linear(d, d)
+        + 4 * (linear(d, 1024) + linear(1024, d))
         + linear(MS1_CHANNELS * RT_BINS, 64)
         + linear(scalar_dim, 64)
         + linear(run_dim, 2 * (d + 64 + 64))
@@ -223,6 +232,14 @@ impl TraceModel {
             k: nn::linear(d, d, vb.pp("k"))?,
             v: nn::linear(d, d, vb.pp("v"))?,
             out: nn::linear(d, d, vb.pp("out"))?,
+            q2: nn::linear(d, d, vb.pp("q2"))?,
+            k2: nn::linear(d, d, vb.pp("k2"))?,
+            v2: nn::linear(d, d, vb.pp("v2"))?,
+            out2: nn::linear(d, d, vb.pp("out2"))?,
+            ff1a: nn::linear(d, 1024, vb.pp("ff1a"))?,
+            ff2a: nn::linear(1024, d, vb.pp("ff2a"))?,
+            ff1b: nn::linear(d, 1024, vb.pp("ff1b"))?,
+            ff2b: nn::linear(1024, d, vb.pp("ff2b"))?,
             ms1: nn::linear(MS1_CHANNELS * RT_BINS, 64, vb.pp("ms1"))?,
             context: nn::linear(scalar_dim, 64, vb.pp("context"))?,
             film: nn::linear(run_dim, 512, vb.pp("film"))?,
@@ -248,7 +265,17 @@ impl TraceModel {
             .matmul(&k)?
             .broadcast_div(&Tensor::new(8f32, b.frag.device())?)?;
         let a = nn::ops::softmax(&scores, 2)?;
-        let h = a.matmul(&v)?.apply(&self.out)?.mean(1)?;
+        let h = a.matmul(&v)?.apply(&self.out)?;
+        let h = (h.clone() + h.apply(&self.ff1a)?.gelu()?.apply(&self.ff2a)?)?;
+        let q = h.apply(&self.q2)?;
+        let k = h.apply(&self.k2)?.transpose(1, 2)?;
+        let v = h.apply(&self.v2)?;
+        let scores = q
+            .matmul(&k)?
+            .broadcast_div(&Tensor::new(8f32, b.frag.device())?)?;
+        let a = nn::ops::softmax(&scores, 2)?;
+        let h = a.matmul(&v)?.apply(&self.out2)?;
+        let h = (h.clone() + h.apply(&self.ff1b)?.gelu()?.apply(&self.ff2b)?)?.mean(1)?;
         let ms = b.ms1.flatten_from(1)?.apply(&self.ms1)?.gelu()?;
         let ctx = b.scalars.apply(&self.context)?.gelu()?;
         let z = Tensor::cat(&[h, ms, ctx], 1)?;
