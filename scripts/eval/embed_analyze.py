@@ -72,8 +72,10 @@ def instrument_class(name):
         return "Orbitrap Astral"
     if "sciex" in n or "tripletof" in n:
         return "SCIEX TOF"
-    if any(k in n for k in ("orbitrap", "exactive", "exploris", "lumos", "ascend")):
+    if any(k in n for k in ("orbitrap", "exactive", "exploris", "lumos", "ascend", "tribrid")):
         return "Orbitrap"
+    if "ion_trap" in n or "ltq" in n:
+        return "ion trap"
     return "other"
 
 
@@ -202,10 +204,10 @@ def dataset_clustering(x, rows, k=15):
     dataset structure. Returned per dataset with its split."""
     z = reduce(x)
     _, idx = NearestNeighbors(n_neighbors=k + 1).fit(z).kneighbors(z)
-    ds = rows["dataset"].values
+    ds = rows["dataset"].to_numpy(dtype=object)
     same = (ds[idx[:, 1:]] == ds[:, None]).mean(1)
     share = rows["dataset"].map(rows["dataset"].value_counts(normalize=True)).values
-    df = pd.DataFrame({"dataset": ds, "split": rows["split"].values, "enrich": same / share, "same": same})
+    df = pd.DataFrame({"dataset": ds, "split": rows["split"].to_numpy(dtype=object), "enrich": same / share, "same": same})
     return df.groupby(["dataset", "split"], as_index=False).agg(n=("same", "size"), same=("same", "mean"), enrich=("enrich", "mean"))
 
 
@@ -288,6 +290,36 @@ def swap_analysis(out, label, rows):
     return res, fn
 
 
+def probe_lines(rows, mats, label):
+    """Instrument-class separability on records with a known instrument class."""
+    known = ~rows["iclass"].isin(["unknown", "other"])
+    y = rows.loc[known, "iclass"].values
+    groups = rows.loc[known, "family"].values
+    if len(set(y)) < 2 or len(set(groups)) < 5:
+        return [f"Instrument-class probe skipped: {len(set(y))} classes, {len(set(groups))} families.", ""]
+    maj = Counter(y).most_common(1)[0][1] / len(y)
+    md = [
+        f"Instrument-class probe on {known.sum()} records with a known instrument "
+        f"({len(set(groups))} families; majority-class rate {maj:.3f}).",
+        "",
+        "| features | linear random | linear family-held-out | kNN random | kNN family-held-out | silhouette |",
+        "|---|---|---|---|---|---|",
+    ]
+    p = probe(composition(rows)[known.values], y, groups)
+    md.append(
+        f"| baseline: length, charge, n_mods | {p['linear_random']:.3f} | {p['linear_grouped']:.3f} | {p['knn15_random']:.3f} | {p['knn15_grouped']:.3f} | - |"
+    )
+    for (mode, kind) in sorted(mats, key=lambda mk: (mk[1], mk[0])):
+        x = mats[(mode, kind)][known.values]
+        p = probe(x, y, groups)
+        sil = silhouette_score(x, y, metric="cosine", sample_size=min(4000, len(y)), random_state=SEED)
+        print(f"{label} probe {kind} {mode}", flush=True)
+        md.append(
+            f"| {kind} ({mode}) | {p['linear_random']:.3f} | {p['linear_grouped']:.3f} | {p['knn15_random']:.3f} | {p['knn15_grouped']:.3f} | {sil:.3f} |"
+        )
+    return md + [""]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
@@ -333,32 +365,7 @@ def main():
         )
         md.append("")
 
-        # Separability on records with a known instrument class.
-        known = ~rows["iclass"].isin(["unknown", "other"])
-        y = rows.loc[known, "iclass"].values
-        groups = rows.loc[known, "family"].values
-        maj = Counter(y).most_common(1)[0][1] / len(y)
-        md += [
-            f"Instrument-class probe on {known.sum()} records with a known instrument "
-            f"({len(set(groups))} families; majority-class rate {maj:.3f}).",
-            "",
-            "| features | linear random | linear family-held-out | kNN random | kNN family-held-out | silhouette |",
-            "|---|---|---|---|---|---|",
-        ]
-        base = composition(rows)[known.values]
-        p = probe(base, y, groups)
-        md.append(
-            f"| baseline: length, charge, n_mods | {p['linear_random']:.3f} | {p['linear_grouped']:.3f} | {p['knn15_random']:.3f} | {p['knn15_grouped']:.3f} | - |"
-        )
-        for (mode, kind) in sorted(mats, key=lambda mk: (mk[1], mk[0])):
-            x = mats[(mode, kind)][known.values]
-            p = probe(x, y, groups)
-            sil = silhouette_score(x, y, metric="cosine", sample_size=min(4000, len(y)), random_state=SEED)
-            print(f"{label} probe {kind} {mode}", flush=True)
-            md.append(
-                f"| {kind} ({mode}) | {p['linear_random']:.3f} | {p['linear_grouped']:.3f} | {p['knn15_random']:.3f} | {p['knn15_grouped']:.3f} | {sil:.3f} |"
-            )
-        md.append("")
+        md += probe_lines(rows, mats, label)
 
         # Movement when context is removed.
         modes = [m for m in ("unknown", "blind") if ("natural", "peptide") in mats and (m, "peptide") in mats]
