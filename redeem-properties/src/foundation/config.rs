@@ -141,6 +141,20 @@ pub struct FoundationConfig {
     /// serialized configs while it is `false`, so legacy checkpoint metadata stays byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub charge_invariant_rt: bool,
+    /// Make CCS (and RT) predictions independent of the acquisition context (NCE, instrument).
+    ///
+    /// In the pair encoder only the MS2 task token carries NCE and instrument. With this flag no
+    /// other token (residues, RT, CCS, global) may attend to it, so the shared trunk and the CCS
+    /// and RT paths never see the acquisition context. The MS2 token and the MS2 specialist,
+    /// which embeds the instrument itself, still do. CCS still sees charge and m/z through its
+    /// own task token. Calibrated CCS is a property of the ion, not the instrument; without the
+    /// flag the CCS head can learn per-instrument offsets that turn into a bias whenever the
+    /// caller's context differs (for example, no instrument given). No parameters are added.
+    ///
+    /// Training YAML path: `model.peptide.acquisition_invariant_ccs: true`. Omitted from
+    /// serialized configs while `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acquisition_invariant_ccs: bool,
     /// Factorized structured instrument context (see `foundation::acquisition_context`).
     ///
     /// When present, instrument id `i` names one (instrument level, activation, FAIMS) context and
@@ -171,6 +185,7 @@ impl Default for FoundationConfig {
             ccs_context_mode: FoundationCcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
             charge_invariant_rt: false,
+            acquisition_invariant_ccs: false,
             instrument_context: None,
         }
     }
@@ -190,6 +205,8 @@ impl FoundationConfig {
         // Context isolation is an attention mask plus zeroed RT context: no parameters.
         left.charge_invariant_rt = false;
         right.charge_invariant_rt = false;
+        left.acquisition_invariant_ccs = false;
+        right.acquisition_invariant_ccs = false;
         left == right
     }
 

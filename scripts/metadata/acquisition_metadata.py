@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import itertools
 import json
 import re
 import subprocess
@@ -325,7 +326,7 @@ def protocol_evidence(text: str, ontology: Ontology) -> dict:
     stated in eV go to `energy_ev`; a bare 'collision energy of 30' is ambiguous and dropped."""
     text = text or ""
     low = text.lower()
-    nces, evs = [], []
+    nces, evs, unitless = [], [], []
     for m in PROTOCOL_NCE_RE.finditer(text):
         values = [n for n in re.findall(r"\d{2}(?:\.\d)?", m.group(2)) if 10 <= float(n) <= 60]
         stated = (m.group(2) + m.group(3)).lower()
@@ -333,6 +334,8 @@ def protocol_evidence(text: str, ontology: Ontology) -> dict:
             evs += values
         elif "normali" in m.group(1).lower() or "nce" in m.group(1).lower() or "%" in stated:
             nces += values
+        else:
+            unitless += values
     for m in PROTOCOL_NCE_BEFORE_RE.finditer(text):
         if 10 <= float(m.group(1)) <= 60:
             nces.append(m.group(1))
@@ -356,6 +359,9 @@ def protocol_evidence(text: str, ontology: Ontology) -> dict:
     return {
         "nce": ";".join(dict.fromkeys(nces)),
         "energy_ev": ";".join(dict.fromkeys(evs)),
+        # No unit in the text; resolve_run reads these as NCE only on Thermo Orbitrap/Astral
+        # analyzers, whose acquisition software sets HCD energy as NCE.
+        "energy_unitless": ";".join(dict.fromkeys(unitless)),
         "activation": [a for a, n in acts.most_common() if n > 0],
         "faims": bool(re.search(r"\bfaims\b", low)),
         "models": sorted(models),
@@ -476,7 +482,7 @@ def majority(counter: Counter, index: int) -> tuple[str, float]:
 
 OUT_COLUMNS = [
     "accession", "role", "raw_file", "rows", "fragment_rows", "instrument_model", "psi_ms", "vendor", "series",
-    "ms2_analyzer",
+    "ms2_analyzer", "ms2_analyzer_source",
     "activation", "mobility", "faims", "nce", "nce_unit", "acquisition",
     "instrument_source", "instrument_confidence", "activation_source", "activation_confidence",
     "nce_source", "acquisition_source", "instrument_candidates", "evidence",
@@ -574,20 +580,24 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
     if not res.model and mentioned:
         if project:
             mentioned = [m for m in mentioned if consistent(m, project)]
-        if len(mentioned) == 1 and mentioned[0].model and not res.model and not res.series:
-            res, inst_src, inst_conf = mentioned[0], "protocol_text", "low"
+        if (len(mentioned) == 1 and mentioned[0].model and not res.model
+                and (not res.series or mentioned[0].model.series == res.series)):
+            # The protocol names one model of the series already known (e.g. timsTOF .d + 'timsTOF SCP').
+            res, inst_src, inst_conf = mentioned[0], inst_src + "+protocol_text" if inst_src else "protocol_text", "low"
     model = res.model
     series = res.series or (model.series if model else "")
     attrs = ontology.series_attrs(series) if series else {}
     vendor = (model.vendor if model else "") or res.vendor or attrs.get("vendor", "")
     analyzer = (model.ms2_analyzer if model else "") or attrs.get("ms2_analyzer", "")
     sd_analyzer = normalize(sd.get("ms2_analyzer", ""))
+    analyzer_src = ""
     if sd_analyzer:
         ev.append(f"sdrf_ms2_analyzer={sd['ms2_analyzer']}")
         for key, val in (("orbitrap", "orbitrap"), ("astral", "astral"), ("ion trap", "ion_trap"),
                          ("linear trap", "ion_trap"), ("time of flight", "tof"), ("tof", "tof")):
             if key in sd_analyzer:
                 analyzer = "astral" if analyzer == "astral" and val == "orbitrap" else val
+                analyzer_src = "sdrf"
                 break
     # Activation.
     act, act_src, act_conf = "", "", ""
@@ -630,6 +640,9 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         nce, unit, nce_src = proto["nce"], "nce", "protocol_text"  # explicitly normalized in the text
     if not nce and proto.get("energy_ev"):
         nce, unit, nce_src = proto["energy_ev"], "ev", "protocol_text"
+    if (not nce and proto.get("energy_unitless") and vendor == "thermo"
+            and analyzer in ("orbitrap", "astral") and act in ("hcd", "ethcd")):
+        nce, unit, nce_src = proto["energy_unitless"], "nce", "protocol_text_thermo_hcd"
     # Acquisition.
     acq, acq_src = "", ""
     for value, src in ((sd.get("acquisition", ""), "sdrf"), (majority(prec + frag, 1)[0], "derived"),
@@ -654,7 +667,8 @@ def resolve_run(ontology, accession, role, raw, sd, prec, frag, project, project
         "accession": accession, "role": role, "raw_file": raw, "rows": sum(prec.values()),
         "fragment_rows": sum(frag.values()),
         "instrument_model": model.model if model else "", "psi_ms": model.psi_ms if model else "",
-        "vendor": vendor, "series": series, "ms2_analyzer": analyzer, "activation": act, "mobility": mobility,
+        "vendor": vendor, "series": series, "ms2_analyzer": analyzer, "ms2_analyzer_source": analyzer_src,
+        "activation": act, "mobility": mobility,
         "faims": faims, "nce": nce, "nce_unit": unit, "acquisition": acq,
         "instrument_source": inst_src, "instrument_confidence": inst_conf,
         "activation_source": act_src, "activation_confidence": act_conf, "nce_source": nce_src,
@@ -882,6 +896,7 @@ def nce_fields(row: dict) -> tuple[str, str, str]:
 
 
 def context_row(key: str, accession: str, row: dict, rows: int) -> dict:
+    row = settle_analyzer(row)
     nce, stepped, ev = nce_fields(row)
     out = {"key": key, "accession": accession, "nce": nce, "nce_stepped": stepped, "collision_energy_ev": ev,
            "instrument_confidence": row.get("instrument_confidence", ""), "rows": str(rows)}
@@ -898,7 +913,7 @@ def accession_consensus(runs: list[dict], threshold: float) -> dict:
     out = {}
     weights = [max(int(r.get("rows") or 0), 1) for r in runs]
     total = sum(weights)
-    for f in CATEGORICAL_FIELDS + ["instrument_confidence"]:
+    for f in CATEGORICAL_FIELDS + ["instrument_confidence", "ms2_analyzer_source"]:
         c = Counter()
         for r, w in zip(runs, weights):
             c[r.get(f, "") or ""] += w
@@ -957,6 +972,17 @@ def distinctive_raw_name(key: str) -> bool:
 
 
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
+MIN_SHARED_RAW_FILES = 3
+
+
+def settle_analyzer(row: dict) -> dict:
+    """On ion-trap/Orbitrap hybrids without an explicit (SDRF) MS2 analyzer, use the analyzer the
+    activation implies (HCD/EThcD read in the Orbitrap, otherwise the ion trap / model default),
+    so only evidenced analyzers produce '|ms2=' context keys."""
+    if row.get("ms2_analyzer_source") == "sdrf" or row.get("series") not in HYBRID_ORBITRAP_SERIES:
+        return row
+    level = row.get("instrument_model") or f"series:{row['series']}"
+    return dict(row, ms2_analyzer=default_analyzer(default_ontology(), level, row.get("activation", "")))
 
 
 def harmonize_activation(row: dict) -> dict:
@@ -994,7 +1020,7 @@ def merge_reanalysed_runs(rows: list[dict]) -> dict:
     for f in ("acquisition", "faims"):
         merged[f] = next((r[f] for r in ordered if r.get(f)), "")
     merged["merged_from"] = f"instrument:{inst['accession']};activation:{act['accession']}"
-    return harmonize_activation(merged)
+    return settle_analyzer(harmonize_activation(merged))
 
 
 def cmd_export(a) -> int:
@@ -1003,22 +1029,35 @@ def cmd_export(a) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     with open(survey / "run_acquisition_metadata.tsv", encoding="utf-8") as fh:
-        runs = list(csv.DictReader(fh, delimiter="\t"))
+        runs = [settle_analyzer(r) for r in csv.DictReader(fh, delimiter="\t")]
     by_acc = defaultdict(list)
     by_key = defaultdict(list)
     for r in runs:
         by_acc[r["accession"]].append(r)
         if r["raw_file"]:
             by_key[r["raw_file"]].append(r)
-    # Run-level table. A distinctive raw-file name in several accessions is one deposited file
-    # reanalysed in several projects; reanalysis projects often list only their own instruments,
-    # so fields are merged from the strongest evidence (see merge_reanalysed_runs). A generic name
-    # reused by independent datasets gets accession-qualified keys ('<pxd>/<run>') only.
+    # Run-level table. A distinctive raw-file name in several accessions that also share other
+    # distinctive names is one deposited file reanalysed in several projects; reanalysis projects
+    # often list only their own instruments, so fields are merged from the strongest evidence
+    # (see merge_reanalysed_runs). Any other reused name gets accession-qualified keys
+    # ('<pxd>/<run>') only.
+    # A distinctive name alone can still coincide ('control_sample_01'); a reanalysis reuses many
+    # files of the original, so a pair of accessions is corroborated only when it shares at least
+    # MIN_SHARED_RAW_FILES distinctive raw-file names.
+    shared = Counter()
+    for key, rs in by_key.items():
+        accs = sorted({r["accession"] for r in rs})
+        if len(accs) > 1 and distinctive_raw_name(key):
+            shared.update(itertools.combinations(accs, 2))
+
+    def same_files(key, accessions):
+        return distinctive_raw_name(key) and all(
+            shared[pair] >= MIN_SHARED_RAW_FILES for pair in itertools.combinations(sorted(accessions), 2))
     context_rows, collisions = [], []
     for key, rs in sorted(by_key.items()):
         signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
         accessions = sorted({r["accession"] for r in rs}, key=accession_number)
-        if len(accessions) > 1 and not distinctive_raw_name(key):
+        if len(accessions) > 1 and not same_files(key, accessions):
             for r in rs:
                 context_rows.append(context_row(f"{r['accession'].lower()}/{key}", r["accession"], r,
                                                 int(r["rows"] or 0)))
@@ -1067,6 +1106,8 @@ def cmd_export(a) -> int:
             how.append("override")
         if row["activation"] in ("hcd", "cid") and row["ms2_analyzer"] == "tof":
             row["activation"] = "beam_cid"
+        if not (sid in overrides and overrides[sid].get("ms2_analyzer")):
+            row = settle_analyzer(dict(row, ms2_analyzer_source=""))
         row.update({"key": f"source:{sid}", "accession": acc, "rows": ""})
         row["context_key"] = context_key(row)
         row["how"] = "+".join(how)

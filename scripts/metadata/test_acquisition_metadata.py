@@ -139,6 +139,27 @@ class Fields(unittest.TestCase):
                             am.Resolution(), am.protocol_evidence("", ONT), {})
         self.assertEqual(cv["faims"], "yes")
 
+    def test_hybrid_analyzer_only_from_evidence(self):
+        empty = am.protocol_evidence("", ONT)
+        elite = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Orbitrap Elite", "DDA", "HCD", ""): 5}),
+                               Counter(), [], am.Resolution(), empty, {})
+        self.assertEqual(am.context_key(am.settle_analyzer(elite)), "Orbitrap Elite|hcd")
+        lumos = am.resolve_run(ONT, "A", "train", "r",
+                               {"instrument": "Orbitrap Fusion Lumos", "ms2_analyzer": "ion trap",
+                                "activation": "CID"}, Counter(), Counter(), [], am.Resolution(), empty, {})
+        self.assertEqual(am.context_key(am.settle_analyzer(lumos)),
+                         "Orbitrap Fusion Lumos|resonance_cid|ms2=ion_trap")
+
+    def test_unitless_protocol_energy_is_nce_only_on_thermo_orbitrap_hcd(self):
+        proto = am.protocol_evidence("HCD fragmentation with stepped collision energy of 25.5, 27 and 30.", ONT)
+        self.assertEqual((proto["nce"], proto["energy_unitless"]), ("", "25.5;27;30"))
+        qe = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("Q Exactive", "DDA", "HCD", ""): 5}),
+                            Counter(), [], am.Resolution(), proto, {})
+        self.assertEqual((qe["nce"], qe["nce_unit"]), ("25.5;27;30", "nce"))
+        tof = am.resolve_run(ONT, "A", "train", "r", {}, Counter({("timsTOF Pro", "DDA", "CID", ""): 5}),
+                             Counter(), [], am.Resolution(), proto, {})
+        self.assertEqual(tof["nce"], "")
+
     def test_dotd_name_hint_survives_stem(self):
         run = am.resolve_run(ONT, "A", "train", am.stem("sample_Slot1-1_1_123.d"), {}, Counter(), Counter(), [],
                              am.Resolution(), am.protocol_evidence("", ONT), {}, raw_name="sample_Slot1-1_1_123.d")
@@ -296,6 +317,15 @@ class Export(unittest.TestCase):
                 dict(base, accession="PXD000002", raw_file="20120611_exq1_run_a", rows="5",
                      instrument_model="timsTOF Pro", series="timstof", vendor="bruker", ms2_analyzer="tof",
                      activation="beam_cid", mobility="tims", nce="20;59", nce_unit="ev"),
+                # Two more shared distinctive files corroborate that PXD000002 reanalyses PXD000001.
+                dict(base, accession="PXD000001", raw_file="20120611_exq1_run_b2", rows="1"),
+                dict(base, accession="PXD000002", raw_file="20120611_exq1_run_b2", rows="1"),
+                dict(base, accession="PXD000001", raw_file="20120611_exq1_run_c3", rows="1"),
+                dict(base, accession="PXD000002", raw_file="20120611_exq1_run_c3", rows="1"),
+                # A distinctive-looking name shared once by otherwise unrelated datasets is a
+                # coincidence, not a reanalysis.
+                dict(base, accession="PXD000001", raw_file="control_sample_01", rows="1", vendor="thermo"),
+                dict(base, accession="PXD000003", raw_file="control_sample_01", rows="1", vendor="bruker"),
                 # A generic name reused by two independent datasets is never merged.
                 dict(base, accession="PXD000001", raw_file="run1", rows="1", instrument_model="Q Exactive",
                      series="q_exactive", vendor="thermo", ms2_analyzer="orbitrap", activation="hcd"),
@@ -319,6 +349,8 @@ class Export(unittest.TestCase):
             self.assertEqual((run_a["instrument_model"], run_a["accession"]),
                              ("Q Exactive HF", "PXD000001;PXD000002"))
             self.assertNotIn("run1", rows)
+            self.assertNotIn("control_sample_01", rows)
+            self.assertEqual(rows["pxd000003/control_sample_01"]["vendor"], "bruker")
             self.assertEqual(rows["pxd000001/run1"]["context_key"], "Q Exactive|hcd")
             self.assertEqual(rows["pxd000002/run1"]["context_key"], "timsTOF Pro|beam_cid")
             self.assertEqual(rows["run_b"]["vendor"], "thermo")
@@ -334,7 +366,7 @@ class Export(unittest.TestCase):
                 audit = {r["key"]: r for r in csv.DictReader(fh, delimiter="\t")}
             self.assertEqual(audit["source:mystery"]["context_key"], "unknown")
             report = json.loads((tmp / "out" / "export_report.json").read_text())
-            self.assertEqual(report["resolved_key_collisions"], 2)
+            self.assertEqual(report["resolved_key_collisions"], 3)
             self.assertEqual(report["unresolved_sources"], [["mystery", ""]])
             vocab = json.loads((tmp / "out" / "acquisition_vocab.json").read_text())
             self.assertEqual(vocab["activation"][0], "unknown")

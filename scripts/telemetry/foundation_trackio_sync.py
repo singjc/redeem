@@ -5,6 +5,8 @@ Reads a training output directory (the `output_file` of `redeem properties train
 
   training_history.tsv        per-epoch train/validation losses (always written)
   validation_metrics.tsv      per-epoch native-unit Validation metrics (always written)
+  validation_metrics_blind.tsv the same metrics with no instrument and no NCE supplied
+                              (opt-in `foundation.blind_validation`), logged as blind/*
   training.yaml               resolved training config (logged as run config)
   telemetry/epoch_NNN.json    opt-in telemetry (`foundation.telemetry` in the train config)
 
@@ -102,6 +104,16 @@ def telemetry_epochs(run_dir: Path) -> dict[int, Path]:
     return found
 
 
+def blind_validation_enabled(run_dir: Path) -> bool:
+    """Whether the run's resolved training config turns on `blind_validation`. Without a readable
+    config, the presence of `validation_metrics_blind.tsv` decides (as before)."""
+    config = run_config(run_dir)
+    if len(config) <= 1:  # only run_dir: no readable training config
+        return True
+    return any(key.rsplit(".", 1)[-1] == "blind_validation" and value is True
+               for key, value in config.items())
+
+
 def run_config(run_dir: Path) -> dict:
     """Flattened `training.yaml`, or `training_config.json` in packaged models."""
     config = {"run_dir": str(run_dir)}
@@ -151,15 +163,16 @@ HISTORY_KEYS = {
 }
 
 
-def scalar_payload(history: dict | None, validation: dict | None) -> dict:
+def scalar_payload(history: dict | None, validation: dict | None, blind: dict | None = None) -> dict:
     payload = {}
     for key, name in HISTORY_KEYS.items():
         value = (history or {}).get(key)
         if value is not None:
             payload[name] = value
-    for key, value in (validation or {}).items():
-        if key != "epoch" and value is not None:
-            payload[f"metrics/{key}"] = value
+    for prefix, metrics in (("metrics", validation), ("blind", blind)):
+        for key, value in (metrics or {}).items():
+            if key != "epoch" and value is not None:
+                payload[f"{prefix}/{key}"] = value
     return payload
 
 
@@ -740,13 +753,20 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
 
     history = read_tsv(run_dir / "training_history.tsv")
     validation = read_tsv(run_dir / "validation_metrics.tsv")
+    blind = read_tsv(run_dir / "validation_metrics_blind.tsv")
     telemetry = telemetry_epochs(run_dir)
     # An epoch's history row precedes its validation row and telemetry file; wait for the
     # validation row so a curve is never logged half-filled. Runs from before
     # `validation_metrics.tsv` existed (or packaged models) log their history alone.
+    # The blind row (opt-in) follows the validation row; wait for it too while blind validation
+    # is on. A stale file from an earlier run segment is ignored once the config turns it off.
     has_validation = (run_dir / "validation_metrics.tsv").exists()
+    has_blind = (run_dir / "validation_metrics_blind.tsv").exists() and blind_validation_enabled(run_dir)
+    if not has_blind:
+        blind = {}
     ready_scalars = sorted(e for e in history
-                           if (e in validation or not has_validation) and e not in scalars_done)
+                           if (e in validation or not has_validation)
+                           and (e in blind or not has_blind) and e not in scalars_done)
     ready_telemetry = sorted(e for e in telemetry if e not in telemetry_done)
     if not ready_scalars and not ready_telemetry:
         return 0
@@ -766,7 +786,8 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
             all_telemetry = sorted(telemetry)
             for epoch in sorted(set(ready_scalars) | set(ready_telemetry)):
                 if epoch in ready_scalars:
-                    trackio.log(scalar_payload(history.get(epoch), validation.get(epoch)), step=epoch)
+                    trackio.log(scalar_payload(history.get(epoch), validation.get(epoch), blind.get(epoch)),
+                                step=epoch)
                     scalars_done.add(epoch)
                 if epoch in ready_telemetry:
                     earlier = [e for e in all_telemetry if e < epoch]

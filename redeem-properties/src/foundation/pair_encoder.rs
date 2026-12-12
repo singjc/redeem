@@ -623,10 +623,20 @@ impl ProductionPairEncoder {
     /// strictly per `(i, j)`, so this mask alone keeps the RT token, global token, residue
     /// tokens and their pair rows free of charge, m/z, NCE and instrument.
     fn context_isolation_bias(&self, device: &candle_core::Device) -> Result<Option<Tensor>> {
-        if !self.config.charge_invariant_rt {
+        if !self.config.charge_invariant_rt && !self.config.acquisition_invariant_ccs {
             return Ok(None);
         }
-        context_isolation_bias(TASK_COUNT + self.config.max_sequence_len, device).map(Some)
+        let tokens = TASK_COUNT + self.config.max_sequence_len;
+        Tensor::from_vec(
+            isolation_bias_values(
+                tokens,
+                self.config.charge_invariant_rt,
+                self.config.acquisition_invariant_ccs,
+            ),
+            (tokens, tokens),
+            device,
+        )
+        .map(Some)
     }
 
     fn encode_residues(
@@ -1397,29 +1407,42 @@ impl PairAwareMobilitySpecialist {
     }
 }
 
-/// Additive attention bias that blocks every non-context query from the CCS and MS2 task keys.
-pub(crate) fn context_isolation_bias(
-    tokens: usize,
-    device: &candle_core::Device,
-) -> Result<Tensor> {
-    Tensor::from_vec(
-        context_isolation_bias_values(tokens),
-        (tokens, tokens),
-        device,
-    )
+/// Charge-invariant-RT-only attention bias: every non-context query is blocked from the CCS
+/// and MS2 task keys. Used by the ONNX export (which refuses `acquisition_invariant_ccs`).
+pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
+    isolation_bias_values(tokens, true, false)
 }
 
-/// Row-major `[tokens, tokens]` values for [`context_isolation_bias`]; shared with ONNX export.
-pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
+/// Row-major `[tokens, tokens]` attention bias for the context-isolation flags (shared with
+/// ONNX export). `charge_invariant_rt`: queries other than the CCS/MS2 tokens may not attend
+/// to the CCS/MS2 keys. `acquisition_invariant_ccs`: queries other than the MS2 token may not
+/// attend to the MS2 key, the only token that carries NCE and instrument.
+pub(crate) fn isolation_bias_values(
+    tokens: usize,
+    charge_invariant_rt: bool,
+    acquisition_invariant_ccs: bool,
+) -> Vec<f32> {
     let mut values = vec![0.0f32; tokens * tokens];
     for query in 0..tokens {
-        if query == TASK_CCS || query == TASK_MS2 {
-            continue;
+        if charge_invariant_rt && query != TASK_CCS && query != TASK_MS2 {
+            values[query * tokens + TASK_CCS] = -10_000.0;
+            values[query * tokens + TASK_MS2] = -10_000.0;
         }
-        values[query * tokens + TASK_CCS] = -10_000.0;
-        values[query * tokens + TASK_MS2] = -10_000.0;
+        if acquisition_invariant_ccs && query != TASK_MS2 {
+            values[query * tokens + TASK_MS2] = -10_000.0;
+        }
     }
     values
+}
+
+/// `context` with NCE and instrument hidden (zero values, zero presence); charge and m/z kept.
+fn acquisition_free_context(context: &PrecursorContextBatch) -> Result<PrecursorContextBatch> {
+    let mut free = context.clone();
+    free.nce = context.nce.zeros_like()?;
+    free.nce_present = context.nce_present.zeros_like()?;
+    free.instrument_ids = context.instrument_ids.zeros_like()?;
+    free.instrument_present = context.instrument_present.zeros_like()?;
+    Ok(free)
 }
 
 fn specialist_scalar_context(context: &PrecursorContextBatch) -> Result<Tensor> {
@@ -1858,8 +1881,20 @@ impl PairTaskPeptideModel {
         Option<PairTaskAuxiliaryPredictions>,
     )> {
         let representation = self.encoder.forward_t(batch, context, train)?;
+        // Acquisition-invariant CCS: the RT and CCS paths read a context with NCE and instrument
+        // hidden (the trunk is already isolated by the attention mask); MS2 keeps `context`.
+        let acquisition_free = self
+            .config
+            .acquisition_invariant_ccs
+            .then(|| acquisition_free_context(context))
+            .transpose()?;
+        let property_context = acquisition_free.as_ref().unwrap_or(context);
         let rt = if let Some(specialist) = &self.rt_specialist {
-            specialist.forward(&representation, context, self.config.charge_invariant_rt)?
+            specialist.forward(
+                &representation,
+                property_context,
+                self.config.charge_invariant_rt,
+            )?
         } else {
             self.rt_head_output.forward(
                 &self
@@ -1893,7 +1928,7 @@ impl PairTaskPeptideModel {
         let legacy_ccs = if let Some(physics_baseline) = &self.config.ccs_physics_baseline {
             let baseline = standardized_ccs_physics_baseline(
                 &representation.foundation,
-                context,
+                property_context,
                 physics_baseline,
             )?;
             (&baseline + &ccs_residual)?
@@ -1901,7 +1936,12 @@ impl PairTaskPeptideModel {
             ccs_residual
         };
         let (ccs, conformation_proxy) = if let Some(specialist) = &self.mobility_specialist {
-            specialist.forward_with_proxy_t(&representation, context, train, need_auxiliary)?
+            specialist.forward_with_proxy_t(
+                &representation,
+                property_context,
+                train,
+                need_auxiliary,
+            )?
         } else {
             (legacy_ccs, None)
         };
@@ -2451,6 +2491,85 @@ mod tests {
                 leaky_rt > 1.0e-5,
                 "default model is expected to leak context into RT (moved {leaky_rt})"
             );
+        }
+        Ok(())
+    }
+
+    /// Max |RT|, |CCS| and |MS2| change when only NCE and instrument change (charge and m/z fixed).
+    fn acquisition_sensitivity(
+        acquisition_invariant_ccs: bool,
+        specialists: FoundationSpecialistConfig,
+    ) -> Result<(f32, f32, f32)> {
+        let device = Device::Cpu;
+        let mut config = smoke_config();
+        config.acquisition_invariant_ccs = acquisition_invariant_ccs;
+        let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
+        let peptides = [
+            PeptidoformInput::unmodified("PEPTIDEK"),
+            PeptidoformInput::unmodified("ACDKLMNPQR"),
+        ];
+        let batch = featurizer.featurize(&peptides, &device)?;
+        let mut blind = PrecursorContextBatch::unknown(2, &device)?;
+        blind.charge = Tensor::new(&[2.0f32, 3.0], &device)?;
+        blind.charge_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        blind.precursor_mz = Tensor::new(&[465.0f32, 390.0], &device)?;
+        blind.precursor_mz_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        let mut known = blind.clone();
+        known.nce = Tensor::new(&[28.0f32, 30.0], &device)?;
+        known.nce_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        known.instrument_ids = Tensor::new(&[3u32, 5], &device)?;
+        known.instrument_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let model = PairTaskPeptideModel::new(config, specialists, false, vb)?;
+        let without = model.forward_t(&batch, &blind, false)?;
+        let with = model.forward_t(&batch, &known, false)?;
+        let max_abs = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+        };
+        Ok((
+            max_abs(&without.rt, &with.rt)?,
+            max_abs(&without.ccs, &with.ccs)?,
+            max_abs(&without.ms2, &with.ms2)?,
+        ))
+    }
+
+    #[test]
+    fn acquisition_invariant_ccs_ignores_nce_and_instrument_but_ms2_does_not() -> Result<()> {
+        for specialists in [
+            FoundationSpecialistConfig::default(),
+            FoundationSpecialistConfig {
+                enabled: false,
+                ..FoundationSpecialistConfig::default()
+            },
+        ] {
+            let (rt, ccs, ms2) = acquisition_sensitivity(true, specialists.clone())?;
+            assert!(rt <= 1.0e-6, "RT moved by {rt}");
+            assert!(ccs <= 1.0e-6, "acquisition-invariant CCS moved by {ccs}");
+            assert!(
+                ms2 > 1.0e-5,
+                "MS2 must still see NCE/instrument, moved {ms2}"
+            );
+            let (_, leaky_ccs, _) = acquisition_sensitivity(false, specialists)?;
+            assert!(
+                leaky_ccs > 1.0e-5,
+                "default model is expected to leak acquisition context into CCS (moved {leaky_ccs})"
+            );
+        }
+        let tokens = TASK_COUNT + 3;
+        let values = isolation_bias_values(tokens, false, true);
+        for query in 0..tokens {
+            for key in 0..tokens {
+                let blocked = key == TASK_MS2 && query != TASK_MS2;
+                let expected = if blocked { -10_000.0 } else { 0.0 };
+                assert_eq!(values[query * tokens + key], expected, "q={query} k={key}");
+            }
+        }
+        // Both flags: the union of the two masks.
+        let both = isolation_bias_values(tokens, true, true);
+        let rt_only = isolation_bias_values(tokens, true, false);
+        for (index, value) in both.iter().enumerate() {
+            assert_eq!(*value, rt_only[index].min(values[index]), "index {index}");
         }
         Ok(())
     }

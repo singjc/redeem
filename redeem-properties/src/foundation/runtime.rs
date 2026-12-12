@@ -233,6 +233,7 @@ impl FoundationModelConfig {
     pub fn warm_start_compatible_with(&self, saved: &Self) -> bool {
         let mut saved = saved.clone();
         saved.peptide.charge_invariant_rt = self.peptide.charge_invariant_rt;
+        saved.peptide.acquisition_invariant_ccs = self.peptide.acquisition_invariant_ccs;
         saved == *self
     }
 
@@ -247,6 +248,13 @@ impl FoundationModelConfig {
         {
             anyhow::bail!(
                 "peptide.charge_invariant_rt is implemented only for the residue_pair_task_tokens backbone"
+            );
+        }
+        if self.peptide.acquisition_invariant_ccs
+            && self.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens
+        {
+            anyhow::bail!(
+                "peptide.acquisition_invariant_ccs is implemented only for the residue_pair_task_tokens backbone"
             );
         }
         Ok(())
@@ -1339,6 +1347,14 @@ impl FoundationModelExport for FoundationModel {
         {
             return Err(candle_onnx_export::Error::InvalidGraph(
                 "Foundation ONNX export requires RT, CCS, and MS2 specialists".to_string(),
+            ));
+        }
+        if self.config.peptide.acquisition_invariant_ccs {
+            // The graph would need the MS2-key attention mask and the acquisition-free RT/CCS
+            // specialist context; refuse rather than export a model with different semantics.
+            return Err(candle_onnx_export::Error::InvalidGraph(
+                "Foundation ONNX export does not implement peptide.acquisition_invariant_ccs yet"
+                    .to_string(),
             ));
         }
         export_foundation_forward_graph(context)
