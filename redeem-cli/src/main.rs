@@ -271,6 +271,13 @@ fn main() -> Result<()> {
                         ),
                 )
         )
+        .subcommand(
+            Command::new("tracescore")
+                .about("Train, evaluate, or export the TraceScore model")
+                .subcommand(Command::new("train"))
+                .subcommand(Command::new("eval"))
+                .subcommand(Command::new("export"))
+        )
         .help_template(
             "{usage-heading} {usage}\n\n\
              {about-with-newline}\n\
@@ -280,7 +287,7 @@ fn main() -> Result<()> {
         .get_matches();
 
     match matches.subcommand() {
-        Some(("trace", sub_m)) => handle_trace(sub_m),
+        Some(("tracescore", sub_m)) => handle_tracescore(sub_m),
         Some(("properties", sub_m)) => handle_properties(sub_m),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
         Some(("classifiers", sub_m)) => handle_classifiers(sub_m),
@@ -288,15 +295,12 @@ fn main() -> Result<()> {
     }
 }
 
-fn handle_trace(matches: &ArgMatches) -> Result<()> {
+fn handle_tracescore(matches: &ArgMatches) -> Result<()> {
     match matches.subcommand() {
-        Some(("inspect", m)) => {
-            let path = m.get_one::<PathBuf>("dump").unwrap();
-            let dump = redeem_properties::trace::V1Dump::open(path)?;
-            println!("v1 dump: {} records, {} features per record", dump.records, 272);
-            Ok(())
-        }
-        _ => anyhow::bail!("trace subcommand required"),
+        Some(("train", _)) => redeem_cli::tracescore::train::run(),
+        Some(("eval", _)) => redeem_cli::tracescore::eval::run(),
+        Some(("export", _)) => redeem_cli::tracescore::export::run(),
+        _ => anyhow::bail!("tracescore train, eval, or export is required"),
     }
 }
 
