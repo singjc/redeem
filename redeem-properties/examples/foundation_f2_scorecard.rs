@@ -205,9 +205,11 @@ impl Ablation {
                 return;
             }
             Ablation::Unknown => {
+                // What `PredictionInput::unmodified(seq)` + charge sends: no measured m/z either.
                 r.context.instrument_id = Some(0);
                 r.context.instrument_name = None;
                 r.context.nce = None;
+                r.context.precursor_mz = None;
                 return;
             }
             Ablation::Series => &["instrument_model"],
@@ -547,8 +549,10 @@ fn score(args: &[String]) -> Result<()> {
         println!("#checkpoint\t{label}\t{ckpt}\t{objective:?}");
         // Structured-context checkpoints read context keys; free-text ones keep corpus labels.
         let use_context = model.config().peptide.instrument_context.is_some();
+        // `unknown` clears everything the acquisition table supplies, so only other modes need it.
+        let needs_acquisition = use_context && ablations.iter().any(|&m| m != Ablation::Unknown);
         anyhow::ensure!(
-            !use_context || l.acquisition.is_some(),
+            !needs_acquisition || l.acquisition.is_some(),
             "{label} was trained with structured acquisition context: set F2_ACQ_CONTEXT or corpus.acquisition_context"
         );
         if use_context {
@@ -592,19 +596,21 @@ fn score(args: &[String]) -> Result<()> {
                     let mut records: Vec<_> = chunk
                         .iter()
                         .map(|&i| match use_context {
-                            true => with_acquisition_context(&l, i).expect("checked above"),
+                            // Absent only for `unknown`-only runs (guarded above).
+                            true => with_acquisition_context(&l, i)
+                                .unwrap_or_else(|| l.corpus.records[i].clone()),
                             false => l.corpus.records[i].clone(),
                         })
                         .collect();
                     if use_context {
+                        // The exact context key the record was trained with. Not
+                        // `instrument_id_for_name`: its inference alias maps a bare key with
+                        // unknown activation to the default-activation (e.g. HCD) context.
                         for r in &mut records {
-                            r.context.instrument_id = Some(
-                                r.context
-                                    .instrument_name
-                                    .as_deref()
-                                    .and_then(|n| model.instrument_id_for_name(n))
-                                    .unwrap_or(0),
-                            );
+                            r.context.instrument_id = Some(model_instrument_id(
+                                model.instrument_names(),
+                                r.context.instrument_name.as_deref(),
+                            ));
                         }
                     } else if instrument_map.is_some() {
                         for r in &mut records {
@@ -826,6 +832,7 @@ fn self_test() {
     };
     base.context.instrument_id = Some(4);
     base.context.nce = Some(27.0);
+    base.context.precursor_mz = Some(465.2);
     let ablated = |mode: Ablation| {
         let mut r = base.clone();
         mode.apply(&mut r, Some(&spec));
@@ -836,6 +843,19 @@ fn self_test() {
     assert_eq!(ablated(Ablation::Series), (Some(3), Some(27.0)));
     assert_eq!(ablated(Ablation::Vendor), (Some(2), Some(27.0)));
     assert_eq!(ablated(Ablation::Unknown), (Some(0), None));
+    let mut unknown = base.clone();
+    Ablation::Unknown.apply(&mut unknown, Some(&spec));
+    assert_eq!(unknown.context.precursor_mz, None);
+    let mut no_nce = base.clone();
+    Ablation::NoNce.apply(&mut no_nce, Some(&spec));
+    assert_eq!(no_nce.context.precursor_mz, Some(465.2));
+    // Context keys resolve exactly; no inference alias (bare model -> default activation).
+    let keys = vec![
+        "unknown".to_string(),
+        "Orbitrap Fusion Lumos".to_string(),
+        "Orbitrap Fusion Lumos|hcd".to_string(),
+    ];
+    assert_eq!(model_instrument_id(&keys, Some("Orbitrap Fusion Lumos")), 1);
     std::env::set_var("F2_CONTEXT_ABLATION", "full, unknown,no_nce");
     assert_eq!(
         context_ablations().unwrap(),
