@@ -30,6 +30,14 @@ pub struct FoundationCorruptionConfig {
     /// Probability of replacing a record's instrument context with `unknown` outright.
     #[serde(skip_serializing_if = "is_zero")]
     pub instrument_unknown_probability: f32,
+    /// Probability of hiding a record's NCE (`nce_present = 0`), independent of the instrument,
+    /// so the heads also learn to predict when callers know the instrument but not the energy.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub nce_drop_probability: f32,
+    /// Probability of a fully blind view: instrument `unknown` AND NCE hidden, i.e. what a caller
+    /// supplying only the peptide and charge sends. Works without a structured context too.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub blind_probability: f32,
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -43,6 +51,8 @@ impl Default for FoundationCorruptionConfig {
             chemistry_mask_probability: 0.15,
             instrument_coarsen_probability: 0.0,
             instrument_unknown_probability: 0.0,
+            nce_drop_probability: 0.0,
+            blind_probability: 0.0,
         }
     }
 }
@@ -63,6 +73,8 @@ impl FoundationCorruptionConfig {
             || !(0.0..=1.0).contains(&self.chemistry_mask_probability)
             || !(0.0..1.0).contains(&self.instrument_coarsen_probability)
             || !(0.0..=1.0).contains(&self.instrument_unknown_probability)
+            || !(0.0..=1.0).contains(&self.nce_drop_probability)
+            || !(0.0..=1.0).contains(&self.blind_probability)
         {
             candle_core::bail!("foundation corruption probabilities must be in [0, 1]");
         }
@@ -314,21 +326,26 @@ impl FoundationCollator {
                 }
             })
             .collect();
+        let (instrument_ids, nce_hidden) = self.acquisition_context_with_dropout(records, seed);
         let nce: Vec<f32> = records
             .iter()
-            .map(|record| record.context.nce.unwrap_or(0.0))
+            .zip(&nce_hidden)
+            .map(|(record, &hidden)| match hidden {
+                true => 0.0,
+                false => record.context.nce.unwrap_or(0.0),
+            })
             .collect();
         let nce_present: Vec<f32> = records
             .iter()
-            .map(|record| {
-                if record.context.nce.is_some() {
+            .zip(&nce_hidden)
+            .map(|(record, &hidden)| {
+                if record.context.nce.is_some() && !hidden {
                     1.0
                 } else {
                     0.0
                 }
             })
             .collect();
-        let instrument_ids = self.instrument_ids_with_dropout(records, seed);
         let instrument_present: Vec<f32> = instrument_ids
             .iter()
             .map(|&id| if id > 0 { 1.0 } else { 0.0 })
@@ -344,6 +361,36 @@ impl FoundationCollator {
                 .to_dtype(DType::U32)?,
             instrument_present: Tensor::from_vec(instrument_present, records.len(), device)?,
         })
+    }
+
+    /// Instrument ids (clamped to the vocabulary, with hierarchical instrument-context dropout)
+    /// and per-record "NCE hidden" flags for training views. Blind views hide both. Each draw has
+    /// its own RNG stream, independent of residue/chemistry corruption, so enabling NCE or blind
+    /// dropout leaves the instrument dropout pattern of existing configs unchanged.
+    fn acquisition_context_with_dropout(
+        &self,
+        records: &[FoundationTrainingRecord],
+        seed: u64,
+    ) -> (Vec<u32>, Vec<bool>) {
+        let corruption = self.config.corruption;
+        let mut ids = self.instrument_ids_with_dropout(records, seed);
+        let mut blind_rng = DeterministicRng::new(seed ^ 0x6a09_e667_f3bc_c908);
+        let mut nce_rng = DeterministicRng::new(seed ^ 0xbb67_ae85_84ca_a73b);
+        let mut hidden = vec![false; records.len()];
+        for (id, hide) in ids.iter_mut().zip(&mut hidden) {
+            if corruption.blind_probability > 0.0
+                && draw_hits(blind_rng.next_f32(), corruption.blind_probability)
+            {
+                *id = 0;
+                *hide = true;
+            }
+            if corruption.nce_drop_probability > 0.0
+                && draw_hits(nce_rng.next_f32(), corruption.nce_drop_probability)
+            {
+                *hide = true;
+            }
+        }
+        (ids, hidden)
     }
 
     /// Instrument ids clamped to the vocabulary, with hierarchical instrument-context dropout for
@@ -370,7 +417,7 @@ impl FoundationCollator {
             .map(|record| {
                 let mut id = record.context.instrument_id.unwrap_or(0).min(max_id);
                 if let Some(parents) = parents {
-                    if rng.next_f32() < corruption.instrument_unknown_probability {
+                    if draw_hits(rng.next_f32(), corruption.instrument_unknown_probability) {
                         id = 0;
                     }
                     while id != 0 && rng.next_f32() < corruption.instrument_coarsen_probability {
@@ -470,6 +517,13 @@ fn mean_atom_features(batch: &FoundationBatch) -> Result<Tensor> {
     sums.broadcast_div(&denominator)
 }
 
+/// Whether a uniform draw in `[0, 1]` falls under probability `p`. The draw is always taken by
+/// the caller, so RNG streams are identical for every `p`; `p >= 1` always hits even when the
+/// draw is exactly 1.0, which `draw < p` would miss.
+fn draw_hits(draw: f32, p: f32) -> bool {
+    p >= 1.0 || draw < p
+}
+
 /// Tiny deterministic PRNG used to make corruption reproducible without adding
 /// another crate dependency to `redeem-properties`.
 #[derive(Debug, Clone, Copy)]
@@ -493,6 +547,8 @@ impl DeterministicRng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    /// Uniform in `[0, 1]` inclusive: compare with [`draw_hits`], not `<`, so probability 1
+    /// always hits.
     fn next_f32(&mut self) -> f32 {
         let value = (self.next_u64() >> 40) as u32;
         value as f32 / ((1u32 << 24) - 1) as f32
@@ -636,7 +692,7 @@ mod tests {
         // unknown <- unknown|hcd <- vendor <- series <- model
         crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
             component_names: vec![
-                "model".into(),
+                "instrument_model".into(),
                 "series".into(),
                 "vendor".into(),
                 "activation".into(),
@@ -655,6 +711,19 @@ mod tests {
     }
 
     fn dropout_ids(coarsen: f32, unknown: f32, spec: bool) -> Vec<u32> {
+        dropout_context(
+            FoundationCorruptionConfig {
+                instrument_coarsen_probability: coarsen,
+                instrument_unknown_probability: unknown,
+                ..FoundationCorruptionConfig::default()
+            },
+            spec,
+        )
+        .0
+    }
+
+    /// (instrument ids, nce_present) for 400 copies of a model-level record with NCE 27.
+    fn dropout_context(corruption: FoundationCorruptionConfig, spec: bool) -> (Vec<u32>, Vec<f32>) {
         let config = FoundationConfig {
             max_sequence_len: 12,
             transformer_layers: 1,
@@ -665,12 +734,7 @@ mod tests {
         let collator = FoundationCollator::new(
             config,
             FoundationCollatorConfig {
-                corruption: FoundationCorruptionConfig {
-                    residue_mask_probability: 0.0,
-                    chemistry_mask_probability: 0.0,
-                    instrument_coarsen_probability: coarsen,
-                    instrument_unknown_probability: unknown,
-                },
+                corruption: corruption.instrument_only(),
                 ..FoundationCollatorConfig::default()
             },
         )
@@ -683,6 +747,7 @@ mod tests {
             observed_spectrum_peaks: Vec::new(),
             context: TrainingContext {
                 instrument_id: Some(4),
+                nce: Some(27.0),
                 ..TrainingContext::default()
             },
             run_id: None,
@@ -694,7 +759,71 @@ mod tests {
         for (id, p) in ids.iter().zip(&present) {
             assert_eq!(*p, if *id > 0 { 1.0 } else { 0.0 });
         }
-        ids
+        let nce = batch.context.nce.to_vec1::<f32>().unwrap();
+        let nce_present = batch.context.nce_present.to_vec1::<f32>().unwrap();
+        for (v, p) in nce.iter().zip(&nce_present) {
+            assert_eq!(*v, if *p > 0.0 { 27.0 } else { 0.0 });
+        }
+        (ids, nce_present)
+    }
+
+    #[test]
+    fn nce_and_blind_dropout() {
+        let none = FoundationCorruptionConfig::default();
+        let (ids, nce) = dropout_context(none, true);
+        assert!(ids.iter().all(|&id| id == 4) && nce.iter().all(|&p| p == 1.0));
+        // NCE dropout hides only the energy.
+        let (ids, nce) = dropout_context(
+            FoundationCorruptionConfig {
+                nce_drop_probability: 0.5,
+                ..none
+            },
+            true,
+        );
+        let hidden = nce.iter().filter(|&&p| p == 0.0).count();
+        assert!(
+            ids.iter().all(|&id| id == 4) && (150..250).contains(&hidden),
+            "{hidden}"
+        );
+        // Blind views hide both, also without a structured context spec.
+        for spec in [true, false] {
+            let (ids, nce) = dropout_context(
+                FoundationCorruptionConfig {
+                    blind_probability: 0.3,
+                    ..none
+                },
+                spec,
+            );
+            let blind = ids.iter().filter(|&&id| id == 0).count();
+            assert!((80..160).contains(&blind), "{blind}");
+            for (id, p) in ids.iter().zip(&nce) {
+                assert_eq!(*id == 0, *p == 0.0);
+            }
+        }
+        // Probability 1 always hides, even for a draw of exactly 1.0.
+        assert!(draw_hits(1.0, 1.0) && !draw_hits(1.0, 0.999) && draw_hits(0.5, 0.6));
+        let (ids, nce) = dropout_context(
+            FoundationCorruptionConfig {
+                blind_probability: 1.0,
+                nce_drop_probability: 1.0,
+                ..none
+            },
+            true,
+        );
+        assert!(ids.iter().all(|&id| id == 0) && nce.iter().all(|&p| p == 0.0));
+        // Adding NCE/blind dropout leaves the instrument-dropout stream unchanged.
+        let base = FoundationCorruptionConfig {
+            instrument_coarsen_probability: 0.5,
+            ..none
+        };
+        let with_nce = FoundationCorruptionConfig {
+            nce_drop_probability: 0.5,
+            ..base
+        };
+        assert_eq!(
+            dropout_context(base, true).0,
+            dropout_context(with_nce, true).0
+        );
     }
 
     #[test]

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import itertools
 import json
 import re
 import subprocess
@@ -971,6 +972,7 @@ def distinctive_raw_name(key: str) -> bool:
 
 
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
+MIN_SHARED_RAW_FILES = 3
 
 
 def settle_analyzer(row: dict) -> dict:
@@ -1034,15 +1036,28 @@ def cmd_export(a) -> int:
         by_acc[r["accession"]].append(r)
         if r["raw_file"]:
             by_key[r["raw_file"]].append(r)
-    # Run-level table. A distinctive raw-file name in several accessions is one deposited file
-    # reanalysed in several projects; reanalysis projects often list only their own instruments,
-    # so fields are merged from the strongest evidence (see merge_reanalysed_runs). A generic name
-    # reused by independent datasets gets accession-qualified keys ('<pxd>/<run>') only.
+    # Run-level table. A distinctive raw-file name in several accessions that also share other
+    # distinctive names is one deposited file reanalysed in several projects; reanalysis projects
+    # often list only their own instruments, so fields are merged from the strongest evidence
+    # (see merge_reanalysed_runs). Any other reused name gets accession-qualified keys
+    # ('<pxd>/<run>') only.
+    # A distinctive name alone can still coincide ('control_sample_01'); a reanalysis reuses many
+    # files of the original, so a pair of accessions is corroborated only when it shares at least
+    # MIN_SHARED_RAW_FILES distinctive raw-file names.
+    shared = Counter()
+    for key, rs in by_key.items():
+        accs = sorted({r["accession"] for r in rs})
+        if len(accs) > 1 and distinctive_raw_name(key):
+            shared.update(itertools.combinations(accs, 2))
+
+    def same_files(key, accessions):
+        return distinctive_raw_name(key) and all(
+            shared[pair] >= MIN_SHARED_RAW_FILES for pair in itertools.combinations(sorted(accessions), 2))
     context_rows, collisions = [], []
     for key, rs in sorted(by_key.items()):
         signatures = {tuple(r[f] for f in CATEGORICAL_FIELDS + ["nce"]) for r in rs}
         accessions = sorted({r["accession"] for r in rs}, key=accession_number)
-        if len(accessions) > 1 and not distinctive_raw_name(key):
+        if len(accessions) > 1 and not same_files(key, accessions):
             for r in rs:
                 context_rows.append(context_row(f"{r['accession'].lower()}/{key}", r["accession"], r,
                                                 int(r["rows"] or 0)))

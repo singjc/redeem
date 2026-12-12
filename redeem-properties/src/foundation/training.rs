@@ -4,13 +4,14 @@
 //! random initialization (or optional same-architecture warm start), one optimizer,
 //! TRAIN-only normalization, Validation-only early stopping, and one checkpoint format.
 
+use super::acquisition_context::pride_accession;
 use super::auxiliary_supervision::{
     chemistry_summary_targets, conformation_proxy_targets_v0520, masked_bce_with_logits,
     masked_mse, pair_interaction_targets,
 };
 use super::causal::foundation_causal_sequence_mean_nlls;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
-use super::corpus::{load_foundation_corpus, FoundationCorpusConfig};
+use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
 use super::epoch_sampling::{FoundationEpochSampler, FoundationEpochSamplingConfig};
@@ -138,6 +139,22 @@ pub struct FoundationTrainingConfig {
     /// `None` = uniform shuffle of every TRAIN record (all historical runs).
     #[serde(default)]
     pub epoch_sampling: Option<FoundationEpochSamplingConfig>,
+    /// PRIDE accessions (`PXD…`) whose records are removed from TRAIN, so their Validation
+    /// records measure unseen datasets (and, under the sequence split, unseen peptides). The
+    /// accession is read from each source's id/path. Empty = no holdout (all historical runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holdout_accessions: Vec<String>,
+    /// Opt-in: each epoch also evaluates Validation blind (no instrument, no NCE: what a caller
+    /// that only knows the peptide and charge sends) into `validation_metrics_blind.tsv`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind_validation: bool,
+    /// Opt-in: with `max_validation_batches`, the per-epoch native-unit metrics (and blind
+    /// metrics) use `max_validation_batches * batch_size` Validation records spread evenly over
+    /// the whole partition instead of its first records. Validation is in corpus order, so the
+    /// historical prefix covers only the first one or two sources (e.g. `openswath_finetuning`).
+    /// The validation loss keeps the historical prefix. `false` = historical behaviour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spread_validation_metrics: bool,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -205,6 +222,9 @@ impl Default for FoundationTrainingConfig {
             term_gradient_probe_every: None,
             telemetry: None,
             epoch_sampling: None,
+            holdout_accessions: Vec::new(),
+            blind_validation: false,
+            spread_validation_metrics: false,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -348,6 +368,8 @@ impl FoundationTrainingConfig {
                 "instrument_unknown_probability",
                 self.corruption.instrument_unknown_probability,
             ),
+            ("nce_drop_probability", self.corruption.nce_drop_probability),
+            ("blind_probability", self.corruption.blind_probability),
         ] {
             if !(0.0..=1.0).contains(&value) {
                 anyhow::bail!("foundation corruption {name} must be in [0, 1]");
@@ -495,6 +517,16 @@ pub struct FoundationEvaluationMetrics {
     pub ccs_count: usize,
     pub ccs_mae: Option<f64>,
     pub ccs_rmse: Option<f64>,
+    /// Signed mean error (prediction - target), in CCS units.
+    pub ccs_bias: Option<f64>,
+    /// Median and mean of `|prediction - target| / target`, in percent: comparable across
+    /// charges and with published CCS predictors, unlike the absolute error.
+    pub ccs_median_relative_error_pct: Option<f64>,
+    pub ccs_mean_relative_error_pct: Option<f64>,
+    /// Median relative error (percent) for precursor charge 2, 3 and 4 or higher.
+    pub ccs_median_relative_error_pct_z2: Option<f64>,
+    pub ccs_median_relative_error_pct_z3: Option<f64>,
+    pub ccs_median_relative_error_pct_z4plus: Option<f64>,
     pub ms2_point_count: usize,
     pub ms2_rmse: Option<f64>,
     pub ms2_spectrum_count: usize,
@@ -571,7 +603,11 @@ pub fn train_foundation_model(
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
     corpus.apply_acquisition_context();
 
-    let train_indices = partition_indices(&benchmark, FoundationPartition::Train);
+    let mut train_indices = partition_indices(&benchmark, FoundationPartition::Train);
+    if !training.holdout_accessions.is_empty() {
+        let held_out = holdout_train_records(&corpus, &training.holdout_accessions)?;
+        train_indices.retain(|index| !held_out.contains(index));
+    }
     let validation_indices = partition_indices(&benchmark, FoundationPartition::Validation);
     if train_indices.is_empty() || validation_indices.is_empty() {
         anyhow::bail!(
@@ -594,6 +630,21 @@ pub fn train_foundation_model(
         .copied()
         .filter(|&index| fits_encoder(index))
         .collect();
+    // Records for the per-epoch native-unit (and blind) metrics.
+    let metric_indices: Vec<usize> = match (
+        training.spread_validation_metrics,
+        training.max_validation_batches,
+    ) {
+        (true, Some(batches)) => {
+            let fitting: Vec<usize> = validation_indices
+                .iter()
+                .copied()
+                .filter(|&index| fits_encoder(index))
+                .collect();
+            spread_sample(&fitting, batches.saturating_mul(training.batch_size))
+        }
+        _ => validation_indices.clone(),
+    };
     eprintln!(
         "foundation_train_overlength_skipped records={} max_sequence_len={max_sequence_len}",
         train_indices.len() - live_train_indices.len()
@@ -847,10 +898,15 @@ pub fn train_foundation_model(
         &history,
         "epoch\ttrain_total\ttrain_forward\ttrain_inverse\ttrain_inverse_ptm_mass\ttrain_peptide_contrastive\ttrain_cross_modal_alignment\tvalidation_total\tvalidation_forward\tvalidation_inverse\tvalidation_inverse_ptm_mass\tvalidation_peptide_contrastive\tvalidation_cross_modal_alignment\n",
     )?;
-    fs::write(
-        &validation_metrics_path,
-        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\n",
+    let blind_validation_metrics_path = training
+        .blind_validation
+        .then(|| output_dir.join("validation_metrics_blind.tsv"));
+    for path in std::iter::once(&validation_metrics_path).chain(&blind_validation_metrics_path) {
+        fs::write(
+        path,
+        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\tccs_bias\tccs_median_relative_error_pct\tccs_mean_relative_error_pct\tccs_median_relative_error_pct_z2\tccs_median_relative_error_pct_z3\tccs_median_relative_error_pct_z4plus\n",
     )?;
+    }
 
     // `training.validate()` already rejected a bad telemetry config, so a failure here is
     // I/O (for example creating `telemetry/`). Telemetry is diagnostic only: warn and
@@ -995,12 +1051,14 @@ pub fn train_foundation_model(
         let validation_metrics = evaluate_partition(
             &model,
             &corpus.records,
-            &validation_indices,
+            &metric_indices,
             training.batch_size,
             training.max_validation_batches,
             training.inverse_evaluation_records,
             training.generation_evaluation_records,
             training.ms2_loss.cosine_epsilon,
+            false,
+            &validation_indices,
             &device,
         )?;
         append_validation_metrics(
@@ -1008,6 +1066,32 @@ pub fn train_foundation_model(
             completed_epochs,
             validation_metrics,
         )?;
+        if let Some(path) = &blind_validation_metrics_path {
+            let blind = evaluate_partition(
+                &model,
+                &corpus.records,
+                &metric_indices,
+                training.batch_size,
+                training.max_validation_batches,
+                training.inverse_evaluation_records,
+                training.generation_evaluation_records,
+                training.ms2_loss.cosine_epsilon,
+                true,
+                &validation_indices,
+                &device,
+            )?;
+            append_validation_metrics(path, completed_epochs, blind)?;
+            eprintln!(
+                "foundation_blind epoch={} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} retrieval_mrr={}",
+                completed_epochs,
+                optional_metric(blind.rt_mae_native),
+                optional_metric(blind.ccs_mae),
+                optional_metric(blind.ccs_median_relative_error_pct),
+                optional_metric(blind.ms2_cosine_similarity),
+                optional_metric(blind.inverse_mean_nll),
+                optional_metric(blind.retrieval_mrr),
+            );
+        }
         if let Some(writer) = telemetry
             .as_ref()
             .filter(|writer| writer.should_write(completed_epochs))
@@ -1070,12 +1154,13 @@ pub fn train_foundation_model(
             }
         }
         eprintln!(
-            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ms2_cosine={} inverse_nll={} retrieval_mrr={} generation_exact={}",
+            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} retrieval_mrr={} generation_exact={}",
             completed_epochs,
             train_losses.total,
             validation_losses.total,
             optional_metric(validation_metrics.rt_mae_native),
             optional_metric(validation_metrics.ccs_mae),
+            optional_metric(validation_metrics.ccs_median_relative_error_pct),
             optional_metric(validation_metrics.ms2_cosine_similarity),
             optional_metric(validation_metrics.inverse_mean_nll),
             optional_metric(validation_metrics.retrieval_mrr),
@@ -2096,6 +2181,24 @@ fn shuffle_indices(values: &mut [usize], seed: u64) {
     }
 }
 
+/// Median of the relative errors whose charge passes `keep`; `None` when there are none.
+fn median_relative_error(errors: &[(i32, f64)], keep: impl Fn(i32) -> bool) -> Option<f64> {
+    let mut values: Vec<f64> = errors
+        .iter()
+        .filter(|(z, _)| keep(*z))
+        .map(|(_, e)| *e)
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(match values.len() % 2 {
+        1 => values[mid],
+        _ => 0.5 * (values[mid - 1] + values[mid]),
+    })
+}
+
 #[derive(Debug, Default)]
 struct EvaluationAccumulator {
     records: usize,
@@ -2104,7 +2207,10 @@ struct EvaluationAccumulator {
     rt_count: usize,
     ccs_abs_error_sum: f64,
     ccs_squared_error_sum: f64,
+    ccs_signed_error_sum: f64,
     ccs_count: usize,
+    /// (precursor charge, relative error in percent) per scored CCS record.
+    ccs_relative_errors: Vec<(i32, f64)>,
     ms2_squared_error_sum: f64,
     ms2_point_count: usize,
     ms2_cosine_sum: f64,
@@ -2136,6 +2242,26 @@ impl EvaluationAccumulator {
             ccs_count: self.ccs_count,
             ccs_mae: ratio(self.ccs_abs_error_sum, self.ccs_count),
             ccs_rmse: ratio(self.ccs_squared_error_sum, self.ccs_count).map(f64::sqrt),
+            ccs_bias: ratio(self.ccs_signed_error_sum, self.ccs_count),
+            ccs_median_relative_error_pct: median_relative_error(&self.ccs_relative_errors, |_| {
+                true
+            }),
+            ccs_mean_relative_error_pct: ratio(
+                self.ccs_relative_errors.iter().map(|(_, e)| e).sum(),
+                self.ccs_relative_errors.len(),
+            ),
+            ccs_median_relative_error_pct_z2: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z == 2,
+            ),
+            ccs_median_relative_error_pct_z3: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z == 3,
+            ),
+            ccs_median_relative_error_pct_z4plus: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z >= 4,
+            ),
             ms2_point_count: self.ms2_point_count,
             ms2_rmse: ratio(self.ms2_squared_error_sum, self.ms2_point_count).map(f64::sqrt),
             ms2_spectrum_count: self.ms2_spectrum_count,
@@ -2177,6 +2303,51 @@ impl EvaluationAccumulator {
     }
 }
 
+/// Record indices of the corpus sources whose PRIDE accession is in `accessions`. Every listed
+/// accession must match at least one source, so a typo cannot silently hold out nothing.
+fn holdout_train_records(
+    corpus: &FoundationCorpus,
+    accessions: &[String],
+) -> Result<std::collections::HashSet<usize>> {
+    let wanted: std::collections::BTreeMap<String, usize> = accessions
+        .iter()
+        .map(|a| (a.trim().to_ascii_uppercase(), 0))
+        .collect();
+    let mut matched = wanted;
+    let mut held_out = std::collections::HashSet::new();
+    for source in &corpus.sources {
+        let accession = pride_accession(&format!("{} {}", source.id, source.path.display()));
+        if let Some(count) = accession.and_then(|a| matched.get_mut(&a)) {
+            *count += source.record_count;
+            held_out.extend(source.record_start..source.record_start + source.record_count);
+        }
+    }
+    if let Some((missing, _)) = matched.iter().find(|(_, &count)| count == 0) {
+        anyhow::bail!("holdout accession {missing} matches no corpus source");
+    }
+    for (accession, count) in &matched {
+        eprintln!("foundation_holdout accession={accession} records={count}");
+    }
+    Ok(held_out)
+}
+
+/// `n` indices spread evenly over `indices` (all of them when `n >= len`), in order.
+fn spread_sample(indices: &[usize], n: usize) -> Vec<usize> {
+    if n >= indices.len() {
+        return indices.to_vec();
+    }
+    (0..n).map(|i| indices[i * indices.len() / n]).collect()
+}
+
+/// The record as a caller that only knows the peptide and charge would send it.
+fn blind_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
+    record.context.instrument_id = None;
+    record.context.instrument_name = None;
+    record.context.nce = None;
+    record
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_partition(
     model: &FoundationModel,
     records: &[FoundationTrainingRecord],
@@ -2186,8 +2357,16 @@ fn evaluate_partition(
     inverse_limit: usize,
     generation_limit: usize,
     ms2_cosine_epsilon: f64,
+    blind: bool,
+    inverse_candidates: &[usize],
     device: &Device,
 ) -> Result<FoundationEvaluationMetrics> {
+    let collect_records = |records: &[FoundationTrainingRecord], chunk: &[usize], what: &str| {
+        collect_records(records, chunk, what).map(|owned| match blind {
+            true => owned.into_iter().map(blind_record).collect(),
+            false => owned,
+        })
+    };
     let mut aggregate = EvaluationAccumulator::default();
 
     // Forward metrics use the same bounded Validation slice as early-stopping loss,
@@ -2221,7 +2400,9 @@ fn evaluate_partition(
     // spectrum-bearing rows before applying their own cap. This prevents a
     // property-heavy prefix of Validation from silently producing zero inverse
     // metrics, while still keeping the engineering/scientific evaluation bounded.
-    let inverse_indices = indices
+    // `inverse_candidates` is the full Validation partition even when the forward metrics use a
+    // spread sample (`indices`), so a sparse sample cannot leave inverse diagnostics empty.
+    let inverse_indices = inverse_candidates
         .iter()
         .copied()
         .filter(|&index| {
@@ -2351,7 +2532,14 @@ fn accumulate_forward_metrics(
         let error = f64::from(predicted - target);
         aggregate.ccs_abs_error_sum += error.abs();
         aggregate.ccs_squared_error_sum += error * error;
+        aggregate.ccs_signed_error_sum += error;
         aggregate.ccs_count += 1;
+        if target > 0.0 {
+            aggregate.ccs_relative_errors.push((
+                record.context.charge.unwrap_or(0),
+                100.0 * error.abs() / f64::from(target),
+            ));
+        }
     }
 
     let Some(predicted) = prediction.ms2.as_ref() else {
@@ -2548,7 +2736,7 @@ fn append_validation_metrics(
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
         file,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         epoch,
         metrics.records,
         metrics.rt_count,
@@ -2575,6 +2763,12 @@ fn append_validation_metrics(
         tsv_metric(metrics.generation_sequence_exact_rate),
         tsv_metric(metrics.generation_sequence_il_equivalent_rate),
         tsv_metric(metrics.generation_mean_length),
+        tsv_metric(metrics.ccs_bias),
+        tsv_metric(metrics.ccs_median_relative_error_pct),
+        tsv_metric(metrics.ccs_mean_relative_error_pct),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z2),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z3),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z4plus),
     )?;
     Ok(())
 }
@@ -2613,6 +2807,74 @@ fn append_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holdout_accessions_remove_whole_sources_and_reject_typos() {
+        use crate::foundation::corpus::FoundationCorpusSourceSpec;
+        let dir = std::env::temp_dir().join(format!("redeem_holdout_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sources = Vec::new();
+        for (id, name) in [
+            ("v4_pxd000001_rt", "a.tsv"),
+            ("lib", "PXD000002/b.tsv"),
+            ("phl", "c.tsv"),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                "ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\nPEPTIDEK\t2\t31.5\nPEPTIDER\t2\t20.0\n",
+            )
+            .unwrap();
+            sources.push(FoundationCorpusSourceSpec {
+                id: id.into(),
+                path,
+                ..FoundationCorpusSourceSpec::default()
+            });
+        }
+        let corpus = load_foundation_corpus(&FoundationCorpusConfig {
+            sources,
+            ..FoundationCorpusConfig::default()
+        })
+        .unwrap();
+        let held =
+            holdout_train_records(&corpus, &["pxd000001".into(), " PXD000002".into()]).unwrap();
+        let phl = &corpus.sources[2];
+        let expected: std::collections::HashSet<usize> = (0..corpus.records.len())
+            .filter(|i| !(phl.record_start..phl.record_start + phl.record_count).contains(i))
+            .collect();
+        assert_eq!(held, expected);
+        assert_eq!(held.len(), 4);
+        assert!(holdout_train_records(&corpus, &["PXD999999".into()]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let mut record = corpus.records[0].clone();
+        record.context.instrument_id = Some(3);
+        record.context.instrument_name = Some("Q Exactive HF|hcd".into());
+        record.context.nce = Some(28.0);
+        record.context.charge = Some(2);
+        let blind = blind_record(record);
+        assert_eq!(
+            (
+                blind.context.instrument_id,
+                blind.context.instrument_name,
+                blind.context.nce
+            ),
+            (None, None, None)
+        );
+        assert_eq!(blind.context.charge, Some(2));
+
+        let all: Vec<usize> = (100..110).collect();
+        assert_eq!(spread_sample(&all, 3), [100, 103, 106]);
+        assert_eq!(spread_sample(&all, 50), all);
+        assert!(spread_sample(&all, 0).is_empty());
+
+        let errors = [(2, 1.0), (2, 3.0), (3, 4.0), (4, 8.0), (5, 6.0)];
+        assert_eq!(median_relative_error(&errors, |_| true), Some(4.0));
+        assert_eq!(median_relative_error(&errors, |z| z == 2), Some(2.0));
+        assert_eq!(median_relative_error(&errors, |z| z >= 4), Some(7.0));
+        assert_eq!(median_relative_error(&errors, |z| z == 1), None);
+    }
 
     #[test]
     fn early_stopping_saves_best_checkpoint_below_min_delta() {
