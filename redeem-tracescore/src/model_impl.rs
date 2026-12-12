@@ -185,9 +185,27 @@ pub struct TraceModel {
     head: Linear,
     embed: Linear,
 }
+
+/// Number of trainable scalar parameters for the current architecture.
+pub fn parameter_count(run_dim: usize, scalar_dim: usize) -> usize {
+    let d = 128usize;
+    let linear = |input: usize, output: usize| input * output + output;
+    // Conv1d weights/bias, fragment projection, metadata projection, Q/K/V/O, two branch MLPs,
+    // FiLM, and the two output heads. This is intentionally explicit for audit/report output.
+    32 * 8 * 3
+        + 32
+        + linear(32 * RT_BINS, d)
+        + linear(5, d)
+        + 4 * linear(d, d)
+        + linear(MS1_CHANNELS * RT_BINS, 64)
+        + linear(scalar_dim, 64)
+        + linear(run_dim, 2 * (d + 64 + 64))
+        + linear(d + 64 + 64, 1)
+        + linear(d + 64 + 64, EMBEDDING)
+}
 impl TraceModel {
     pub fn new(vb: VarBuilder, run_dim: usize, scalar_dim: usize) -> candle_core::Result<Self> {
-        let d = 64;
+        let d = 128;
         Ok(Self {
             frag_conv: nn::conv1d(
                 IM_BINS,
@@ -205,11 +223,11 @@ impl TraceModel {
             k: nn::linear(d, d, vb.pp("k"))?,
             v: nn::linear(d, d, vb.pp("v"))?,
             out: nn::linear(d, d, vb.pp("out"))?,
-            ms1: nn::linear(MS1_CHANNELS * RT_BINS, 32, vb.pp("ms1"))?,
-            context: nn::linear(scalar_dim, 32, vb.pp("context"))?,
-            film: nn::linear(run_dim, 256, vb.pp("film"))?,
-            head: nn::linear(d + 32 + 32, 1, vb.pp("head"))?,
-            embed: nn::linear(d + 32 + 32, EMBEDDING, vb.pp("embed"))?,
+            ms1: nn::linear(MS1_CHANNELS * RT_BINS, 64, vb.pp("ms1"))?,
+            context: nn::linear(scalar_dim, 64, vb.pp("context"))?,
+            film: nn::linear(run_dim, 512, vb.pp("film"))?,
+            head: nn::linear(d + 64 + 64, 1, vb.pp("head"))?,
+            embed: nn::linear(d + 64 + 64, EMBEDDING, vb.pp("embed"))?,
         })
     }
     pub fn forward(&self, b: &TraceBatch) -> candle_core::Result<(Tensor, Tensor)> {
