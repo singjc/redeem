@@ -5544,6 +5544,14 @@ pub fn build_foundation_forward_graph_from_tensors(
             "Foundation forward export does not support MS2 fragment-token mode".into(),
         ));
     }
+    if metadata.model.peptide.acquisition_invariant_ccs {
+        // The graph implements neither the MS2-key attention mask nor the NCE/instrument-free
+        // RT/CCS specialist context; refuse rather than diverge from native inference.
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "Foundation forward export does not implement peptide.acquisition_invariant_ccs yet"
+                .into(),
+        ));
+    }
 
     let mut graph = build_foundation_input_graph(metadata);
     let derived = build_foundation_derived_pair_inputs_graph(metadata)?;

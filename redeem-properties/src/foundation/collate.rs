@@ -379,13 +379,13 @@ impl FoundationCollator {
         let mut hidden = vec![false; records.len()];
         for (id, hide) in ids.iter_mut().zip(&mut hidden) {
             if corruption.blind_probability > 0.0
-                && blind_rng.next_f32() < corruption.blind_probability
+                && draw_hits(blind_rng.next_f32(), corruption.blind_probability)
             {
                 *id = 0;
                 *hide = true;
             }
             if corruption.nce_drop_probability > 0.0
-                && nce_rng.next_f32() < corruption.nce_drop_probability
+                && draw_hits(nce_rng.next_f32(), corruption.nce_drop_probability)
             {
                 *hide = true;
             }
@@ -417,7 +417,7 @@ impl FoundationCollator {
             .map(|record| {
                 let mut id = record.context.instrument_id.unwrap_or(0).min(max_id);
                 if let Some(parents) = parents {
-                    if rng.next_f32() < corruption.instrument_unknown_probability {
+                    if draw_hits(rng.next_f32(), corruption.instrument_unknown_probability) {
                         id = 0;
                     }
                     while id != 0 && rng.next_f32() < corruption.instrument_coarsen_probability {
@@ -517,6 +517,13 @@ fn mean_atom_features(batch: &FoundationBatch) -> Result<Tensor> {
     sums.broadcast_div(&denominator)
 }
 
+/// Whether a uniform draw in `[0, 1]` falls under probability `p`. The draw is always taken by
+/// the caller, so RNG streams are identical for every `p`; `p >= 1` always hits even when the
+/// draw is exactly 1.0, which `draw < p` would miss.
+fn draw_hits(draw: f32, p: f32) -> bool {
+    p >= 1.0 || draw < p
+}
+
 /// Tiny deterministic PRNG used to make corruption reproducible without adding
 /// another crate dependency to `redeem-properties`.
 #[derive(Debug, Clone, Copy)]
@@ -540,6 +547,8 @@ impl DeterministicRng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    /// Uniform in `[0, 1]` inclusive: compare with [`draw_hits`], not `<`, so probability 1
+    /// always hits.
     fn next_f32(&mut self) -> f32 {
         let value = (self.next_u64() >> 40) as u32;
         value as f32 / ((1u32 << 24) - 1) as f32
@@ -791,6 +800,17 @@ mod tests {
                 assert_eq!(*id == 0, *p == 0.0);
             }
         }
+        // Probability 1 always hides, even for a draw of exactly 1.0.
+        assert!(draw_hits(1.0, 1.0) && !draw_hits(1.0, 0.999) && draw_hits(0.5, 0.6));
+        let (ids, nce) = dropout_context(
+            FoundationCorruptionConfig {
+                blind_probability: 1.0,
+                nce_drop_probability: 1.0,
+                ..none
+            },
+            true,
+        );
+        assert!(ids.iter().all(|&id| id == 0) && nce.iter().all(|&p| p == 0.0));
         // Adding NCE/blind dropout leaves the instrument-dropout stream unchanged.
         let base = FoundationCorruptionConfig {
             instrument_coarsen_probability: 0.5,

@@ -1058,6 +1058,7 @@ pub fn train_foundation_model(
             training.generation_evaluation_records,
             training.ms2_loss.cosine_epsilon,
             false,
+            &validation_indices,
             &device,
         )?;
         append_validation_metrics(
@@ -1076,6 +1077,7 @@ pub fn train_foundation_model(
                 training.generation_evaluation_records,
                 training.ms2_loss.cosine_epsilon,
                 true,
+                &validation_indices,
                 &device,
             )?;
             append_validation_metrics(path, completed_epochs, blind)?;
@@ -2356,6 +2358,7 @@ fn evaluate_partition(
     generation_limit: usize,
     ms2_cosine_epsilon: f64,
     blind: bool,
+    inverse_candidates: &[usize],
     device: &Device,
 ) -> Result<FoundationEvaluationMetrics> {
     let collect_records = |records: &[FoundationTrainingRecord], chunk: &[usize], what: &str| {
@@ -2397,7 +2400,9 @@ fn evaluate_partition(
     // spectrum-bearing rows before applying their own cap. This prevents a
     // property-heavy prefix of Validation from silently producing zero inverse
     // metrics, while still keeping the engineering/scientific evaluation bounded.
-    let inverse_indices = indices
+    // `inverse_candidates` is the full Validation partition even when the forward metrics use a
+    // spread sample (`indices`), so a sparse sample cannot leave inverse diagnostics empty.
+    let inverse_indices = inverse_candidates
         .iter()
         .copied()
         .filter(|&index| {

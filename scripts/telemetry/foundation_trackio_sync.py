@@ -104,6 +104,16 @@ def telemetry_epochs(run_dir: Path) -> dict[int, Path]:
     return found
 
 
+def blind_validation_enabled(run_dir: Path) -> bool:
+    """Whether the run's resolved training config turns on `blind_validation`. Without a readable
+    config, the presence of `validation_metrics_blind.tsv` decides (as before)."""
+    config = run_config(run_dir)
+    if len(config) <= 1:  # only run_dir: no readable training config
+        return True
+    return any(key.rsplit(".", 1)[-1] == "blind_validation" and value is True
+               for key, value in config.items())
+
+
 def run_config(run_dir: Path) -> dict:
     """Flattened `training.yaml`, or `training_config.json` in packaged models."""
     config = {"run_dir": str(run_dir)}
@@ -748,9 +758,12 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     # An epoch's history row precedes its validation row and telemetry file; wait for the
     # validation row so a curve is never logged half-filled. Runs from before
     # `validation_metrics.tsv` existed (or packaged models) log their history alone.
-    # The blind row (opt-in) follows the validation row; wait for it too when the file exists.
+    # The blind row (opt-in) follows the validation row; wait for it too while blind validation
+    # is on. A stale file from an earlier run segment is ignored once the config turns it off.
     has_validation = (run_dir / "validation_metrics.tsv").exists()
-    has_blind = (run_dir / "validation_metrics_blind.tsv").exists()
+    has_blind = (run_dir / "validation_metrics_blind.tsv").exists() and blind_validation_enabled(run_dir)
+    if not has_blind:
+        blind = {}
     ready_scalars = sorted(e for e in history
                            if (e in validation or not has_validation)
                            and (e in blind or not has_blind) and e not in scalars_done)

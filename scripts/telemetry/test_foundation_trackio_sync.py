@@ -238,3 +238,14 @@ def test_blind_metrics_are_logged_under_their_own_prefix():
     assert payload["blind/ms2_cosine_similarity"] == 0.71
     assert "blind/rt_mae_native" not in payload and "blind/epoch" not in payload
     assert not any(k.startswith("blind/") for k in sync.scalar_payload(None, {"x": 1.0}))
+
+
+def test_stale_blind_file_is_ignored_when_config_turns_blind_validation_off(tmp_path):
+    run = tmp_path / "run"
+    write_run(run, epochs=1, telemetry=False)
+    (run / "validation_metrics_blind.tsv").write_text("epoch\tms2_cosine_similarity\n")
+    assert not sync.blind_validation_enabled(run)  # training.yaml without blind_validation
+    (run / "training.yaml").write_text("blind_validation: true\nbatch_size: 8\n")
+    assert sync.blind_validation_enabled(run)
+    (run / "training.yaml").unlink()
+    assert sync.blind_validation_enabled(run)  # no readable config: the file decides

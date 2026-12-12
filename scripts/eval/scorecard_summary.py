@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Headline summary of an F2 scorecard (`foundation_f2_scorecard score` output).
 
-Reads `scores.tsv` (one row per checkpoint label, task and record) and, optionally, the
-`meta.tsv` written alongside it (charge per record), and prints one TSV row per
-(label, task, charge group):
+Reads `scores.tsv` (one row per checkpoint label, task and record) and, optionally, a TSV
+with `corpus_record_index` and `charge` columns for the same corpus (`--meta`), and prints one
+TSV row per (label, task, charge group):
 
   rt   MAE (harmonized minutes)
   ms2  mean cosine
@@ -11,7 +11,10 @@ Reads `scores.tsv` (one row per checkpoint label, task and record) and, optional
 
 CCS absolute error grows with ion size, so a raw MAE hides how good a CCS model is and is not
 comparable across charges or with published predictors. The relative error is. With `--meta`
-CCS is also broken down by charge (2, 3, 4+).
+CCS is also broken down by charge (2, 3, 4+). Suitable `--meta` files: the scorecard `meta`
+table (`foundation_f2_scorecard meta`, or `F2_META_OUT` with `score` where that option is
+available), or `*_rows.tsv` from `foundation_embed`, but only when its `corpus_record_index`
+values refer to the same corpus as the scorecard run.
 
 Ablation labels from `F2_CONTEXT_ABLATION` (`LABEL@mode`) are kept as separate rows.
 
@@ -74,7 +77,7 @@ COLUMNS = ["label", "task", "group", "n", "mean_cosine", "mae", "bias", "median_
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scores", type=Path)
-    parser.add_argument("--meta", type=Path, help="meta.tsv from F2_META_OUT (adds CCS by charge)")
+    parser.add_argument("--meta", type=Path, help="TSV with corpus_record_index and charge columns for the scored corpus (adds CCS by charge)")
     args = parser.parse_args(argv)
     charges = {r["corpus_record_index"]: r["charge"] for r in read_rows(args.meta)} if args.meta else {}
     writer = csv.DictWriter(sys.stdout, COLUMNS, delimiter="\t", extrasaction="ignore")
