@@ -517,6 +517,16 @@ pub struct FoundationEvaluationMetrics {
     pub ccs_count: usize,
     pub ccs_mae: Option<f64>,
     pub ccs_rmse: Option<f64>,
+    /// Signed mean error (prediction - target), in CCS units.
+    pub ccs_bias: Option<f64>,
+    /// Median and mean of `|prediction - target| / target`, in percent: comparable across
+    /// charges and with published CCS predictors, unlike the absolute error.
+    pub ccs_median_relative_error_pct: Option<f64>,
+    pub ccs_mean_relative_error_pct: Option<f64>,
+    /// Median relative error (percent) for precursor charge 2, 3 and 4 or higher.
+    pub ccs_median_relative_error_pct_z2: Option<f64>,
+    pub ccs_median_relative_error_pct_z3: Option<f64>,
+    pub ccs_median_relative_error_pct_z4plus: Option<f64>,
     pub ms2_point_count: usize,
     pub ms2_rmse: Option<f64>,
     pub ms2_spectrum_count: usize,
@@ -894,7 +904,7 @@ pub fn train_foundation_model(
     for path in std::iter::once(&validation_metrics_path).chain(&blind_validation_metrics_path) {
         fs::write(
         path,
-        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\n",
+        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\tccs_bias\tccs_median_relative_error_pct\tccs_mean_relative_error_pct\tccs_median_relative_error_pct_z2\tccs_median_relative_error_pct_z3\tccs_median_relative_error_pct_z4plus\n",
     )?;
     }
 
@@ -1070,10 +1080,11 @@ pub fn train_foundation_model(
             )?;
             append_validation_metrics(path, completed_epochs, blind)?;
             eprintln!(
-                "foundation_blind epoch={} rt_mae={} ccs_mae={} ms2_cosine={} inverse_nll={} retrieval_mrr={}",
+                "foundation_blind epoch={} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} retrieval_mrr={}",
                 completed_epochs,
                 optional_metric(blind.rt_mae_native),
                 optional_metric(blind.ccs_mae),
+                optional_metric(blind.ccs_median_relative_error_pct),
                 optional_metric(blind.ms2_cosine_similarity),
                 optional_metric(blind.inverse_mean_nll),
                 optional_metric(blind.retrieval_mrr),
@@ -1141,12 +1152,13 @@ pub fn train_foundation_model(
             }
         }
         eprintln!(
-            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ms2_cosine={} inverse_nll={} retrieval_mrr={} generation_exact={}",
+            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} retrieval_mrr={} generation_exact={}",
             completed_epochs,
             train_losses.total,
             validation_losses.total,
             optional_metric(validation_metrics.rt_mae_native),
             optional_metric(validation_metrics.ccs_mae),
+            optional_metric(validation_metrics.ccs_median_relative_error_pct),
             optional_metric(validation_metrics.ms2_cosine_similarity),
             optional_metric(validation_metrics.inverse_mean_nll),
             optional_metric(validation_metrics.retrieval_mrr),
@@ -2167,6 +2179,24 @@ fn shuffle_indices(values: &mut [usize], seed: u64) {
     }
 }
 
+/// Median of the relative errors whose charge passes `keep`; `None` when there are none.
+fn median_relative_error(errors: &[(i32, f64)], keep: impl Fn(i32) -> bool) -> Option<f64> {
+    let mut values: Vec<f64> = errors
+        .iter()
+        .filter(|(z, _)| keep(*z))
+        .map(|(_, e)| *e)
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(match values.len() % 2 {
+        1 => values[mid],
+        _ => 0.5 * (values[mid - 1] + values[mid]),
+    })
+}
+
 #[derive(Debug, Default)]
 struct EvaluationAccumulator {
     records: usize,
@@ -2175,7 +2205,10 @@ struct EvaluationAccumulator {
     rt_count: usize,
     ccs_abs_error_sum: f64,
     ccs_squared_error_sum: f64,
+    ccs_signed_error_sum: f64,
     ccs_count: usize,
+    /// (precursor charge, relative error in percent) per scored CCS record.
+    ccs_relative_errors: Vec<(i32, f64)>,
     ms2_squared_error_sum: f64,
     ms2_point_count: usize,
     ms2_cosine_sum: f64,
@@ -2207,6 +2240,26 @@ impl EvaluationAccumulator {
             ccs_count: self.ccs_count,
             ccs_mae: ratio(self.ccs_abs_error_sum, self.ccs_count),
             ccs_rmse: ratio(self.ccs_squared_error_sum, self.ccs_count).map(f64::sqrt),
+            ccs_bias: ratio(self.ccs_signed_error_sum, self.ccs_count),
+            ccs_median_relative_error_pct: median_relative_error(&self.ccs_relative_errors, |_| {
+                true
+            }),
+            ccs_mean_relative_error_pct: ratio(
+                self.ccs_relative_errors.iter().map(|(_, e)| e).sum(),
+                self.ccs_relative_errors.len(),
+            ),
+            ccs_median_relative_error_pct_z2: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z == 2,
+            ),
+            ccs_median_relative_error_pct_z3: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z == 3,
+            ),
+            ccs_median_relative_error_pct_z4plus: median_relative_error(
+                &self.ccs_relative_errors,
+                |z| z >= 4,
+            ),
             ms2_point_count: self.ms2_point_count,
             ms2_rmse: ratio(self.ms2_squared_error_sum, self.ms2_point_count).map(f64::sqrt),
             ms2_spectrum_count: self.ms2_spectrum_count,
@@ -2474,7 +2527,14 @@ fn accumulate_forward_metrics(
         let error = f64::from(predicted - target);
         aggregate.ccs_abs_error_sum += error.abs();
         aggregate.ccs_squared_error_sum += error * error;
+        aggregate.ccs_signed_error_sum += error;
         aggregate.ccs_count += 1;
+        if target > 0.0 {
+            aggregate.ccs_relative_errors.push((
+                record.context.charge.unwrap_or(0),
+                100.0 * error.abs() / f64::from(target),
+            ));
+        }
     }
 
     let Some(predicted) = prediction.ms2.as_ref() else {
@@ -2671,7 +2731,7 @@ fn append_validation_metrics(
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
         file,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         epoch,
         metrics.records,
         metrics.rt_count,
@@ -2698,6 +2758,12 @@ fn append_validation_metrics(
         tsv_metric(metrics.generation_sequence_exact_rate),
         tsv_metric(metrics.generation_sequence_il_equivalent_rate),
         tsv_metric(metrics.generation_mean_length),
+        tsv_metric(metrics.ccs_bias),
+        tsv_metric(metrics.ccs_median_relative_error_pct),
+        tsv_metric(metrics.ccs_mean_relative_error_pct),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z2),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z3),
+        tsv_metric(metrics.ccs_median_relative_error_pct_z4plus),
     )?;
     Ok(())
 }
@@ -2797,6 +2863,12 @@ mod tests {
         assert_eq!(spread_sample(&all, 3), [100, 103, 106]);
         assert_eq!(spread_sample(&all, 50), all);
         assert!(spread_sample(&all, 0).is_empty());
+
+        let errors = [(2, 1.0), (2, 3.0), (3, 4.0), (4, 8.0), (5, 6.0)];
+        assert_eq!(median_relative_error(&errors, |_| true), Some(4.0));
+        assert_eq!(median_relative_error(&errors, |z| z == 2), Some(2.0));
+        assert_eq!(median_relative_error(&errors, |z| z >= 4), Some(7.0));
+        assert_eq!(median_relative_error(&errors, |z| z == 1), None);
     }
 
     #[test]
