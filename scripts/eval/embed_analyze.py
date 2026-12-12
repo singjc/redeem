@@ -190,12 +190,18 @@ def reduce(x):
     return PCA(min(50, x.shape[1], x.shape[0]), random_state=SEED).fit_transform(StandardScaler().fit_transform(x))
 
 
+# Projections need more records than these neighbourhood sizes (t-SNE requires perplexity < n).
+MIN_PROJECTION_RECORDS = 10
+
+
 def tsne(x):
-    return TSNE(2, init="pca", perplexity=40, random_state=SEED).fit_transform(reduce(x))
+    perplexity = min(40.0, (x.shape[0] - 1) / 3)
+    return TSNE(2, init="pca", perplexity=perplexity, random_state=SEED).fit_transform(reduce(x))
 
 
 def umap2(x):
-    return umap.UMAP(n_neighbors=30, min_dist=0.2, random_state=SEED).fit_transform(reduce(x))
+    n_neighbors = min(30, x.shape[0] - 1)
+    return umap.UMAP(n_neighbors=n_neighbors, min_dist=0.2, random_state=SEED).fit_transform(reduce(x))
 
 
 def dataset_clustering(x, rows, k=15):
@@ -203,6 +209,9 @@ def dataset_clustering(x, rows, k=15):
     space) from its own dataset, divided by that dataset's share of the cohort. 1 = no
     dataset structure. Returned per dataset with its split."""
     z = reduce(x)
+    k = min(k, len(z) - 1)
+    if k < 1:
+        return pd.DataFrame(columns=["dataset", "split", "n", "same", "enrich"])
     _, idx = NearestNeighbors(n_neighbors=k + 1).fit(z).kneighbors(z)
     ds = rows["dataset"].to_numpy(dtype=object)
     same = (ds[idx[:, 1:]] == ds[:, None]).mean(1)
@@ -280,7 +289,8 @@ def swap_analysis(out, label, rows):
             )
         )
     fn = pd.DataFrame(fn)
-    fn = fn.merge(rows[["row", "instrument", "iclass", "split"]], on="row", how="left")
+    if not fn.empty:  # SWAP_N=0 or no observed MS2 in the swap subset
+        fn = fn.merge(rows[["row", "instrument", "iclass", "split"]], on="row", how="left")
     ccs = s[(s["task"] == "ccs") & s["ccs_pred"].notna()].groupby("row")["ccs_pred"]
     rt = s[(s["task"] == "rt") & s["rt_pred"].notna()].groupby("row")["rt_pred"]
     res["ccs_swap_range_median"] = (ccs.max() - ccs.min()).median()
@@ -377,7 +387,8 @@ def main():
                 cells = []
                 for m in modes:
                     c = cos_rows(mats[("natural", kind)], mats[(m, kind)])[has]
-                    cells.append(f"{np.median(c):.4f} | {np.quantile(c, 0.05):.4f}")
+                    # Every record may map to instrument id 0 (no known instrument).
+                    cells.append(f"{np.median(c):.4f} | {np.quantile(c, 0.05):.4f}" if c.size else "n/a | n/a")
                 md.append(f"| {kind} | " + " | ".join(cells) + " |")
         rng = np.random.default_rng(SEED)
         a, b = rng.integers(0, n, 3000), rng.integers(0, n, 3000)
@@ -413,7 +424,12 @@ def main():
 
         # Projections.
         methods = [("tsne", "t-SNE", tsne)] + ([("umap", "UMAP", umap2)] if umap is not None else [])
-        for kind in kinds:
+        if n < MIN_PROJECTION_RECORDS:
+            md.append(f"Projections skipped: {n} records (need at least {MIN_PROJECTION_RECORDS}).")
+            kinds_ = []
+        else:
+            kinds_ = kinds
+        for kind in kinds_:
             for mode in ("natural", "blind"):
                 if (mode, kind) not in mats:
                     continue

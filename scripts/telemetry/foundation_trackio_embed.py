@@ -2,7 +2,7 @@
 """Log an embedding-space report (scripts/eval/embed_analyze.py output) to Trackio.
 
 One Trackio run per checkpoint label, named `embed_<label>` in group `embedding-report`:
-every `<label>_*.png` of the report directory as an image under `embed/<name>`, and the
+every `<label>_{tsne,umap,table}_*.png` of the report directory as an image under `embed/<name>`, and the
 `<label>_dataset_clustering.tsv` / `<label>_swap_ms2.tsv` tables, all at `--step`.
 
   TRACKIO_DIR=/path/to/trackio python foundation_trackio_embed.py REPORT_DIR LABEL... \\
@@ -16,12 +16,18 @@ import csv
 from pathlib import Path
 
 
+# `<label>_<kind>_*.png` files written by scripts/eval/embed_analyze.py.
+PNG_KINDS = ("tsne", "umap", "table")
+
+
 def payload(report: Path, label: str) -> dict:
     import trackio
     from PIL import Image
 
     out = {}
-    for png in sorted(report.glob(f"{label}_*.png")):
+    # Only the analyzer's own filename kinds, so labels `ckpt` and `ckpt_v2` stay separate.
+    pngs = [p for kind in PNG_KINDS for p in report.glob(f"{label}_{kind}_*.png")]
+    for png in sorted(pngs):
         key = png.stem[len(label) + 1:]
         out[f"embed/{key}"] = trackio.Image(Image.open(png).convert("RGB"), caption=f"{label} {key}")
     for name in ("dataset_clustering", "swap_ms2"):
