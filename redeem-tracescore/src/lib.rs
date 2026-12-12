@@ -32,3 +32,18 @@ pub const FRAG_SIZE: usize = FRAGMENTS * RT_BINS * IM_BINS;
 pub const MS1_SIZE: usize = MS1_CHANNELS * RT_BINS;
 /// Values of one metadata block.
 pub const FMETA_SIZE: usize = FRAGMENTS * FMETA;
+/// Run descriptor names in OpenDIA order (`traceModelRunDescriptorNames`).
+pub const RUN_DESCRIPTORS: [&str; 12] = [
+    "has_im",
+    "cycle_time_s",
+    "rt_tolerance_s",
+    "im_tolerance",
+    "ms1_tol_ppm",
+    "ms2_tol_ppm",
+    "median_peak_width_s",
+    "gradient_s",
+    "rt_bin_s",
+    "instrument_tof_timstof",
+    "instrument_astral",
+    "instrument_orbitrap",
+];
