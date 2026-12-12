@@ -6,6 +6,7 @@ members = [
     "redeem-cli",
     "redeem-properties",
     "redeem-properties-py",
+    "redeem-tracescore",
 ]
 
 resolver = "2"

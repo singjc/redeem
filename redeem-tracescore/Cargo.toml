@@ -1,0 +1,22 @@
+[package]
+name = "redeem-tracescore"
+version = "0.1.0"
+edition = "2024"
+description = "OpenDIA Pretrained Assessment of Lineshapes"
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+csv = "1.1"
+half = "2.4"
+memmap2 = "0.9"
+rand = "0.8"
+rand_chacha = "0.3"
+candle-core = "0.8.4"
+candle-nn = "0.8.4"
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+onnx-export = []

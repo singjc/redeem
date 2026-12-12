@@ -3156,6 +3156,7 @@ dependencies = [
  "rand 0.8.8",
  "redeem-classifiers",
  "redeem-properties",
+ "redeem-tracescore",
  "report-builder",
  "serde",
  "serde_json",
@@ -3194,14 +3195,10 @@ dependencies = [
  "candle-transformers",
  "csv",
  "env_logger 0.8.4",
- "half",
  "include_dir",
  "itertools 0.14.0",
  "log",
- "memmap2",
  "once_cell",
- "rand 0.8.8",
- "rand_chacha 0.3.1",
  "rayon",
  "redeem-foundation-featurizer",
  "regex",
@@ -3224,6 +3221,22 @@ dependencies = [
  "numpy",
  "pyo3",
  "redeem-properties",
+]
+
+[[package]]
+name = "redeem-tracescore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "candle-core 0.8.4",
+ "candle-nn 0.8.4",
+ "csv",
+ "half",
+ "memmap2",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
