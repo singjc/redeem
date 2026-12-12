@@ -13,7 +13,7 @@ use candle_nn::{ops::sigmoid, AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap}
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use rayon::prelude::*;
 
-use crate::batch::{collate, Batch};
+use crate::batch::{collate, Batch, ISOTOPE_DA};
 use crate::extract::Run;
 use crate::model::{loss, DeconvModel, ModelConfig};
 use crate::window::{pair, Params, Query, Sample};
@@ -66,6 +66,9 @@ pub struct TrainArgs {
     pub val_max: usize,
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
+    /// Start from these weights (with --epochs 0: evaluate only).
+    #[arg(long)]
+    pub init: Option<PathBuf>,
     /// "cpu" or a CUDA ordinal ("0").
     #[arg(long, default_value = "0")]
     pub device: String,
@@ -127,9 +130,12 @@ struct Metrics {
     misassigned: f64,
     /// The same with no deconvolution (p = 1).
     misassigned_raw: f64,
+    /// The same with p = cosine of the track's elution profile to the precursor MS1 XIC.
+    misassigned_xic: f64,
     /// Mean cosine of the predicted own spectrum (sum over cycles of I * p) to the target.
     cosine: f64,
     cosine_raw: f64,
+    cosine_xic: f64,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -150,29 +156,47 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<Metrics>
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
+        let (ms1, ms1_mz): (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>) = (b.ms1.to_vec3()?, b.ms1_mz.to_vec2()?);
+        let prec: Vec<Vec<f32>> = b.precursor.to_vec2()?;
         for s in 0..x.len() {
             let n = mask[s].iter().filter(|&&v| v > 0.0).count();
-            let (mut own, mut pred, mut raw) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let t = x[s][0].len();
+            // Precursor MS1 XIC (isotopes 0..=3), the heuristic baseline's reference.
+            let mut xic = vec![0.0; t];
+            for (m, &mz) in ms1_mz[s].iter().enumerate() {
+                let iso = (mz - prec[s][0]) as f64 * prec[s][1] as f64 / ISOTOPE_DA;
+                if mz > 0.0 && (iso.round() - iso).abs() < 0.05 && (-0.05..=3.05).contains(&iso) {
+                    xic.iter_mut().zip(&ms1[s][m]).for_each(|(a, v)| *a += v.exp_m1() as f64);
+                }
+            }
+            let (mut own, mut pred, mut raw, mut heur) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             for k in 0..n {
-                for c in 0..x[s][k].len() {
-                    let (i, p, y) = (x[s][k][c].exp_m1() as f64, p[s][k][c] as f64, y[s][k][c] as f64);
+                let lin: Vec<f64> = x[s][k].iter().map(|v| v.exp_m1() as f64).collect();
+                let q = cosine(&lin, &xic);
+                for c in 0..t {
+                    let (i, p, y) = (lin[c], p[s][k][c] as f64, y[s][k][c] as f64);
                     m.misassigned += i * (p - y).abs();
                     m.misassigned_raw += i * (1.0 - y);
+                    m.misassigned_xic += i * (q - y).abs();
                     total += i;
                     own[k] += i * y;
                     pred[k] += i * p;
                     raw[k] += i;
+                    heur[k] += i * q;
                 }
             }
             m.cosine += cosine(&pred, &own);
             m.cosine_raw += cosine(&raw, &own);
+            m.cosine_xic += cosine(&heur, &own);
             samples += 1;
         }
     }
     m.misassigned /= total.max(f64::MIN_POSITIVE);
     m.misassigned_raw /= total.max(f64::MIN_POSITIVE);
+    m.misassigned_xic /= total.max(f64::MIN_POSITIVE);
     m.cosine /= samples.max(1) as f64;
     m.cosine_raw /= samples.max(1) as f64;
+    m.cosine_xic /= samples.max(1) as f64;
     Ok(m)
 }
 
@@ -211,8 +235,11 @@ pub fn train(a: &TrainArgs) -> Result<()> {
 
     let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
-    let vm = VarMap::new();
+    let mut vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
+    if let Some(init) = &a.init {
+        vm.load(init)?;
+    }
     let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
 
@@ -227,20 +254,22 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
-    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tcosine\tcosine_raw\tseconds")?;
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_xic\tcosine\tcosine_raw\tcosine_xic\tseconds")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
         eprintln!(
-            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%), cosine {:.3} (raw {:.3}) [{secs:.0}s]",
+            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%, xic {:.1}%), cosine {:.3} (raw {:.3}, xic {:.3}) [{secs:.0}s]",
             m.loss,
             100.0 * m.misassigned,
             100.0 * m.misassigned_raw,
+            100.0 * m.misassigned_xic,
             m.cosine,
-            m.cosine_raw
+            m.cosine_raw,
+            m.cosine_xic
         );
         writeln!(
             log,
-            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}",
-            m.loss, m.misassigned, m.misassigned_raw, m.cosine, m.cosine_raw
+            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}",
+            m.loss, m.misassigned, m.misassigned_raw, m.misassigned_xic, m.cosine, m.cosine_raw, m.cosine_xic
         )?;
         Ok(())
     };
