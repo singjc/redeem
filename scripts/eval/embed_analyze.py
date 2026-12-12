@@ -2,10 +2,16 @@
 """Instrument embedding probe analysis (output of foundation_embed).
 
 usage: embed_analyze.py EMBED_OUT_DIR REPORT_DIR [LABEL...]
+         [--holdout PXD1+PXD2] [--vocab instrument_context_vocab.tsv] [--kinds peptide,ms2,ccs]
+         [--cohort-note TEXT]
 
 Per checkpoint:
-- t-SNE of the shared peptide embedding and the MS2 task token, colored by instrument class,
-  instrument, dataset family, charge and length (natural instrument).
+- t-SNE (and UMAP when umap-learn is installed) of the shared peptide embedding and the task
+  tokens, with the record's own context (`natural`) and with peptide + charge only (`blind`),
+  colored by instrument class, instrument model, activation, NCE, dataset, held-out vs seen
+  dataset, charge, task and length.
+- Dataset clustering: how much more often a record's nearest neighbours come from its own
+  dataset than chance, for datasets seen in training vs datasets held out of training.
 - Separability: linear probe / kNN instrument-class accuracy, random split vs dataset-family
   grouped split (does the embedding know the instrument beyond "which dataset"?), against a
   peptide-composition baseline, for natural and instrument-forced-to-unknown embeddings.
@@ -13,9 +19,9 @@ Per checkpoint:
   and whether the record's own instrument gives the best MS2 cosine to the observed spectrum.
 - Instrument embedding tables: cosine similarity heatmaps.
 """
+import argparse
 import os
 import re
-import sys
 from collections import Counter
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl-embed")
@@ -30,7 +36,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.manifold import TSNE
 from sklearn.metrics import silhouette_score
 from sklearn.model_selection import GroupKFold, StratifiedKFold, cross_val_score
-from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neighbors import KNeighborsClassifier, NearestNeighbors
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -45,9 +51,20 @@ def family(source):
     return re.sub(r"_(rt|ms2|ccs)_[0-9a-f]{16}$", "", source)
 
 
+try:
+    import umap  # umap-learn
+except ImportError:  # optional: t-SNE only
+    umap = None
+
+
+def accession_of(source):
+    m = re.search(r"pxd(\d{6})(?!\d)", str(source), re.I)
+    return f"PXD{m.group(1)}" if m else "NA"
+
+
 def instrument_class(name):
-    n = str(name).lower()
-    if n in ("na", "unknown", "", "nan", "instrument"):
+    n = str(name).lower().strip()
+    if n in ("na", "unknown", "", "nan", "instrument") or n.startswith("unknown|"):
         return "unknown"
     if "timstof" in n:
         return "timsTOF"
@@ -60,10 +77,26 @@ def instrument_class(name):
     return "other"
 
 
-def load(out, label):
+def load(out, label, holdout=(), vocab=None):
     rows = pd.read_csv(f"{out}/{label}_rows.tsv", sep="\t", keep_default_na=False)
     rows["family"] = rows["source"].map(family)
+    if "accession" not in rows:
+        rows["accession"] = rows["source"].map(accession_of)
+    rows["dataset"] = np.where(rows["accession"].eq("NA"), rows["family"], rows["accession"])
+    rows["split"] = np.where(rows["accession"].isin(holdout), "held out of training", "seen in training")
+    rows["instrument_model"] = rows["instrument"]
+    rows["activation"] = "NA"
     rows["iclass"] = rows["instrument"].map(instrument_class)
+    if vocab is not None:
+        # Structured checkpoints: `instrument` is the context key; expand it to its fields.
+        v = vocab.set_index("key")
+        hit = rows["instrument"].isin(v.index)
+        if hit.any():
+            keys = rows.loc[hit, "instrument"]
+            for col in ("instrument_model", "activation"):
+                rows.loc[hit, col] = keys.map(v[col]).replace("", "unknown").values
+            model = keys.map(lambda k: " ".join(str(v.at[k, c]) for c in ("vendor", "series", "instrument_model")))
+            rows.loc[hit, "iclass"] = model.map(instrument_class).values
     dims = pd.read_csv(f"{out}/{label}_dims.tsv", sep="\t")
     mats = {}
     for _, d in dims.iterrows():
@@ -115,47 +148,76 @@ def palette(values, top=12):
 
 
 def scatter_panels(xy, rows, title, path):
-    fig, axes = plt.subplots(2, 3, figsize=(21, 13))
+    fig, axes = plt.subplots(3, 3, figsize=(21, 19))
     specs = [
         ("iclass", "instrument class", 8),
-        ("instrument", "instrument (record)", 14),
-        ("family", "dataset family (top 14)", 14),
+        ("instrument_model", "instrument model", 14),
+        ("activation", "activation", 8),
+        ("dataset", "dataset (top 14)", 14),
+        ("split", "dataset held out of training?", 2),
         ("charge", "precursor charge", 8),
         ("tasks", "cohort task", 8),
     ]
     for ax, (col, name, top) in zip(axes.flat, specs):
         mapped, colors, cats = palette(rows[col].astype(str).tolist(), top)
         mapped = np.array(mapped)
-        for c in cats:
+        # Draw small classes last so they are not buried.
+        for c in sorted(cats, key=lambda c: -(mapped == c).sum()):
             m = mapped == c
             ax.scatter(xy[m, 0], xy[m, 1], s=3, alpha=0.6, color=colors[c], label=f"{c} ({m.sum()})")
         ax.set_title(name)
         ax.legend(markerscale=4, fontsize=7, loc="best", framealpha=0.6)
+    for ax, col, name in ((axes.flat[7], "length", "peptide length"), (axes.flat[8], "nce", "NCE (grey = none)")):
+        v = pd.to_numeric(rows[col], errors="coerce").values
+        has = ~np.isnan(v)
+        ax.scatter(xy[~has, 0], xy[~has, 1], s=3, alpha=0.3, color="lightgray")
+        if has.any():
+            sc = ax.scatter(xy[has, 0], xy[has, 1], s=3, alpha=0.6, c=v[has], cmap="viridis")
+            fig.colorbar(sc, ax=ax)
+        ax.set_title(name)
+    for ax in axes.flat:
         ax.set_xticks([])
         ax.set_yticks([])
-    ax = axes.flat[5]
-    sc = ax.scatter(xy[:, 0], xy[:, 1], s=3, alpha=0.6, c=rows["length"].astype(float), cmap="viridis")
-    fig.colorbar(sc, ax=ax)
-    ax.set_title("peptide length")
-    ax.set_xticks([])
-    ax.set_yticks([])
     fig.suptitle(title, fontsize=14)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
 
 
+def reduce(x):
+    return PCA(min(50, x.shape[1], x.shape[0]), random_state=SEED).fit_transform(StandardScaler().fit_transform(x))
+
+
 def tsne(x):
-    z = PCA(min(50, x.shape[1], x.shape[0]), random_state=SEED).fit_transform(StandardScaler().fit_transform(x))
-    return TSNE(2, init="pca", perplexity=40, random_state=SEED).fit_transform(z)
+    return TSNE(2, init="pca", perplexity=40, random_state=SEED).fit_transform(reduce(x))
 
 
-def table_heatmaps(out, label, report_dir):
+def umap2(x):
+    return umap.UMAP(n_neighbors=30, min_dist=0.2, random_state=SEED).fit_transform(reduce(x))
+
+
+def dataset_clustering(x, rows, k=15):
+    """Same-dataset neighbour enrichment: share of a record's k nearest neighbours (PCA-50
+    space) from its own dataset, divided by that dataset's share of the cohort. 1 = no
+    dataset structure. Returned per dataset with its split."""
+    z = reduce(x)
+    _, idx = NearestNeighbors(n_neighbors=k + 1).fit(z).kneighbors(z)
+    ds = rows["dataset"].values
+    same = (ds[idx[:, 1:]] == ds[:, None]).mean(1)
+    share = rows["dataset"].map(rows["dataset"].value_counts(normalize=True)).values
+    df = pd.DataFrame({"dataset": ds, "split": rows["split"].values, "enrich": same / share, "same": same})
+    return df.groupby(["dataset", "split"], as_index=False).agg(n=("same", "size"), same=("same", "mean"), enrich=("enrich", "mean"))
+
+
+def table_heatmaps(out, label, report_dir, used_ids):
     path = f"{out}/{label}_instrument_tables.tsv"
     t = pd.read_csv(path, sep="\t", keep_default_na=False)
     lines = []
     for table, g in t.groupby("table"):
         g = g[g["name"] != "(unused)"]
+        if len(g) > 80:
+            # Structured vocabularies have thousands of contexts: keep those the cohort uses.
+            g = g[g["id"].isin(used_ids)]
         v = np.array([[float(x) for x in s.split(",")] for s in g["values"]])
         vn = v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-12)
         sim = vn @ vn.T
@@ -216,7 +278,7 @@ def swap_analysis(out, label, rows):
             )
         )
     fn = pd.DataFrame(fn)
-    fn = fn.merge(rows[["row", "instrument", "iclass"]], on="row", how="left")
+    fn = fn.merge(rows[["row", "instrument", "iclass", "split"]], on="row", how="left")
     ccs = s[(s["task"] == "ccs") & s["ccs_pred"].notna()].groupby("row")["ccs_pred"]
     rt = s[(s["task"] == "rt") & s["rt_pred"].notna()].groupby("row")["rt_pred"]
     res["ccs_swap_range_median"] = (ccs.max() - ccs.min()).median()
@@ -227,28 +289,47 @@ def swap_analysis(out, label, rows):
 
 
 def main():
-    out, report_dir = sys.argv[1], sys.argv[2]
-    labels = sys.argv[3:] or sorted(
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("report_dir")
+    ap.add_argument("labels", nargs="*")
+    ap.add_argument("--holdout", default="", help="PXD accessions held out of training, joined with + or ,")
+    ap.add_argument("--vocab", help="instrument_context_vocab.tsv of structured checkpoints")
+    ap.add_argument("--kinds", default="peptide,ms2,ccs", help="embeddings to project")
+    ap.add_argument("--cohort-note", default="scorecard 50879311 Validation cohort (family-stratified, <=120 per family and task)")
+    args = ap.parse_args()
+    out, report_dir = args.out, args.report_dir
+    holdout = {a.strip().upper() for a in re.split(r"[+,]", args.holdout) if a.strip()}
+    vocab = pd.read_csv(args.vocab, sep="\t", keep_default_na=False, dtype=str) if args.vocab else None
+    kinds = [k for k in args.kinds.split(",") if k]
+    labels = args.labels or sorted(
         {f[: -len("_rows.tsv")] for f in os.listdir(out) if f.endswith("_rows.tsv")}
     )
     os.makedirs(report_dir, exist_ok=True)
-    md = ["# Instrument embedding probe", ""]
+    md = ["# Embedding-space report", ""]
     md += [
-        "Cohort: scorecard 50879311 Validation cohort (family-stratified, <=120 per family and task).",
-        "`natural` = record's own instrument (mapped by name to the checkpoint vocabulary);",
-        "`unknown` = instrument forced to id 0. Grouped CV holds out whole dataset families.",
+        f"Cohort: {args.cohort_note}.",
+        "`natural` = the record's own context (instrument/context key and NCE); `unknown` = instrument",
+        "forced to id 0, NCE kept; `blind` = peptide + charge only (no instrument, NCE or precursor m/z).",
+        "Grouped CV holds out whole dataset families.",
+        f"Datasets held out of training: {', '.join(sorted(holdout)) or 'none'}.",
+        f"Projections: t-SNE{' and UMAP' if umap is not None else ' (umap-learn not installed)'} on PCA-50 of standardized embeddings.",
         "",
     ]
     for label in labels:
-        rows, mats = load(out, label)
+        rows, mats = load(out, label, holdout, vocab)
         n = len(rows)
         md += [f"## {label}", "", f"Records: {n}. Instrument classes: " + ", ".join(
             f"{k} {v}" for k, v in rows["iclass"].value_counts().items()
-        ), ""]
+        ), "", "Held out vs seen: " + ", ".join(
+            f"{k} {v}" for k, v in rows["split"].value_counts().items()
+        ) + "; held-out datasets present: " + (", ".join(
+            f"{a} {c}" for a, c in rows.loc[rows["split"].ne("seen in training"), "accession"].value_counts().items()
+        ) or "none"), ""]
         mapped = rows["model_instrument_id"].eq(0) & ~rows["iclass"].eq("unknown")
         md.append(
             f"Records whose instrument is not in this checkpoint's vocabulary (fed as unknown): "
-            f"{int(mapped.sum())} ({', '.join(sorted(set(rows.loc[mapped, 'instrument'])))})"
+            f"{int(mapped.sum())} ({', '.join(sorted(set(rows.loc[mapped, 'instrument'])))[:400]})"
         )
         md.append("")
 
@@ -269,7 +350,7 @@ def main():
         md.append(
             f"| baseline: length, charge, n_mods | {p['linear_random']:.3f} | {p['linear_grouped']:.3f} | {p['knn15_random']:.3f} | {p['knn15_grouped']:.3f} | - |"
         )
-        for (mode, kind) in sorted(mats):
+        for (mode, kind) in sorted(mats, key=lambda mk: (mk[1], mk[0])):
             x = mats[(mode, kind)][known.values]
             p = probe(x, y, groups)
             sil = silhouette_score(x, y, metric="cosine", sample_size=min(4000, len(y)), random_state=SEED)
@@ -279,36 +360,68 @@ def main():
             )
         md.append("")
 
-        # Natural vs unknown movement.
-        md += ["| embedding | median cos(natural, unknown) | p05 |", "|---|---|---|"]
+        # Movement when context is removed.
+        modes = [m for m in ("unknown", "blind") if ("natural", "peptide") in mats and (m, "peptide") in mats]
+        md += ["| embedding | " + " | ".join(f"median cos(natural, {m}) | p05" for m in modes) + " |",
+               "|---|" + "---|---|" * len(modes)]
+        has = rows["model_instrument_id"].values > 0
         for kind in ("peptide", "rt", "ccs", "ms2"):
             if ("natural", kind) in mats:
-                c = cos_rows(mats[("natural", kind)], mats[("unknown", kind)])
-                has = rows["model_instrument_id"].values > 0
-                md.append(f"| {kind} | {np.median(c[has]):.4f} | {np.quantile(c[has], 0.05):.4f} |")
-        # Reference: cosine between different peptides.
+                cells = []
+                for m in modes:
+                    c = cos_rows(mats[("natural", kind)], mats[(m, kind)])[has]
+                    cells.append(f"{np.median(c):.4f} | {np.quantile(c, 0.05):.4f}")
+                md.append(f"| {kind} | " + " | ".join(cells) + " |")
         rng = np.random.default_rng(SEED)
         a, b = rng.integers(0, n, 3000), rng.integers(0, n, 3000)
         ref = cos_rows(mats[("natural", "peptide")][a], mats[("natural", "peptide")][b])
         md += ["", f"Reference: median cosine between random different records' peptide embeddings = {np.median(ref):.4f}.", ""]
 
-        # t-SNE plots.
-        for kind in ("peptide", "ms2"):
-            if ("natural", kind) not in mats:
-                continue
-            xy = tsne(mats[("natural", kind)])
-            scatter_panels(xy, rows, f"{label}: {kind} embedding (natural instrument), t-SNE", f"{report_dir}/{label}_tsne_{kind}.png")
-            md.append(f"![{label} {kind}]({label}_tsne_{kind}.png)")
-        if ("unknown", "peptide") in mats:
-            xy = tsne(mats[("unknown", "peptide")])
-            scatter_panels(xy, rows, f"{label}: peptide embedding with instrument forced to unknown, t-SNE", f"{report_dir}/{label}_tsne_peptide_unknown.png")
-            md.append(f"![{label} peptide unknown]({label}_tsne_peptide_unknown.png)")
+        # Dataset clustering: seen vs held-out datasets.
+        md += [
+            "Same-dataset neighbour enrichment (15-NN in PCA-50; 1.0 = no dataset structure). "
+            "Mean over datasets with >= 50 records; a large gap between seen and held-out datasets would "
+            "mean the embedding encodes dataset identity learned in training.",
+            "",
+            "| features | seen datasets | held-out datasets | seen same-dataset share | held-out same-dataset share |",
+            "|---|---|---|---|---|",
+        ]
+        cluster_rows = []
+        feats = [("baseline: length, charge, n_mods", composition(rows))] + [
+            (f"{kind} ({mode})", mats[(mode, kind)]) for kind in kinds for mode in ("natural", "blind") if (mode, kind) in mats
+        ]
+        for name, x in feats:
+            d = dataset_clustering(x, rows)
+            d = d[d["n"] >= 50]
+            d.insert(0, "features", name)
+            cluster_rows.append(d)
+            g = d.groupby("split")
+            e, sh = g["enrich"].mean(), g["same"].mean()
+            md.append(
+                f"| {name} | {e.get('seen in training', np.nan):.2f} | {e.get('held out of training', np.nan):.2f} | "
+                f"{sh.get('seen in training', np.nan):.3f} | {sh.get('held out of training', np.nan):.3f} |"
+            )
+        pd.concat(cluster_rows).to_csv(f"{report_dir}/{label}_dataset_clustering.tsv", sep="\t", index=False, float_format="%.4f")
+        md.append("")
+
+        # Projections.
+        methods = [("tsne", "t-SNE", tsne)] + ([("umap", "UMAP", umap2)] if umap is not None else [])
+        for kind in kinds:
+            for mode in ("natural", "blind"):
+                if (mode, kind) not in mats:
+                    continue
+                for tag, title, fn_ in methods:
+                    xy = fn_(mats[(mode, kind)])
+                    png = f"{label}_{tag}_{kind}_{mode}.png"
+                    scatter_panels(xy, rows, f"{label}: {kind} embedding, {mode} context, {title}", f"{report_dir}/{png}")
+                    md.append(f"![{label} {kind} {mode} {title}]({png})")
+                    print(f"{label} {tag} {kind} {mode}", flush=True)
         md.append("")
 
         # Swap.
         res, fn = swap_analysis(out, label, rows)
         md += [
-            "Instrument swap (same record, every instrument id of the vocabulary):",
+            "Instrument swap (same record, every swapped context; structured checkpoints: unknown plus the cohort's contexts):",
             "",
             f"- peptide embedding cosine to natural: median {res['peptide_cos_swap_median']:.4f}; MS2 token {res['ms2tok_cos_swap_median']:.4f}",
             f"- predicted MS2 cosine to the natural-instrument prediction: median {res['ms2pred_cos_swap_median']:.4f}, 5th percentile {res['ms2pred_cos_swap_p05']:.4f}",
@@ -320,11 +433,12 @@ def main():
             md += [
                 "MS2 cosine to the observed spectrum by instrument token (records with a known model instrument):",
                 "",
-                "| record instrument class | n | own instrument | unknown token | mean other instruments | best token | own is best | spread |",
+                "| group | n | own instrument | unknown token | mean other instruments | best token | own is best | spread |",
                 "|---|---|---|---|---|---|---|---|",
             ]
             kn = fn[fn["natural_id"] > 0]
-            for cls, g in list(kn.groupby("iclass")) + [("all", kn)]:
+            groups_ = list(kn.groupby("iclass")) + list(kn.groupby("split")) + [("all", kn)]
+            for cls, g in groups_:
                 md.append(
                     f"| {cls} | {len(g)} | {g['natural'].median():.4f} | {g['unknown'].median():.4f} | {g['others_mean'].median():.4f} | {g['best'].median():.4f} | {g['natural_is_best'].mean():.2f} | {g['spread'].median():.4f} |"
                 )
@@ -337,7 +451,7 @@ def main():
             "| table | rows | same class | different class | mean row norm |",
             "|---|---|---|---|---|",
         ]
-        md += table_heatmaps(out, label, report_dir)
+        md += table_heatmaps(out, label, report_dir, set(rows["model_instrument_id"]))
         md.append("")
         print(f"{label} done", flush=True)
 
