@@ -2,6 +2,7 @@
 members = [
     "redeem-openms-ffi",
     "redeem-classifiers",
+    "redeem-dquartic",
     "redeem-foundation-featurizer",
     "redeem-cli",
     "redeem-properties",
