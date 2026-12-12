@@ -3,15 +3,18 @@
 //! For a fixed cohort (the `task\tsource\tcorpus_record_index` file written by
 //! `foundation_f2_scorecard select`) and each checkpoint, writes to `OUT_DIR/<label>_*`:
 //!
-//! - `rows.tsv`: one row per unique cohort record (source, instrument, model instrument id,
+//! - `rows.tsv`: one row per unique cohort record (source, PRIDE accession, instrument, model instrument id,
 //!   charge, NCE, length, modification count, cohort tasks).
 //! - `{natural,unknown}_{peptide,rt,ccs,ms2}.f32`: row-major little-endian `f32` matrices
 //!   (`n_rows x dim`, dims in `dims.tsv`). `natural` uses the record's instrument (mapped to the
-//!   checkpoint vocabulary by name, unknown names -> 0); `unknown` forces instrument id 0.
+//!   checkpoint vocabulary by name, unknown names -> 0); `unknown` forces instrument id 0;
+//!   `blind` sends only the peptide and charge (instrument 0, no NCE, no precursor m/z), what a
+//!   caller without acquisition metadata sends.
 //!   Comparing the two separates "the instrument token changes the embedding" from "datasets on
 //!   different instruments contain different peptides".
 //! - `swap.tsv`: for SWAP_N evenly spaced cohort records of each task, predictions and embedding
-//!   cosines with every instrument id of the checkpoint vocabulary: RT, CCS, MS2 cosine against
+//!   cosines with every instrument id of the checkpoint vocabulary (structured-context
+//!   checkpoints: id 0 plus every context used by the cohort; `SWAP_ALL=1` for all): RT, CCS, MS2 cosine against
 //!   the observed spectrum, MS2 cosine against the natural-instrument prediction, and cosine of the
 //!   peptide/MS2-token embeddings against the natural-instrument embeddings.
 //! - `instrument_tables.tsv`: every learned instrument embedding row.
@@ -21,6 +24,7 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
+use redeem_properties::foundation::acquisition_context::pride_accession;
 use redeem_properties::foundation::{
     load_foundation_corpus, FoundationCorpusConfig, FoundationModel, FoundationTrainingRecord,
 };
@@ -146,6 +150,21 @@ fn write_matrix(path: &Path, m: &[Vec<f32>]) -> Result<()> {
     Ok(())
 }
 
+/// Peptide and charge only: instrument 0, no NCE, no precursor m/z.
+fn blind(records: &[FoundationTrainingRecord]) -> Vec<FoundationTrainingRecord> {
+    records
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.context.instrument_id = Some(0);
+            r.context.instrument_name = None;
+            r.context.nce = None;
+            r.context.precursor_mz = None;
+            r
+        })
+        .collect()
+}
+
 fn with_instrument(records: &[FoundationTrainingRecord], id: u32) -> Vec<FoundationTrainingRecord> {
     records
         .iter()
@@ -205,6 +224,18 @@ fn main() -> Result<()> {
         corpus.records.len()
     );
     let position: BTreeMap<usize, usize> = order.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+    // PRIDE accession per cohort record, matched as `training.holdout_accessions` matches.
+    let accession: BTreeMap<usize, String> = corpus
+        .sources
+        .iter()
+        .flat_map(|source| {
+            let a = pride_accession(&format!("{} {}", source.id, source.path.display()))
+                .unwrap_or_else(|| "NA".into());
+            (source.record_start..source.record_start + source.record_count)
+                .filter(|i| position.contains_key(i))
+                .map(move |i| (i, a.clone()))
+        })
+        .collect();
 
     for spec in &args[4..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
@@ -223,15 +254,13 @@ fn main() -> Result<()> {
             .iter()
             .map(|r| {
                 let mut r = r.clone();
-                r.context.instrument_id = Some(if structured {
-                    r.context
-                        .instrument_name
-                        .as_deref()
-                        .and_then(|n| model.instrument_id_for_name(n))
-                        .unwrap_or(0)
-                } else {
-                    model_instrument_id(&names, r.context.instrument_name.as_deref())
-                });
+                // Exact vocabulary position for both kinds of checkpoint. Not
+                // `instrument_id_for_name`: its inference alias would map a context key trained
+                // with unknown activation to the model's default-activation context.
+                r.context.instrument_id = Some(model_instrument_id(
+                    &names,
+                    r.context.instrument_name.as_deref(),
+                ));
                 r
             })
             .collect();
@@ -239,13 +268,14 @@ fn main() -> Result<()> {
         let mut rows = std::io::BufWriter::new(std::fs::File::create(
             out.join(format!("{label}_rows.tsv")),
         )?);
-        writeln!(rows, "row\tcorpus_record_index\tsource\tinstrument\tmodel_instrument_id\tmodel_instrument\tcharge\tnce\tlength\tn_mods\ttasks")?;
+        writeln!(rows, "row\tcorpus_record_index\tsource\taccession\tinstrument\tmodel_instrument_id\tmodel_instrument\tcharge\tnce\tlength\tn_mods\ttasks")?;
         for (p, (&i, r)) in order.iter().zip(&natural).enumerate() {
             let id = r.context.instrument_id.unwrap_or(0) as usize;
             writeln!(
                 rows,
-                "{p}\t{i}\t{}\t{}\t{id}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{p}\t{i}\t{}\t{}\t{}\t{id}\t{}\t{}\t{}\t{}\t{}\t{}",
                 corpus.provenance[i].source_id,
+                accession.get(&i).map_or("NA", String::as_str),
                 clean(r.context.instrument_name.as_deref().unwrap_or("NA")),
                 clean(&names[id]),
                 opt(r.context.charge),
@@ -261,9 +291,11 @@ fn main() -> Result<()> {
         writeln!(dims, "mode\tkind\trows\tdim")?;
         let natural_embedded = embed(&model, &natural)?;
         let unknown_embedded = embed(&model, &with_instrument(&natural, 0))?;
+        let blind_embedded = embed(&model, &blind(&natural))?;
         for (mode, e) in [
             ("natural", &natural_embedded),
             ("unknown", &unknown_embedded),
+            ("blind", &blind_embedded),
         ] {
             for (kind, m) in &e.kinds {
                 write_matrix(&out.join(format!("{label}_{mode}_{kind}.f32")), m)?;
@@ -297,7 +329,18 @@ fn main() -> Result<()> {
         }
         tables.flush()?;
 
-        // Instrument swap on the first SWAP_N records of each task.
+        // Instrument swap on the first SWAP_N records of each task. A structured vocabulary has
+        // thousands of contexts; swap over the unknown context plus those the cohort uses.
+        let swap_ids: Vec<u32> = if structured && std::env::var("SWAP_ALL").as_deref() != Ok("1") {
+            std::iter::once(0)
+                .chain(natural.iter().filter_map(|r| r.context.instrument_id))
+                .collect::<BTreeSet<u32>>()
+                .into_iter()
+                .collect()
+        } else {
+            (0..names.len() as u32).collect()
+        };
+        eprintln!("{label} swap ids={}", swap_ids.len());
         let mut swap = std::io::BufWriter::new(std::fs::File::create(
             out.join(format!("{label}_swap.tsv")),
         )?);
@@ -321,7 +364,7 @@ fn main() -> Result<()> {
             let base: Vec<FoundationTrainingRecord> =
                 subset.iter().map(|&p| natural[p].clone()).collect();
             let natural_preds = predict(&model, &base)?;
-            for swap_id in 0..names.len() as u32 {
+            for &swap_id in &swap_ids {
                 let swapped = with_instrument(&base, swap_id);
                 let preds = predict(&model, &swapped)?;
                 let emb = embed(&model, &swapped)?;
