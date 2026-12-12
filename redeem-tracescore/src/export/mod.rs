@@ -1,2 +1,5 @@
-//! Explicit ONNX export entry points.
-pub mod onnx {}
+//! ONNX export of trained checkpoints for OpenDIA.
+
+pub mod onnx;
+
+pub use onnx::{build_graph, export};

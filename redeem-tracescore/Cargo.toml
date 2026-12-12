@@ -2,7 +2,7 @@
 name = "redeem-tracescore"
 version = "0.1.0"
 edition = "2024"
-description = "OpenDIA Pretrained Assessment of Lineshapes"
+description = "Pretrained scorer of candidate DIA peak groups from their extracted fragment and MS1 traces"
 
 [dependencies]
 anyhow = "1.0"
@@ -13,10 +13,13 @@ half = "2.4"
 memmap2 = "0.9"
 rand = "0.8"
 rand_chacha = "0.3"
-candle-core = "0.8.4"
-candle-nn = "0.8.4"
+rand_distr = "0.4"
+log = "0.4"
+candle-core = { version = "0.8.4", default-features = false }
+candle-nn = { version = "0.8.4", default-features = false }
+candle-onnx-export = { git = "https://github.com/singjc/candle.git", branch = "add/candle-onnx-export", optional = true }
 
 [features]
-default = []
+default = ["onnx-export"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
-onnx-export = []
+onnx-export = ["dep:candle-onnx-export"]

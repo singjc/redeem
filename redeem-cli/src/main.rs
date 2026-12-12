@@ -274,9 +274,29 @@ fn main() -> Result<()> {
         .subcommand(
             Command::new("tracescore")
                 .about("Train, evaluate, or export the TraceScore model")
-                .subcommand(Command::new("train"))
-                .subcommand(Command::new("eval"))
-                .subcommand(Command::new("export"))
+                .subcommand(
+                    Command::new("train")
+                        .about("Train on consensus-labelled OpenDIA trace dumps")
+                        .arg(Arg::new("manifest").long("manifest").required(true).num_args(1..).value_parser(clap::value_parser!(PathBuf)))
+                        .arg(Arg::new("out").long("out").required(true).value_parser(clap::value_parser!(PathBuf)))
+                        .arg(Arg::new("epochs").long("epochs").value_parser(clap::value_parser!(usize)))
+                        .arg(Arg::new("batch").long("batch").value_parser(clap::value_parser!(usize)))
+                        .arg(Arg::new("lr").long("lr").value_parser(clap::value_parser!(f64)))
+                        .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64))),
+                )
+                .subcommand(
+                    Command::new("eval")
+                        .about("Write per-window predictions for the runs of manifests")
+                        .arg(Arg::new("model").long("model").required(true).value_parser(clap::value_parser!(PathBuf)))
+                        .arg(Arg::new("manifest").long("manifest").required(true).num_args(1..).value_parser(clap::value_parser!(PathBuf)))
+                        .arg(Arg::new("out").long("out").required(true).value_parser(clap::value_parser!(PathBuf))),
+                )
+                .subcommand(
+                    Command::new("export")
+                        .about("Export a checkpoint as the OpenDIA ONNX graph")
+                        .arg(Arg::new("model").long("model").required(true).value_parser(clap::value_parser!(PathBuf)))
+                        .arg(Arg::new("out").long("out").required(true).value_parser(clap::value_parser!(PathBuf))),
+                )
         )
         .help_template(
             "{usage-heading} {usage}\n\n\
@@ -297,9 +317,9 @@ fn main() -> Result<()> {
 
 fn handle_tracescore(matches: &ArgMatches) -> Result<()> {
     match matches.subcommand() {
-        Some(("train", _)) => redeem_cli::tracescore::train::run(),
-        Some(("eval", _)) => redeem_cli::tracescore::eval::run(),
-        Some(("export", _)) => redeem_cli::tracescore::export::run(),
+        Some(("train", m)) => redeem_cli::tracescore::train::run(m),
+        Some(("eval", m)) => redeem_cli::tracescore::eval::run(m),
+        Some(("export", m)) => redeem_cli::tracescore::export::run(m),
         _ => anyhow::bail!("tracescore train, eval, or export is required"),
     }
 }

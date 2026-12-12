@@ -1,8 +1,121 @@
-//! Stable OPAL model and deployment dimensions.
+//! Model and training configuration.
 
-pub const FRAGMENTS: usize = 12;
-pub const RT_BINS: usize = 32;
-pub const IM_BINS: usize = 8;
-pub const MS1_CHANNELS: usize = 3;
-pub const MODEL_DIM: usize = 128;
-pub const EMBEDDING_DIM: usize = 32;
+use serde::{Deserialize, Serialize};
+
+/// Architecture and input normalisation. Saved next to the weights; the ONNX export bakes the
+/// normalisation in, so OpenDIA feeds raw values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelConfig {
+    /// Width of the per-fragment representation.
+    pub d_model: usize,
+    /// Hidden width of the attention block feed-forward layers.
+    pub ff: usize,
+    /// Attention blocks across fragments.
+    pub blocks: usize,
+    /// Channels of the fragment convolutions.
+    pub conv_channels: usize,
+    /// Convolution kernel width (odd).
+    pub kernel: usize,
+    /// Channels of the MS1 convolution.
+    pub ms1_channels: usize,
+    /// Width of the MS1 and scalar context representations.
+    pub context: usize,
+    /// Hidden width of the logit head.
+    pub head: usize,
+    /// Embedding width.
+    pub embedding: usize,
+    /// Scalar names, in input order.
+    pub scalar_names: Vec<String>,
+    /// Run descriptor names, in input order.
+    pub run_names: Vec<String>,
+    /// Per-scalar mean and inverse SD (inverse SD 0 drops a scalar, e.g. bit masks).
+    pub scalar_mean: Vec<f32>,
+    pub scalar_inv_std: Vec<f32>,
+    /// Per-run-descriptor mean and inverse SD.
+    pub run_mean: Vec<f32>,
+    pub run_inv_std: Vec<f32>,
+    /// Per-metadata-column mean and inverse SD (over occupied slots).
+    pub fmeta_mean: Vec<f32>,
+    pub fmeta_inv_std: Vec<f32>,
+}
+
+impl ModelConfig {
+    /// Default architecture for `k` scalars and `r` run descriptors, identity normalisation.
+    pub fn new(scalar_names: Vec<String>, run_names: Vec<String>) -> Self {
+        let k = scalar_names.len();
+        let r = run_names.len();
+        Self {
+            d_model: 192,
+            ff: 512,
+            blocks: 2,
+            conv_channels: 32,
+            kernel: 5,
+            ms1_channels: 16,
+            context: 64,
+            head: 64,
+            embedding: 32,
+            scalar_names,
+            run_names,
+            scalar_mean: vec![0.0; k],
+            scalar_inv_std: vec![1.0; k],
+            run_mean: vec![0.0; r],
+            run_inv_std: vec![1.0; r],
+            fmeta_mean: vec![0.0; crate::FMETA],
+            fmeta_inv_std: vec![1.0; crate::FMETA],
+        }
+    }
+
+    pub fn scalars(&self) -> usize {
+        self.scalar_names.len()
+    }
+
+    pub fn runs(&self) -> usize {
+        self.run_names.len()
+    }
+
+    /// Width of the fused window representation (pooled fragments, MS1, scalars).
+    pub fn fused(&self) -> usize {
+        self.d_model + 2 * self.context
+    }
+}
+
+/// Training settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainConfig {
+    pub epochs: usize,
+    /// Windows per step (whole pair groups are added until the batch is full).
+    pub batch: usize,
+    pub learning_rate: f64,
+    pub weight_decay: f64,
+    /// Linear warm-up steps before the cosine decay.
+    pub warmup_steps: usize,
+    /// Share of training rows that get Poisson thinning (low-load augmentation).
+    pub thinning_share: f64,
+    /// Lowest kept intensity fraction of the thinning (log-uniform in [min, 1]).
+    pub thinning_min: f64,
+    /// Weight of the listwise term (pick the consensus window among its pair group's windows).
+    pub listwise_weight: f64,
+    /// Share of pair groups held out for early stopping.
+    pub validation_share: f64,
+    /// Stop after this many epochs without a better validation AUC.
+    pub patience: usize,
+    pub seed: u64,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        Self {
+            epochs: 30,
+            batch: 1024,
+            learning_rate: 1e-3,
+            weight_decay: 1e-2,
+            warmup_steps: 500,
+            thinning_share: 0.5,
+            thinning_min: 0.05,
+            listwise_weight: 0.5,
+            validation_share: 0.05,
+            patience: 4,
+            seed: 1,
+        }
+    }
+}

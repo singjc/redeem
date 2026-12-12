@@ -1,3 +1,31 @@
-pub fn run() -> anyhow::Result<()> {
-    anyhow::bail!("TraceScore training driver is being wired to the Codon bring-up pipeline")
+//! `redeem tracescore train`: train on consensus-labelled trace dumps.
+
+use anyhow::Result;
+use clap::ArgMatches;
+use redeem_tracescore::config::TrainConfig;
+use redeem_tracescore::data::read_manifest;
+use std::path::PathBuf;
+
+pub fn run(m: &ArgMatches) -> Result<()> {
+    let mut entries = Vec::new();
+    for p in m.get_many::<PathBuf>("manifest").into_iter().flatten() {
+        entries.extend(read_manifest(p)?);
+    }
+    let mut tc = TrainConfig::default();
+    if let Some(&v) = m.get_one::<usize>("epochs") {
+        tc.epochs = v;
+    }
+    if let Some(&v) = m.get_one::<usize>("batch") {
+        tc.batch = v;
+    }
+    if let Some(&v) = m.get_one::<f64>("lr") {
+        tc.learning_rate = v;
+    }
+    if let Some(&v) = m.get_one::<u64>("seed") {
+        tc.seed = v;
+    }
+    let out = m.get_one::<PathBuf>("out").expect("required");
+    let device = redeem_tracescore::model::device();
+    log::info!("device {device:?}, {} runs in the manifests", entries.len());
+    redeem_tracescore::train::train(&entries, out, &tc, &device)
 }
