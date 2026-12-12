@@ -27,6 +27,14 @@ fn main() -> Result<()> {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(
+            Command::new("trace")
+                .about("Inspect and bring up the trace signal model data path")
+                .subcommand(
+                    Command::new("inspect")
+                        .arg(Arg::new("dump").required(true).value_parser(clap::value_parser!(PathBuf)))
+                )
+        )
+        .subcommand(
             Command::new("properties")
                 .about("Train or run peptide property prediction models")
                 .subcommand(
@@ -272,10 +280,23 @@ fn main() -> Result<()> {
         .get_matches();
 
     match matches.subcommand() {
+        Some(("trace", sub_m)) => handle_trace(sub_m),
         Some(("properties", sub_m)) => handle_properties(sub_m),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
         Some(("classifiers", sub_m)) => handle_classifiers(sub_m),
         _ => unreachable!("Subcommand is required by CLI configuration"),
+    }
+}
+
+fn handle_trace(matches: &ArgMatches) -> Result<()> {
+    match matches.subcommand() {
+        Some(("inspect", m)) => {
+            let path = m.get_one::<PathBuf>("dump").unwrap();
+            let dump = redeem_properties::trace::V1Dump::open(path)?;
+            println!("v1 dump: {} records, {} features per record", dump.records, 272);
+            Ok(())
+        }
+        _ => anyhow::bail!("trace subcommand required"),
     }
 }
 
