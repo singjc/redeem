@@ -129,7 +129,7 @@ fn run_pairs(store: &Path, queries: &Path, merge: usize, o: &PairOpts) -> Result
         if samples.is_empty() {
             continue;
         }
-        let b = collate(&samples, o.max_tracks, &Device::Cpu)?;
+        let b = collate(&samples, o.max_tracks, o.max_tracks, &Device::Cpu)?;
         if i == 0 {
             eprintln!(
                 "batch 0: ms2 {:?}, target {:?}, ms1 {:?}, precursor {:?}",

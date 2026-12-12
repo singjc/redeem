@@ -12,9 +12,7 @@ use candle_core::{DType, Module, Result, Tensor, D};
 use candle_nn::{layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::batch::Batch;
-
-const ISOTOPE_DA: f64 = 1.003_355;
+use crate::batch::{Batch, ISOTOPE_DA};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -222,7 +220,7 @@ mod tests {
             .enumerate()
             .map(|(i, (a, b))| sample(a, b, i % 2 == 1))
             .collect();
-        let b = collate(&samples, 16, &Device::Cpu).unwrap();
+        let b = collate(&samples, 16, 16, &Device::Cpu).unwrap();
         let cfg = ModelConfig { scans: t, dim: 32, layers: 2, heads: 2 };
         let vm = VarMap::new();
         let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();

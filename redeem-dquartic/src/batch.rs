@@ -37,24 +37,34 @@ impl Batch {
     }
 }
 
-/// Collates samples that share the same cycle count T.
-pub fn collate(samples: &[Sample], max_tracks: usize, device: &Device) -> Result<Batch> {
+pub const ISOTOPE_DA: f64 = 1.003_355;
+
+/// True if `mz` is isotope 0..=3 of the query precursor (within 0.05 isotope units).
+pub fn is_precursor_isotope(s: &Sample, mz: f32) -> bool {
+    let iso = (mz as f64 - s.query.mz) * s.query.charge as f64 / ISOTOPE_DA;
+    (iso.round() - iso).abs() < 0.05 && (-0.05..=3.05).contains(&iso)
+}
+
+/// Collates samples that share the same cycle count T. Keeps the `max_ms2` / `max_ms1` most
+/// intense tracks per sample; the precursor's own MS1 isotopes are always kept.
+pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Device) -> Result<Batch> {
     let t = samples[0].rt.len();
     let [ms2, ms2_mz, ms2_mask, target] =
-        pad(samples, |s| (&s.ms2, Some(&s.ms2_target[..])), max_tracks, t, device)?;
-    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| (&s.ms1, None), max_tracks, t, device)?;
+        pad(samples, |s| (&s.ms2, Some(&s.ms2_target[..])), |_, _| false, max_ms2, t, device)?;
+    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| (&s.ms1, None), is_precursor_isotope, max_ms1, t, device)?;
     let precursor: Vec<f32> =
         samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
     let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
     Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, precursor })
 }
 
-/// Keeps each sample's `cap` most intense tracks (in m/z order) and zero-pads to the batch max.
-/// Returns `[int, mz, mask, target]`.
+/// Keeps each sample's `cap` most intense tracks (`pin`ned first, in m/z order) and zero-pads
+/// to the batch max. Returns `[int, mz, mask, target]`.
 // ponytail: hard top-N cut by total intensity; revisit if dropped weak tracks matter.
 fn pad<'a>(
     samples: &'a [Sample],
     tracks: impl Fn(&'a Sample) -> (&'a Tracks, Option<&'a [f32]>),
+    pin: impl Fn(&Sample, f32) -> bool,
     cap: usize,
     t: usize,
     device: &Device,
@@ -65,8 +75,11 @@ fn pad<'a>(
             let tr = tracks(s).0;
             let mut idx: Vec<usize> = (0..tr.mz.len()).collect();
             if idx.len() > cap {
-                let total = |i: usize| tr.int[i * t..(i + 1) * t].iter().sum::<f32>();
-                idx.select_nth_unstable_by(cap, |&a, &b| total(b).total_cmp(&total(a)));
+                let key = |i: usize| (pin(s, tr.mz[i]), tr.int[i * t..(i + 1) * t].iter().sum::<f32>());
+                idx.select_nth_unstable_by(cap, |&a, &b| {
+                    let (ka, kb) = (key(a), key(b));
+                    kb.0.cmp(&ka.0).then(kb.1.total_cmp(&ka.1))
+                });
                 idx.truncate(cap);
                 idx.sort_unstable();
             }
@@ -122,7 +135,7 @@ mod tests {
 
     #[test]
     fn pads_and_caps() {
-        let b = collate(&[sample(5, 4), sample(2, 4)], 3, &Device::Cpu).unwrap();
+        let b = collate(&[sample(5, 4), sample(2, 4)], 3, 3, &Device::Cpu).unwrap();
         assert_eq!(b.ms2.dims(), &[2, 3, 4]);
         assert_eq!(b.ms1.dims(), &[2, 1, 4]);
         // Sample 0 keeps its 3 most intense tracks (m/z 102..104), in m/z order.

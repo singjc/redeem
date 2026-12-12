@@ -40,8 +40,12 @@ pub struct TrainArgs {
     pub min_points: usize,
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
+    /// MS2 tracks kept per sample (most intense).
     #[arg(long, default_value_t = 2048)]
     pub max_tracks: usize,
+    /// MS1 tracks kept per sample (precursor isotopes, then most intense).
+    #[arg(long, default_value_t = 256)]
+    pub max_ms1: usize,
     #[arg(long, default_value_t = 10)]
     pub epochs: usize,
     #[arg(long, default_value_t = 3e-4)]
@@ -82,6 +86,7 @@ struct Loader {
     params: Params,
     batch: usize,
     max_tracks: usize,
+    max_ms1: usize,
 }
 
 impl Loader {
@@ -101,7 +106,7 @@ impl Loader {
                 if samples.is_empty() {
                     continue;
                 }
-                match collate(&samples, l.max_tracks, &Device::Cpu) {
+                match collate(&samples, l.max_tracks, l.max_ms1, &Device::Cpu) {
                     Ok(b) => {
                         if tx.send(b).is_err() {
                             return;
@@ -218,6 +223,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
         batch: a.batch,
         max_tracks: a.max_tracks,
+        max_ms1: a.max_ms1,
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
@@ -249,8 +255,12 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         let mut order = train_idx.clone();
         order.shuffle(&mut rng);
         let (mut acc, mut k, mut epoch_loss, mut epoch_k) = (0.0, 0, 0.0, 0);
-        let mut tick = Instant::now();
-        for b in loader.batches(order, epoch as u64) {
+        let (mut tick, mut waited) = (Instant::now(), 0.0);
+        let rx = loader.batches(order, epoch as u64);
+        loop {
+            let w = Instant::now();
+            let Ok(b) = rx.recv() else { break };
+            waited += w.elapsed().as_secs_f64();
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
@@ -260,11 +270,12 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
             if step % a.log_every == 0 {
                 eprintln!(
-                    "epoch {epoch} step {step}/{total}: loss {:.4}, {:.1} steps/s",
+                    "epoch {epoch} step {step}/{total}: loss {:.4}, {:.2} steps/s, {:.0}% waiting for data",
                     acc / k as f64,
-                    k as f64 / tick.elapsed().as_secs_f64().max(1e-9)
+                    k as f64 / tick.elapsed().as_secs_f64().max(1e-9),
+                    100.0 * waited / tick.elapsed().as_secs_f64().max(1e-9)
                 );
-                (acc, k, tick) = (0.0, 0, Instant::now());
+                (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
         let m = evaluate(&model, &val, &dev)?;

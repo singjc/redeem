@@ -14,10 +14,10 @@ export PATH=$CARGO_HOME/bin:$PATH
 cd "$W/redeem"
 CARGO_TARGET_DIR=$W/target cargo test -p redeem-dquartic -j 16
 CARGO_TARGET_DIR=$W/target cargo build --release -p redeem-dquartic -j 16
-mkdir -p "$W/bin" && cp "$W/target/release/dquartic" "$W/bin/"
+mkdir -p "$W/bin" && cp "$W/target/release/dquartic" "$W/bin/.dq" && mv "$W/bin/.dq" "$W/bin/dquartic"
 echo built cpu
 module load cuda/12.2.0
-CUDA_COMPUTE_CAP=80 CARGO_TARGET_DIR=$W/target-cuda \
+CUDA_ROOT=$CUDA_HOME CUDA_COMPUTE_CAP=80 CARGO_TARGET_DIR=$W/target-cuda \
   cargo build --release -p redeem-dquartic --features cuda -j 16
-cp "$W/target-cuda/release/dquartic" "$W/bin/dquartic-cuda"
+cp "$W/target-cuda/release/dquartic" "$W/bin/.dqc" && mv "$W/bin/.dqc" "$W/bin/dquartic-cuda"  # mv: running jobs keep the old inode
 echo built cuda
