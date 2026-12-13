@@ -10,6 +10,7 @@ use super::auxiliary_supervision::{
     masked_mse, pair_interaction_targets,
 };
 use super::causal::foundation_causal_sequence_mean_nlls;
+use super::ccs_alignment::fit_ccs_source_alignment;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
@@ -163,6 +164,12 @@ pub struct FoundationTrainingConfig {
     /// them. 0 = no floor.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub validation_metric_min_ccs_records: usize,
+    /// Opt-in TRAIN-fit per-source CCS label alignment (see [`super::ccs_alignment`]): exact
+    /// duplicate CCS labels of a later source are dropped from TRAIN, and every source sharing at
+    /// least this many peptidoform/charge identities with other sources has its CCS labels (all
+    /// partitions) rescaled onto the common frame. Writes `ccs_source_alignment.tsv`. 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ccs_source_alignment_min_shared: usize,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -234,6 +241,7 @@ impl Default for FoundationTrainingConfig {
             blind_validation: false,
             spread_validation_metrics: false,
             validation_metric_min_ccs_records: 0,
+            ccs_source_alignment_min_shared: 0,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -625,6 +633,29 @@ pub fn train_foundation_model(
             validation_indices.len()
         );
     }
+    // Before target normalization, the CCS floor and the epoch sampler, which all read CCS labels.
+    let ccs_alignment = (training.ccs_source_alignment_min_shared > 0).then(|| {
+        let alignment = fit_ccs_source_alignment(
+            &corpus.records,
+            &corpus.provenance,
+            &train_indices,
+            training.ccs_source_alignment_min_shared,
+        );
+        let rescaled = alignment.apply(&mut corpus.records, &corpus.provenance);
+        for (source, fit) in alignment.sources.iter().filter(|(_, f)| f.aligned || f.duplicate_records > 0) {
+            eprintln!(
+                "foundation_ccs_alignment source={source} train_ccs={} duplicates_dropped={} shared={} scale={:.6}",
+                fit.train_ccs_records, fit.duplicate_records, fit.shared_identities, fit.scale()
+            );
+        }
+        eprintln!(
+            "foundation_ccs_alignment_total sources={} aligned={} rescaled_labels={rescaled} duplicates_dropped={}",
+            alignment.sources.len(),
+            alignment.sources.values().filter(|f| f.aligned).count(),
+            alignment.duplicate_records()
+        );
+        alignment
+    });
     // TRAIN records longer than the encoder's max_sequence_len cannot be featurized (production
     // run 49351856 failed in epoch 8 on a 70-residue peptide). They stay in the TRAIN partition
     // for target normalization, the mobility consensus fit and the resume replay (so the target
@@ -916,6 +947,12 @@ pub fn train_foundation_model(
             output_dir.display()
         )
     })?;
+    if let Some(alignment) = &ccs_alignment {
+        fs::write(
+            output_dir.join("ccs_source_alignment.tsv"),
+            alignment.to_tsv(),
+        )?;
+    }
     let history = output_dir.join("training_history.tsv");
     let exposure_path = output_dir.join("training_exposure.tsv");
     if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
