@@ -1,0 +1,209 @@
+//! Inference: deconvolute precursors from a run store with a trained [`DeconvModel`].
+//!
+//! For every query the precursor's window is extracted as acquired (or as a narrow-to-wide
+//! pair with `--merge`, to score against the narrow-window truth). The model predicts each MS2
+//! value's share; the output keeps `I * share`, so no peak is invented. One Parquet row per
+//! precursor: the deconvoluted MS2 spectrum (summed over cycles, plus the intensity-weighted
+//! mean share per track) and the precursor's MS1 isotope traces (summed), with the time grid.
+//! With `--merge`, the cosine of the deconvoluted and raw spectra to the narrow-window truth
+//! is also reported.
+
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
+use arrow::datatypes::{DataType, Field, Float32Type, Schema};
+use arrow::record_batch::RecordBatch;
+use candle_core::{DType, Device};
+use candle_nn::{ops::sigmoid, VarBuilder, VarMap};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
+use rayon::prelude::*;
+
+use crate::batch::{collate, is_precursor_isotope};
+use crate::extract::{item, list, Run};
+use crate::model::{DeconvModel, ModelConfig};
+use crate::window::{extract, pair, Params, Query, Sample};
+
+#[derive(clap::Args, Debug)]
+pub struct DeconvolveArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    /// TSV with columns precursor_id, mz, charge, rt (seconds).
+    #[arg(long)]
+    pub queries: PathBuf,
+    /// Training output directory (config.json and the weights).
+    #[arg(long)]
+    pub model: PathBuf,
+    /// Weights file inside `--model`.
+    #[arg(long, default_value = "best.safetensors")]
+    pub weights: String,
+    /// Output Parquet.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// 0: windows as acquired. N: merge N narrow windows (evaluation against the narrow truth).
+    #[arg(long, default_value_t = 0)]
+    pub merge: usize,
+    /// Own isolation range (Th, centred on the precursor) for windows as acquired.
+    #[arg(long, default_value_t = 2.0)]
+    pub own_width: f32,
+    #[arg(long, default_value_t = 10.0)]
+    pub ppm: f64,
+    #[arg(long, default_value_t = 3)]
+    pub min_points: usize,
+    #[arg(long, default_value_t = 32)]
+    pub batch: usize,
+    #[arg(long, default_value_t = 2048)]
+    pub max_tracks: usize,
+    #[arg(long, default_value_t = 256)]
+    pub max_ms1: usize,
+    /// Drop deconvoluted MS2 peaks below this mean share.
+    #[arg(long, default_value_t = 0.05)]
+    pub min_share: f32,
+    /// "cpu" or a CUDA ordinal.
+    #[arg(long, default_value = "0")]
+    pub device: String,
+}
+
+#[derive(Default)]
+struct Rows {
+    id: Vec<String>,
+    mz: Vec<f64>,
+    charge: Vec<i32>,
+    rt: Vec<Vec<f32>>,
+    ms2_mz: Vec<Vec<f32>>,
+    ms2_int: Vec<Vec<f32>>,
+    ms2_share: Vec<Vec<f32>>,
+    ms1_mz: Vec<Vec<f32>>,
+    ms1_int: Vec<Vec<f32>>,
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let d = a.iter().map(|x| x * x).sum::<f64>().sqrt() * b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if d > 0.0 { dot / d } else { 0.0 }
+}
+
+pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
+    let dev = if a.device == "cpu" { Device::Cpu } else { Device::new_cuda(a.device.parse()?)? };
+    let t0 = Instant::now();
+    let cfg: ModelConfig = serde_json::from_slice(
+        &std::fs::read(a.model.join("config.json")).context("model config.json")?,
+    )?;
+    let mut vm = VarMap::new();
+    let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
+    vm.load(a.model.join(&a.weights))?;
+    let run = Run::load(&a.store)?;
+    let queries: Vec<Query> = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .from_path(&a.queries)?
+        .deserialize()
+        .collect::<Result<_, _>>()?;
+    let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
+    let half = a.own_width / 2.0;
+    let build = |q: &Query| -> Option<Sample> {
+        if a.merge > 0 {
+            return pair(&run, q, &p, a.merge);
+        }
+        let mut s = extract(&run, q, &p)?;
+        (s.own_lo, s.own_hi) = (q.mz as f32 - half, q.mz as f32 + half);
+        Some(s)
+    };
+
+    let mut rows = Rows::default();
+    let (mut cos, mut cos_raw, mut scored) = (0.0, 0.0, 0usize);
+    for chunk in queries.chunks(a.batch) {
+        let samples: Vec<Sample> = chunk.par_iter().filter_map(&build).filter(|s| !s.ms2.mz.is_empty()).collect();
+        if samples.is_empty() {
+            continue;
+        }
+        let b = collate(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
+        let share: Vec<Vec<Vec<f32>>> = sigmoid(&model.forward(&b)?)?.to_vec3()?;
+        let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
+        let mz2: Vec<Vec<f32>> = b.ms2_mz.to_vec2()?;
+        let target: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
+        for (i, s) in samples.iter().enumerate() {
+            let n = s.ms2.mz.len().min(a.max_tracks);
+            let (mut out_mz, mut out_int, mut out_share) = (vec![], vec![], vec![]);
+            let (mut pred, mut raw, mut own) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            for k in 0..n {
+                for c in 0..x[i][k].len() {
+                    let v = x[i][k][c].exp_m1() as f64;
+                    pred[k] += v * share[i][k][c] as f64;
+                    raw[k] += v;
+                    own[k] += v * target[i][k][c] as f64;
+                }
+                let mean = (pred[k] / raw[k].max(f64::MIN_POSITIVE)) as f32;
+                if mean >= a.min_share && pred[k] > 0.0 {
+                    out_mz.push(mz2[i][k]);
+                    out_int.push(pred[k] as f32);
+                    out_share.push(mean);
+                }
+            }
+            if a.merge > 0 {
+                cos += cosine(&pred, &own);
+                cos_raw += cosine(&raw, &own);
+                scored += 1;
+            }
+            let t = s.rt.len();
+            let iso: Vec<usize> = (0..s.ms1.mz.len()).filter(|&m| is_precursor_isotope(s, s.ms1.mz[m])).collect();
+            rows.id.push(s.query.precursor_id.clone());
+            rows.mz.push(s.query.mz);
+            rows.charge.push(s.query.charge);
+            rows.rt.push(s.rt.clone());
+            rows.ms2_mz.push(out_mz);
+            rows.ms2_int.push(out_int);
+            rows.ms2_share.push(out_share);
+            rows.ms1_mz.push(iso.iter().map(|&m| s.ms1.mz[m]).collect());
+            rows.ms1_int.push(iso.iter().map(|&m| s.ms1.int[m * t..(m + 1) * t].iter().sum()).collect());
+        }
+    }
+
+    let f32_list = |name: &str| Field::new(name, DataType::List(item::<Float32Type>()), false);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("precursor_id", DataType::Utf8, false),
+        Field::new("mz", DataType::Float64, false),
+        Field::new("charge", DataType::Int32, false),
+        f32_list("rt"),
+        f32_list("ms2_mz"),
+        f32_list("ms2_int"),
+        f32_list("ms2_share"),
+        f32_list("ms1_mz"),
+        f32_list("ms1_int"),
+    ]));
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(std::mem::take(&mut rows.id))),
+        Arc::new(Float64Array::from(rows.mz.clone())),
+        Arc::new(Int32Array::from(rows.charge.clone())),
+        list::<Float32Type>(&rows.rt),
+        list::<Float32Type>(&rows.ms2_mz),
+        list::<Float32Type>(&rows.ms2_int),
+        list::<Float32Type>(&rows.ms2_share),
+        list::<Float32Type>(&rows.ms1_mz),
+        list::<Float32Type>(&rows.ms1_int),
+    ];
+    let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
+    let mut w = ArrowWriter::try_new(File::create(&a.out)?, schema.clone(), Some(props))?;
+    w.write(&RecordBatch::try_new(schema, cols)?)?;
+    w.close()?;
+    eprintln!(
+        "deconvoluted {} of {} precursors in {:.1}s -> {}",
+        rows.mz.len(),
+        queries.len(),
+        t0.elapsed().as_secs_f64(),
+        a.out.display()
+    );
+    if scored > 0 {
+        eprintln!(
+            "vs narrow-window truth (merge {}): cosine {:.3} (raw {:.3}) over {scored} precursors",
+            a.merge,
+            cos / scored as f64,
+            cos_raw / scored as f64
+        );
+    }
+    Ok(())
+}

@@ -1,4 +1,5 @@
-//! dquartic: raw DIA run -> run store (`extract`), training pairs (`pairs`), model (`train`).
+//! dquartic: raw DIA run -> run store (`extract`), training pairs (`pairs`), model (`train`),
+//! inference (`deconvolve`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,8 @@ enum Cmd {
     },
     /// Train the deconvolution model on narrow-to-wide pairs.
     Train(redeem_dquartic::train::TrainArgs),
+    /// Deconvolute precursors with a trained model (Parquet: MS2 spectrum and MS1 isotopes).
+    Deconvolve(redeem_dquartic::deconvolve::DeconvolveArgs),
 }
 
 #[derive(clap::Args)]
@@ -75,6 +78,7 @@ fn main() -> Result<()> {
         Cmd::Extract { raw, out, ppm, min_points } => run_extract(&raw, &out, ppm, min_points),
         Cmd::Pairs { store, queries, merge, opts } => run_pairs(&store, &queries, merge, &opts),
         Cmd::Train(args) => redeem_dquartic::train::train(&args),
+        Cmd::Deconvolve(args) => redeem_dquartic::deconvolve::deconvolve(&args),
     }
 }
 

@@ -289,11 +289,11 @@ pub fn dequantize(q: u16) -> f32 {
     ((q as f64 / 1024.0).exp2() - 1.0) as f32
 }
 
-fn item<T: ArrowPrimitiveType>() -> FieldRef {
+pub(crate) fn item<T: ArrowPrimitiveType>() -> FieldRef {
     Arc::new(Field::new("item", T::DATA_TYPE, false))
 }
 
-fn list<T: ArrowPrimitiveType>(rows: &[Vec<T::Native>]) -> ArrayRef {
+pub(crate) fn list<T: ArrowPrimitiveType>(rows: &[Vec<T::Native>]) -> ArrayRef {
     let offsets = OffsetBuffer::from_lengths(rows.iter().map(Vec::len));
     let values = PrimitiveArray::<T>::from_iter_values(rows.iter().flatten().copied());
     Arc::new(ListArray::new(item::<T>(), offsets, Arc::new(values), None))

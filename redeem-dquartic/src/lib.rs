@@ -1,6 +1,7 @@
 //! Diffusion-based deconvolution of DIA MS/MS data.
 
 pub mod batch;
+pub mod deconvolve;
 pub mod extract;
 pub mod model;
 pub mod telemetry;

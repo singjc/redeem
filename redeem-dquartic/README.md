@@ -3,7 +3,7 @@
 Diffusion-based deconvolution of DIA MS/MS data (successor of
 [dquartic](https://github.com/Roestlab/diffusion-deconvolution-dia-msms-data)).
 
-Phase 1: data. `dquartic-extract` converts a raw DIA run (mzML(.gz), Thermo `.raw`, Bruker
+Data: `dquartic extract` converts a raw DIA run (mzML(.gz), Thermo `.raw`, Bruker
 `.d`, SCIEX `.wiff`, via the [andes](https://github.com/bigbio/andes) readers) into a
 run-level trace store: one zstd Parquet row per scan, peaks snapped to run-level m/z tracks,
 isolated single-scan noise dropped, intensities as u16 log codes. The store is written once
@@ -30,6 +30,43 @@ dquartic pairs --store run.parquet --queries queries.tsv [--merge 8] [--scans 32
 `queries.tsv` needs the columns `precursor_id`, `mz`, `charge` and `rt` (seconds). Opening a
 `.raw` needs the .NET 8 runtime (`DOTNET_ROOT`).
 
+## Model and training
+
+`model::DeconvModel` is a track-set transformer (no diffusion yet; this is the baseline a
+diffusion or flow model must beat). Tokens are MS2 tracks, MS1 tracks and one precursor token.
+Context (precursor + MS1) and MS2 attend to each other, never MS2 to MS2, so memory is
+O(N·M), not O(N²). MS2<->MS1 attention gets a learned per-head bonus for elution-profile
+cosine, and each MS2 track sees its best elution match inside vs outside the precursor's own
+isolation window. The head predicts, per MS2 (track, cycle), the share in [0, 1] that belongs
+to the precursor; the loss is BCE weighted by ln(1 + I). Outputs are `I * share`, so the model
+never invents a peak.
+
+```bash
+dquartic train --store run.parquet --queries queries.tsv --out runs/train_X \
+    [--merge 4,8,12] [--epochs 10] [--lr 1e-3] [--device 0|cpu]
+dquartic deconvolve --store run.parquet --queries queries.tsv --model runs/train_X \
+    --out deconv.parquet [--merge 0] [--own-width 2]
+```
+
+`train` holds out 10 % of peptides and reports, per epoch, the validation loss, misassigned
+intensity and the cosine of the deconvoluted spectrum to the narrow-window truth, next to two
+baselines: raw (no deconvolution) and elution match (a track's share is 1 if its best
+elution match lies in the own window). It writes `config.json`, `train_args.json`,
+`best/last.safetensors`, `metrics.tsv`, `steps.tsv` and `telemetry/epoch_NNN.json` (fixed
+validation examples). `deconvolve` writes one Parquet row per precursor: deconvoluted MS2
+(`ms2_mz`, `ms2_int` summed over cycles, mean `ms2_share`) and MS1 isotope traces; with
+`--merge N` it also scores against the narrow-window truth.
+
+## Dashboards (Trackio)
+
+`scripts/dquartic_trackio_sync.py` logs `steps.tsv` (train/*), `metrics.tsv` (val/*) and the
+telemetry examples (deconv/*: MS1 / input / target / predicted MS2 peak maps, a
+target-vs-predicted mirror spectrum and XICs per example, plus a table) into the Trackio
+project `redeem-dquartic`. It reuses the foundation sync helpers. On Codon,
+`scripts/trackio_follow.sh` keeps every `runs/train_*` synced into the shared foundation
+Trackio directory; serve it with `trackio.show(project="redeem-dquartic", server_port=7861)`
+and tunnel `ssh -L 7861:127.0.0.1:7861 codon-slurm-login-02`.
+
 The store layout is documented in [`src/extract.rs`](src/extract.rs).
 `scripts/inspect_traces.py` prints per-column sizes and assembles one window in numpy.
-`scripts/codon_*.sbatch` build, run and sweep the extraction on Codon.
+`scripts/codon_*.sbatch` build, extract, sweep and train on Codon.
