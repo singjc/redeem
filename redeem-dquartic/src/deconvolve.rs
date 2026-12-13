@@ -68,6 +68,9 @@ pub struct DeconvolveArgs {
     /// Predicted fragment library (required if the model was trained with one).
     #[arg(long)]
     pub library: Option<PathBuf>,
+    /// With --merge and --library: score against the peptide-specific target (see `train`).
+    #[arg(long, requires = "library")]
+    pub peptide_target: Option<f32>,
     /// "cpu" or a CUDA ordinal.
     #[arg(long, default_value = "0")]
     pub device: String,
@@ -119,6 +122,9 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             s
         };
         s.library = lib.get(&q.precursor_id).cloned().unwrap_or_default();
+        if let (true, Some(c)) = (a.merge > 0, a.peptide_target) {
+            library::peptide_target(&mut s, c).then_some(())?;
+        }
         Some(s)
     };
 
