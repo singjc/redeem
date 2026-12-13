@@ -51,6 +51,9 @@ pub struct TrainArgs {
     pub epochs: usize,
     #[arg(long, default_value_t = 1e-3)]
     pub lr: f64,
+    /// Loss weight per MS2 value: 0 = ln(1 + I), else I^power (per-sample normalised).
+    #[arg(long, default_value_t = 0.0)]
+    pub loss_power: f64,
     #[arg(long, default_value_t = 500)]
     pub warmup: usize,
     #[arg(long, default_value_t = 128)]
@@ -153,13 +156,13 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
     if d > 0.0 { dot / d } else { 0.0 }
 }
 
-fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<Metrics> {
+fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64) -> Result<Metrics> {
     let mut m = Metrics::default();
     let (mut total, mut samples) = (0.0, 0usize);
     for b in val {
         let b = b.to_device(dev)?;
         let logits = model.forward(&b)?;
-        m.loss += loss(&logits, &b)?.to_scalar::<f32>()? as f64 / val.len() as f64;
+        m.loss += loss(&logits, &b, power)?.to_scalar::<f32>()? as f64 / val.len() as f64;
         let p: Vec<Vec<Vec<f32>>> = sigmoid(&logits)?.to_vec3()?;
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
@@ -285,7 +288,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     let mut steps_log = OpenOptions::new().create(true).append(true).open(a.out.join("steps.tsv"))?;
     writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
-    report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev)?, 0.0)?;
+    report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev, a.loss_power)?, 0.0)?;
     snapshot(0, 0);
 
     let total = a.epochs * train_idx.len().div_ceil(a.batch);
@@ -305,7 +308,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
-            let l = loss(&model.forward(&b)?, &b)?;
+            let l = loss(&model.forward(&b)?, &b, a.loss_power)?;
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
@@ -321,12 +324,13 @@ pub fn train(a: &TrainArgs) -> Result<()> {
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
-        let m = evaluate(&model, &val, &dev)?;
+        let m = evaluate(&model, &val, &dev, a.loss_power)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
         snapshot(epoch, step);
         vm.save(a.out.join("last.safetensors"))?;
-        if m.loss < best {
-            best = m.loss;
+        // Best = highest validation cosine to the narrow-window truth.
+        if -m.cosine < best {
+            best = -m.cosine;
             vm.save(a.out.join("best.safetensors"))?;
         }
     }

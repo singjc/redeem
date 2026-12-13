@@ -222,13 +222,17 @@ impl DeconvModel {
     }
 }
 
-/// Binary cross-entropy against the target share, weighted by ln(1 + I) of each observed,
-/// unpadded MS2 value.
-pub fn loss(logits: &Tensor, b: &Batch) -> Result<Tensor> {
-    let w = b.ms2.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+/// Binary cross-entropy against the target share. Each observed, unpadded MS2 value is
+/// weighted by ln(1 + I) (`power` 0) or I^power; weights are normalised per sample, so every
+/// precursor counts equally. Higher powers focus on the intense peaks that dominate spectrum
+/// similarity.
+pub fn loss(logits: &Tensor, b: &Batch, power: f64) -> Result<Tensor> {
+    let w = if power == 0.0 { b.ms2.clone() } else { ((b.ms2.exp()? - 1.0)?.relu()? + 1e-6)?.powf(power)? };
+    let w = w.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+    let w = w.broadcast_div(&(w.sum_keepdim(2)?.sum_keepdim(1)? + 1e-12)?)?;
     let softplus = (logits.relu()? + (logits.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
     let bce = (softplus - (&b.target * logits)?)?;
-    (bce * &w)?.sum_all()?.broadcast_div(&w.sum_all()?)
+    (bce * &w)?.sum_all()? / b.ms2.dim(0)? as f64
 }
 
 #[cfg(test)]
@@ -269,11 +273,11 @@ mod tests {
         let vm = VarMap::new();
         let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 3e-3, ..Default::default() }).unwrap();
-        let first = loss(&model.forward(&b).unwrap(), &b).unwrap().to_scalar::<f32>().unwrap();
+        let first = loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap().to_scalar::<f32>().unwrap();
         for _ in 0..300 {
-            opt.backward_step(&loss(&model.forward(&b).unwrap(), &b).unwrap()).unwrap();
+            opt.backward_step(&loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap()).unwrap();
         }
-        let last = loss(&model.forward(&b).unwrap(), &b).unwrap().to_scalar::<f32>().unwrap();
+        let last = loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap().to_scalar::<f32>().unwrap();
         assert_eq!(model.forward(&b).unwrap().dims(), &[samples.len(), 2, t]);
         assert!(last < 0.25 * first, "{first} -> {last}");
     }
