@@ -20,7 +20,8 @@
 //! deterministic checkpoint starts out identical to it.
 
 use candle_core::{DType, Module, Result, Tensor, D};
-use candle_nn::{init::Init, layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
+use candle_nn::{init::Init, linear, ops::softmax, Linear, VarBuilder};
+use redeem_properties::foundation::layers::FoundationLayerNorm as LayerNorm;
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{Batch, ISOTOPE_DA, ISOTOPE_PPM};
@@ -52,6 +53,12 @@ fn time_embedding(t: &Tensor) -> Result<Tensor> {
     let f: Vec<f32> = (0..8).map(|k| 1000.0 * (-(10_000f32.ln()) * k as f32 / 8.0).exp()).collect();
     let arg = t.unsqueeze(1)?.broadcast_mul(&Tensor::new(f.as_slice(), t.device())?.unsqueeze(0)?)?;
     Tensor::cat(&[arg.sin()?, arg.cos()?], 1)
+}
+
+/// candle-nn's fused `LayerNorm` passes no gradient (forward-only op in candle 0.8), which
+/// silently froze everything below every norm; the foundation model's version is differentiable.
+fn layer_norm(d: usize, vb: VarBuilder) -> Result<LayerNorm> {
+    LayerNorm::new(d, 1e-5, vb)
 }
 
 struct Mlp(Linear, Linear);
@@ -120,7 +127,7 @@ struct Block {
 impl Block {
     fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            ln: (0..7).map(|i| layer_norm(d, 1e-5, vb.pp(format!("ln{i}")))).collect::<Result<_>>()?,
+            ln: (0..7).map(|i| layer_norm(d, vb.pp(format!("ln{i}")))).collect::<Result<_>>()?,
             ctx_self: Attention::new(d, heads, vb.pp("ctx_self"))?,
             ctx_from_ms2: Attention::new(d, heads, vb.pp("ctx_from_ms2"))?,
             ms2_from_ctx: Attention::new(d, heads, vb.pp("ms2_from_ctx"))?,
@@ -217,7 +224,7 @@ impl DeconvModel {
             blocks: (0..cfg.layers)
                 .map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}"))))
                 .collect::<Result<_>>()?,
-            ln_out: layer_norm(d, 1e-5, vb.pp("ln_out"))?,
+            ln_out: layer_norm(d, vb.pp("ln_out"))?,
             head: linear(d, t, vb.pp("head"))?,
             prior: vb.get_with_hints(1, "prior", Init::Const(10.0))?,
             lib_prior: vb.get_with_hints(1, "lib_prior", Init::Const(2.0))?,
@@ -400,5 +407,21 @@ mod tests {
             assert_eq!(model.forward(&b).unwrap().dims(), &[samples.len(), 2, t]);
             assert!(last < 0.25 * first, "diffusion_steps {diffusion_steps}: {first} -> {last}");
         }
+        // Every parameter gets a gradient, except where none is expected: key biases (softmax is
+        // shift-invariant), ctx_self.elution (no sim there), the last block's context update
+        // (nothing reads it), time_a (behind the zero-initialised time_b) and lib_prior (no library).
+        let cfg = ModelConfig { scans: t, dim: 32, layers: 2, heads: 2, diffusion_steps: 4 };
+        let vm = VarMap::new();
+        let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let grads = loss(&model.train_logits(&b).unwrap(), &b, 0.0).unwrap().backward().unwrap();
+        let data = vm.data().lock().unwrap();
+        let exempt = ["k.bias", "ctx_self.elution", "block1.ff_ctx", "block1.ln6", "time_a", "lib_prior"];
+        let dead: Vec<&String> = data
+            .iter()
+            .filter(|(name, _)| !exempt.iter().any(|e| name.contains(e)))
+            .filter(|(_, v)| grads.get(v.as_tensor()).map_or(true, |g| g.abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap() == 0.0))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(dead.is_empty(), "no gradient: {dead:?}");
     }
 }
