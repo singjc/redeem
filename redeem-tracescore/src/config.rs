@@ -37,6 +37,13 @@ pub struct ModelConfig {
     /// Per-metadata-column mean and inverse SD (over occupied slots).
     pub fmeta_mean: Vec<f32>,
     pub fmeta_inv_std: Vec<f32>,
+    /// 1 uses the MS1 input, 0 ignores it (set when the training dumps carry no MS1 signal).
+    #[serde(default = "one")]
+    pub ms1_scale: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl ModelConfig {
@@ -62,6 +69,7 @@ impl ModelConfig {
             run_inv_std: vec![1.0; r],
             fmeta_mean: vec![0.0; crate::FMETA],
             fmeta_inv_std: vec![1.0; crate::FMETA],
+            ms1_scale: 1.0,
         }
     }
 

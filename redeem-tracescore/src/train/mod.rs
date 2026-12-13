@@ -46,6 +46,13 @@ fn fit_config(data: &TraceData, train_groups: &[u32], rng: &mut ChaCha8Rng) -> M
     let mut cfg = ModelConfig::new(data.scalar_names.clone(), data.run_names.clone());
     (cfg.scalar_mean, cfg.scalar_inv_std) = column_stats(&b.scalars, b.k, Some(&data.scalar_names));
     (cfg.fmeta_mean, cfg.fmeta_inv_std) = fmeta_stats(&b.fmeta);
+    // Early dumps carry almost no MS1 signal. A branch trained on zeros would map real MS1 at
+    // inference to untrained outputs, so it is switched off.
+    let ms1_nonzero = b.ms1.iter().filter(|&&v| v > 0.0).count() as f64 / b.ms1.len().max(1) as f64;
+    if ms1_nonzero < 0.01 {
+        cfg.ms1_scale = 0.0;
+        log::warn!("MS1 input off: only {:.3} % of the sampled MS1 values are above 0", 100.0 * ms1_nonzero);
+    }
     // Run descriptors: one row per run, not per window, so large runs do not dominate.
     let runs: Vec<f32> = data
         .runs
@@ -131,7 +138,7 @@ pub fn train(
         log_file,
         "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds"
     )?;
-    let (mut best, mut since_best, mut step) = (f64::NEG_INFINITY, 0usize, 0usize);
+    let (mut best, mut since_best, mut step, mut skipped) = (f64::NEG_INFINITY, 0usize, 0usize, 0usize);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -177,11 +184,21 @@ pub fn train(
                 let bce = bce_with_logits(&logit, &label)?;
                 let list = listwise(&logit, &label, &group, b.groups)?;
                 let loss = (&bce + (&list * tc.listwise_weight)?)?;
+                let value = loss.to_scalar::<f32>()?;
+                if !value.is_finite() {
+                    // One bad batch must not destroy the weights. Stop if it is not rare.
+                    skipped += 1;
+                    log::warn!("step {step}: non-finite loss, batch skipped ({skipped} so far)");
+                    if skipped > 20 {
+                        bail!("more than 20 batches with a non-finite loss");
+                    }
+                    continue;
+                }
                 opt.set_learning_rate(lr_at(step));
                 opt.backward_step(&loss)?;
                 step += 1;
                 count += 1;
-                sum += f64::from(loss.to_scalar::<f32>()?);
+                sum += f64::from(value);
                 sum_bce += f64::from(bce.to_scalar::<f32>()?);
                 sum_list += f64::from(list.to_scalar::<f32>()?);
             }

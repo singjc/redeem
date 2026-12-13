@@ -52,6 +52,9 @@ fn map(path: &str, expected: usize) -> Result<Mmap> {
     Ok(mmap)
 }
 
+/// Largest valid log1p trace intensity (e^30 ions is far above any detector range).
+pub const MAX_LOG1P: f32 = 30.0;
+
 /// Replaces NaN and infinities with 0 (the same rule OpenDIA applies before inference).
 #[inline]
 pub fn finite(x: f32) -> f32 {
@@ -102,10 +105,13 @@ impl RunDump {
         self.scalar_names.len()
     }
 
+    /// Trace values are log1p intensities. Values outside [0, MAX_LOG1P] are invalid (early dumps
+    /// hold some uninitialised MS1 bins) and become 0.
     fn f16_row(bytes: &[u8], row: usize, width: usize, out: &mut [f32]) {
         let src = &bytes[row * width * 2..(row + 1) * width * 2];
         for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
-            *o = finite(f16::from_le_bytes([c[0], c[1]]).to_f32());
+            let v = f16::from_le_bytes([c[0], c[1]]).to_f32();
+            *o = if (0.0..=MAX_LOG1P).contains(&v) { v } else { 0.0 };
         }
     }
 

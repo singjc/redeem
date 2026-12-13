@@ -269,6 +269,8 @@ pub fn build_graph(
     let pooled = e.reshape(pooled, &[-1, cfg.d_model as i64], None)?;
 
     // MS1 and scalar context.
+    let ms1_scale = e.constant(cfg.ms1_scale)?;
+    let ms1 = e.binary("mul", ms1, &ms1_scale)?;
     let m = e.conv1d(ms1, "ms1.conv", pad)?;
     let m = e.gelu(m)?;
     let m = e.reshape(m, &[-1, (cfg.ms1_channels * RT_BINS) as i64], None)?;

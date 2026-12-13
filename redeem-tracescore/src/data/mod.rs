@@ -245,12 +245,12 @@ pub fn column_stats(
         let mu = mean[c] / n;
         let var = (sq[c] / n - mu * mu).max(0.0);
         let drop = names.is_some_and(|n| n[c].contains("mask"));
+        // Dropped columns get mean 0 too, so `(x - mean) * 0` cannot overflow to inf * 0.
+        if drop || var < 1e-12 || !mu.is_finite() || !var.is_finite() {
+            continue;
+        }
         m[c] = mu as f32;
-        inv[c] = if drop || var < 1e-12 {
-            0.0
-        } else {
-            (1.0 / var.sqrt()) as f32
-        };
+        inv[c] = (1.0 / var.sqrt()) as f32;
     }
     (m, inv)
 }

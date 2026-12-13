@@ -72,7 +72,7 @@ impl TraceScoreModel {
             h = block.forward(&h, &bias)?;
         }
         let pooled = softmax_last_dim(&bias)?.matmul(&h)?.squeeze(1)?;
-        let ms1 = self.ms1.forward(&x.ms1)?;
+        let ms1 = self.ms1.forward(&(&x.ms1 * f64::from(self.cfg.ms1_scale))?)?;
         let scalars = x
             .scalars
             .broadcast_sub(&n.scalar_mean)?
