@@ -82,6 +82,10 @@ pub struct TrainArgs {
     pub device: String,
     #[arg(long, default_value_t = 100)]
     pub log_every: usize,
+    /// Diffusion over the shares with this many DDIM steps at inference (0: deterministic).
+    /// With --init from a deterministic checkpoint, training starts from that model.
+    #[arg(long, default_value_t = 0)]
+    pub diffusion_steps: usize,
     /// Predicted fragment library from `dquartic library` (library-guided mode).
     #[arg(long)]
     pub library: Option<PathBuf>,
@@ -270,13 +274,22 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads };
+    let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, diffusion_steps: a.diffusion_steps };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let mut vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     if let Some(init) = &a.init {
-        vm.load(init)?;
+        // Tolerant: variables missing from the file (e.g. new diffusion inputs) keep their init.
+        let saved = candle_core::safetensors::load(init, &dev)?;
+        let vars = vm.data().lock().unwrap();
+        let missing: Vec<&String> = vars.keys().filter(|k| !saved.contains_key(*k)).collect();
+        for (name, var) in vars.iter() {
+            if let Some(t) = saved.get(name) {
+                var.set(t)?;
+            }
+        }
+        eprintln!("init from {}: {} variables kept their init {missing:?}", init.display(), missing.len());
     }
     let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
@@ -347,7 +360,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
-            let logits = model.forward(&b)?;
+            let logits = model.train_logits(&b)?;
             let l = (loss(&logits, &b, a.loss_power)? + spectrum_cosine(&logits, &b)?.affine(-a.cosine_weight, a.cosine_weight)?)?;
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;

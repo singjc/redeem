@@ -68,6 +68,9 @@ pub struct DeconvolveArgs {
     /// Predicted fragment library (required if the model was trained with one).
     #[arg(long)]
     pub library: Option<PathBuf>,
+    /// Diffusion models: DDIM steps (default: as trained).
+    #[arg(long)]
+    pub steps: Option<usize>,
     /// With --merge and --library: score against the peptide-specific target (see `train`).
     #[arg(long, requires = "library")]
     pub peptide_target: Option<f32>,
@@ -98,9 +101,12 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
 pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
     let dev = if a.device == "cpu" { Device::Cpu } else { Device::new_cuda(a.device.parse()?)? };
     let t0 = Instant::now();
-    let cfg: ModelConfig = serde_json::from_slice(
+    let mut cfg: ModelConfig = serde_json::from_slice(
         &std::fs::read(a.model.join("config.json")).context("model config.json")?,
     )?;
+    if cfg.diffusion_steps > 0 {
+        cfg.diffusion_steps = a.steps.unwrap_or(cfg.diffusion_steps);
+    }
     let mut vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     vm.load(a.model.join(&a.weights))?;
