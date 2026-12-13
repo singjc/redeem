@@ -43,10 +43,17 @@ never invents a peak.
 
 ```bash
 dquartic train --store run.parquet --queries queries.tsv --out runs/train_X \
-    [--merge 4,8,12] [--epochs 10] [--lr 1e-3] [--device 0|cpu]
+    [--merge 4,8,12] [--epochs 10] [--lr 1e-3] [--device 0|cpu] [--library lib.parquet]
 dquartic deconvolve --store run.parquet --queries queries.tsv --model runs/train_X \
-    --out deconv.parquet [--merge 0] [--own-width 2]
+    --out deconv.parquet [--merge 0] [--own-width 2] [--library lib.parquet]
+dquartic library --queries queries.tsv --checkpoint <foundation run>/model/best_forward \
+    --out lib.parquet [--instrument "Orbitrap Astral"] [--nce 25]
 ```
+
+Library-guided mode: `dquartic library` predicts every query peptide's fragment spectrum
+(b/y 1+/2+ and neutral losses) with a redeem foundation checkpoint. With `--library`, each MS2
+track gets the predicted relative intensity of the fragment it matches (20 ppm) as a feature
+and as a learned prior on its logit. Without a library these are 0 (library-free mode).
 
 `train` holds out 10 % of peptides and reports, per epoch, the validation loss, misassigned
 intensity and the cosine of the deconvoluted spectrum to the narrow-window truth, next to two

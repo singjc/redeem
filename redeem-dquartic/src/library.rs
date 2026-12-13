@@ -146,12 +146,17 @@ pub fn fragment_mz(seq: &str, mods: &[Option<(u32, f64)>]) -> Vec<[f64; 8]> {
         .collect()
 }
 
+enum DeviceKind {
+    Cpu,
+    Cuda,
+}
+
 pub fn build(a: &LibraryArgs) -> Result<()> {
     let t0 = Instant::now();
-    let device = if a.device == "cpu" {
-        candle_core::Device::Cpu
+    let (device, device_kind) = if a.device == "cpu" {
+        (candle_core::Device::Cpu, DeviceKind::Cpu)
     } else {
-        candle_core::Device::new_cuda(a.device.parse()?)?
+        (candle_core::Device::new_cuda(a.device.parse()?)?, DeviceKind::Cuda)
     };
     let model = FoundationModel::load(&a.checkpoint, device)
         .with_context(|| format!("load {}", a.checkpoint.display()))?;
@@ -171,8 +176,10 @@ pub fn build(a: &LibraryArgs) -> Result<()> {
             Err(e) => eprintln!("skip {id}: {e:#}"),
         }
     }
-    let (mut out_id, mut out_mz, mut out_int) = (Vec::new(), Vec::new(), Vec::new());
-    for chunk in parsed.chunks(a.batch) {
+    // CPU: 4 batches in parallel (one batch alone keeps only ~5 cores busy).
+    // CUDA: sequential, one stream.
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let predict = |chunk: &[(&str, (String, Vec<Option<(u32, f64)>>, i32))]| -> Result<Vec<_>> {
         let inputs: Vec<PredictionInput> = chunk
             .iter()
             .map(|(_, (seq, mods, z))| PredictionInput {
@@ -196,6 +203,22 @@ pub fn build(a: &LibraryArgs) -> Result<()> {
             })
             .collect();
         let outputs = model.predict_batch(&inputs)?;
+        let k = done.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed) + chunk.len();
+        if (k / chunk.len().max(1)) % 50 == 0 {
+            eprintln!("predicted {k}/{} ({:.0}s)", parsed.len(), t0.elapsed().as_secs_f64());
+        }
+        Ok(outputs)
+    };
+    let outputs: Vec<_> = if matches!(device_kind, DeviceKind::Cpu) {
+        use rayon::prelude::*;
+        // A few batches in flight: each one already multithreads its matmuls.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        pool.install(|| parsed.par_chunks(a.batch).map(predict).collect::<Result<Vec<_>>>())?
+    } else {
+        parsed.chunks(a.batch).map(predict).collect::<Result<Vec<_>>>()?
+    };
+    let (mut out_id, mut out_mz, mut out_int) = (Vec::new(), Vec::new(), Vec::new());
+    for (chunk, outputs) in parsed.chunks(a.batch).zip(outputs) {
         for ((id, (seq, mods, _)), out) in chunk.iter().zip(outputs) {
             let Some(ms2) = out.ms2 else { continue };
             let mzs = fragment_mz(seq, mods);

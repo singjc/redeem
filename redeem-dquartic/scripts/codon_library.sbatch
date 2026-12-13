@@ -15,4 +15,4 @@ export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}
 CKPT=${CKPT:-/nfs/research/juan/singj/foundation_model/experiments/redeem_f2h_rt_harmonized_20261113/runs/rtharm_ep60_resume7_seed20261006_initdefault_4ea9cdecb472_49531653/model/best_forward}
 QUERIES=${QUERIES:-runs/pairs_52748104/astral.train_queries.tsv}
 OUT=${OUT:-runs/astral/library_prod49531653_ep50.parquet}
-bin/dquartic-cuda library --queries $QUERIES --checkpoint $CKPT --out $OUT --instrument "Orbitrap Astral" --nce 25 "$@"
+bin/dquartic-cuda library --queries $QUERIES --checkpoint $CKPT --out $OUT --instrument "Orbitrap Astral" --nce 25 --batch 64 "$@"
