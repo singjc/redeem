@@ -52,6 +52,17 @@ fn map(path: &str, expected: usize) -> Result<Mmap> {
     Ok(mmap)
 }
 
+/// Maps a file whose size must be one of `sizes`.
+fn map_any(path: &str, sizes: &[usize]) -> Result<Mmap> {
+    let file = File::open(path).with_context(|| format!("open {path}"))?;
+    // SAFETY: the dumps are written once and only read afterwards.
+    let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("map {path}"))?;
+    if !sizes.contains(&mmap.len()) {
+        bail!("{path}: {} bytes, expected one of {sizes:?}", mmap.len());
+    }
+    Ok(mmap)
+}
+
 /// Largest valid log1p trace intensity (e^30 ions is far above any detector range).
 pub const MAX_LOG1P: f32 = 30.0;
 
@@ -101,7 +112,10 @@ impl RunDump {
             run_names,
             run,
             frag: map(&format!("{stem}.frag.f16"), n * FRAG_SIZE * 2)?,
-            ms1: map(&format!("{stem}.ms1.f16"), n * MS1_SIZE * 2)?,
+            ms1: map_any(
+                &format!("{stem}.ms1.f16"),
+                &[n * MS1_SIZE * 2, n * MS1_SIZE * 4],
+            )?,
             fmeta: map(&format!("{stem}.fmeta.f32"), n * FMETA_SIZE * 4)?,
             scalars: map(&format!("{stem}.scalars.f32"), n * k * 4)?,
         })
@@ -137,7 +151,17 @@ impl RunDump {
     }
 
     pub fn ms1_row(&self, row: usize, out: &mut [f32]) {
-        Self::f16_row(&self.ms1, row, MS1_SIZE, out);
+        // OpenDIA writes `ms1.f16` with float32 values (v2e). The file size tells the type.
+        if self.ms1.len() == self.n * MS1_SIZE * 4 {
+            Self::f32_row(&self.ms1, row, MS1_SIZE, out);
+            for v in out.iter_mut() {
+                if !(0.0..=MAX_LOG1P).contains(v) {
+                    *v = 0.0;
+                }
+            }
+        } else {
+            Self::f16_row(&self.ms1, row, MS1_SIZE, out);
+        }
     }
 
     pub fn fmeta_row(&self, row: usize, out: &mut [f32]) {
