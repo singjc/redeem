@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -t 06:00:00
-#SBATCH --mem=96G
+#SBATCH --mem=160G
 #SBATCH -c 32
 #SBATCH -J dquartic-search
 #SBATCH -o logs/search.%j.out
@@ -11,7 +11,8 @@ set -uo pipefail
 W=/nfs/research/juan/singj/dquartic
 cd "$W"
 SAGE=/nfs/research/juan/singj/raw_reanalysis_pilot_20261204/bin/sage-v0.15.0-beta.1/sage
-FASTA=${FASTA:-/nfs/research/juan/singj/opendia/proteobench-astral-entrapment/fasta/ProteoBenchFASTA_Entrapment_Human_with_contaminants_entrapment_pep_100k_randomly_sampled.fasta}
+# Peptide-level FASTA: human targets plus entrapment peptides ("_p_target").
+FASTA=${FASTA:-/nfs/research/juan/singj/opendia/proteobench-astral-entrapment/fasta/ProteoBenchFASTA_Entrapment_Human_with_contaminants_entrapment_pep.fasta}
 OUT=runs/search_${TAG:-$SLURM_JOB_ID}
 mkdir -p "$OUT"
 for mode in model raw; do

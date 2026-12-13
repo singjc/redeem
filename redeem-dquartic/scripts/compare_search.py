@@ -4,7 +4,8 @@
 usage: compare_search.py runs/search_X   (expects {model,raw}.mgf and sage_{model,raw}/results.sage.tsv)
 
 Per mode: spectra searched, target PSMs at 1% spectrum q, and how many of those match the
-query peptide the pseudo-spectrum was built for (sequence without modifications).
+query peptide the pseudo-spectrum was built for (sequence without modifications), and how
+many hit entrapment peptides (a false-discovery check).
 """
 import re
 import sys
@@ -35,7 +36,10 @@ for mode in ("model", "raw"):
         m = re.search(r"(\d+)$", s)
         return t[int(m.group(1)) - 1] if s not in t and m and 0 < int(m.group(1)) <= len(t) else s
     same = sum(bare(r["peptide"]) == bare(query(r["scannr"])) for r in hits)
+    # ProteoBench entrapment FASTA: entrapment peptides are tagged "_p_target".
+    entrap = sum("_p_target" in r["proteins"] for r in hits)
     rows.append({"mode": mode, "spectra": len(t), "psms_1pct": len(hits), "match_query": same,
+                 "entrapment": entrap,
                  "peptides_1pct": len({bare(r["peptide"]) for r in hits}), "median_peaks": 0})
     # peaks per spectrum
     n, k = [], 0
