@@ -16,9 +16,10 @@ use rayon::prelude::*;
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
 use crate::model::{loss, DeconvModel, ModelConfig};
+use crate::telemetry;
 use crate::window::{pair, Params, Query, Sample};
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, serde::Serialize)]
 pub struct TrainArgs {
     /// Run store of a narrow-window DIA run.
     #[arg(long)]
@@ -74,6 +75,12 @@ pub struct TrainArgs {
     pub device: String,
     #[arg(long, default_value_t = 100)]
     pub log_every: usize,
+    /// Validation examples written to telemetry/epoch_NNN.json each epoch (0: off).
+    #[arg(long, default_value_t = 8)]
+    pub telemetry_examples: usize,
+    /// Most intense MS2 tracks kept per telemetry example.
+    #[arg(long, default_value_t = 300)]
+    pub telemetry_tracks: usize,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -233,6 +240,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
 
     let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let mut vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     if let Some(init) = &a.init {
@@ -272,7 +280,20 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         Ok(())
     };
     eprintln!("{n_params} parameters, {} val batches, device {dev:?}", val.len());
+    let picks = telemetry::picks(val.len(), a.telemetry_examples);
+    let snapshot = |epoch: usize, step: usize| {
+        if picks.is_empty() {
+            return;
+        }
+        let dir = a.out.join("telemetry");
+        if let Err(e) = telemetry::write(&model, &val, &picks, a.telemetry_tracks, &dev, &dir, epoch, step) {
+            eprintln!("telemetry warning: {e}");
+        }
+    };
+    let mut steps_log = OpenOptions::new().create(true).append(true).open(a.out.join("steps.tsv"))?;
+    writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
     report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev)?, 0.0)?;
+    snapshot(0, 0);
 
     let total = a.epochs * train_idx.len().div_ceil(a.batch);
     let (mut step, mut best) = (0, f64::INFINITY);
@@ -296,17 +317,20 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
             if step % a.log_every == 0 {
+                let secs = tick.elapsed().as_secs_f64().max(1e-9);
+                let (loss_avg, rate, wait) = (acc / k as f64, k as f64 / secs, waited / secs);
                 eprintln!(
-                    "epoch {epoch} step {step}/{total}: loss {:.4}, {:.2} steps/s, {:.0}% waiting for data",
-                    acc / k as f64,
-                    k as f64 / tick.elapsed().as_secs_f64().max(1e-9),
-                    100.0 * waited / tick.elapsed().as_secs_f64().max(1e-9)
+                    "epoch {epoch} step {step}/{total}: loss {loss_avg:.4}, {rate:.2} steps/s, {:.0}% waiting for data",
+                    100.0 * wait
                 );
+                let lr = lr_at(step, a.warmup, total, a.lr);
+                writeln!(steps_log, "{epoch}\t{step}\t{loss_avg:.5}\t{lr:.3e}\t{rate:.3}\t{wait:.3}")?;
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
         let m = evaluate(&model, &val, &dev)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
+        snapshot(epoch, step);
         vm.save(a.out.join("last.safetensors"))?;
         if m.loss < best {
             best = m.loss;

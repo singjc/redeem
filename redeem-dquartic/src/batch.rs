@@ -1,6 +1,7 @@
 //! Pads [`Sample`]s into candle tensors for training and inference.
 
 use candle_core::{Device, Result, Tensor};
+use serde::Serialize;
 
 use crate::window::{Sample, Tracks};
 
@@ -22,6 +23,20 @@ pub struct Batch {
     pub ms1_own: Tensor,
     /// `[B, 2]` precursor m/z and charge.
     pub precursor: Tensor,
+    /// Per-sample identity, time grid and isolation ranges (for reports and outputs).
+    pub meta: Vec<Meta>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Meta {
+    pub precursor_id: String,
+    pub mz: f64,
+    pub charge: i32,
+    pub rt: Vec<f32>,
+    pub lo: f32,
+    pub hi: f32,
+    pub own_lo: f32,
+    pub own_hi: f32,
 }
 
 impl Batch {
@@ -36,6 +51,7 @@ impl Batch {
             ms1_mask: self.ms1_mask.to_device(d)?,
             ms1_own: self.ms1_own.to_device(d)?,
             precursor: self.precursor.to_device(d)?,
+            meta: self.meta.clone(),
         })
     }
 }
@@ -67,7 +83,20 @@ pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Devi
     let precursor: Vec<f32> =
         samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
     let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
-    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor })
+    let meta = samples
+        .iter()
+        .map(|s| Meta {
+            precursor_id: s.query.precursor_id.clone(),
+            mz: s.query.mz,
+            charge: s.query.charge,
+            rt: s.rt.clone(),
+            lo: s.lo,
+            hi: s.hi,
+            own_lo: s.own_lo,
+            own_hi: s.own_hi,
+        })
+        .collect();
+    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor, meta })
 }
 
 /// Keeps each sample's `cap` most intense tracks (`pin`ned first, in m/z order) and zero-pads

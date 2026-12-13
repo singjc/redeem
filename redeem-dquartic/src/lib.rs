@@ -3,5 +3,6 @@
 pub mod batch;
 pub mod extract;
 pub mod model;
+pub mod telemetry;
 pub mod train;
 pub mod window;
