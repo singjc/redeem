@@ -12,10 +12,11 @@
 //! network learns the correction.
 //! The head emits T logits per MS2 track.
 //!
-//! Diffusion mode (`diffusion_steps > 0`): the same network denoises the share map. Shares map
-//! to x0 = 2 y - 1 in [-1, 1]; training draws t ~ U(0, 1) and feeds x_t = sqrt(a_t) x0 +
-//! sqrt(1 - a_t) eps (cosine schedule) per (track, cycle) plus a time embedding; the head predicts
-//! x0 as logits, trained with the same loss. Inference runs deterministic DDIM from noise. The
+//! Diffusion mode (`diffusion_steps > 0`): the same network denoises each track's share (its
+//! intensity-weighted mean over cycles). x0 = 2 y - 1 in [-1, 1]; training draws t ~ U(0, 1) and
+//! feeds x_t = sqrt(a_t) x0 + sqrt(1 - a_t) eps (cosine schedule) per track plus a time
+//! embedding; the head still predicts per-cycle logits, trained with the same loss. Inference
+//! runs deterministic DDIM from noise. The
 //! noise and time inputs are zero-initialised, so a diffusion model initialised from a
 //! deterministic checkpoint starts out identical to it.
 
@@ -46,6 +47,15 @@ fn zero_linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
 /// Cosine schedule: signal fraction a(t) for t in [0, 1].
 fn alpha_bar(t: f64) -> f64 {
     ((t + 0.008) / 1.008 * std::f64::consts::FRAC_PI_2).cos().powi(2).clamp(1e-5, 0.9999)
+}
+
+/// Intensity-weighted mean over cycles `[B, N, 1]` of per-cycle shares `[B, N, T]`: the
+/// diffused variable. Diffusing per (track, cycle) leaks the answer: a track's share is nearly
+/// constant over cycles, so averaging its T noisy copies cancels the noise (sampling got worse
+/// with every DDIM step).
+fn track_share(share: &Tensor, b: &Batch) -> Result<Tensor> {
+    let lin = (b.ms2.exp()? - 1.0)?.relu()?;
+    (share * &lin)?.sum_keepdim(2)?.broadcast_div(&(lin.sum_keepdim(2)? + 1e-6)?)
 }
 
 /// Sinusoidal embedding `[B, 16]` of times `t` `[B]` in [0, 1].
@@ -231,7 +241,7 @@ impl DeconvModel {
             noise: match cfg.diffusion_steps {
                 0 => None,
                 _ => Some((
-                    zero_linear(t, d, vb.pp("noisy_in"))?,
+                    zero_linear(1, d, vb.pp("noisy_in"))?,
                     linear(16, d, vb.pp("time_a"))?,
                     zero_linear(d, d, vb.pp("time_b"))?,
                 )),
@@ -246,15 +256,15 @@ impl DeconvModel {
         if self.noise.is_none() {
             return self.denoise(b, None);
         }
-        let mut x = Tensor::randn(0f32, 1f32, b.target.shape(), b.target.device())?;
-        let n = b.target.dim(0)?;
+        let (n, tracks, _) = b.target.dims3()?;
+        let mut x = Tensor::randn(0f32, 1f32, (n, tracks, 1), b.target.device())?;
         let mut logits = None;
         for i in (1..=self.steps).rev() {
             let (t, s) = (i as f64 / self.steps as f64, (i - 1) as f64 / self.steps as f64);
             let tt = Tensor::full(t as f32, n, b.target.device())?;
             // Sampling needs no gradient: detach so the 8 step graphs are not all kept alive.
             let l = self.denoise(b, Some((&x, &tt)))?.detach();
-            let x0 = ((candle_nn::ops::sigmoid(&l)? * 2.0)? - 1.0)?;
+            let x0 = ((track_share(&candle_nn::ops::sigmoid(&l)?, b)? * 2.0)? - 1.0)?;
             let (at, as_) = (alpha_bar(t), alpha_bar(s));
             let eps = ((&x - (&x0 * at.sqrt())?)? / (1.0 - at).sqrt())?;
             x = ((&x0 * as_.sqrt())? + (eps * (1.0 - as_).sqrt())?)?;
@@ -274,13 +284,13 @@ impl DeconvModel {
         let t = Tensor::rand(0f32, 1f32, n, dev)?;
         let ab: Vec<f32> = t.to_vec1::<f32>()?.iter().map(|&t| alpha_bar(t as f64) as f32).collect();
         let ab = Tensor::new(ab.as_slice(), dev)?.reshape((n, 1, 1))?;
-        let x0 = ((&b.target * 2.0)? - 1.0)?;
+        let x0 = ((track_share(&b.target, b)? * 2.0)? - 1.0)?;
         let eps = Tensor::randn(0f32, 1f32, x0.shape(), dev)?;
         let xt = (x0.broadcast_mul(&ab.sqrt()?)? + eps.broadcast_mul(&ab.affine(-1.0, 1.0)?.sqrt()?)?)?;
         self.denoise(b, Some((&xt, &t)))
     }
 
-    /// The network; `noisy` is (x_t `[B, N, T]`, t `[B]`) in diffusion mode.
+    /// The network; `noisy` is (x_t `[B, N, 1]`, t `[B]`) in diffusion mode.
     fn denoise(&self, b: &Batch, noisy: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
         let pmz = b.precursor.narrow(1, 0, 1)?;
         let z = b.precursor.narrow(1, 1, 1)?;

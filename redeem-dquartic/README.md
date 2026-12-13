@@ -69,7 +69,7 @@ validation examples). `deconvolve` writes one Parquet row per precursor: deconvo
 (`ms2_mz`, `ms2_int` summed over cycles, mean `ms2_share`, `ms2_share_sd`) and MS1 isotope
 traces; with `--merge N` it also scores against the narrow-window truth.
 
-Diffusion (`train --diffusion-steps 8`): the same network denoises the share map (x0
+Diffusion (`train --diffusion-steps 8`): the same network denoises each track's share (x0
 prediction, cosine schedule, deterministic DDIM from noise at inference). The noise and time
 inputs start at zero, so `--init` from a deterministic checkpoint starts from that model.
 `deconvolve --samples N` averages N samples and reports their spread per peak as

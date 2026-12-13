@@ -277,7 +277,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, diffusion_steps: a.diffusion_steps };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
-    let mut vm = VarMap::new();
+    let vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     if let Some(init) = &a.init {
         // Tolerant: variables missing from the file (e.g. new diffusion inputs) keep their init.
