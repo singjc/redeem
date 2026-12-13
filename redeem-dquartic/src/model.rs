@@ -7,7 +7,9 @@
 //! Each block lets the context (precursor + MS1) attend to itself and to the MS2 tracks, then
 //! the MS2 tracks attend to the context. Attention cost is O(M^2 + N*M), never O(N^2).
 //! MS2<->MS1 attention logits get a learned per-head bonus for elution-profile cosine, and each
-//! MS2 track sees its best elution match inside vs outside the own isolation window.
+//! MS2 track sees its best elution match inside vs outside the own isolation window. The
+//! logits start from that elution-match baseline (a learned multiple of the margin) and the
+//! network learns the correction.
 //! The head emits T logits per MS2 track.
 
 use candle_core::{DType, Module, Result, Tensor, D};
@@ -121,6 +123,8 @@ pub struct DeconvModel {
     blocks: Vec<Block>,
     ln_out: LayerNorm,
     head: Linear,
+    /// Weight of the elution-match prior added to the logits (see [`DeconvModel::forward`]).
+    prior: Tensor,
 }
 
 /// Per-track features from `[B, N, T]` ln(1 + I): `[ln / 16, I / max_t I]`.
@@ -183,6 +187,7 @@ impl DeconvModel {
                 .collect::<Result<_>>()?,
             ln_out: layer_norm(d, 1e-5, vb.pp("ln_out"))?,
             head: linear(d, t, vb.pp("head"))?,
+            prior: vb.get_with_hints(1, "prior", Init::Const(10.0))?,
         })
     }
 
@@ -201,8 +206,9 @@ impl DeconvModel {
             Tensor::cat(&[profile(x)?, p1, c1, c2], 2)
         };
         let (sim, own_best, other_best) = elution(b)?;
+        let margin = (&own_best - &other_best)?;
         let ms2 = Tensor::cat(
-            &[matched(&b.ms2)?, own_best.clone(), other_best.clone(), (own_best - other_best)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?],
+            &[matched(&b.ms2)?, own_best, other_best, margin.clone(), (b.ms2_mz.unsqueeze(2)? / 1000.0)?],
             2,
         )?;
         let iso = (iso.clamp(-5f32, 10f32)? / 5.0)?;
@@ -220,7 +226,10 @@ impl DeconvModel {
         for blk in &self.blocks {
             (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask, &sim)?;
         }
-        self.head.forward(&self.ln_out.forward(&h)?)
+        // The network learns a correction on top of the elution-match baseline:
+        // logit = prior * (best own-window match - best other match) + head(h).
+        let prior = margin.broadcast_mul(&self.prior)?;
+        self.head.forward(&self.ln_out.forward(&h)?)?.broadcast_add(&prior)
     }
 }
 
