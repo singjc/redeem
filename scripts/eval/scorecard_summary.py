@@ -80,9 +80,15 @@ def record_groups(meta_rows, by_instrument: bool, holdout: set[str]) -> dict[str
     for r in meta_rows:
         groups = []
         if by_instrument:
-            key = r.get("context_key", "NA")
-            name = key if key not in ("", "NA") else r.get("instrument", "")
-            groups.append(f"inst:{instrument_class(name)}")
+            # Prefer the structured context key; fall back to the raw instrument when the key
+            # names no recognised instrument (an acquisition lookup miss gives "unknown", a
+            # vendor-level key such as "vendor:bruker" gives "other").
+            cls = instrument_class(r.get("context_key", ""))
+            if cls in ("unknown", "other"):
+                raw = instrument_class(r.get("instrument", ""))
+                if raw not in ("unknown", "other") or cls == "unknown":
+                    cls = raw
+            groups.append(f"inst:{cls}")
         if holdout:
             held = accession(r.get("source", "")) in holdout
             groups.append("split:held-out" if held else "split:seen")

@@ -85,19 +85,36 @@ fn main() -> Result<()> {
     }
 
     std::fs::create_dir_all(out)?;
-    candle_core::safetensors::save(&averaged, out.join("model.safetensors"))?;
+    // Stage all three files, then publish: a failure leaves no partial checkpoint behind, so the
+    // same command can be retried.
+    let files = ["model.safetensors", "metadata.yaml", "averaged_from.txt"];
+    let staged = |name: &str| out.join(format!(".{name}.partial"));
     let newest = inputs.last().expect("at least two inputs");
-    std::fs::copy(newest.join("metadata.yaml"), out.join("metadata.yaml"))
-        .with_context(|| format!("copy {}/metadata.yaml", newest.display()))?;
     let listing: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
-    std::fs::write(
-        out.join("averaged_from.txt"),
-        format!(
-            "uniform average of {} checkpoints; metadata.yaml from the last\n{}\n",
-            inputs.len(),
-            listing.join("\n")
-        ),
-    )?;
+    let stage = || -> Result<()> {
+        candle_core::safetensors::save(&averaged, staged(files[0]))?;
+        std::fs::copy(newest.join("metadata.yaml"), staged(files[1]))
+            .with_context(|| format!("copy {}/metadata.yaml", newest.display()))?;
+        std::fs::write(
+            staged(files[2]),
+            format!(
+                "uniform average of {} checkpoints; metadata.yaml from the last\n{}\n",
+                inputs.len(),
+                listing.join("\n")
+            ),
+        )?;
+        // The model last, so a directory with model.safetensors is always complete.
+        for name in files.iter().rev() {
+            std::fs::rename(staged(name), out.join(name))?;
+        }
+        Ok(())
+    };
+    if let Err(error) = stage() {
+        for name in files {
+            let _ = std::fs::remove_file(staged(name));
+        }
+        return Err(error);
+    }
     println!(
         "averaged {} checkpoints ({} tensors) into {}",
         inputs.len(),

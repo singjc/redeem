@@ -50,6 +50,16 @@ class Summary(unittest.TestCase):
         self.assertEqual(extra["1"], ["inst:timsTOF", "split:held-out"])
         self.assertEqual(extra["2"], ["inst:Orbitrap", "split:seen"])
         self.assertEqual(extra["3"], ["inst:SCIEX TOF", "split:seen"])
+        # Structured keys without an instrument identity fall back to the raw instrument.
+        fallback = [
+            {"corpus_record_index": "4", "instrument": "Q Exactive", "context_key": "unknown"},
+            {"corpus_record_index": "5", "instrument": "timsTOF Pro", "context_key": "vendor:bruker"},
+            {"corpus_record_index": "6", "instrument": "NA", "context_key": "vendor:bruker"},
+            {"corpus_record_index": "7", "instrument": "Q Exactive", "context_key": "series:timstof"},
+        ]
+        got = {k: v[0] for k, v in ss.record_groups(fallback, True, set()).items()}
+        self.assertEqual(got, {"4": "inst:Orbitrap", "5": "inst:timsTOF", "6": "inst:other",
+                               "7": "inst:timsTOF"})
         scores = [score("m", "ms2", 1, 1, 0.8), score("m", "ms2", 2, 1, 0.9), score("m", "rt", 3, 5, 6)]
         rows = {(r["label"], r["task"], r["group"]): r for r in ss.summarize(scores, {}, extra)}
         self.assertAlmostEqual(rows[("m", "ms2", "inst:timsTOF")]["mean_cosine"], 0.8)

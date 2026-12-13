@@ -158,8 +158,9 @@ pub struct FoundationTrainingConfig {
     /// Opt-in with `spread_validation_metrics`: CCS labels are rare in Validation (about 40 of
     /// 2,048 spread records), so per-epoch CCS metrics are noise. When the spread sample holds
     /// fewer CCS-labelled records than this, CCS-labelled Validation records spread evenly over
-    /// all of them are added (the spread sample itself is unchanged, so RT/MS2 metrics stay
-    /// comparable) and the metric pass is extended to cover them. 0 = no floor.
+    /// all of them are added and scored for CCS only (their RT and fragment labels are ignored,
+    /// so RT/MS2 metrics keep the spread population), and the metric pass is extended to cover
+    /// them. 0 = no floor.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub validation_metric_min_ccs_records: usize,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
@@ -639,7 +640,8 @@ pub fn train_foundation_model(
         .filter(|&index| fits_encoder(index))
         .collect();
     // Records for the per-epoch native-unit (and blind) metrics.
-    let metric_indices: Vec<usize> = match (
+    // `ccs_floor_indices`: records added by the CCS floor, scored for CCS only.
+    let (metric_indices, ccs_floor_indices): (Vec<usize>, std::collections::HashSet<usize>) = match (
         training.spread_validation_metrics,
         training.max_validation_batches,
     ) {
@@ -650,20 +652,22 @@ pub fn train_foundation_model(
                 .filter(|&index| fits_encoder(index))
                 .collect();
             let mut sample = spread_sample(&fitting, batches.saturating_mul(training.batch_size));
-            add_ccs_floor(
+            let added = add_ccs_floor(
                 &mut sample,
                 &fitting,
                 &corpus.records,
                 training.validation_metric_min_ccs_records,
             );
-            sample
+            (sample, added)
         }
-        _ => validation_indices.clone(),
+        _ => (validation_indices.clone(), Default::default()),
     };
-    // A CCS floor can grow the metric sample past `max_validation_batches`; cover all of it.
-    let metric_max_batches = training
-        .max_validation_batches
-        .map(|batches| batches.max(metric_indices.len().div_ceil(training.batch_size.max(1))));
+    // Records added by a CCS floor grow the spread sample past `max_validation_batches`: cover
+    // all of it then. Without added records the configured cap applies unchanged.
+    let metric_max_batches = match ccs_floor_indices.is_empty() {
+        true => training.max_validation_batches,
+        false => Some(metric_indices.len().div_ceil(training.batch_size.max(1))),
+    };
     eprintln!(
         "foundation_validation_metrics records={} ccs_records={}",
         metric_indices.len(),
@@ -1079,6 +1083,7 @@ pub fn train_foundation_model(
             &model,
             &corpus.records,
             &metric_indices,
+            &ccs_floor_indices,
             training.batch_size,
             metric_max_batches,
             training.inverse_evaluation_records,
@@ -1098,6 +1103,7 @@ pub fn train_foundation_model(
                 &model,
                 &corpus.records,
                 &metric_indices,
+                &ccs_floor_indices,
                 training.batch_size,
                 metric_max_batches,
                 training.inverse_evaluation_records,
@@ -2375,19 +2381,20 @@ fn has_ccs_label(record: &FoundationTrainingRecord) -> bool {
 }
 
 /// Add CCS-labelled `pool` records, spread evenly over all of them, until `sample` holds
-/// `minimum` CCS-labelled records (or the pool is exhausted). `sample` stays sorted.
+/// `minimum` CCS-labelled records (or the pool is exhausted). `sample` stays sorted. Returns the
+/// added records, which metrics score for CCS only (they may carry RT or fragment labels too).
 fn add_ccs_floor(
     sample: &mut Vec<usize>,
     pool: &[usize],
     records: &[FoundationTrainingRecord],
     minimum: usize,
-) {
+) -> std::collections::HashSet<usize> {
     let have = sample
         .iter()
         .filter(|&&i| has_ccs_label(&records[i]))
         .count();
     if have >= minimum {
-        return;
+        return Default::default();
     }
     let taken: std::collections::HashSet<usize> = sample.iter().copied().collect();
     let candidates: Vec<usize> = pool
@@ -2395,8 +2402,19 @@ fn add_ccs_floor(
         .copied()
         .filter(|i| has_ccs_label(&records[*i]) && !taken.contains(i))
         .collect();
-    sample.extend(spread_sample(&candidates, minimum - have));
+    let added = spread_sample(&candidates, minimum - have);
+    sample.extend(&added);
     sample.sort_unstable();
+    added.into_iter().collect()
+}
+
+/// The record with its RT and fragment labels removed (CCS label kept).
+fn ccs_only_record(record: &FoundationTrainingRecord) -> FoundationTrainingRecord {
+    let mut record = record.clone();
+    record.retention_time = Default::default();
+    record.fragments.clear();
+    record.observed_spectrum_peaks.clear();
+    record
 }
 
 /// The record as a caller that only knows the peptide and charge would send it (the
@@ -2410,6 +2428,7 @@ fn evaluate_partition(
     model: &FoundationModel,
     records: &[FoundationTrainingRecord],
     indices: &[usize],
+    ccs_only: &std::collections::HashSet<usize>,
     batch_size: usize,
     max_batches: Option<usize>,
     inverse_limit: usize,
@@ -2439,7 +2458,16 @@ fn evaluate_partition(
         }
         aggregate.records += owned.len();
         let predictions = model.predict_records(&owned)?;
-        for (record, prediction) in owned.iter().zip(&predictions) {
+        for ((index, record), prediction) in chunk.iter().zip(&owned).zip(&predictions) {
+            // CCS-floor records count for CCS only, so RT/MS2 keep the spread population.
+            let ccs_view;
+            let record = match ccs_only.contains(index) {
+                true => {
+                    ccs_view = ccs_only_record(record);
+                    &ccs_view
+                }
+                false => record,
+            };
             accumulate_forward_metrics(
                 &mut aggregate,
                 record,
@@ -2940,7 +2968,11 @@ mod tests {
         }
         let pool: Vec<usize> = (0..20).collect();
         let mut sample = vec![0, 1, 2, 3];
-        add_ccs_floor(&mut sample, &pool, &records, 5);
+        let added = add_ccs_floor(&mut sample, &pool, &records, 5);
+        assert_eq!(added.len(), 3);
+        assert!(added
+            .iter()
+            .all(|i| ![0, 1, 2, 3].contains(i) && has_ccs_label(&records[*i])));
         assert_eq!(
             sample
                 .iter()
@@ -2951,8 +2983,15 @@ mod tests {
         assert!(sample.windows(2).all(|w| w[0] < w[1]));
         assert!([0, 1, 2, 3].iter().all(|i| sample.contains(i)));
         let before = sample.clone();
-        add_ccs_floor(&mut sample, &pool, &records, 3);
+        assert!(add_ccs_floor(&mut sample, &pool, &records, 3).is_empty());
         assert_eq!(sample, before);
+        // Added records are scored for CCS only.
+        let mut labelled = records[1].clone();
+        labelled.retention_time.normalized = Some(12.0);
+        let view = ccs_only_record(&labelled);
+        assert_eq!(view.ccs, Some(400.0));
+        assert_eq!(view.retention_time, Default::default());
+        assert!(view.fragments.is_empty());
 
         let errors = [(2, 1.0), (2, 3.0), (3, 4.0), (4, 8.0), (5, 6.0)];
         assert_eq!(median_relative_error(&errors, |_| true), Some(4.0));
