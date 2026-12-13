@@ -186,15 +186,15 @@ impl Model {
         let x = self.conv2.forward(&x)?.gelu_erf()?;
         let x = self.conv3.forward(&x)?.gelu_erf()?.reshape((w, TOK, c.tc, T))?;
         // Library-weighted consensus of the fragment tokens, given to every token (co-elution).
-        let wts = softmax_last_dim(&bias.narrow(1, 1, K)?)?.reshape((w, K, 1, 1))?;
-        let cons = x.narrow(1, 0, K)?.broadcast_mul(&wts)?.sum(1)?.unsqueeze(1)?.broadcast_as((w, TOK, c.tc, T))?;
+        let wts = softmax_last_dim(&bias.narrow(1, 1, K)?.contiguous()?)?.reshape((w, K, 1, 1))?;
+        let cons = x.narrow(1, 0, K)?.contiguous()?.broadcast_mul(&wts)?.sum(1)?.unsqueeze(1)?.broadcast_as((w, TOK, c.tc, T))?;
         let y = Tensor::cat(&[&x, &cons.contiguous()?], 2)?.reshape((w * TOK, 2 * c.tc, T))?;
         let tf = self.mix.forward(&y)?.gelu_erf()?;
         let tt = tf.transpose(1, 2)?.contiguous()?; // [W*TOK, T, tc]
         let logits = self.tpool.forward(&tt)?.squeeze(2)?.broadcast_add(&self.pos)?;
         let a = softmax_last_dim(&logits)?.unsqueeze(1)?;
         let pooled = a.matmul(&tt)?.squeeze(1)?;
-        let centre = tt.narrow(1, T / 2, 1)?.squeeze(1)?;
+        let centre = tt.narrow(1, T / 2, 1)?.squeeze(1)?.contiguous()?;
         let e = self.tproj.forward(&Tensor::cat(&[&pooled, &centre], 1)?)?.reshape((w, TOK, c.d))?;
         let e = ((e + self.meta_emb.forward(meta)?)? + self.im_emb.forward(im)?)?;
         let cls = self.scal_emb.forward(scal)?.unsqueeze(1)?;
@@ -203,7 +203,7 @@ impl Model {
             z = b.forward(&z, None, bias)?;
         }
         let z = self.ln_out.forward(&z)?;
-        let h = z.narrow(1, 0, 1)?.squeeze(1)?;
+        let h = z.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?;
         Ok(EncOut { h, z, tf })
     }
 
@@ -224,7 +224,7 @@ impl Model {
         let pred = self.recon.forward(&frag_tf)?.reshape((w, K, T))?;
         let se = ((pred - recon)?.sqr()? * recon_mask)?.sum_all()?;
         let l_recon = (se / (recon_mask.sum_all()? + 1.0)?)?;
-        let tokz = o.z.narrow(1, 1, K)?;
+        let tokz = o.z.narrow(1, 1, K)?.contiguous()?;
         let s_logit = self.swap.forward(&tokz)?.squeeze(2)?;
         let bce = (s_logit.relu()? - (&s_logit * swapped)?)? + (s_logit.abs()?.neg()?.exp()? + 1.0)?.log()?;
         let l_swap = ((bce? * present)?.sum_all()? / (present.sum_all()? + 1.0)?)?;
@@ -260,6 +260,6 @@ impl Model {
     /// Split encoder outputs of a context batch (`B * (1 + KN)` windows, anchor first) into anchors and neighbours.
     pub fn split(&self, h: &Tensor, b: usize) -> Result<(Tensor, Tensor)> {
         let hr = h.reshape((b, 1 + KN, self.cfg.d))?;
-        Ok((hr.narrow(1, 0, 1)?.squeeze(1)?, hr.narrow(1, 1, KN)?.contiguous()?))
+        Ok((hr.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?, hr.narrow(1, 1, KN)?.contiguous()?))
     }
 }
