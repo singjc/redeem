@@ -9,6 +9,7 @@ pub mod andes;
 mod auxiliary_supervision;
 pub mod batch_prediction;
 mod causal;
+pub mod ccs_alignment;
 pub mod ccs_physics;
 pub mod chemistry;
 pub mod collate;

@@ -528,7 +528,7 @@ fn build_consensus_from_groups(
     ))
 }
 
-fn peptidoform_charge_key(record: &FoundationTrainingRecord) -> String {
+pub(crate) fn peptidoform_charge_key(record: &FoundationTrainingRecord) -> String {
     let mut modifications = record
         .peptidoform
         .modifications

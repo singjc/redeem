@@ -43,6 +43,10 @@
 //! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
 //! instrument and precursor m/z, for stratified analysis of `score` output.
 //!
+//! `F2_CCS_ALIGNMENT=ccs_source_alignment.tsv`: CCS labels of the table's aligned sources are
+//! rescaled after loading (fingerprints are of the raw corpus), so a checkpoint trained with
+//! `ccs_source_alignment_min_shared` is scored against the labels it was trained on. Unset = raw.
+//!
 //! `score` writes one row per (checkpoint, record, task).
 //! RT is reported in the harmonized coordinate (source-native models are mapped with the
 //! TRAIN-fit per-source transform). MS2 cosine uses annotated channels 0..4 only.
@@ -53,6 +57,7 @@ use redeem_properties::foundation::acquisition_context::{
     apply_acquisition_context, AcquisitionContextTable, FoundationInstrumentContextSpec,
     InstrumentContextVocabulary,
 };
+use redeem_properties::foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
 use redeem_properties::foundation::{
     blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
     FoundationCorpusConfig, FoundationModel, FoundationPartition,
@@ -376,7 +381,7 @@ fn load(args: &[String]) -> Result<Loaded> {
         .filter_map(|s| s.rt_harmonization.clone().map(|t| (s.id.clone(), t)))
         .collect();
     let acquisition = load_acquisition(&run)?;
-    let corpus = load_foundation_corpus(&run.corpus)?;
+    let mut corpus = load_foundation_corpus(&run.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&run.benchmark_manifest)?;
     benchmark.validate_against_records(&corpus.records)?;
     let c = format!("fnv1a64:{:016x}", corpus.corpus_fingerprint);
@@ -384,6 +389,16 @@ fn load(args: &[String]) -> Result<Loaded> {
     anyhow::ensure!(c == args[2], "corpus fingerprint {c}");
     anyhow::ensure!(b == args[3], "benchmark fingerprint {b}");
     println!("#run_yaml_sha256\t{observed}\n#corpus_fingerprint\t{c}\n#benchmark_fingerprint\t{b}\n#test_labels_read\tLOADED_NOT_SCORED");
+    if let Ok(path) = std::env::var("F2_CCS_ALIGNMENT") {
+        // Score CCS against the aligned labels a `ccs_source_alignment_min_shared` run trained on.
+        let scales = CcsSourceAlignment::read_scales_tsv(&std::fs::read_to_string(&path)?)
+            .with_context(|| format!("read F2_CCS_ALIGNMENT {path}"))?;
+        let rescaled = rescale_ccs_labels(&mut corpus.records, &corpus.provenance, &scales);
+        println!(
+            "#ccs_alignment\t{path}\tsources={}\trescaled={rescaled}",
+            scales.len()
+        );
+    }
     Ok(Loaded {
         corpus,
         benchmark,
