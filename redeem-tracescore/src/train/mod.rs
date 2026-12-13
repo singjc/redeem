@@ -51,7 +51,10 @@ fn fit_config(data: &TraceData, train_groups: &[u32], rng: &mut ChaCha8Rng) -> M
     let ms1_nonzero = b.ms1.iter().filter(|&&v| v > 0.0).count() as f64 / b.ms1.len().max(1) as f64;
     if ms1_nonzero < 0.01 {
         cfg.ms1_scale = 0.0;
-        log::warn!("MS1 input off: only {:.3} % of the sampled MS1 values are above 0", 100.0 * ms1_nonzero);
+        log::warn!(
+            "MS1 input off: only {:.3} % of the sampled MS1 values are above 0",
+            100.0 * ms1_nonzero
+        );
     }
     // Run descriptors: one row per run, not per window, so large runs do not dominate.
     let runs: Vec<f32> = data
@@ -138,7 +141,8 @@ pub fn train(
         log_file,
         "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds"
     )?;
-    let (mut best, mut since_best, mut step, mut skipped) = (f64::NEG_INFINITY, 0usize, 0usize, 0usize);
+    let (mut best, mut since_best, mut step, mut skipped) =
+        (f64::NEG_INFINITY, 0usize, 0usize, 0usize);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)

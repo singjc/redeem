@@ -13,7 +13,10 @@ pub fn bce_with_logits(logit: &Tensor, label: &Tensor) -> Result<Tensor> {
     ((logit.relu()? - (logit * label)?)? + softplus)?.mean_all()
 }
 
-/// Mean over groups with a positive of `logsumexp(group logits) - positive logit`.
+/// Mean over groups with a positive of `logsumexp(group logits) - logsumexp(positive logits)`,
+/// i.e. `-log` of the softmax mass on the consensus windows. A group can have several positive
+/// windows (neighbouring candidates within the apex tolerance), so the positives share the mass
+/// and the term is never negative.
 ///
 /// `group` holds dense group indices `[B]` (u32), `groups` their count.
 pub fn listwise(logit: &Tensor, label: &Tensor, group: &Tensor, groups: usize) -> Result<Tensor> {
@@ -21,15 +24,33 @@ pub fn listwise(logit: &Tensor, label: &Tensor, group: &Tensor, groups: usize) -
     // A shared shift keeps exp() finite. Gradients do not depend on it.
     let shift = logit.max_keepdim(D::Minus1)?.detach();
     let e = logit.broadcast_sub(&shift)?.exp()?;
-    let sum = Tensor::zeros(groups, logit.dtype(), device)?.index_add(group, &e, 0)?;
-    let lse = (sum + 1e-30)?.log()?.broadcast_add(&shift)?;
-    let pos_logit =
-        Tensor::zeros(groups, logit.dtype(), device)?.index_add(group, &(logit * label)?, 0)?;
-    let has_pos = Tensor::zeros(groups, logit.dtype(), device)?
-        .index_add(group, label, 0)?
-        .clamp(0.0, 1.0)?;
+    let zeros = || Tensor::zeros(groups, logit.dtype(), device);
+    let all = zeros()?.index_add(group, &e, 0)?;
+    let pos = zeros()?.index_add(group, &(&e * label)?, 0)?;
+    let has_pos = zeros()?.index_add(group, label, 0)?.clamp(0.0, 1.0)?;
     let count = (has_pos.sum_all()? + 1e-6)?;
-    ((lse - pos_logit)? * &has_pos)?
-        .sum_all()?
-        .broadcast_div(&count)
+    let per_group = ((all + 1e-30)?.log()? - (pos + 1e-30)?.log()?)?;
+    (per_group * &has_pos)?.sum_all()?.broadcast_div(&count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn listwise_multi_positive() {
+        let d = Device::Cpu;
+        // Group 0: two positives with equal logits and one negative. Group 1: no positive.
+        let logit = Tensor::new(&[2.0f32, 2.0, 0.0, 5.0], &d).unwrap();
+        let label = Tensor::new(&[1.0f32, 1.0, 0.0, 0.0], &d).unwrap();
+        let group = Tensor::new(&[0u32, 0, 0, 1], &d).unwrap();
+        let v = listwise(&logit, &label, &group, 2)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        let expect = ((2.0f32.exp() * 2.0 + 1.0) / (2.0f32.exp() * 2.0)).ln();
+        assert!((v - expect).abs() < 1e-5, "{v} vs {expect}");
+        assert!(v >= 0.0);
+    }
 }

@@ -86,7 +86,13 @@ impl RunDump {
             Some(_) => bail!("{meta_path}: run names and values differ in length"),
             // Early dumps have no run descriptors: use OpenDIA's names with zeros. The columns are
             // then constant in training and get an inverse SD of 0, so the model ignores them.
-            None => (crate::RUN_DESCRIPTORS.iter().map(|s| s.to_string()).collect(), vec![0.0; crate::RUN_DESCRIPTORS.len()]),
+            None => (
+                crate::RUN_DESCRIPTORS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                vec![0.0; crate::RUN_DESCRIPTORS.len()],
+            ),
         };
         Ok(Self {
             stem: stem.to_string(),
@@ -111,7 +117,11 @@ impl RunDump {
         let src = &bytes[row * width * 2..(row + 1) * width * 2];
         for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
             let v = f16::from_le_bytes([c[0], c[1]]).to_f32();
-            *o = if (0.0..=MAX_LOG1P).contains(&v) { v } else { 0.0 };
+            *o = if (0.0..=MAX_LOG1P).contains(&v) {
+                v
+            } else {
+                0.0
+            };
         }
     }
 
