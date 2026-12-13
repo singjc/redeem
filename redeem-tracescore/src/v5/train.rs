@@ -315,37 +315,38 @@ pub fn predict(stems: &[Stem], ckpt: &Path, out: &Path, batch: usize) -> Result<
                 let x = enc_tensors(&e, &dev)?;
                 let o = model.encode(&x.tok, &x.meta, &x.im, &x.scal, &x.bias).with_context(|| format!("chunk {c} of {} ({} rows)", chunks.len(), e.w))?;
                 l0.extend(model.logit0(&o.h)?.to_vec1::<f32>()?);
-                hs.push(o.h.detach());
+                hs.extend(o.h.flatten_all()?.to_vec1::<f32>()?);
                 if c % 200 == 0 {
                     eprintln!("predict chunk {c}/{} {:.1} s", chunks.len(), t0.elapsed().as_secs_f64());
                 }
             }
             Ok(())
         })?;
-        let h = Tensor::cat(&hs, 0)?;
-        drop(hs);
+        // Window embeddings stay on the host: long-lived device buffers between the batch buffers made the device
+        // memory pool grow until out of memory.
+        let d = model.cfg.d;
+        let h = hs;
         let mut out_rows = vec![0.0f32; s.n * (2 + EMB)];
         for start in (0..s.n).step_by(batch) {
             let end = (start + batch).min(s.n);
             let b = end - start;
-            let mut idx = Vec::with_capacity(b * KN);
+            let mut hn = Vec::with_capacity(b * KN * d);
             let mut nmask = vec![0.0f32; b * KN];
             let mut edge = vec![0.0f32; b * KN * EDGE];
             for (i, r) in (start..end).enumerate() {
                 for (k, &j) in s.neighbours(r).iter().enumerate() {
+                    let src = if j >= 0 { j as usize } else { r };
+                    hn.extend_from_slice(&h[src * d..(src + 1) * d]);
                     if j >= 0 {
-                        idx.push(j as u32);
                         nmask[i * KN + k] = 1.0;
                         for e in 0..EDGE {
                             edge[(i * KN + k) * EDGE + e] = s.edge(r, k, e);
                         }
-                    } else {
-                        idx.push(r as u32);
                     }
                 }
             }
-            let hsel = h.narrow(0, start, b)?;
-            let hn = h.index_select(&Tensor::from_vec(idx, b * KN, &dev)?, 0)?.reshape((b, KN, model.cfg.d))?;
+            let hsel = Tensor::from_slice(&h[start * d..end * d], (b, d), &dev)?;
+            let hn = Tensor::from_vec(hn, (b, KN, d), &dev)?;
             let (logit, emb) = model.context(
                 &hsel,
                 &hn,
