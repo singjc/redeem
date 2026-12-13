@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
-use crate::model::{loss, DeconvModel, ModelConfig};
+use crate::model::{elution, loss, DeconvModel, ModelConfig};
 use crate::telemetry;
 use crate::window::{pair, Params, Query, Sample};
 
@@ -49,7 +49,7 @@ pub struct TrainArgs {
     pub max_ms1: usize,
     #[arg(long, default_value_t = 10)]
     pub epochs: usize,
-    #[arg(long, default_value_t = 3e-4)]
+    #[arg(long, default_value_t = 1e-3)]
     pub lr: f64,
     #[arg(long, default_value_t = 500)]
     pub warmup: usize,
@@ -137,12 +137,13 @@ struct Metrics {
     misassigned: f64,
     /// The same with no deconvolution (p = 1).
     misassigned_raw: f64,
-    /// The same with p = cosine of the track's elution profile to the own-window MS1 XIC.
-    misassigned_xic: f64,
+    /// The same with the elution-match heuristic: p = sigmoid(20 (best own-window MS1 cosine -
+    /// best other MS1 cosine)) per track.
+    misassigned_match: f64,
     /// Mean cosine of the predicted own spectrum (sum over cycles of I * p) to the target.
     cosine: f64,
     cosine_raw: f64,
-    cosine_xic: f64,
+    cosine_match: f64,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -163,45 +164,37 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<Metrics>
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
-        let (ms1, ms1_own): (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>) = (b.ms1.to_vec3()?, b.ms1_own.to_vec2()?);
+        let (_, own, other) = elution(&b)?;
+        let heur: Vec<Vec<f32>> = sigmoid(&((own - other)? * 20.0)?)?.squeeze(2)?.to_vec2()?;
         for s in 0..x.len() {
             let n = mask[s].iter().filter(|&&v| v > 0.0).count();
-            let t = x[s][0].len();
-            // Summed MS1 XIC of the own isolation window, the heuristic baseline's reference.
-            let mut xic = vec![0.0; t];
-            for (m, &own) in ms1_own[s].iter().enumerate() {
-                if own > 0.0 {
-                    xic.iter_mut().zip(&ms1[s][m]).for_each(|(a, v)| *a += v.exp_m1() as f64);
-                }
-            }
-            let (mut own, mut pred, mut raw, mut heur) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let (mut own, mut pred, mut raw, mut matched) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             for k in 0..n {
-                let lin: Vec<f64> = x[s][k].iter().map(|v| v.exp_m1() as f64).collect();
-                let q = cosine(&lin, &xic);
-                for c in 0..t {
-                    let (i, p, y) = (lin[c], p[s][k][c] as f64, y[s][k][c] as f64);
+                let q = heur[s][k] as f64;
+                for c in 0..x[s][k].len() {
+                    let (i, p, y) = (x[s][k][c].exp_m1() as f64, p[s][k][c] as f64, y[s][k][c] as f64);
                     m.misassigned += i * (p - y).abs();
                     m.misassigned_raw += i * (1.0 - y);
-                    m.misassigned_xic += i * (q - y).abs();
+                    m.misassigned_match += i * (q - y).abs();
                     total += i;
                     own[k] += i * y;
                     pred[k] += i * p;
                     raw[k] += i;
-                    heur[k] += i * q;
+                    matched[k] += i * q;
                 }
             }
             m.cosine += cosine(&pred, &own);
             m.cosine_raw += cosine(&raw, &own);
-            m.cosine_xic += cosine(&heur, &own);
+            m.cosine_match += cosine(&matched, &own);
             samples += 1;
         }
     }
     m.misassigned /= total.max(f64::MIN_POSITIVE);
     m.misassigned_raw /= total.max(f64::MIN_POSITIVE);
-    m.misassigned_xic /= total.max(f64::MIN_POSITIVE);
+    m.misassigned_match /= total.max(f64::MIN_POSITIVE);
     m.cosine /= samples.max(1) as f64;
     m.cosine_raw /= samples.max(1) as f64;
-    m.cosine_xic /= samples.max(1) as f64;
+    m.cosine_match /= samples.max(1) as f64;
     Ok(m)
 }
 
@@ -260,22 +253,22 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
-    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_xic\tcosine\tcosine_raw\tcosine_xic\tseconds")?;
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
         eprintln!(
-            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%, xic {:.1}%), cosine {:.3} (raw {:.3}, xic {:.3}) [{secs:.0}s]",
+            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%, match {:.1}%), cosine {:.3} (raw {:.3}, match {:.3}) [{secs:.0}s]",
             m.loss,
             100.0 * m.misassigned,
             100.0 * m.misassigned_raw,
-            100.0 * m.misassigned_xic,
+            100.0 * m.misassigned_match,
             m.cosine,
             m.cosine_raw,
-            m.cosine_xic
+            m.cosine_match
         );
         writeln!(
             log,
             "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}",
-            m.loss, m.misassigned, m.misassigned_raw, m.misassigned_xic, m.cosine, m.cosine_raw, m.cosine_xic
+            m.loss, m.misassigned, m.misassigned_raw, m.misassigned_match, m.cosine, m.cosine_raw, m.cosine_match
         )?;
         Ok(())
     };

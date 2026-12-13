@@ -3,7 +3,7 @@
 
 Reads, per run directory:
   steps.tsv            training loss / lr / throughput every --log-every steps  -> train/*
-  metrics.tsv          per-epoch validation metrics vs the raw and XIC baselines -> val/*
+  metrics.tsv          per-epoch validation metrics vs the raw and elution-match baselines -> val/*
   telemetry/epoch_NNN.json  fixed validation deconvolution examples           -> deconv/*
 
 Each deconvolution example becomes one figure (the original dquartic logged the same

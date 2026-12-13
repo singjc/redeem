@@ -23,6 +23,8 @@ pub struct Batch {
     pub ms1_own: Tensor,
     /// `[B, 2]` precursor m/z and charge.
     pub precursor: Tensor,
+    /// `[B, 2]` widths (Th) of the MS2 window and of the own isolation window.
+    pub width: Tensor,
     /// Per-sample identity, time grid and isolation ranges (for reports and outputs).
     pub meta: Vec<Meta>,
 }
@@ -51,6 +53,7 @@ impl Batch {
             ms1_mask: self.ms1_mask.to_device(d)?,
             ms1_own: self.ms1_own.to_device(d)?,
             precursor: self.precursor.to_device(d)?,
+            width: self.width.to_device(d)?,
             meta: self.meta.clone(),
         })
     }
@@ -83,6 +86,8 @@ pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Devi
     let precursor: Vec<f32> =
         samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
     let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
+    let width: Vec<f32> = samples.iter().flat_map(|s| [s.hi - s.lo, s.own_hi - s.own_lo]).collect();
+    let width = Tensor::from_vec(width, (samples.len(), 2), device)?;
     let meta = samples
         .iter()
         .map(|s| Meta {
@@ -96,7 +101,7 @@ pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Devi
             own_hi: s.own_hi,
         })
         .collect();
-    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor, meta })
+    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor, width, meta })
 }
 
 /// Keeps each sample's `cap` most intense tracks (`pin`ned first, in m/z order) and zero-pads

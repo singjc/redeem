@@ -6,10 +6,12 @@
 //! offset), plus one precursor token carrying the XIC.
 //! Each block lets the context (precursor + MS1) attend to itself and to the MS2 tracks, then
 //! the MS2 tracks attend to the context. Attention cost is O(M^2 + N*M), never O(N^2).
+//! MS2<->MS1 attention logits get a learned per-head bonus for elution-profile cosine, and each
+//! MS2 track sees its best elution match inside vs outside the own isolation window.
 //! The head emits T logits per MS2 track.
 
 use candle_core::{DType, Module, Result, Tensor, D};
-use candle_nn::{layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
+use candle_nn::{init::Init, layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{Batch, ISOTOPE_DA};
@@ -40,6 +42,8 @@ struct Attention {
     v: Linear,
     o: Linear,
     heads: usize,
+    /// `[1, H, 1, 1]` per-head weight of the elution-similarity attention bias.
+    elution: Tensor,
 }
 
 impl Attention {
@@ -50,11 +54,13 @@ impl Attention {
             v: linear(d, d, vb.pp("v"))?,
             o: linear(d, d, vb.pp("o"))?,
             heads,
+            elution: vb.get_with_hints((1, heads, 1, 1), "elution", Init::Const(4.0))?,
         })
     }
 
     /// `x` `[B, N, D]` attends to `ctx` `[B, M, D]`; `mask` `[B, M]` is 1 for real tokens.
-    fn forward(&self, x: &Tensor, ctx: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    /// `sim` `[B, N, M]` (elution-profile cosine) is added to the logits, weighted per head.
+    fn forward(&self, x: &Tensor, ctx: &Tensor, mask: &Tensor, sim: Option<&Tensor>) -> Result<Tensor> {
         let (b, n, d) = x.dims3()?;
         let m = ctx.dim(1)?;
         let (h, dh) = (self.heads, d / self.heads);
@@ -62,7 +68,10 @@ impl Attention {
         let q = split(self.q.forward(x)?, n)?;
         let k = split(self.k.forward(ctx)?, m)?;
         let v = split(self.v.forward(ctx)?, m)?;
-        let att = (q.matmul(&k.t()?.contiguous()?)? / (dh as f64).sqrt())?;
+        let mut att = (q.matmul(&k.t()?.contiguous()?)? / (dh as f64).sqrt())?;
+        if let Some(sim) = sim {
+            att = att.broadcast_add(&sim.unsqueeze(1)?.broadcast_mul(&self.elution)?)?;
+        }
         let bias = ((mask - 1.0)? * 1e9)?.reshape((b, 1, 1, m))?;
         let att = softmax(&att.broadcast_add(&bias)?, D::Minus1)?;
         let y = att.matmul(&v)?.transpose(1, 2)?.reshape((b, n, d))?;
@@ -91,12 +100,14 @@ impl Block {
         })
     }
 
-    fn forward(&self, h: &Tensor, c: &Tensor, h_mask: &Tensor, c_mask: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// `sim` `[B, N, 1 + M]`: elution cosine of each MS2 track to each context token.
+    fn forward(&self, h: &Tensor, c: &Tensor, h_mask: &Tensor, c_mask: &Tensor, sim: &Tensor) -> Result<(Tensor, Tensor)> {
         let ln = |i: usize, x: &Tensor| self.ln[i].forward(x);
         let x = ln(0, c)?;
-        let c = (c + self.ctx_self.forward(&x, &x, c_mask)?)?;
-        let c = (&c + self.ctx_from_ms2.forward(&ln(1, &c)?, &ln(2, h)?, h_mask)?)?;
-        let h = (h + self.ms2_from_ctx.forward(&ln(3, h)?, &ln(4, &c)?, c_mask)?)?;
+        let c = (c + self.ctx_self.forward(&x, &x, c_mask, None)?)?;
+        let sim_t = sim.transpose(1, 2)?.contiguous()?;
+        let c = (&c + self.ctx_from_ms2.forward(&ln(1, &c)?, &ln(2, h)?, h_mask, Some(&sim_t))?)?;
+        let h = (h + self.ms2_from_ctx.forward(&ln(3, h)?, &ln(4, &c)?, c_mask, Some(sim))?)?;
         let h = (&h + self.ff_ms2.forward(&ln(5, &h)?)?)?;
         let c = (&c + self.ff_ctx.forward(&ln(6, &c)?)?)?;
         Ok((h, c))
@@ -143,13 +154,28 @@ fn match_xic(rel: &Tensor, xic: &Tensor) -> Result<[Tensor; 2]> {
     Ok([prod.clone(), prod.sum_keepdim(2)?.broadcast_div(&(norm + 1e-6)?)?])
 }
 
+/// Pairwise elution cosine `[B, N, M]` of MS2 to MS1 tracks, and each MS2 track's best match
+/// `[B, N, 1]` inside and outside the own isolation window (-1 if there is none).
+pub fn elution(b: &Batch) -> Result<(Tensor, Tensor, Tensor)> {
+    let unit = |x: &Tensor| -> Result<Tensor> {
+        let rel = relative(x)?;
+        rel.broadcast_div(&(rel.sqr()?.sum_keepdim(2)?.sqrt()? + 1e-6)?)
+    };
+    let sim = unit(&b.ms2)?.matmul(&unit(&b.ms1)?.t()?.contiguous()?)?;
+    // Tracks outside `w` drop by 2, below any cosine.
+    let best = |w: &Tensor| sim.broadcast_add(&((w - 1.0)? * 2.0)?.unsqueeze(1)?)?.max_keepdim(2)?.clamp(-1f32, 1f32);
+    let own = best(&b.ms1_own)?;
+    let other = best(&(&b.ms1_mask - &b.ms1_own)?)?;
+    Ok((sim, own, other))
+}
+
 impl DeconvModel {
     pub fn new(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
         let (t, d) = (cfg.scans, cfg.dim);
         Ok(Self {
-            ms2_in: Mlp::new(3 * t + 3, d, d, vb.pp("ms2_in"))?,
+            ms2_in: Mlp::new(3 * t + 6, d, d, vb.pp("ms2_in"))?,
             ms1_in: Mlp::new(3 * t + 5, d, d, vb.pp("ms1_in"))?,
-            prec_in: Mlp::new(2 * t + 2, d, d, vb.pp("prec_in"))?,
+            prec_in: Mlp::new(2 * t + 4, d, d, vb.pp("prec_in"))?,
             blocks: (0..cfg.layers)
                 .map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}"))))
                 .collect::<Result<_>>()?,
@@ -172,20 +198,25 @@ impl DeconvModel {
             let [_, c2] = match_xic(&rel, &own_xic)?;
             Tensor::cat(&[profile(x)?, p1, c1, c2], 2)
         };
-        let ms2 = Tensor::cat(&[matched(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?], 2)?;
+        let (sim, own_best, other_best) = elution(b)?;
+        let ms2 = Tensor::cat(
+            &[matched(&b.ms2)?, own_best.clone(), other_best.clone(), (own_best - other_best)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?],
+            2,
+        )?;
         let iso = (iso.clamp(-5f32, 10f32)? / 5.0)?;
         let ms1 = Tensor::cat(
             &[matched(&b.ms1)?, iso.unsqueeze(2)?, b.ms1_own.unsqueeze(2)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?],
             2,
         )?;
-        let prec = Tensor::cat(&[(pmz / 1000.0)?, (z / 4.0)?, prec_xic, own_xic], 1)?.unsqueeze(1)?;
+        let prec = Tensor::cat(&[(pmz / 1000.0)?, (z / 4.0)?, (&b.width / 24.0)?, prec_xic, own_xic], 1)?.unsqueeze(1)?;
 
         let mut h = self.ms2_in.forward(&ms2)?;
         let mut c = Tensor::cat(&[self.prec_in.forward(&prec)?, self.ms1_in.forward(&ms1)?], 1)?;
         let ones = Tensor::ones((b.ms1_mask.dim(0)?, 1), DType::F32, b.ms1_mask.device())?;
         let c_mask = Tensor::cat(&[&ones, &b.ms1_mask], 1)?;
+        let sim = Tensor::cat(&[sim.zeros_like()?.narrow(2, 0, 1)?, sim], 2)?;
         for blk in &self.blocks {
-            (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask)?;
+            (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask, &sim)?;
         }
         self.head.forward(&self.ln_out.forward(&h)?)
     }
