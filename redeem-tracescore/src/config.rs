@@ -156,6 +156,9 @@ pub struct TrainConfig {
     /// Architecture name for `ModelConfig::named`.
     #[serde(default = "small")]
     pub arch: String,
+    /// Window scalars the model must not see (inverse SD set to 0).
+    #[serde(default)]
+    pub drop_scalars: Vec<String>,
 }
 
 fn small() -> String {
@@ -177,6 +180,7 @@ impl Default for TrainConfig {
             patience: 4,
             seed: 1,
             arch: small(),
+            drop_scalars: Vec::new(),
         }
     }
 }

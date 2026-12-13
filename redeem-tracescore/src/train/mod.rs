@@ -39,6 +39,7 @@ fn fit_config(
     data: &TraceData,
     train_groups: &[u32],
     arch: &str,
+    drop_scalars: &[String],
     rng: &mut ChaCha8Rng,
 ) -> Result<ModelConfig> {
     let mut sample: Vec<u32> = train_groups
@@ -52,6 +53,12 @@ fn fit_config(
     let mut cfg = ModelConfig::named(arch, k, r)
         .with_context(|| format!("unknown architecture {arch:?} (small, tiny, base)"))?;
     (cfg.scalar_mean, cfg.scalar_inv_std) = column_stats(&b.scalars, b.k, Some(&data.scalar_names));
+    for (c, name) in data.scalar_names.iter().enumerate() {
+        if drop_scalars.contains(name) {
+            (cfg.scalar_mean[c], cfg.scalar_inv_std[c]) = (0.0, 0.0);
+            log::info!("scalar {name} dropped");
+        }
+    }
     (cfg.fmeta_mean, cfg.fmeta_inv_std) = fmeta_stats(&b.fmeta);
     // Early dumps carry almost no MS1 signal. A branch trained on zeros would map real MS1 at
     // inference to untrained outputs, so it is switched off.
@@ -117,7 +124,7 @@ pub fn train(
         t0.elapsed().as_secs_f64()
     );
 
-    let cfg = fit_config(&data, train_groups, &tc.arch, &mut rng)?;
+    let cfg = fit_config(&data, train_groups, &tc.arch, &tc.drop_scalars, &mut rng)?;
     let varmap = VarMap::new();
     let model = TraceScoreModel::new(cfg.clone(), VarBuilder::from_varmap(&varmap, DTYPE, device))?;
     log::info!("model parameters: {}", parameter_count(&varmap));

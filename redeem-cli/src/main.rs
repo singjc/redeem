@@ -283,7 +283,8 @@ fn main() -> Result<()> {
                         .arg(Arg::new("batch").long("batch").value_parser(clap::value_parser!(usize)))
                         .arg(Arg::new("lr").long("lr").value_parser(clap::value_parser!(f64)))
                         .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64)))
-                        .arg(Arg::new("arch").long("arch").value_parser(["small", "tiny", "base"]).help("Architecture: small (default), tiny (about 3x cheaper inference) or base (about 13x the cost)")),
+                        .arg(Arg::new("arch").long("arch").value_parser(["small", "tiny", "base"]).help("Architecture: small (default), tiny (about 3x cheaper inference) or base (about 13x the cost)"))
+                        .arg(Arg::new("drop_scalar").long("drop-scalar").value_delimiter(',').action(clap::ArgAction::Append).help("Window scalars to hide from the model, for example rt_error")),
                 )
                 .subcommand(
                     Command::new("eval")

@@ -27,6 +27,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
     if let Some(a) = m.get_one::<String>("arch") {
         tc.arch = a.clone();
     }
+    tc.drop_scalars = m.get_many::<String>("drop_scalar").into_iter().flatten().cloned().collect();
     let out = m.get_one::<PathBuf>("out").expect("required");
     let device = redeem_tracescore::model::device();
     log::info!("device {device:?}, {} runs in the manifests", entries.len());
