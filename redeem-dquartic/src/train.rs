@@ -85,6 +85,11 @@ pub struct TrainArgs {
     /// Predicted fragment library from `dquartic library` (library-guided mode).
     #[arg(long)]
     pub library: Option<PathBuf>,
+    /// With --library: peptide-specific target. Only own-window tracks whose elution has at least
+    /// this cosine to the library-matched fragments count as own; samples without the peptide
+    /// (fewer than 4 co-eluting matched fragments) are dropped.
+    #[arg(long, requires = "library")]
+    pub peptide_target: Option<f32>,
     /// Validation examples written to telemetry/epoch_NNN.json each epoch (0: off).
     #[arg(long, default_value_t = 8)]
     pub telemetry_examples: usize,
@@ -109,6 +114,7 @@ struct Loader {
     max_tracks: usize,
     max_ms1: usize,
     library: Arc<Library>,
+    peptide_target: Option<f32>,
 }
 
 impl Loader {
@@ -125,6 +131,9 @@ impl Loader {
                         let (run, q) = (&l.runs[i / l.queries.len()], &l.queries[i % l.queries.len()]);
                         let mut s = pair(run, q, &l.params, merge).filter(|s| !s.ms2.mz.is_empty())?;
                         s.library = l.library.get(&q.precursor_id).cloned().unwrap_or_default();
+                        if let Some(c) = l.peptide_target {
+                            library::peptide_target(&mut s, c).then_some(())?;
+                        }
                         Some(s)
                     })
                     .collect();
@@ -269,6 +278,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         max_tracks: a.max_tracks,
         max_ms1: a.max_ms1,
         library: Arc::new(a.library.as_deref().map(library::load).transpose()?.unwrap_or_default()),
+        peptide_target: a.peptide_target,
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;

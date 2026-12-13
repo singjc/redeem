@@ -55,6 +55,11 @@ Library-guided mode: `dquartic library` predicts every query peptide's fragment 
 track gets the predicted relative intensity of the fragment it matches (20 ppm) as a feature
 and as a learned prior on its logit. Without a library these are 0 (library-free mode).
 
+The narrow-window target is everything in the precursor's 2 Th window, of which the peptide's
+top fragments are typically ~8 %. `--peptide-target 0.8` (with `--library`) keeps as own only
+the tracks co-eluting (cosine >= 0.8) with the library-matched fragments, and drops samples where
+fewer than 4 matched fragments co-elute (peptide absent at the query RT, ~half of the queries).
+
 `train` holds out 10 % of peptides and reports, per epoch, the validation loss, misassigned
 intensity and the cosine of the deconvoluted spectrum to the narrow-window truth, next to two
 baselines: raw (no deconvolution) and elution match (a track's share is 1 if its best
