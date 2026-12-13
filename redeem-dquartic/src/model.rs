@@ -235,6 +235,18 @@ pub fn loss(logits: &Tensor, b: &Batch, power: f64) -> Result<Tensor> {
     (bce * &w)?.sum_all()? / b.ms2.dim(0)? as f64
 }
 
+/// Mean over samples of the cosine between the predicted own spectrum (sum over cycles of
+/// I * share) and the target one (sum of I * target). This is the validation metric; as a loss
+/// term (1 - cosine) it rewards selecting the right peaks over calibrated but flat shares.
+pub fn spectrum_cosine(logits: &Tensor, b: &Batch) -> Result<Tensor> {
+    let lin = ((b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?))?;
+    let pred = (&lin * candle_nn::ops::sigmoid(logits)?)?.sum(2)?;
+    let own = (&lin * &b.target)?.sum(2)?;
+    let dot = (&pred * &own)?.sum(1)?;
+    let norm = (pred.sqr()?.sum(1)?.sqrt()? * own.sqr()?.sum(1)?.sqrt()?)?;
+    (dot / (norm + 1e-6)?)?.mean_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
-use crate::model::{elution, loss, DeconvModel, ModelConfig};
+use crate::model::{elution, loss, spectrum_cosine, DeconvModel, ModelConfig};
 use crate::telemetry;
 use crate::window::{pair, Params, Query, Sample};
 
@@ -54,6 +54,9 @@ pub struct TrainArgs {
     /// Loss weight per MS2 value: 0 = ln(1 + I), else I^power (per-sample normalised).
     #[arg(long, default_value_t = 0.0)]
     pub loss_power: f64,
+    /// Weight of the spectrum term (1 - cosine of predicted to target own spectrum).
+    #[arg(long, default_value_t = 1.0)]
+    pub cosine_weight: f64,
     #[arg(long, default_value_t = 500)]
     pub warmup: usize,
     #[arg(long, default_value_t = 128)]
@@ -308,7 +311,8 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
-            let l = loss(&model.forward(&b)?, &b, a.loss_power)?;
+            let logits = model.forward(&b)?;
+            let l = (loss(&logits, &b, a.loss_power)? + spectrum_cosine(&logits, &b)?.affine(-a.cosine_weight, a.cosine_weight)?)?;
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
