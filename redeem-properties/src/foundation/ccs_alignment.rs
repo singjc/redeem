@@ -17,8 +17,9 @@
 //!    the corpus-wide mean log CCS of those sources is unchanged.
 //!
 //! [`CcsSourceAlignment::apply`] divides every CCS label of an aligned source (all partitions,
-//! so Validation targets are in the same frame) by `exp(offset)` and removes the duplicate TRAIN
-//! labels. Call it before target normalization is resolved.
+//! so Validation targets are in the same frame) by `exp(offset)`, applies the same scale to the
+//! source's 1/K0 (so the stage-D mobility consensus targets follow), and removes the duplicate
+//! TRAIN labels. Call it before target normalization is resolved.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -98,11 +99,10 @@ pub fn fit_ccs_source_alignment(
     indices.sort_unstable();
 
     let mut sources: BTreeMap<String, CcsSourceFit> = BTreeMap::new();
-    // identity -> [(source slot in config order, CCS bits)] of the labels kept so far.
-    let mut kept_values: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+    // identity -> [(source slot in config order, CCS bits)] of every TRAIN label (each distinct
+    // value once per source), before any duplicate removal.
+    let mut values_by_identity: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
     let mut duplicate_indices = Vec::new();
-    // (later slot, earlier slot) -> duplicate labels.
-    let mut duplicate_pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut kept: Vec<(usize, String, f64)> = Vec::new();
     let mut source_names: Vec<String> = Vec::new();
     let mut source_slot: HashMap<String, usize> = HashMap::new();
@@ -116,20 +116,38 @@ pub fn fit_ccs_source_alignment(
         let fit = sources.entry(source.clone()).or_default();
         fit.train_ccs_records += 1;
         let identity = peptidoform_charge_key(&records[i]);
-        let values = kept_values.entry(identity.clone()).or_default();
-        if let Some(&(earlier, _)) = values
-            .iter()
-            .find(|&&(other, bits)| other < slot && bits == ccs.to_bits())
-        {
+        let values = values_by_identity.entry(identity.clone()).or_default();
+        let bits = ccs.to_bits();
+        if !values.contains(&(slot, bits)) {
+            values.push((slot, bits));
+        }
+        // Duplicate removal: an earlier source (config order) already carries this value.
+        if values.iter().any(|&(other, b)| other < slot && b == bits) {
             fit.duplicate_records += 1;
             duplicate_indices.push(i);
-            *duplicate_pairs.entry((slot, earlier)).or_default() += 1;
             continue;
         }
-        values.push((slot, ccs.to_bits()));
         kept.push((slot, identity, f64::from(ccs).ln()));
     }
-    drop(kept_values);
+    // Grouping is independent of removal precedence: count, for every source pair, the
+    // identities on which both carry the same value, from the original observations.
+    let mut duplicate_pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for values in values_by_identity.values() {
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (k, &(a, bits_a)) in values.iter().enumerate() {
+            for &(b, bits_b) in &values[k + 1..] {
+                if a != b && bits_a == bits_b {
+                    pairs.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        for pair in pairs {
+            *duplicate_pairs.entry(pair).or_default() += 1;
+        }
+    }
+    drop(values_by_identity);
 
     // A source republishing at least half of another's labels is the same measurement frame:
     // the two share one offset (otherwise their disjoint remaining identities would split them).
@@ -226,7 +244,9 @@ pub fn fit_ccs_source_alignment(
 
 impl CcsSourceAlignment {
     /// Rescale CCS labels of aligned sources (every record) and drop duplicate TRAIN labels.
-    /// Returns the number of rescaled labels.
+    /// The same scale goes onto those records' 1/K0 (`context.ion_mobility`): at fixed charge
+    /// and m/z CCS is proportional to 1/K0, so the mobility consensus built from it
+    /// (curriculum stage D) is in the aligned frame too. Returns the number of rescaled labels.
     pub fn apply(
         &self,
         records: &mut [FoundationTrainingRecord],
@@ -241,6 +261,14 @@ impl CcsSourceAlignment {
             .filter(|(_, f)| f.aligned)
             .map(|(name, f)| (name.clone(), f.scale()))
             .collect();
+        for (record, origin) in records.iter_mut().zip(provenance) {
+            if let (Some(&scale), Some(mobility)) = (
+                scales.get(&origin.source_id),
+                record.context.ion_mobility.as_mut(),
+            ) {
+                *mobility = (f64::from(*mobility) * scale) as f32;
+            }
+        }
         rescale_ccs_labels(records, provenance, &scales)
     }
 
@@ -262,18 +290,62 @@ impl CcsSourceAlignment {
         };
         let (source, aligned, scale) = (col("source")?, col("aligned")?, col("scale")?);
         let mut out = BTreeMap::new();
-        for line in lines.filter(|l| !l.trim().is_empty()) {
+        for (row, line) in lines.enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let fields: Vec<&str> = line.split('\t').collect();
-            let get = |i: usize| fields.get(i).copied().unwrap_or("");
-            if get(aligned) != "1" {
-                continue;
+            // A malformed row must fail, not be skipped (its source would stay unscaled).
+            anyhow::ensure!(
+                fields.len() == header.len(),
+                "ccs alignment table row {} has {} fields, expected {}",
+                row + 2,
+                fields.len(),
+                header.len()
+            );
+            match fields[aligned] {
+                "0" => continue,
+                "1" => {}
+                other => anyhow::bail!("ccs alignment table row {}: aligned={other:?}", row + 2),
             }
-            let value: f64 = get(scale).parse()?;
+            let value: f64 = fields[scale].parse()?;
             anyhow::ensure!(value.is_finite() && value > 0.0, "bad scale {value}");
-            out.insert(get(source).to_owned(), value);
+            out.insert(unescape_field(fields[source])?, value);
         }
         Ok(out)
     }
+}
+
+/// Escape `\`, tab, newline and carriage return so any source id fits one TSV field.
+fn escape_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inverse of [`escape_field`].
+fn unescape_field(value: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next() {
+            Some('\\') => '\\',
+            Some('t') => '\t',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            other => anyhow::bail!("bad escape \\{other:?} in ccs alignment table"),
+        });
+    }
+    Ok(out)
 }
 
 /// Multiply the CCS label of every record whose source is in `scales`. Returns the count.
@@ -304,8 +376,9 @@ impl CcsSourceAlignment {
         for (name, fit) in &self.sources {
             let _ = writeln!(
                 out,
-                "{name}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}",
-                fit.group,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}",
+                escape_field(name),
+                escape_field(&fit.group),
                 fit.train_ccs_records,
                 fit.duplicate_records,
                 fit.shared_identities,
@@ -393,6 +466,88 @@ mod tests {
         assert_eq!(scales["c"], scales["a"], "c republishes a: one frame");
         assert!((scales["a"] - fit.sources["a"].scale()).abs() < 1e-6);
         assert!(CcsSourceAlignment::read_scales_tsv("source\tscale\n").is_err());
+    }
+
+    #[test]
+    fn groups_count_overlap_between_later_sources() {
+        // B and C carry the same values on P and Q, which A and D (earlier) published first. All
+        // duplicate labels are removed in favour of A/D, but B and C still overlap on two of
+        // their three labels, so they form one group.
+        let rows = [
+            ("a", "PPPPK", 400.0),
+            ("a", "AXXK", 300.0),
+            ("a", "AYYK", 310.0),
+            ("d", "QQQQK", 420.0),
+            ("d", "DXXK", 320.0),
+            ("d", "DYYK", 330.0),
+            ("b", "PPPPK", 400.0),
+            ("b", "QQQQK", 420.0),
+            ("b", "BBBK", 350.0),
+            ("c", "PPPPK", 400.0),
+            ("c", "QQQQK", 420.0),
+            ("c", "CCCK", 360.0),
+        ];
+        let records: Vec<_> = rows.iter().map(|&(_, p, v)| record(p, 2, v)).collect();
+        let provenance: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, _, _))| origin(s, i))
+            .collect();
+        let train: Vec<usize> = (0..records.len()).collect();
+        let fit = fit_ccs_source_alignment(&records, &provenance, &train, 1);
+        assert_eq!(fit.duplicate_records(), 4);
+        assert_eq!(fit.sources["b"].group, "b");
+        assert_eq!(fit.sources["c"].group, "b");
+        assert_eq!(fit.sources["a"].group, "a");
+        assert_eq!(fit.sources["d"].group, "d");
+    }
+
+    #[test]
+    fn mobility_follows_the_ccs_scale() {
+        let mut records = vec![
+            record("PEPTIDEK", 2, 404.0),
+            record("PEPTIDEK", 2, 400.0),
+            record("AAAAK", 2, 303.0),
+            record("AAAAK", 2, 300.0),
+        ];
+        for r in &mut records {
+            r.context.ion_mobility = Some(1.0);
+        }
+        let provenance: Vec<_> = ["a", "b", "a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| origin(s, i))
+            .collect();
+        let fit = fit_ccs_source_alignment(&records, &provenance, &[0, 1, 2, 3], 2);
+        let raw: Vec<f32> = records.iter().map(|r| r.ccs.unwrap()).collect();
+        fit.apply(&mut records, &provenance);
+        for (r, raw) in records.iter().zip(raw) {
+            let ratio = r.ccs.unwrap() / raw;
+            assert!((r.context.ion_mobility.unwrap() - ratio).abs() < 1e-6);
+        }
+        assert!(records[0].context.ion_mobility.unwrap() < 1.0);
+    }
+
+    #[test]
+    fn alignment_table_escapes_source_ids_and_rejects_bad_rows() {
+        let mut fit = CcsSourceAlignment::default();
+        let source = CcsSourceFit {
+            group: "odd\tid\\x".into(),
+            aligned: true,
+            offset: 0.01,
+            ..Default::default()
+        };
+        fit.sources.insert("odd\tid\\x".into(), source);
+        let tsv = fit.to_tsv();
+        assert_eq!(tsv.lines().nth(1).unwrap().split('\t').count(), 8);
+        let scales = CcsSourceAlignment::read_scales_tsv(&tsv).unwrap();
+        assert!((scales["odd\tid\\x"] - (-0.01f64).exp()).abs() < 1e-6);
+        let short = "source\tgroup\taligned\tscale\nx\tx\t1\n";
+        assert!(CcsSourceAlignment::read_scales_tsv(short).is_err());
+        let bad_flag = "source\taligned\tscale\nx\tyes\t1.0\n";
+        assert!(CcsSourceAlignment::read_scales_tsv(bad_flag).is_err());
+        let bad_escape = "source\taligned\tscale\nx\\q\t1\t1.0\n";
+        assert!(CcsSourceAlignment::read_scales_tsv(bad_escape).is_err());
     }
 
     #[test]
