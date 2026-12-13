@@ -150,6 +150,75 @@ impl FoundationInstrumentContextSpec {
     pub fn inference_id(&self, id: u32) -> u32 {
         self.inference_ids.get(id as usize).copied().unwrap_or(id)
     }
+
+    /// Inference ids that never embed a component the checkpoint did not train (one table).
+    /// See [`Self::trained_inference_ids_per_table`].
+    pub fn trained_inference_ids(&self, trained: &[bool]) -> std::result::Result<Vec<u32>, String> {
+        self.trained_inference_ids_per_table(&[trained.to_vec()])
+    }
+
+    /// Inference ids that never embed a component any instrument table did not train.
+    ///
+    /// `tables[t][i]` says whether context `i` reached instrument table `t` in training (see
+    /// [`crate::foundation::layers::trained_instrument_contexts`]). Tables train separately (an
+    /// RT-only context trains the encoder's table but not the MS2 specialist's), so coverage is
+    /// kept per table: a component value is trained in table `t` when some context trained in
+    /// `t` carries it. Context base rows start at zero, so a context whose components are all
+    /// trained embeds a sum of trained factors even if it was never seen itself; an untrained
+    /// component (e.g. an instrument model held out of training) would add its random initial
+    /// factor row. Each context's current inference id walks its parent chain until every
+    /// component it sets is trained in every table; context 0 (unknown) always qualifies.
+    /// Returns one inference id per context.
+    pub fn trained_inference_ids_per_table(
+        &self,
+        tables: &[Vec<bool>],
+    ) -> std::result::Result<Vec<u32>, String> {
+        if let Some(bad) = tables.iter().find(|t| t.len() != self.len()) {
+            return Err(format!(
+                "{} trained flags for {} instrument contexts",
+                bad.len(),
+                self.len()
+            ));
+        }
+        // coverage[t][k][v]: component k value v trained in table t.
+        let coverage: Vec<Vec<Vec<bool>>> = tables
+            .iter()
+            .map(|trained| {
+                let mut values: Vec<Vec<bool>> = self
+                    .component_cardinalities
+                    .iter()
+                    .map(|&n| {
+                        let mut seen = vec![false; n];
+                        seen[0] = true;
+                        seen
+                    })
+                    .collect();
+                for (row, _) in self.components.iter().zip(trained).filter(|(_, &t)| t) {
+                    for (k, &value) in row.iter().enumerate() {
+                        values[k][value as usize] = true;
+                    }
+                }
+                values
+            })
+            .collect();
+        let usable = |id: usize| {
+            coverage.iter().all(|values| {
+                self.components[id]
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &value)| values[k][value as usize])
+            })
+        };
+        Ok((0..self.len() as u32)
+            .map(|i| {
+                let mut id = self.inference_id(i) as usize;
+                while id != 0 && !usable(id) {
+                    id = self.parents[id] as usize;
+                }
+                id as u32
+            })
+            .collect())
+    }
 }
 
 /// Fixed instrument-context vocabulary loaded from `instrument_context_vocab.tsv`.
@@ -521,6 +590,83 @@ mod tests {
     }
 
     #[test]
+    fn trained_inference_ids_skip_untrained_components() {
+        // Series 1 is carried only by contexts 3 and 4: with both untrained, both fall back to
+        // the vendor context.
+        let mut spec = vocab().spec().clone();
+        let trained = [true, true, true, false, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 1, 2, 2, 2]
+        );
+        // With the series trained, the untrained Q Exactive HF model falls back to its series.
+        let trained = [true, true, true, true, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 1, 2, 3, 3]
+        );
+        let all = [true; 5];
+        assert_eq!(spec.trained_inference_ids(&all).unwrap(), [0, 1, 2, 3, 4]);
+        // An existing alias is kept when its target is usable, and coarsened when it is not.
+        spec.inference_ids = vec![0, 4, 2, 3, 4];
+        assert_eq!(spec.trained_inference_ids(&all).unwrap(), [0, 4, 2, 3, 4]);
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 3, 2, 3, 3]
+        );
+        // A context that was never trained but whose components all were is kept.
+        let mut spec = vocab().spec().clone();
+        spec.components.push(vec![1, 1, 1, 1]);
+        spec.parents.push(3);
+        spec.component_cardinalities = vec![3, 2, 2, 2];
+        let trained = [true, true, true, true, false, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap()[5],
+            3,
+            "model 1 untrained"
+        );
+        let trained = [true, true, true, true, true, false];
+        assert_eq!(spec.trained_inference_ids(&trained).unwrap()[5], 3);
+        spec.components[4] = vec![1, 1, 1, 1];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap()[5],
+            5,
+            "model 1 trained via 4"
+        );
+        assert!(spec.trained_inference_ids(&[true; 4]).is_err());
+    }
+
+    #[test]
+    fn per_table_coverage_is_required_in_every_table() {
+        // Context 4 (Q Exactive HF) trains the encoder table but, with RT labels only, never the
+        // MS2 table: its model component is untrained there, so it falls back to its series,
+        // which both tables trained (through context 3).
+        let spec = vocab().spec().clone();
+        let encoder = vec![true, true, true, true, true];
+        let ms2 = vec![true, true, true, true, false];
+        assert_eq!(
+            spec.trained_inference_ids_per_table(&[encoder.clone(), ms2.clone()])
+                .unwrap(),
+            [0, 1, 2, 3, 3]
+        );
+        // Unseen combinations stay when each of their components is covered in every table.
+        let mut spec5 = spec.clone();
+        spec5.components.push(vec![2, 1, 1, 0]);
+        spec5.parents.push(0);
+        let (mut e, mut m) = (encoder, ms2);
+        e.push(false);
+        m.push(false);
+        m[4] = true;
+        assert_eq!(
+            spec5.trained_inference_ids_per_table(&[e, m]).unwrap()[5],
+            5
+        );
+        assert!(spec
+            .trained_inference_ids_per_table(&[vec![true; 4]])
+            .is_err());
+    }
+
+    #[test]
     fn vocabulary_rejects_sparse_ids() {
         let bad = VOCAB.replace("\n4\t", "\n7\t");
         assert!(InstrumentContextVocabulary::from_reader(bad.as_bytes()).is_err());
@@ -714,6 +860,83 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
         no_series.components[4][1] = 0;
         no_series.parents[4] = 2;
         assert!(no_series.validate(5).is_ok());
+    }
+
+    #[test]
+    fn trained_contexts_are_non_zero_base_rows() {
+        use crate::foundation::layers::trained_instrument_contexts;
+        use candle_core::{DType, Device, Tensor};
+        let spec = vocab().spec().clone();
+        let dev = Device::Cpu;
+        let mut base = vec![0f32; 10];
+        base[2 * 2] = 0.5; // context 2
+        base[2 * 4 + 1] = -1e-3; // context 4
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        assert_eq!(trained_instrument_contexts(&tensors, 5).unwrap(), None);
+        tensors.insert(
+            "a.context.instrument.weight".into(),
+            Tensor::from_vec(base, (5, 2), &dev).unwrap(),
+        );
+        tensors.insert(
+            "a.context.instrument.factor0.weight".into(),
+            Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+        );
+        // A plain (unfactorized) table is not an instrument-context table and is ignored.
+        tensors.insert(
+            "b.other.weight".into(),
+            Tensor::ones((5, 2), DType::F32, &dev).unwrap(),
+        );
+        let tables = trained_instrument_contexts(&tensors, 5).unwrap().unwrap();
+        assert_eq!(
+            tables,
+            [(
+                "a.context.instrument".to_string(),
+                vec![false, false, true, false, true]
+            )]
+        );
+        // A second table keeps its own flags.
+        let mut other = vec![0f32; 10];
+        other[0] = 1.0;
+        tensors.insert(
+            "c.ms2_instrument_embedding.weight".into(),
+            Tensor::from_vec(other, (5, 2), &dev).unwrap(),
+        );
+        tensors.insert(
+            "c.ms2_instrument_embedding.factor0.weight".into(),
+            Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+        );
+        let tables = trained_instrument_contexts(&tensors, 5).unwrap().unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[1].0, "c.ms2_instrument_embedding");
+        assert_eq!(tables[1].1, [true, false, false, false, false]);
+        let flags: Vec<Vec<bool>> = tables.into_iter().map(|(_, t)| t).collect();
+        // Table c trained only context 0: no component value is covered there, so every
+        // context falls back to unknown although table a covers them all.
+        assert_eq!(
+            spec.trained_inference_ids_per_table(&flags).unwrap(),
+            [0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            spec.trained_inference_ids(&flags[0]).unwrap(),
+            [0, 1, 2, 3, 4]
+        );
+        // A table no context ever trained is unused and is not reported.
+        tensors.insert(
+            "d.instrument_embedding.weight".into(),
+            Tensor::zeros((5, 2), DType::F32, &dev).unwrap(),
+        );
+        tensors.insert(
+            "d.instrument_embedding.factor0.weight".into(),
+            Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+        );
+        assert_eq!(
+            trained_instrument_contexts(&tensors, 5)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(trained_instrument_contexts(&tensors, 6).is_err());
     }
 
     #[test]

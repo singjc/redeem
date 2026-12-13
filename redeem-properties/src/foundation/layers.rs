@@ -1,6 +1,6 @@
 //! Candle layers used by the hierarchical graph/Transformer encoder.
 
-use candle_core::{Module, ModuleT, Result, Tensor, D};
+use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, VarBuilder};
 
 use super::acquisition_context::FoundationInstrumentContextSpec;
@@ -147,6 +147,59 @@ impl Module for InstrumentContextEmbedding {
 /// (`context.instrument`, `task.ms2_instrument_embedding`, specialist `instrument_embedding`).
 pub const INSTRUMENT_CONTEXT_TABLE_SUFFIXES: [&str; 2] =
     ["context.instrument", "instrument_embedding"];
+
+/// Which instrument contexts each of a checkpoint's factorized instrument tables was trained on.
+///
+/// Context base rows ([`InstrumentContextEmbedding`]) are zero-initialised and receive gradient
+/// only from records carrying that context (directly or through context dropout), so a context
+/// is trained in a table when its base row there is non-zero. Tables train separately (e.g. an
+/// RT-only context reaches the encoder's table but not the MS2 specialist's), so flags are kept
+/// per table, as `(table base name, flags)` in name order. Tables with no trained row are unused
+/// by the model and are left out. Returns `None` when no factorized table is present. Feed the
+/// flags to [`FoundationInstrumentContextSpec::trained_inference_ids_per_table`].
+pub fn trained_instrument_contexts(
+    tensors: &std::collections::HashMap<String, Tensor>,
+    vocab_size: usize,
+) -> Result<Option<Vec<(String, Vec<bool>)>>> {
+    let bases: std::collections::BTreeSet<String> = tensors
+        .keys()
+        .filter_map(|name| {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            let (base, k) = stem.rsplit_once(".factor")?;
+            k.parse::<usize>().ok().map(|_| base.to_owned())
+        })
+        .collect();
+    if bases.is_empty() {
+        return Ok(None);
+    }
+    let mut tables = Vec::new();
+    for base in &bases {
+        let table = [format!("{base}.weight"), base.clone()]
+            .into_iter()
+            .find_map(|name| tensors.get(&name))
+            .ok_or_else(|| {
+                candle_core::Error::Msg(format!("missing base table `{base}` for its factors"))
+            })?;
+        let (rows, _) = table.dims2()?;
+        if rows != vocab_size {
+            return Err(candle_core::Error::Msg(format!(
+                "instrument table `{base}` has {rows} rows, expected {vocab_size}"
+            )));
+        }
+        let flags: Vec<bool> = table
+            .to_dtype(DType::F32)?
+            .abs()?
+            .sum(1)?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(|v| v > 0.0)
+            .collect();
+        if flags.iter().any(|&t| t) {
+            tables.push((base.clone(), flags));
+        }
+    }
+    Ok(Some(tables))
+}
 
 /// Collapse factorized instrument-context tables into their plain base tables.
 ///
