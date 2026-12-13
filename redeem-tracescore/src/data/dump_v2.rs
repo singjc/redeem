@@ -40,6 +40,10 @@ pub struct RunDump {
     ms1: Mmap,
     fmeta: Mmap,
     scalars: Mmap,
+    /// Scalar columns stored in the dump (the first `dump_k` of `scalar_names`).
+    dump_k: usize,
+    /// Extra scalar columns from the labels TSV, `[n, scalar_names.len() - dump_k]`.
+    extra: Vec<f32>,
 }
 
 fn map(path: &str, expected: usize) -> Result<Mmap> {
@@ -118,7 +122,39 @@ impl RunDump {
             )?,
             fmeta: map(&format!("{stem}.fmeta.f32"), n * FMETA_SIZE * 4)?,
             scalars: map(&format!("{stem}.scalars.f32"), n * k * 4)?,
+            dump_k: k,
+            extra: Vec::new(),
         })
+    }
+
+    /// Appends columns of a labels TSV (indexed by its `row` column) as extra scalars, for
+    /// example the OpenDIA `network_score`. Rows the TSV does not cover get 0.
+    pub fn attach_columns(&mut self, labels: &Path, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let (mut reader, headers) = tsv(labels)?;
+        let c_row = column(&headers, labels, "row")?;
+        let cols = names
+            .iter()
+            .map(|n| column(&headers, labels, n))
+            .collect::<Result<Vec<_>>>()?;
+        let e = names.len();
+        let mut extra = vec![0.0f32; self.n * e];
+        for record in reader.records() {
+            let r = record?;
+            let row: usize = r[c_row].parse()?;
+            if row >= self.n {
+                bail!("{}: row {row} beyond {} dump rows", labels.display(), self.n);
+            }
+            for (j, &c) in cols.iter().enumerate() {
+                extra[row * e + j] = finite(r[c].trim().parse().unwrap_or(0.0));
+            }
+        }
+        self.scalar_names.truncate(self.dump_k);
+        self.scalar_names.extend(names.iter().cloned());
+        self.extra = extra;
+        Ok(())
     }
 
     pub fn scalars(&self) -> usize {
@@ -169,34 +205,65 @@ impl RunDump {
     }
 
     pub fn scalars_row(&self, row: usize, out: &mut [f32]) {
-        Self::f32_row(&self.scalars, row, self.scalars(), out);
+        let (k, e) = (self.dump_k, self.scalars() - self.dump_k);
+        Self::f32_row(&self.scalars, row, k, &mut out[..k]);
+        out[k..].copy_from_slice(&self.extra[row * e..(row + 1) * e]);
     }
 }
 
-/// Window labels for training, row-aligned with a dump (`row`, `label`, `group` and optional
-/// `decoy` columns).
-///
-/// `label` is 1 (consensus window), 0 (decoy, wrong peak of a consensus target, or a target no
-/// engine reports) or -1 (uncertain, not trained on). `group` is the target-decoy pair key.
-pub fn read_train_labels(path: &Path) -> Result<Vec<(u32, i8, u64, bool)>> {
+/// One row of a training labels TSV.
+#[derive(Debug, Clone, Copy)]
+pub struct LabelRow {
+    pub row: u32,
+    /// 1 positive, 0 negative, -1 uncertain.
+    pub label: i8,
+    /// Target-decoy pair key.
+    pub group: u64,
+    /// Decoy window (false when the labels have no `decoy` column).
+    pub decoy: bool,
+    /// Precursor (bag) key (0 when the labels have no `precursor_id` column).
+    pub precursor: u64,
+}
+
+fn tsv(path: &Path) -> Result<(csv::Reader<File>, csv::StringRecord)> {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(b'\t')
         .from_path(path)
         .with_context(|| format!("open {}", path.display()))?;
     let headers = reader.headers()?.clone();
-    let col = |name: &str| {
-        headers
-            .iter()
-            .position(|h| h == name)
-            .with_context(|| format!("{}: no column {name}", path.display()))
-    };
+    Ok((reader, headers))
+}
+
+fn column(headers: &csv::StringRecord, path: &Path, name: &str) -> Result<usize> {
+    headers
+        .iter()
+        .position(|h| h == name)
+        .with_context(|| format!("{}: no column {name}", path.display()))
+}
+
+/// Window labels for training, row-aligned with a dump (`row`, `label`, `group` and optional
+/// `decoy` and `precursor_id` columns).
+///
+/// `label` is 1 (consensus window), 0 (decoy, wrong peak of a consensus target, or a target no
+/// engine reports) or -1 (uncertain, not trained on). `group` is the target-decoy pair key.
+pub fn read_train_labels(path: &Path) -> Result<Vec<LabelRow>> {
+    let (mut reader, headers) = tsv(path)?;
+    let col = |name| column(&headers, path, name);
     let (c_row, c_label, c_group) = (col("row")?, col("label")?, col("group")?);
-    let c_decoy = col("decoy").ok();
+    let (c_decoy, c_prec) = (col("decoy").ok(), col("precursor_id").ok());
     let mut out = Vec::new();
     for record in reader.records() {
         let r = record?;
-        let decoy = c_decoy.is_some_and(|c| r[c].trim() == "1");
-        out.push((r[c_row].parse()?, r[c_label].parse()?, r[c_group].parse()?, decoy));
+        out.push(LabelRow {
+            row: r[c_row].parse()?,
+            label: r[c_label].parse()?,
+            group: r[c_group].parse()?,
+            decoy: c_decoy.is_some_and(|c| r[c].trim() == "1"),
+            precursor: match c_prec {
+                Some(c) => r[c].trim().parse()?,
+                None => 0,
+            },
+        });
     }
     Ok(out)
 }

@@ -43,6 +43,9 @@ pub struct ModelConfig {
     /// 1 uses the MS1 input, 0 ignores it (set when the training dumps carry no MS1 signal).
     #[serde(default = "one")]
     pub ms1_scale: f32,
+    /// Interpolate unsampled RT bins before the model (training and prediction).
+    #[serde(default)]
+    pub fill_gaps: bool,
 }
 
 fn one() -> f32 {
@@ -79,6 +82,7 @@ impl ModelConfig {
             fmeta_mean: vec![0.0; crate::FMETA],
             fmeta_inv_std: vec![1.0; crate::FMETA],
             ms1_scale: 1.0,
+            fill_gaps: false,
         }
     }
 
@@ -159,6 +163,20 @@ pub struct TrainConfig {
     /// Window scalars the model must not see (inverse SD set to 0).
     #[serde(default)]
     pub drop_scalars: Vec<String>,
+    /// `window` (BCE per labelled window plus listwise per pair group) or `bag` (target versus
+    /// decoy precursors, each scored by its best window, plus in-bag listwise).
+    #[serde(default = "window")]
+    pub objective: String,
+    /// Labels TSV columns appended as model scalars (for example `network_score`).
+    #[serde(default)]
+    pub extra_scalars: Vec<String>,
+    /// Interpolate unsampled RT bins.
+    #[serde(default)]
+    pub fill_gaps: bool,
+}
+
+fn window() -> String {
+    "window".into()
 }
 
 fn small() -> String {
@@ -181,6 +199,9 @@ impl Default for TrainConfig {
             seed: 1,
             arch: small(),
             drop_scalars: Vec::new(),
+            objective: window(),
+            extra_scalars: Vec::new(),
+            fill_gaps: false,
         }
     }
 }

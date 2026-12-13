@@ -24,7 +24,7 @@ fn write_dump(dir: &Path, name: &str, seed: u64) -> ManifestEntry {
     let mut ms1 = Vec::with_capacity(N * MS1_SIZE * 2);
     let mut fmeta = Vec::with_capacity(N * FMETA_SIZE * 4);
     let mut scalars = Vec::with_capacity(N * K * 4);
-    let mut labels = String::from("row\tlabel\tgroup\tdecoy\n");
+    let mut labels = String::from("row\tlabel\tgroup\tdecoy\tprecursor_id\tnetwork_score\n");
     for row in 0..N {
         let group = row / 3;
         let label: i8 = match row % 3 {
@@ -88,7 +88,14 @@ fn write_dump(dir: &Path, name: &str, seed: u64) -> ManifestEntry {
             };
             scalars.extend_from_slice(&(v * 100.0).to_le_bytes());
         }
-        labels.push_str(&format!("{row}\t{label}\t{group}\t{}\n", u8::from(row % 3 == 1)));
+        // Row 3g is the target's coeluting peak, 3g+2 another target peak, 3g+1 the decoy.
+        let decoy = row % 3 == 1;
+        let network = if label == 1 { 1.0 } else { -1.0 } + rng.gen_range(-1.5..1.5f32);
+        labels.push_str(&format!(
+            "{row}\t{label}\t{group}\t{}\t{}\t{network}\n",
+            u8::from(decoy),
+            2 * group + usize::from(decoy)
+        ));
     }
     std::fs::write(format!("{s}.frag.f16"), frag).unwrap();
     std::fs::write(format!("{s}.ms1.f16"), ms1).unwrap();
@@ -107,6 +114,48 @@ fn write_dump(dir: &Path, name: &str, seed: u64) -> ManifestEntry {
         stem: s,
         labels: Some(lp),
     }
+}
+
+#[test]
+fn bag_objective_with_network_score() {
+    let dir = std::env::temp_dir().join(format!("tracescore-bag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entries = vec![
+        write_dump(&dir, "runA.cross_run", 3),
+        write_dump(&dir, "runB.cross_run", 4),
+    ];
+    let tc = TrainConfig {
+        epochs: 3,
+        batch: 256,
+        warmup_steps: 5,
+        validation_share: 0.1,
+        patience: 3,
+        objective: "bag".into(),
+        extra_scalars: vec!["network_score".into()],
+        fill_gaps: true,
+        ..Default::default()
+    };
+    let device = candle_core::Device::Cpu;
+    let out = dir.join("model");
+    train::train(&entries, &out, &tc, &device).unwrap();
+    let log = std::fs::read_to_string(out.join("train_log.tsv")).unwrap();
+    // Synthetic data is too small for many targets at 1 % TDC: check that decoys mostly lose.
+    let decoy_win = log
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            c[10].parse::<usize>().unwrap();
+            c[9].parse::<f64>().unwrap()
+        })
+        .fold(1.0, f64::min);
+    assert!(decoy_win < 0.3, "decoys win {decoy_win}\n{log}");
+    let (model, _) = checkpoint::load(&out.join("best"), &device).unwrap();
+    assert!(model.cfg.fill_gaps);
+    assert_eq!(model.cfg.scalar_names.last().unwrap(), "network_score");
+    train::eval::predict(&model, &entries, &dir.join("pred"), 512, &device).unwrap();
+    let bytes = std::fs::metadata(dir.join("pred/runA.cross_run.pred.f32")).unwrap().len() as usize;
+    assert_eq!(bytes, N * (1 + model.cfg.embedding) * 4);
 }
 
 #[test]

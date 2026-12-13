@@ -33,6 +33,22 @@ pub fn listwise(logit: &Tensor, label: &Tensor, group: &Tensor, groups: usize) -
     (per_group * &has_pos)?.sum_all()?.broadcast_div(&count)
 }
 
+/// Bag (precursor) logits: the max over each bag's windows. `index` is `[bags, K]` (u32) row
+/// indices into `logit`, padded with `logit.len()` (a -1e4 sentinel).
+pub fn bag_max(logit: &Tensor, index: &Tensor) -> Result<Tensor> {
+    let pad = Tensor::full(-1e4f32, 1, logit.device())?.to_dtype(logit.dtype())?;
+    let ext = Tensor::cat(&[logit, &pad], 0)?;
+    let (bags, k) = index.dims2()?;
+    ext.index_select(&index.flatten_all()?, 0)?.reshape((bags, k))?.max(1)
+}
+
+/// Mean `softplus(-(target - decoy))` over (target bag, decoy bag) index pairs.
+pub fn pairwise(bag_logit: &Tensor, target: &Tensor, decoy: &Tensor) -> Result<Tensor> {
+    let x = (bag_logit.index_select(target, 0)? - bag_logit.index_select(decoy, 0)?)?;
+    // softplus(-x) = max(-x, 0) + log(1 + exp(-|x|))
+    (x.neg()?.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?)?.mean_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

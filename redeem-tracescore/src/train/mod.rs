@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use crate::checkpoint;
 use crate::config::{ModelConfig, TrainConfig};
-use crate::data::{column_stats, fmeta_stats, HostBatch, ManifestEntry, TraceData};
-use crate::loss::{bce_with_logits, listwise};
+use crate::data::{column_stats, fmeta_stats, HostBatch, LoadOptions, ManifestEntry, TraceData};
+use crate::loss::{bag_max, bce_with_logits, listwise, pairwise};
 use crate::model::{parameter_count, TraceScoreModel, DTYPE};
 
 /// Training steps per line of `steps.tsv`.
@@ -91,6 +91,47 @@ fn labels_and_groups(b: &HostBatch, device: &Device) -> candle_core::Result<(Ten
     ))
 }
 
+/// Bag objective of a batch: bag BCE (target 1, decoy 0), the pairwise target-over-decoy term of
+/// each pair group and the in-bag listwise term (the positive window among its bag's windows).
+/// Returns (bag BCE + pairwise, in-bag listwise).
+fn bag_loss(b: &HostBatch, logit: &Tensor, device: &Device) -> Result<(Tensor, Tensor)> {
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); b.bags];
+    for (i, &bag) in b.bag.iter().enumerate() {
+        members[bag as usize].push(i as u32);
+    }
+    let k = members.iter().map(Vec::len).max().unwrap_or(1);
+    let mut index = vec![b.n as u32; b.bags * k];
+    for (j, m) in members.iter().enumerate() {
+        index[j * k..j * k + m.len()].copy_from_slice(m);
+    }
+    let index = Tensor::from_vec(index, (b.bags, k), device)?;
+    let bag_logit = bag_max(logit, &index)?;
+    let target = Tensor::from_slice(&b.bag_target, b.bags, device)?;
+    let mut by_group: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); b.groups];
+    for (j, (&t, &g)) in b.bag_target.iter().zip(&b.bag_group).enumerate() {
+        let side = &mut by_group[g as usize];
+        if t > 0.5 { side.0.push(j as u32) } else { side.1.push(j as u32) }
+    }
+    let (mut ti, mut di) = (Vec::new(), Vec::new());
+    for (ts, ds) in &by_group {
+        for &t in ts {
+            for &d in ds {
+                ti.push(t);
+                di.push(d);
+            }
+        }
+    }
+    let mut loss = bce_with_logits(&bag_logit, &target)?;
+    if !ti.is_empty() {
+        let n = ti.len();
+        let (ti, di) = (Tensor::from_vec(ti, n, device)?, Tensor::from_vec(di, n, device)?);
+        loss = (loss + pairwise(&bag_logit, &ti, &di)?)?;
+    }
+    let label = Tensor::from_slice(&b.label, b.n, device)?;
+    let bag = Tensor::from_slice(&b.bag, b.n, device)?;
+    Ok((loss, listwise(logit, &label, &bag, b.bags)?))
+}
+
 /// Trains on `train` (with a group-wise validation share for early stopping) and writes the best
 /// checkpoint to `out/best`, a `train_log.tsv` and `train_config.json`.
 pub fn train(
@@ -105,7 +146,17 @@ pub fn train(
         serde_json::to_vec_pretty(tc)?,
     )?;
     let t0 = Instant::now();
-    let data = TraceData::load(entries)?;
+    let bag_objective = match tc.objective.as_str() {
+        "window" => false,
+        "bag" => true,
+        o => bail!("unknown objective {o:?} (window, bag)"),
+    };
+    let opts = LoadOptions {
+        keep_unlabelled: bag_objective,
+        extra_scalars: tc.extra_scalars.clone(),
+        fill_gaps: tc.fill_gaps,
+    };
+    let data = TraceData::load(entries, &opts)?;
     if data.positives() == 0 {
         bail!("no positive windows in the training manifests");
     }
@@ -128,7 +179,8 @@ pub fn train(
         t0.elapsed().as_secs_f64()
     );
 
-    let cfg = fit_config(&data, train_groups, &tc.arch, &tc.drop_scalars, &mut rng)?;
+    let mut cfg = fit_config(&data, train_groups, &tc.arch, &tc.drop_scalars, &mut rng)?;
+    cfg.fill_gaps = tc.fill_gaps;
     let varmap = VarMap::new();
     let model = TraceScoreModel::new(cfg.clone(), VarBuilder::from_varmap(&varmap, DTYPE, device))?;
     log::info!("model parameters: {}", parameter_count(&varmap));
@@ -158,7 +210,7 @@ pub fn train(
     use std::io::Write;
     writeln!(
         log_file,
-        "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds\tval_bce\tval_top1\tval_decoy_win"
+        "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds\tval_bce\tval_top1\tval_decoy_win\tval_tdc"
     )?;
     writeln!(steps_file, "step\tepoch\tloss\tbce\tlistwise\tlr\tsteps_per_s")?;
     // Fixed validation groups for the telemetry examples.
@@ -208,10 +260,16 @@ pub fn train(
             }
             drop(tx);
             for b in rx {
-                let (label, group) = labels_and_groups(&b, device)?;
                 let (logit, _) = model.forward(&b.inputs(device)?)?;
-                let bce = bce_with_logits(&logit, &label)?;
-                let list = listwise(&logit, &label, &group, b.groups)?;
+                let (bce, list) = if bag_objective {
+                    bag_loss(&b, &logit, device)?
+                } else {
+                    let (label, group) = labels_and_groups(&b, device)?;
+                    (
+                        bce_with_logits(&logit, &label)?,
+                        listwise(&logit, &label, &group, b.groups)?,
+                    )
+                };
                 let loss = (&bce + (&list * tc.listwise_weight)?)?;
                 let value = loss.to_scalar::<f32>()?;
                 if !value.is_finite() {
@@ -262,20 +320,28 @@ pub fn train(
             .iter()
             .map(|&i| data.examples[i as usize].label)
             .collect();
-        let val_auc = eval::auc(&scores, &labels);
-        let val_bce = scores
+        // Window AUC and BCE over labelled windows only.
+        let (s_lab, y_lab): (Vec<f32>, Vec<u8>) = scores
             .iter()
             .zip(&labels)
+            .filter(|&(_, &y)| y <= 1)
+            .map(|(&s, &y)| (s, y))
+            .unzip();
+        let val_auc = eval::auc(&s_lab, &y_lab);
+        let val_bce = s_lab
+            .iter()
+            .zip(&y_lab)
             .map(|(&x, &y)| {
                 let x = f64::from(x);
                 x.max(0.0) - x * f64::from(y) + (-x.abs()).exp().ln_1p()
             })
             .sum::<f64>()
-            / scores.len().max(1) as f64;
+            / s_lab.len().max(1) as f64;
         let (val_top1, val_decoy_win) = telemetry::group_metrics(&data, val_groups, &scores);
+        let val_tdc = eval::tdc_targets(&data, val_groups, &scores, 0.01);
         let n = count.max(1) as f64;
         let line = format!(
-            "{epoch}\t{step}\t{:.5}\t{:.5}\t{:.5}\t{val_auc:.5}\t{:.0}\t{val_bce:.5}\t{val_top1:.5}\t{val_decoy_win:.5}",
+            "{epoch}\t{step}\t{:.5}\t{:.5}\t{:.5}\t{val_auc:.5}\t{:.0}\t{val_bce:.5}\t{val_top1:.5}\t{val_decoy_win:.5}\t{val_tdc}",
             sum / n,
             sum_bce / n,
             sum_list / n,
@@ -290,14 +356,16 @@ pub fn train(
         ) {
             log::warn!("telemetry epoch {epoch}: {e}");
         }
-        if val_auc > best {
-            best = val_auc;
+        // The bag objective stops on validation targets at 1 % TDC, the window objective on AUC.
+        let metric = if bag_objective { val_tdc as f64 } else { val_auc };
+        if metric > best {
+            best = metric;
             since_best = 0;
             checkpoint::save(&out.join("best"), &varmap, &cfg)?;
         } else {
             since_best += 1;
             if since_best >= tc.patience {
-                log::info!("early stop after epoch {epoch}: best validation AUC {best:.5}");
+                log::info!("early stop after epoch {epoch}: best validation metric {best:.5}");
                 break;
             }
         }

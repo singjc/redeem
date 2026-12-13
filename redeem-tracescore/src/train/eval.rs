@@ -1,6 +1,6 @@
 //! Evaluation helpers and prediction.
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use candle_core::Device;
 use std::io::Write;
 use std::path::Path;
@@ -35,6 +35,31 @@ pub fn auc(score: &[f32], label: &[u8]) -> f64 {
     (rank_sum - (pos * (pos + 1)) as f64 / 2.0) / (pos as f64 * neg as f64)
 }
 
+/// Validation targets at `q` paired TDC: per pair group the best target window competes with
+/// the best decoy window (`scores[i]` belongs to row `i` of the groups, concatenated in order).
+pub fn tdc_targets(data: &crate::data::TraceData, groups: &[u32], scores: &[f32], q: f64) -> usize {
+    let mut winners: Vec<(f32, bool)> = Vec::with_capacity(groups.len());
+    let mut at = 0;
+    for &g in groups {
+        let rows = &data.groups[g as usize];
+        let (mut t, mut d) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (&i, &s) in rows.iter().zip(&scores[at..at + rows.len()]) {
+            if data.examples[i as usize].decoy { d = d.max(s) } else { t = t.max(s) }
+        }
+        at += rows.len();
+        winners.push(if t >= d { (t, false) } else { (d, true) });
+    }
+    winners.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut targets, mut decoys, mut best) = (0usize, 0usize, 0usize);
+    for &(_, decoy) in &winners {
+        if decoy { decoys += 1 } else { targets += 1 }
+        if (decoys + 1) as f64 / targets.max(1) as f64 <= q {
+            best = targets;
+        }
+    }
+    best
+}
+
 /// Logits and embeddings of host batches.
 pub fn score(
     model: &TraceScoreModel,
@@ -60,7 +85,24 @@ pub fn predict(
     std::fs::create_dir_all(out)?;
     let e = model.cfg.embedding;
     for entry in entries {
-        let dump = RunDump::open(&entry.stem)?;
+        let mut dump = RunDump::open(&entry.stem)?;
+        // Scalars the model expects beyond the dump's own columns come from the labels TSV.
+        let extra: Vec<String> = model
+            .cfg
+            .scalar_names
+            .iter()
+            .filter(|n| !dump.scalar_names.contains(n))
+            .cloned()
+            .collect();
+        if !extra.is_empty() {
+            let labels = entry.labels.as_ref().with_context(|| {
+                format!("{}: the model needs {extra:?} from a labels TSV", entry.stem)
+            })?;
+            dump.attach_columns(labels, &extra)?;
+        }
+        if dump.scalar_names != model.cfg.scalar_names {
+            bail!("{}: scalars {:?}, model expects {:?}", entry.stem, dump.scalar_names, model.cfg.scalar_names);
+        }
         let runs = std::slice::from_ref(&dump);
         let name = Path::new(&entry.stem)
             .file_name()
@@ -72,7 +114,11 @@ pub fn predict(
             let rows: Vec<(u32, u32)> = (start..(start + batch).min(dump.n))
                 .map(|r| (0, r as u32))
                 .collect();
-            let (logit, emb) = score(model, &HostBatch::gather(runs, &rows), device)?;
+            let mut b = HostBatch::gather(runs, &rows);
+            if model.cfg.fill_gaps {
+                crate::data::fill_batch_gaps(&mut b);
+            }
+            let (logit, emb) = score(model, &b, device)?;
             for (i, l) in logit.iter().enumerate() {
                 file.write_all(&l.to_le_bytes())?;
                 for v in &emb[i * e..(i + 1) * e] {

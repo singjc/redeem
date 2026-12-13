@@ -28,6 +28,11 @@ pub fn run(m: &ArgMatches) -> Result<()> {
         tc.arch = a.clone();
     }
     tc.drop_scalars = m.get_many::<String>("drop_scalar").into_iter().flatten().cloned().collect();
+    tc.extra_scalars = m.get_many::<String>("extra_scalar").into_iter().flatten().cloned().collect();
+    if let Some(o) = m.get_one::<String>("objective") {
+        tc.objective = o.clone();
+    }
+    tc.fill_gaps = m.get_flag("fill_gaps");
     let out = m.get_one::<PathBuf>("out").expect("required");
     let device = redeem_tracescore::model::device();
     log::info!("device {device:?}, {} runs in the manifests", entries.len());

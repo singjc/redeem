@@ -35,12 +35,28 @@ pub fn read_manifest(path: &Path) -> Result<Vec<ManifestEntry>> {
 pub struct Example {
     pub run: u32,
     pub row: u32,
-    /// 1 positive, 0 negative.
+    /// 1 positive, 0 negative, [`UNLABELLED`] (kept only for the bag objective).
     pub label: u8,
     /// Dense pair group index.
     pub group: u32,
     /// Decoy window (false when the labels have no `decoy` column).
     pub decoy: bool,
+    /// Dense bag (run and precursor) index.
+    pub bag: u32,
+}
+
+/// Label of windows without a training label (label -1 in the TSV).
+pub const UNLABELLED: u8 = 255;
+
+/// How [`TraceData::load`] reads the manifests.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Keep windows with label -1 (the bag objective needs every candidate of a precursor).
+    pub keep_unlabelled: bool,
+    /// Labels TSV columns appended as scalars (for example `network_score`).
+    pub extra_scalars: Vec<String>,
+    /// Interpolate unsampled RT bins (see [`augment::fill_gaps`]).
+    pub fill_gaps: bool,
 }
 
 /// Labelled windows of many runs, grouped by target-decoy pair.
@@ -51,26 +67,41 @@ pub struct TraceData {
     pub groups: Vec<Vec<u32>>,
     pub scalar_names: Vec<String>,
     pub run_names: Vec<String>,
+    pub fill_gaps: bool,
+}
+
+/// Interpolates unsampled RT bins of the fragment traces and of the MS1 monoisotope trace of
+/// every row of `b`.
+pub fn fill_batch_gaps(b: &mut HostBatch) {
+    use crate::{FRAGMENTS, IM_BINS, RT_BINS};
+    for i in 0..b.n {
+        augment::fill_gaps(&mut b.frag[i * FRAG_SIZE..(i + 1) * FRAG_SIZE], FRAGMENTS, RT_BINS, IM_BINS);
+        augment::fill_gaps(&mut b.ms1[i * MS1_SIZE..i * MS1_SIZE + RT_BINS], 1, RT_BINS, 1);
+    }
 }
 
 impl TraceData {
-    /// Loads the labelled rows (labels 0 and 1) of every manifest entry.
-    pub fn load(entries: &[ManifestEntry]) -> Result<Self> {
+    /// Loads the windows of every manifest entry (labels 0 and 1, and -1 with
+    /// `keep_unlabelled`).
+    pub fn load(entries: &[ManifestEntry], opts: &LoadOptions) -> Result<Self> {
         let mut runs = Vec::new();
         let mut examples = Vec::new();
         let mut group_ids: HashMap<(u32, u64), u32> = HashMap::new();
+        let mut bag_ids: HashMap<(u32, u64, bool), u32> = HashMap::new();
         let mut groups: Vec<Vec<u32>> = Vec::new();
         for entry in entries {
-            let dump = RunDump::open(&entry.stem)?;
+            let mut dump = RunDump::open(&entry.stem)?;
             let labels_path = entry
                 .labels
                 .as_ref()
                 .with_context(|| format!("{}: no labels", entry.stem))?;
+            dump.attach_columns(labels_path, &opts.extra_scalars)?;
             let run = runs.len() as u32;
-            for (row, label, group, decoy) in read_train_labels(labels_path)? {
-                if label < 0 {
+            for l in read_train_labels(labels_path)? {
+                if l.label < 0 && !opts.keep_unlabelled {
                     continue;
                 }
+                let row = l.row;
                 if row as usize >= dump.n {
                     bail!(
                         "{}: label row {row} beyond {} dump rows",
@@ -79,17 +110,20 @@ impl TraceData {
                     );
                 }
                 let next = groups.len() as u32;
-                let g = *group_ids.entry((run, group)).or_insert(next);
+                let g = *group_ids.entry((run, l.group)).or_insert(next);
                 if g == next {
                     groups.push(Vec::new());
                 }
+                let next = bag_ids.len() as u32;
+                let bag = *bag_ids.entry((run, l.precursor, l.decoy)).or_insert(next);
                 groups[g as usize].push(examples.len() as u32);
                 examples.push(Example {
                     run,
                     row,
-                    label: label as u8,
+                    label: if l.label < 0 { UNLABELLED } else { l.label as u8 },
                     group: g,
-                    decoy,
+                    decoy: l.decoy,
+                    bag,
                 });
             }
             runs.push(dump);
@@ -111,6 +145,7 @@ impl TraceData {
             groups,
             scalar_names,
             run_names,
+            fill_gaps: opts.fill_gaps,
         })
     }
 
@@ -140,14 +175,26 @@ impl TraceData {
                 }
             }
         }
+        if self.fill_gaps {
+            fill_batch_gaps(&mut b);
+        }
         let mut dense: HashMap<u32, u32> = HashMap::new();
+        let mut bags: HashMap<u32, u32> = HashMap::new();
         for &i in indices {
             let e = self.examples[i as usize];
-            b.label.push(f32::from(e.label));
+            b.label.push(if e.label == 1 { 1.0 } else { 0.0 });
             let next = dense.len() as u32;
             b.group.push(*dense.entry(e.group).or_insert(next));
+            let next = bags.len() as u32;
+            let bag = *bags.entry(e.bag).or_insert(next);
+            if bag == next {
+                b.bag_target.push(if e.decoy { 0.0 } else { 1.0 });
+                b.bag_group.push(*b.group.last().unwrap());
+            }
+            b.bag.push(bag);
         }
         b.groups = dense.len();
+        b.bags = bags.len();
         b
     }
 }
@@ -167,6 +214,13 @@ pub struct HostBatch {
     /// Dense group index per row (local to the batch).
     pub group: Vec<u32>,
     pub groups: usize,
+    /// Dense bag (precursor) index per row (local to the batch).
+    pub bag: Vec<u32>,
+    pub bags: usize,
+    /// Per bag: 1 target, 0 decoy.
+    pub bag_target: Vec<f32>,
+    /// Per bag: its dense group index.
+    pub bag_group: Vec<u32>,
 }
 
 impl HostBatch {

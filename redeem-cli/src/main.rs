@@ -284,7 +284,10 @@ fn main() -> Result<()> {
                         .arg(Arg::new("lr").long("lr").value_parser(clap::value_parser!(f64)))
                         .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64)))
                         .arg(Arg::new("arch").long("arch").value_parser(["small", "tiny", "base"]).help("Architecture: small (default), tiny (about 3x cheaper inference) or base (about 13x the cost)"))
-                        .arg(Arg::new("drop_scalar").long("drop-scalar").value_delimiter(',').action(clap::ArgAction::Append).help("Window scalars to hide from the model, for example rt_error")),
+                        .arg(Arg::new("drop_scalar").long("drop-scalar").value_delimiter(',').action(clap::ArgAction::Append).help("Window scalars to hide from the model, for example rt_error"))
+                        .arg(Arg::new("extra_scalar").long("extra-scalar").value_delimiter(',').action(clap::ArgAction::Append).help("Labels TSV columns given to the model as scalars, for example network_score"))
+                        .arg(Arg::new("objective").long("objective").value_parser(["window", "bag"]).help("window (default): BCE per labelled window plus listwise. bag: target versus decoy precursors scored by their best window, plus in-bag listwise"))
+                        .arg(Arg::new("fill_gaps").long("fill-gaps").action(clap::ArgAction::SetTrue).help("Interpolate RT bins that no spectrum reached")),
                 )
                 .subcommand(
                     Command::new("eval")
