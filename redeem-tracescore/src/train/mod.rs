@@ -1,6 +1,7 @@
 //! Training driver.
 
 pub mod eval;
+pub mod telemetry;
 
 use anyhow::{bail, Context, Result};
 use candle_core::{Device, Tensor};
@@ -17,6 +18,9 @@ use crate::config::{ModelConfig, TrainConfig};
 use crate::data::{column_stats, fmeta_stats, HostBatch, ManifestEntry, TraceData};
 use crate::loss::{bce_with_logits, listwise};
 use crate::model::{parameter_count, TraceScoreModel, DTYPE};
+
+/// Training steps per line of `steps.tsv`.
+const LOG_EVERY: usize = 100;
 
 /// Batches of whole pair groups, about `size` windows each.
 fn group_batches(groups: &[u32], data: &TraceData, size: usize) -> Vec<Vec<u32>> {
@@ -150,11 +154,15 @@ pub fn train(
     };
 
     let mut log_file = std::fs::File::create(out.join("train_log.tsv"))?;
+    let mut steps_file = std::fs::File::create(out.join("steps.tsv"))?;
     use std::io::Write;
     writeln!(
         log_file,
-        "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds"
+        "epoch\tsteps\tloss\tbce\tlistwise\tval_auc\tseconds\tval_bce\tval_top1\tval_decoy_win"
     )?;
+    writeln!(steps_file, "step\tepoch\tloss\tbce\tlistwise\tlr\tsteps_per_s")?;
+    // Fixed validation groups for the telemetry examples.
+    let picks = telemetry::picks(&data, val_groups, 8);
     let (mut best, mut since_best, mut step, mut skipped) =
         (f64::NEG_INFINITY, 0usize, 0usize, 0usize);
     let workers = std::thread::available_parallelism()
@@ -168,6 +176,9 @@ pub fn train(
         let batches = group_batches(&order, &data, tc.batch);
         let epoch_seed: u64 = rng.r#gen();
         let (mut sum, mut sum_bce, mut sum_list, mut count) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        // Running sums for steps.tsv (one line every LOG_EVERY steps).
+        let (mut w_loss, mut w_bce, mut w_list, mut w_n, mut w_t) =
+            (0.0f64, 0.0f64, 0.0f64, 0usize, Instant::now());
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| -> Result<()> {
             // Workers assemble and augment batches on the CPU while the device trains.
@@ -216,9 +227,28 @@ pub fn train(
                 opt.backward_step(&loss)?;
                 step += 1;
                 count += 1;
+                let (b_bce, b_list) = (
+                    f64::from(bce.to_scalar::<f32>()?),
+                    f64::from(list.to_scalar::<f32>()?),
+                );
                 sum += f64::from(value);
-                sum_bce += f64::from(bce.to_scalar::<f32>()?);
-                sum_list += f64::from(list.to_scalar::<f32>()?);
+                sum_bce += b_bce;
+                sum_list += b_list;
+                (w_loss, w_bce, w_list, w_n) =
+                    (w_loss + f64::from(value), w_bce + b_bce, w_list + b_list, w_n + 1);
+                if step % LOG_EVERY == 0 {
+                    let n = w_n as f64;
+                    writeln!(
+                        steps_file,
+                        "{step}\t{epoch}\t{:.5}\t{:.5}\t{:.5}\t{:.3e}\t{:.2}",
+                        w_loss / n,
+                        w_bce / n,
+                        w_list / n,
+                        lr_at(step - 1),
+                        n / w_t.elapsed().as_secs_f64()
+                    )?;
+                    (w_loss, w_bce, w_list, w_n, w_t) = (0.0, 0.0, 0.0, 0, Instant::now());
+                }
             }
             Ok(())
         })?;
@@ -233,9 +263,19 @@ pub fn train(
             .map(|&i| data.examples[i as usize].label)
             .collect();
         let val_auc = eval::auc(&scores, &labels);
+        let val_bce = scores
+            .iter()
+            .zip(&labels)
+            .map(|(&x, &y)| {
+                let x = f64::from(x);
+                x.max(0.0) - x * f64::from(y) + (-x.abs()).exp().ln_1p()
+            })
+            .sum::<f64>()
+            / scores.len().max(1) as f64;
+        let (val_top1, val_decoy_win) = telemetry::group_metrics(&data, val_groups, &scores);
         let n = count.max(1) as f64;
         let line = format!(
-            "{epoch}\t{step}\t{:.5}\t{:.5}\t{:.5}\t{val_auc:.5}\t{:.0}",
+            "{epoch}\t{step}\t{:.5}\t{:.5}\t{:.5}\t{val_auc:.5}\t{:.0}\t{val_bce:.5}\t{val_top1:.5}\t{val_decoy_win:.5}",
             sum / n,
             sum_bce / n,
             sum_list / n,
@@ -243,6 +283,13 @@ pub fn train(
         );
         writeln!(log_file, "{line}")?;
         log::info!("{line}");
+        steps_file.flush()?;
+        // Dashboards only: a failed write must not stop training.
+        if let Err(e) = telemetry::write(
+            &model, &data, &val_rows, &scores, &picks, device, &out.join("telemetry"), epoch, step,
+        ) {
+            log::warn!("telemetry epoch {epoch}: {e}");
+        }
         if val_auc > best {
             best = val_auc;
             since_best = 0;

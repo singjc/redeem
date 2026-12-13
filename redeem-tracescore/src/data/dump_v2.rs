@@ -173,11 +173,12 @@ impl RunDump {
     }
 }
 
-/// Window labels for training, row-aligned with a dump (`row`, `label`, `group` columns).
+/// Window labels for training, row-aligned with a dump (`row`, `label`, `group` and optional
+/// `decoy` columns).
 ///
 /// `label` is 1 (consensus window), 0 (decoy, wrong peak of a consensus target, or a target no
 /// engine reports) or -1 (uncertain, not trained on). `group` is the target-decoy pair key.
-pub fn read_train_labels(path: &Path) -> Result<Vec<(u32, i8, u64)>> {
+pub fn read_train_labels(path: &Path) -> Result<Vec<(u32, i8, u64, bool)>> {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(b'\t')
         .from_path(path)
@@ -190,10 +191,12 @@ pub fn read_train_labels(path: &Path) -> Result<Vec<(u32, i8, u64)>> {
             .with_context(|| format!("{}: no column {name}", path.display()))
     };
     let (c_row, c_label, c_group) = (col("row")?, col("label")?, col("group")?);
+    let c_decoy = col("decoy").ok();
     let mut out = Vec::new();
     for record in reader.records() {
         let r = record?;
-        out.push((r[c_row].parse()?, r[c_label].parse()?, r[c_group].parse()?));
+        let decoy = c_decoy.is_some_and(|c| r[c].trim() == "1");
+        out.push((r[c_row].parse()?, r[c_label].parse()?, r[c_group].parse()?, decoy));
     }
     Ok(out)
 }

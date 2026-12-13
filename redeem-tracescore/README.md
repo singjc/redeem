@@ -46,3 +46,27 @@ is a TSV with the columns `row`, `label` (1, 0, or -1 for not trained) and `grou
 
 Build with `--features cuda` for GPU training. `--arch` picks `small` (default), `tiny` or `base`. `scripts/parity.py` compares candle and ONNX Runtime
 outputs on the files that `tests/end_to_end.rs` writes when `TRACESCORE_PARITY_DIR` is set.
+
+`--drop-scalar rt_error` hides window scalars from the model (their normalisation scale is set
+to 0, also in the exported ONNX graph).
+
+## Dashboards (Trackio)
+
+`train` writes, next to `train_log.tsv` (per epoch: losses, validation AUC, BCE, top-1 share
+and decoy-win share of pair groups with a positive):
+
+- `steps.tsv`: loss, BCE, listwise loss, learning rate and steps per second every 100 steps.
+- `telemetry/epoch_NNN.json`: a sample of up to 20 000 validation logits with labels and
+  decoy flags, and 8 fixed validation pair groups with the fragment and MS1 traces, library
+  intensities, scalars and logit of each window.
+
+`scripts/tracescore_trackio_sync.py` logs these files into the Trackio project
+`redeem-tracescore`: train/* curves, val/* curves, logit histograms and ROC curves per epoch,
+and one figure per example group (traces of the best positive and the best decoy window, and
+the logits of all windows of the group). It also logs held-out results (`eval_<DS>.txt` of
+eval_tdc.py and `combo_<DS>.txt` of combo_grid4.py) as heldout/*. Older runs without
+telemetry still get their curves. The `labels` TSV may have a `decoy` column (1 for decoy
+windows). Without it, the decoy panels stay empty. On Codon, `scripts/trackio_follow.sh` keeps
+every run under `train/runs/` synced into the shared foundation Trackio directory. Serve it with
+`trackio.show(project="redeem-tracescore", server_port=7862)` and tunnel
+`ssh -L 7862:127.0.0.1:7862 codon-slurm-login-03`.

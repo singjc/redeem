@@ -24,7 +24,7 @@ fn write_dump(dir: &Path, name: &str, seed: u64) -> ManifestEntry {
     let mut ms1 = Vec::with_capacity(N * MS1_SIZE * 2);
     let mut fmeta = Vec::with_capacity(N * FMETA_SIZE * 4);
     let mut scalars = Vec::with_capacity(N * K * 4);
-    let mut labels = String::from("row\tlabel\tgroup\n");
+    let mut labels = String::from("row\tlabel\tgroup\tdecoy\n");
     for row in 0..N {
         let group = row / 3;
         let label: i8 = match row % 3 {
@@ -88,7 +88,7 @@ fn write_dump(dir: &Path, name: &str, seed: u64) -> ManifestEntry {
             };
             scalars.extend_from_slice(&(v * 100.0).to_le_bytes());
         }
-        labels.push_str(&format!("{row}\t{label}\t{group}\n"));
+        labels.push_str(&format!("{row}\t{label}\t{group}\t{}\n", u8::from(row % 3 == 1)));
     }
     std::fs::write(format!("{s}.frag.f16"), frag).unwrap();
     std::fs::write(format!("{s}.ms1.f16"), ms1).unwrap();
@@ -139,6 +139,15 @@ fn train_predict_export() {
         .map(|l| l.split('\t').nth(5).unwrap().parse::<f64>().unwrap())
         .fold(0.0, f64::max);
     assert!(best > 0.9, "validation AUC {best}\n{log}");
+    let t: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out.join("telemetry/epoch_000.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(t["schema"], "redeem.tracescore.telemetry/v1");
+    let g = &t["groups"][0]["windows"];
+    assert!(g.as_array().unwrap().iter().any(|w| w["decoy"] == true));
+    assert_eq!(g[0]["frag"].as_array().unwrap().len(), 12);
+    assert!(out.join("steps.tsv").exists());
 
     let (model, _) = checkpoint::load(&out.join("best"), &device).unwrap();
     let dump = RunDump::open(&entries[0].stem).unwrap();

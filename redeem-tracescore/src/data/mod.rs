@@ -39,6 +39,8 @@ pub struct Example {
     pub label: u8,
     /// Dense pair group index.
     pub group: u32,
+    /// Decoy window (false when the labels have no `decoy` column).
+    pub decoy: bool,
 }
 
 /// Labelled windows of many runs, grouped by target-decoy pair.
@@ -65,7 +67,7 @@ impl TraceData {
                 .as_ref()
                 .with_context(|| format!("{}: no labels", entry.stem))?;
             let run = runs.len() as u32;
-            for (row, label, group) in read_train_labels(labels_path)? {
+            for (row, label, group, decoy) in read_train_labels(labels_path)? {
                 if label < 0 {
                     continue;
                 }
@@ -87,6 +89,7 @@ impl TraceData {
                     row,
                     label: label as u8,
                     group: g,
+                    decoy,
                 });
             }
             runs.push(dump);
