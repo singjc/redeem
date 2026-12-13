@@ -50,6 +50,10 @@ pub struct Sample {
     /// Isolation range of the (possibly virtual) MS2 window.
     pub lo: f32,
     pub hi: f32,
+    /// Isolation range of the precursor's own window; MS2 values from it have target 1.
+    /// At inference on wide windows this is a chosen virtual range around the precursor.
+    pub own_lo: f32,
+    pub own_hi: f32,
     /// `[T]` cycle times (seconds).
     pub rt: Vec<f32>,
     pub ms1: Tracks,
@@ -106,10 +110,13 @@ fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sampl
         binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, covers(w, q.mz));
     }
     let (ms2, ms2_target) = group(&mut pts, t, p);
+    let own = || block.iter().filter(|w| covers(w, q.mz));
     Some(Sample {
         query: q.clone(),
         lo: lo as f32,
         hi: hi as f32,
+        own_lo: own().map(|w| w.lo).fold(f64::INFINITY, f64::min) as f32,
+        own_hi: own().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max) as f32,
         rt: rt.iter().map(|&r| r as f32).collect(),
         ms1,
         ms2,

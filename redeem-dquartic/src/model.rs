@@ -123,22 +123,33 @@ fn relative(x: &Tensor) -> Result<Tensor> {
     lin.broadcast_div(&(lin.max_keepdim(D::Minus1)? + 1.0)?)
 }
 
-/// Precursor XIC `[B, T]` (max 1): MS1 tracks within 0.05 isotope units of isotopes 0..=3.
-fn precursor_xic(b: &Batch, iso: &Tensor) -> Result<Tensor> {
+/// Precursor isotope (0..=3, within 0.05 isotope units) weights `[B, M]`.
+fn isotope_weights(b: &Batch, iso: &Tensor) -> Result<Tensor> {
     let near = (iso.round()? - iso)?.abs()?.lt(0.05)?;
     let range = iso.ge(-0.05)?.mul(&iso.le(3.05)?)?;
-    let w = (near.mul(&range)?.to_dtype(DType::F32)? * &b.ms1_mask)?;
+    near.mul(&range)?.to_dtype(DType::F32)? * &b.ms1_mask
+}
+
+/// Summed MS1 XIC `[B, T]` (max 1) of the tracks weighted by `w` `[B, M]`.
+fn xic(b: &Batch, w: &Tensor) -> Result<Tensor> {
     let xic = (b.ms1.exp()? - 1.0)?.broadcast_mul(&w.unsqueeze(2)?)?.sum(1)?;
     xic.broadcast_div(&(xic.max_keepdim(D::Minus1)? + 1.0)?)
+}
+
+/// Elementwise product and cosine of each track's relative profile `[B, N, T]` with `xic` `[B, T]`.
+fn match_xic(rel: &Tensor, xic: &Tensor) -> Result<[Tensor; 2]> {
+    let prod = rel.broadcast_mul(&xic.unsqueeze(1)?)?;
+    let norm = rel.sqr()?.sum_keepdim(2)?.sqrt()?.broadcast_mul(&xic.sqr()?.sum_keepdim(1)?.sqrt()?.unsqueeze(1)?)?;
+    Ok([prod.clone(), prod.sum_keepdim(2)?.broadcast_div(&(norm + 1e-6)?)?])
 }
 
 impl DeconvModel {
     pub fn new(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
         let (t, d) = (cfg.scans, cfg.dim);
         Ok(Self {
-            ms2_in: Mlp::new(3 * t + 2, d, d, vb.pp("ms2_in"))?,
-            ms1_in: Mlp::new(3 * t + 3, d, d, vb.pp("ms1_in"))?,
-            prec_in: Mlp::new(t + 2, d, d, vb.pp("prec_in"))?,
+            ms2_in: Mlp::new(3 * t + 3, d, d, vb.pp("ms2_in"))?,
+            ms1_in: Mlp::new(3 * t + 5, d, d, vb.pp("ms1_in"))?,
+            prec_in: Mlp::new(2 * t + 2, d, d, vb.pp("prec_in"))?,
             blocks: (0..cfg.layers)
                 .map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}"))))
                 .collect::<Result<_>>()?,
@@ -152,22 +163,22 @@ impl DeconvModel {
         let pmz = b.precursor.narrow(1, 0, 1)?;
         let z = b.precursor.narrow(1, 1, 1)?;
         let iso = (b.ms1_mz.broadcast_sub(&pmz)?.broadcast_mul(&z)? / ISOTOPE_DA)?;
-        let xic = precursor_xic(b, &iso)?;
-        // Elementwise and cosine match of each track's profile to the precursor XIC.
+        // Reference elution profiles: the precursor's isotopes and everything in its own window.
+        let prec_xic = xic(b, &isotope_weights(b, &iso)?)?;
+        let own_xic = xic(b, &b.ms1_own)?;
         let matched = |x: &Tensor| -> Result<Tensor> {
             let rel = relative(x)?;
-            let prod = rel.broadcast_mul(&xic.unsqueeze(1)?)?;
-            let norm = rel.sqr()?.sum_keepdim(2)?.sqrt()?.broadcast_mul(&xic.sqr()?.sum_keepdim(1)?.sqrt()?.unsqueeze(1)?)?;
-            let cos = prod.sum_keepdim(2)?.broadcast_div(&(norm + 1e-6)?)?;
-            Tensor::cat(&[profile(x)?, prod, cos], 2)
+            let [p1, c1] = match_xic(&rel, &prec_xic)?;
+            let [_, c2] = match_xic(&rel, &own_xic)?;
+            Tensor::cat(&[profile(x)?, p1, c1, c2], 2)
         };
         let ms2 = Tensor::cat(&[matched(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?], 2)?;
         let iso = (iso.clamp(-5f32, 10f32)? / 5.0)?;
         let ms1 = Tensor::cat(
-            &[matched(&b.ms1)?, iso.unsqueeze(2)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?],
+            &[matched(&b.ms1)?, iso.unsqueeze(2)?, b.ms1_own.unsqueeze(2)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?],
             2,
         )?;
-        let prec = Tensor::cat(&[(pmz / 1000.0)?, (z / 4.0)?, xic], 1)?.unsqueeze(1)?;
+        let prec = Tensor::cat(&[(pmz / 1000.0)?, (z / 4.0)?, prec_xic, own_xic], 1)?.unsqueeze(1)?;
 
         let mut h = self.ms2_in.forward(&ms2)?;
         let mut c = Tensor::cat(&[self.prec_in.forward(&prec)?, self.ms1_in.forward(&ms1)?], 1)?;
@@ -209,6 +220,8 @@ mod tests {
                 query: Query { precursor_id: "x".into(), mz: 500.0, charge: 2, rt: 0.0 },
                 lo: 496.0,
                 hi: 504.0,
+                own_lo: 499.0,
+                own_hi: 501.0,
                 rt: vec![0.0; t],
                 ms1: Tracks { mz: vec![500.0, 502.0], int: peak(a).chain(peak(b)).collect() },
                 ms2: Tracks { mz: vec![300.0, 400.0], int: peak(x).chain(peak(y)).collect() },

@@ -18,6 +18,8 @@ pub struct Batch {
     pub ms1: Tensor,
     pub ms1_mz: Tensor,
     pub ms1_mask: Tensor,
+    /// `[B, M]` 1 if the MS1 track lies in the precursor's own isolation window.
+    pub ms1_own: Tensor,
     /// `[B, 2]` precursor m/z and charge.
     pub precursor: Tensor,
 }
@@ -32,6 +34,7 @@ impl Batch {
             ms1: self.ms1.to_device(d)?,
             ms1_mz: self.ms1_mz.to_device(d)?,
             ms1_mask: self.ms1_mask.to_device(d)?,
+            ms1_own: self.ms1_own.to_device(d)?,
             precursor: self.precursor.to_device(d)?,
         })
     }
@@ -46,16 +49,25 @@ pub fn is_precursor_isotope(s: &Sample, mz: f32) -> bool {
 }
 
 /// Collates samples that share the same cycle count T. Keeps the `max_ms2` / `max_ms1` most
-/// intense tracks per sample; the precursor's own MS1 isotopes are always kept.
+/// intense tracks per sample; MS1 tracks in the own window or on the precursor's isotopes are
+/// always kept.
 pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Device) -> Result<Batch> {
     let t = samples[0].rt.len();
     let [ms2, ms2_mz, ms2_mask, target] =
         pad(samples, |s| (&s.ms2, Some(&s.ms2_target[..])), |_, _| false, max_ms2, t, device)?;
-    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| (&s.ms1, None), is_precursor_isotope, max_ms1, t, device)?;
+    let own = |s: &Sample, mz: f32| s.own_lo <= mz && mz <= s.own_hi;
+    let pin = |s: &Sample, mz: f32| own(s, mz) || is_precursor_isotope(s, mz);
+    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| (&s.ms1, None), pin, max_ms1, t, device)?;
+    let flags: Vec<f32> = samples
+        .iter()
+        .zip(ms1_mz.to_vec2::<f32>()?)
+        .flat_map(|(s, mz)| mz.into_iter().map(move |m| own(s, m) as u8 as f32))
+        .collect();
+    let ms1_own = Tensor::from_vec(flags, ms1_mask.dims(), device)?.mul(&ms1_mask)?;
     let precursor: Vec<f32> =
         samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
     let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
-    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, precursor })
+    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor })
 }
 
 /// Keeps each sample's `cap` most intense tracks (`pin`ned first, in m/z order) and zero-pads
@@ -126,6 +138,8 @@ mod tests {
             query: Query { precursor_id: "x".into(), mz: 500.0, charge: 2, rt: 0.0 },
             lo: 499.0,
             hi: 501.0,
+            own_lo: 499.0,
+            own_hi: 501.0,
             rt: vec![0.0; t],
             ms2_target: vec![0.5; n * t],
             ms1: Tracks { mz: vec![500.0], int: vec![1.0; t] },

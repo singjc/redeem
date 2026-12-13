@@ -13,7 +13,7 @@ use candle_nn::{ops::sigmoid, AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap}
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use rayon::prelude::*;
 
-use crate::batch::{collate, Batch, ISOTOPE_DA};
+use crate::batch::{collate, Batch};
 use crate::extract::Run;
 use crate::model::{loss, DeconvModel, ModelConfig};
 use crate::window::{pair, Params, Query, Sample};
@@ -130,7 +130,7 @@ struct Metrics {
     misassigned: f64,
     /// The same with no deconvolution (p = 1).
     misassigned_raw: f64,
-    /// The same with p = cosine of the track's elution profile to the precursor MS1 XIC.
+    /// The same with p = cosine of the track's elution profile to the own-window MS1 XIC.
     misassigned_xic: f64,
     /// Mean cosine of the predicted own spectrum (sum over cycles of I * p) to the target.
     cosine: f64,
@@ -156,16 +156,14 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<Metrics>
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
-        let (ms1, ms1_mz): (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>) = (b.ms1.to_vec3()?, b.ms1_mz.to_vec2()?);
-        let prec: Vec<Vec<f32>> = b.precursor.to_vec2()?;
+        let (ms1, ms1_own): (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>) = (b.ms1.to_vec3()?, b.ms1_own.to_vec2()?);
         for s in 0..x.len() {
             let n = mask[s].iter().filter(|&&v| v > 0.0).count();
             let t = x[s][0].len();
-            // Precursor MS1 XIC (isotopes 0..=3), the heuristic baseline's reference.
+            // Summed MS1 XIC of the own isolation window, the heuristic baseline's reference.
             let mut xic = vec![0.0; t];
-            for (m, &mz) in ms1_mz[s].iter().enumerate() {
-                let iso = (mz - prec[s][0]) as f64 * prec[s][1] as f64 / ISOTOPE_DA;
-                if mz > 0.0 && (iso.round() - iso).abs() < 0.05 && (-0.05..=3.05).contains(&iso) {
+            for (m, &own) in ms1_own[s].iter().enumerate() {
+                if own > 0.0 {
                     xic.iter_mut().zip(&ms1[s][m]).for_each(|(a, v)| *a += v.exp_m1() as f64);
                 }
             }
