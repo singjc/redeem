@@ -34,11 +34,13 @@
 //! sidecar NCE where the record has none), exactly as in training. Other checkpoints keep the
 //! source-native instrument labels. `meta` gains `context_key`/`context_nce` columns.
 //!
-//! `F2_CONTEXT_ABLATION=full,no_nce,series,vendor,unknown`: `score` predicts every checkpoint once
+//! `F2_CONTEXT_ABLATION=full,no_nce,series,vendor,unknown,fallback`: `score` predicts every checkpoint once
 //! per listed mode, hiding what a caller may not know: `no_nce` drops the NCE, `series`/`vendor`
 //! coarsen a structured context along its parent chain, and `unknown` sends only the peptide and
-//! charge. Rows of mode M are labelled `LABEL@M` (`full` keeps `LABEL`). Series/vendor are
-//! skipped for free-text checkpoints. Unset = `full` (historical).
+//! charge. `fallback` keeps the full context but resolves it through the checkpoint's
+//! `inference_ids`, as for a caller naming it (see `foundation_context_fallback`). Rows of mode M
+//! are labelled `LABEL@M` (`full` keeps `LABEL`). Series/vendor/fallback are skipped for
+//! free-text checkpoints. Unset = `full` (historical).
 //!
 //! `meta` writes one row per cohort record: sequence, length, modifications, charge, NCE,
 //! instrument and precursor m/z, for stratified analysis of `score` output.
@@ -169,15 +171,20 @@ enum Ablation {
     Vendor,
     /// Peptide and charge only: no instrument, no NCE.
     Unknown,
+    /// Full context, resolved as a caller naming it gets it: the checkpoint's `inference_ids`
+    /// (for example untrained contexts sent to a trained parent by
+    /// `foundation_context_fallback`).
+    Fallback,
 }
 
 impl Ablation {
-    const ALL: [Ablation; 5] = [
+    const ALL: [Ablation; 6] = [
         Ablation::Full,
         Ablation::NoNce,
         Ablation::Series,
         Ablation::Vendor,
         Ablation::Unknown,
+        Ablation::Fallback,
     ];
 
     fn name(self) -> &'static str {
@@ -187,6 +194,7 @@ impl Ablation {
             Ablation::Series => "series",
             Ablation::Vendor => "vendor",
             Ablation::Unknown => "unknown",
+            Ablation::Fallback => "fallback",
         }
     }
 
@@ -208,6 +216,12 @@ impl Ablation {
                 // What `PredictionInput::unmodified(seq)` + charge sends: no instrument or NCE,
                 // and prediction fills the theoretical precursor m/z from peptide and charge.
                 *r = blind_prediction_record(r.clone());
+                return;
+            }
+            Ablation::Fallback => {
+                let spec = spec.expect("the fallback ablation needs a structured context");
+                let id = r.context.instrument_id.unwrap_or(0);
+                r.context.instrument_id = Some(spec.inference_id(id));
                 return;
             }
             Ablation::Series => &["instrument_model"],
@@ -578,7 +592,11 @@ fn score(args: &[String]) -> Result<()> {
         let mut predicted_records = 0usize;
         let spec = model.config().peptide.instrument_context.as_ref();
         for &mode in &ablations {
-            if matches!(mode, Ablation::Series | Ablation::Vendor) && spec.is_none() {
+            if matches!(
+                mode,
+                Ablation::Series | Ablation::Vendor | Ablation::Fallback
+            ) && spec.is_none()
+            {
                 println!(
                     "#ablation_skipped\t{label}\t{}\tno structured instrument context",
                     mode.name()
@@ -842,6 +860,16 @@ fn self_test() {
     assert_eq!(ablated(Ablation::Series), (Some(3), Some(27.0)));
     assert_eq!(ablated(Ablation::Vendor), (Some(2), Some(27.0)));
     assert_eq!(ablated(Ablation::Unknown), (Some(0), None));
+    // Identity inference ids keep the context; a fallback alias redirects it, NCE kept.
+    assert_eq!(ablated(Ablation::Fallback), (Some(4), Some(27.0)));
+    let mut aliased = spec.clone();
+    aliased.inference_ids = vec![0, 1, 2, 3, 3];
+    let mut r = base.clone();
+    Ablation::Fallback.apply(&mut r, Some(&aliased));
+    assert_eq!(
+        (r.context.instrument_id, r.context.nce),
+        (Some(3), Some(27.0))
+    );
     let mut unknown = base.clone();
     Ablation::Unknown.apply(&mut unknown, Some(&spec));
     // Theoretical [M+2H]2+ of PEPTIDEK (neutral 927.4549 Da) replaces the measured 465.2.

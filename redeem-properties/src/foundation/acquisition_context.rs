@@ -150,6 +150,55 @@ impl FoundationInstrumentContextSpec {
     pub fn inference_id(&self, id: u32) -> u32 {
         self.inference_ids.get(id as usize).copied().unwrap_or(id)
     }
+
+    /// Inference ids that never embed a component the checkpoint did not train.
+    ///
+    /// `trained[i]` says whether context `i` reached the model in training (see
+    /// [`crate::foundation::layers::trained_instrument_contexts`]). A component value is trained
+    /// when some trained context carries it. Context base rows start at zero, so a context whose
+    /// components are all trained embeds a sum of trained factors even if it was never seen
+    /// itself; an untrained component (e.g. an instrument model held out of training) would add
+    /// its random initial factor row. Each context's current inference id therefore walks its
+    /// parent chain until every component it sets is trained; context 0 (unknown) always
+    /// qualifies. Returns one inference id per context.
+    pub fn trained_inference_ids(&self, trained: &[bool]) -> std::result::Result<Vec<u32>, String> {
+        if trained.len() != self.len() {
+            return Err(format!(
+                "{} trained flags for {} instrument contexts",
+                trained.len(),
+                self.len()
+            ));
+        }
+        let mut trained_values: Vec<Vec<bool>> = self
+            .component_cardinalities
+            .iter()
+            .map(|&n| {
+                let mut seen = vec![false; n];
+                seen[0] = true;
+                seen
+            })
+            .collect();
+        for (row, _) in self.components.iter().zip(trained).filter(|(_, &t)| t) {
+            for (k, &value) in row.iter().enumerate() {
+                trained_values[k][value as usize] = true;
+            }
+        }
+        let usable = |id: usize| {
+            self.components[id]
+                .iter()
+                .enumerate()
+                .all(|(k, &value)| trained_values[k][value as usize])
+        };
+        Ok((0..self.len() as u32)
+            .map(|i| {
+                let mut id = self.inference_id(i) as usize;
+                while id != 0 && !usable(id) {
+                    id = self.parents[id] as usize;
+                }
+                id as u32
+            })
+            .collect())
+    }
 }
 
 /// Fixed instrument-context vocabulary loaded from `instrument_context_vocab.tsv`.
@@ -521,6 +570,53 @@ mod tests {
     }
 
     #[test]
+    fn trained_inference_ids_skip_untrained_components() {
+        // Series 1 is carried only by contexts 3 and 4: with both untrained, both fall back to
+        // the vendor context.
+        let mut spec = vocab().spec().clone();
+        let trained = [true, true, true, false, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 1, 2, 2, 2]
+        );
+        // With the series trained, the untrained Q Exactive HF model falls back to its series.
+        let trained = [true, true, true, true, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 1, 2, 3, 3]
+        );
+        let all = [true; 5];
+        assert_eq!(spec.trained_inference_ids(&all).unwrap(), [0, 1, 2, 3, 4]);
+        // An existing alias is kept when its target is usable, and coarsened when it is not.
+        spec.inference_ids = vec![0, 4, 2, 3, 4];
+        assert_eq!(spec.trained_inference_ids(&all).unwrap(), [0, 4, 2, 3, 4]);
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 3, 2, 3, 3]
+        );
+        // A context that was never trained but whose components all were is kept.
+        let mut spec = vocab().spec().clone();
+        spec.components.push(vec![1, 1, 1, 1]);
+        spec.parents.push(3);
+        spec.component_cardinalities = vec![3, 2, 2, 2];
+        let trained = [true, true, true, true, false, false];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap()[5],
+            3,
+            "model 1 untrained"
+        );
+        let trained = [true, true, true, true, true, false];
+        assert_eq!(spec.trained_inference_ids(&trained).unwrap()[5], 3);
+        spec.components[4] = vec![1, 1, 1, 1];
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap()[5],
+            5,
+            "model 1 trained via 4"
+        );
+        assert!(spec.trained_inference_ids(&[true; 4]).is_err());
+    }
+
+    #[test]
     fn vocabulary_rejects_sparse_ids() {
         let bad = VOCAB.replace("\n4\t", "\n7\t");
         assert!(InstrumentContextVocabulary::from_reader(bad.as_bytes()).is_err());
@@ -714,6 +810,53 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
         no_series.components[4][1] = 0;
         no_series.parents[4] = 2;
         assert!(no_series.validate(5).is_ok());
+    }
+
+    #[test]
+    fn trained_contexts_are_non_zero_base_rows() {
+        use crate::foundation::layers::trained_instrument_contexts;
+        use candle_core::{DType, Device, Tensor};
+        let spec = vocab().spec().clone();
+        let dev = Device::Cpu;
+        let mut base = vec![0f32; 10];
+        base[2 * 2] = 0.5; // context 2
+        base[2 * 4 + 1] = -1e-3; // context 4
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        assert_eq!(trained_instrument_contexts(&tensors, 5).unwrap(), None);
+        tensors.insert(
+            "a.context.instrument.weight".into(),
+            Tensor::from_vec(base, (5, 2), &dev).unwrap(),
+        );
+        tensors.insert(
+            "a.context.instrument.factor0.weight".into(),
+            Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+        );
+        // A plain (unfactorized) table is not an instrument-context table and is ignored.
+        tensors.insert(
+            "b.other.weight".into(),
+            Tensor::ones((5, 2), DType::F32, &dev).unwrap(),
+        );
+        let trained = trained_instrument_contexts(&tensors, 5).unwrap().unwrap();
+        assert_eq!(trained, [false, false, true, false, true]);
+        // A second table unions in its own trained rows.
+        let mut other = vec![0f32; 10];
+        other[0] = 1.0;
+        tensors.insert(
+            "c.ms2_instrument_embedding.weight".into(),
+            Tensor::from_vec(other, (5, 2), &dev).unwrap(),
+        );
+        tensors.insert(
+            "c.ms2_instrument_embedding.factor0.weight".into(),
+            Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+        );
+        let trained = trained_instrument_contexts(&tensors, 5).unwrap().unwrap();
+        assert_eq!(trained, [true, false, true, false, true]);
+        assert_eq!(
+            spec.trained_inference_ids(&trained).unwrap(),
+            [0, 1, 2, 3, 4],
+            "every component is carried by trained context 2 or 4"
+        );
+        assert!(trained_instrument_contexts(&tensors, 6).is_err());
     }
 
     #[test]
