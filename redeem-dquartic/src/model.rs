@@ -252,7 +252,8 @@ impl DeconvModel {
         for i in (1..=self.steps).rev() {
             let (t, s) = (i as f64 / self.steps as f64, (i - 1) as f64 / self.steps as f64);
             let tt = Tensor::full(t as f32, n, b.target.device())?;
-            let l = self.denoise(b, Some((&x, &tt)))?;
+            // Sampling needs no gradient: detach so the 8 step graphs are not all kept alive.
+            let l = self.denoise(b, Some((&x, &tt)))?.detach();
             let x0 = ((candle_nn::ops::sigmoid(&l)? * 2.0)? - 1.0)?;
             let (at, as_) = (alpha_bar(t), alpha_bar(s));
             let eps = ((&x - (&x0 * at.sqrt())?)? / (1.0 - at).sqrt())?;
