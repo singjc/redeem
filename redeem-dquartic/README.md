@@ -45,10 +45,21 @@ never invents a peak.
 dquartic train --store run.parquet --queries queries.tsv --out runs/train_X \
     [--merge 4,8,12] [--epochs 10] [--lr 1e-3] [--device 0|cpu] [--library lib.parquet]
 dquartic deconvolve --store run.parquet --queries queries.tsv --model runs/train_X \
-    --out deconv.parquet [--merge 0] [--own-width 2] [--library lib.parquet]
+    --out deconv.parquet [--merge 0] [--own-width 2] [--library lib.parquet] \
+    [--min-coeluting 4] [--mgf pseudo.mgf] [--mzml pseudo.mzML] [--raw] [--steps 1]
 dquartic library --queries queries.tsv --checkpoint <foundation run>/model/best_forward \
     --out lib.parquet [--instrument "Orbitrap Astral"] [--nce 25]
 ```
+
+Pseudo-spectra for a search engine (targeted): `extract` the raw file into a store, give the
+precursors to deconvolute as `queries.tsv` (from a library or a first-pass search; the RT must
+be within ~16 cycles), predict their fragments with `library`, then `deconvolve --library lib
+--min-coeluting 4 --mgf pseudo.mgf` (and/or `--mzml`). Each spectrum is one precursor: TITLE /
+spectrum title = precursor id, PEPMASS / selected ion = query m/z and charge, RT = query RT.
+`--min-coeluting 4` skips precursors whose library fragments do not co-elute in the window
+(peptide absent at that RT). `--raw` writes the undeconvoluted window instead (baseline).
+`scripts/codon_pseudo_search.sbatch` runs both and searches them with Sage;
+`scripts/compare_search.py` counts 1% FDR PSMs, matches to the query peptide and entrapment hits.
 
 Library-guided mode: `dquartic library` predicts every query peptide's fragment spectrum
 (b/y 1+/2+ and neutral losses) with a redeem foundation checkpoint. With `--library`, each MS2
