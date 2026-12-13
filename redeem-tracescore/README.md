@@ -44,5 +44,5 @@ is a TSV with the columns `row`, `label` (1, 0, or -1 for not trained) and `grou
 `eval` writes `<stem name>.pred.f32` with `[n, 1 + E]` float32 values (column 0 is the logit).
 `export` also writes `<out>.json` with the scalar and run descriptor names in input order.
 
-Build with `--features cuda` for GPU training. `scripts/parity.py` compares candle and ONNX Runtime
+Build with `--features cuda` for GPU training. `--arch` picks `small` (default), `tiny` or `base`. `scripts/parity.py` compares candle and ONNX Runtime
 outputs on the files that `tests/end_to_end.rs` writes when `TRACESCORE_PARITY_DIR` is set.

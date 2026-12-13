@@ -283,7 +283,7 @@ fn main() -> Result<()> {
                         .arg(Arg::new("batch").long("batch").value_parser(clap::value_parser!(usize)))
                         .arg(Arg::new("lr").long("lr").value_parser(clap::value_parser!(f64)))
                         .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64)))
-                        .arg(Arg::new("base").long("base").action(clap::ArgAction::SetTrue).help("Train the base architecture (about 13x the inference cost of the default)")),
+                        .arg(Arg::new("arch").long("arch").value_parser(["small", "tiny", "base"]).help("Architecture: small (default), tiny (about 3x cheaper inference) or base (about 13x the cost)")),
                 )
                 .subcommand(
                     Command::new("eval")

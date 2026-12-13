@@ -2,7 +2,7 @@
 
 pub mod eval;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use candle_core::{Device, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
 use rand::seq::SliceRandom;
@@ -38,9 +38,9 @@ fn group_batches(groups: &[u32], data: &TraceData, size: usize) -> Vec<Vec<u32>>
 fn fit_config(
     data: &TraceData,
     train_groups: &[u32],
-    base: bool,
+    arch: &str,
     rng: &mut ChaCha8Rng,
-) -> ModelConfig {
+) -> Result<ModelConfig> {
     let mut sample: Vec<u32> = train_groups
         .iter()
         .flat_map(|&g| data.groups[g as usize].iter().copied())
@@ -49,11 +49,8 @@ fn fit_config(
     sample.truncate(50_000);
     let b = data.batch(&sample, None, rng);
     let (k, r) = (data.scalar_names.clone(), data.run_names.clone());
-    let mut cfg = if base {
-        ModelConfig::base(k, r)
-    } else {
-        ModelConfig::new(k, r)
-    };
+    let mut cfg = ModelConfig::named(arch, k, r)
+        .with_context(|| format!("unknown architecture {arch:?} (small, tiny, base)"))?;
     (cfg.scalar_mean, cfg.scalar_inv_std) = column_stats(&b.scalars, b.k, Some(&data.scalar_names));
     (cfg.fmeta_mean, cfg.fmeta_inv_std) = fmeta_stats(&b.fmeta);
     // Early dumps carry almost no MS1 signal. A branch trained on zeros would map real MS1 at
@@ -73,7 +70,7 @@ fn fit_config(
         .flat_map(|r| r.run.iter().copied())
         .collect();
     (cfg.run_mean, cfg.run_inv_std) = column_stats(&runs, data.run_names.len(), None);
-    cfg
+    Ok(cfg)
 }
 
 fn labels_and_groups(b: &HostBatch, device: &Device) -> candle_core::Result<(Tensor, Tensor)> {
@@ -120,7 +117,7 @@ pub fn train(
         t0.elapsed().as_secs_f64()
     );
 
-    let cfg = fit_config(&data, train_groups, tc.base, &mut rng);
+    let cfg = fit_config(&data, train_groups, &tc.arch, &mut rng)?;
     let varmap = VarMap::new();
     let model = TraceScoreModel::new(cfg.clone(), VarBuilder::from_varmap(&varmap, DTYPE, device))?;
     log::info!("model parameters: {}", parameter_count(&varmap));

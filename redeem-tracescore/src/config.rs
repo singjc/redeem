@@ -82,19 +82,34 @@ impl ModelConfig {
         }
     }
 
-    /// Base architecture (about 13 M multiply-adds per window): 192 wide, 2 attention blocks.
-    pub fn base(scalar_names: Vec<String>, run_names: Vec<String>) -> Self {
-        Self {
-            d_model: 192,
-            ff: 512,
-            blocks: 2,
-            conv_channels: 32,
-            conv_stride: 1,
-            ms1_channels: 16,
-            context: 64,
-            head: 64,
-            embedding: 32,
-            ..Self::new(scalar_names, run_names)
+    /// Architecture by name: `small` (default), `tiny` (about 0.35 M multiply-adds per window) or
+    /// `base` (about 13 M multiply-adds per window, 192 wide, 2 attention blocks).
+    pub fn named(arch: &str, scalar_names: Vec<String>, run_names: Vec<String>) -> Option<Self> {
+        let small = Self::new(scalar_names, run_names);
+        match arch {
+            "small" => Some(small),
+            "tiny" => Some(Self {
+                d_model: 32,
+                ff: 64,
+                conv_channels: 8,
+                ms1_channels: 4,
+                context: 16,
+                head: 16,
+                ..small
+            }),
+            "base" => Some(Self {
+                d_model: 192,
+                ff: 512,
+                blocks: 2,
+                conv_channels: 32,
+                conv_stride: 1,
+                ms1_channels: 16,
+                context: 64,
+                head: 64,
+                embedding: 32,
+                ..small
+            }),
+            _ => None,
         }
     }
 
@@ -138,9 +153,13 @@ pub struct TrainConfig {
     /// Stop after this many epochs without a better validation AUC.
     pub patience: usize,
     pub seed: u64,
-    /// Train the base architecture instead of the small default.
-    #[serde(default)]
-    pub base: bool,
+    /// Architecture name for `ModelConfig::named`.
+    #[serde(default = "small")]
+    pub arch: String,
+}
+
+fn small() -> String {
+    "small".into()
 }
 
 impl Default for TrainConfig {
@@ -157,7 +176,7 @@ impl Default for TrainConfig {
             validation_share: 0.05,
             patience: 4,
             seed: 1,
-            base: false,
+            arch: small(),
         }
     }
 }
