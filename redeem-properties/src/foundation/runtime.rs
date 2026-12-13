@@ -1526,6 +1526,31 @@ fn no_corruption() -> FoundationCorruptionConfig {
     }
 }
 
+/// Monoisotopic [M+zH]z+ m/z of a peptidoform: what prediction fills in when a caller gives a
+/// charge but no measured precursor m/z.
+pub fn theoretical_precursor_mz(peptide: &PeptidoformInput, charge: i32) -> Result<f32> {
+    anyhow::ensure!(
+        charge > 0,
+        "precursor charge must be positive, got {charge}"
+    );
+    let neutral_mass = foundation_peptidoform_neutral_mass(peptide).map_err(anyhow::Error::msg)?;
+    Ok(((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32)
+}
+
+/// The record as a caller that knows only the peptide and charge sends it: no instrument, no
+/// NCE, and the theoretical precursor m/z (as [`FoundationModel`] prediction fills it) in place
+/// of the measured one. Without a usable charge or peptide mass the m/z is dropped.
+pub fn blind_prediction_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
+    record.context.instrument_id = Some(0);
+    record.context.instrument_name = None;
+    record.context.nce = None;
+    record.context.precursor_mz = record
+        .context
+        .charge
+        .and_then(|charge| theoretical_precursor_mz(&record.peptidoform, charge).ok());
+    record
+}
+
 pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
     prediction_record_with_charge_policy(input, false)
 }
@@ -1591,11 +1616,7 @@ pub(crate) fn prediction_record_with_charge_policy(
         (Some(mz), _) => anyhow::bail!(
             "foundation prediction precursor m/z must be positive and finite, got {mz}"
         ),
-        (None, Some(charge)) => {
-            let neutral_mass =
-                foundation_peptidoform_neutral_mass(&peptidoform).map_err(anyhow::Error::msg)?;
-            Some(((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32)
-        }
+        (None, Some(charge)) => Some(theoretical_precursor_mz(&peptidoform, charge)?),
         (None, None) => None,
     };
 

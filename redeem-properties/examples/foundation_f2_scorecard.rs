@@ -54,9 +54,9 @@ use redeem_properties::foundation::acquisition_context::{
     InstrumentContextVocabulary,
 };
 use redeem_properties::foundation::{
-    load_foundation_corpus, FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel,
-    FoundationPartition, FoundationRtHarmonizationTransform, FoundationTrainingRecord,
-    RetentionTimeObjective,
+    blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
+    FoundationCorpusConfig, FoundationModel, FoundationPartition,
+    FoundationRtHarmonizationTransform, FoundationTrainingRecord, RetentionTimeObjective,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,11 +205,9 @@ impl Ablation {
                 return;
             }
             Ablation::Unknown => {
-                // What `PredictionInput::unmodified(seq)` + charge sends: no measured m/z either.
-                r.context.instrument_id = Some(0);
-                r.context.instrument_name = None;
-                r.context.nce = None;
-                r.context.precursor_mz = None;
+                // What `PredictionInput::unmodified(seq)` + charge sends: no instrument or NCE,
+                // and prediction fills the theoretical precursor m/z from peptide and charge.
+                *r = blind_prediction_record(r.clone());
                 return;
             }
             Ablation::Series => &["instrument_model"],
@@ -833,6 +831,7 @@ fn self_test() {
     base.context.instrument_id = Some(4);
     base.context.nce = Some(27.0);
     base.context.precursor_mz = Some(465.2);
+    base.context.charge = Some(2);
     let ablated = |mode: Ablation| {
         let mut r = base.clone();
         mode.apply(&mut r, Some(&spec));
@@ -845,7 +844,10 @@ fn self_test() {
     assert_eq!(ablated(Ablation::Unknown), (Some(0), None));
     let mut unknown = base.clone();
     Ablation::Unknown.apply(&mut unknown, Some(&spec));
-    assert_eq!(unknown.context.precursor_mz, None);
+    // Theoretical [M+2H]2+ of PEPTIDEK (neutral 927.4549 Da) replaces the measured 465.2.
+    let mz = unknown.context.precursor_mz.expect("theoretical m/z");
+    assert!((mz - 464.7347).abs() < 1e-3, "{mz}");
+    assert_eq!(unknown.context.charge, Some(2));
     let mut no_nce = base.clone();
     Ablation::NoNce.apply(&mut no_nce, Some(&spec));
     assert_eq!(no_nce.context.precursor_mz, Some(465.2));
