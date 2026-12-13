@@ -14,7 +14,7 @@ use candle_core::{DType, Module, Result, Tensor, D};
 use candle_nn::{init::Init, layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{Batch, ISOTOPE_DA};
+use crate::batch::{Batch, ISOTOPE_DA, ISOTOPE_PPM};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -134,10 +134,12 @@ fn relative(x: &Tensor) -> Result<Tensor> {
     lin.broadcast_div(&(lin.max_keepdim(D::Minus1)? + 1.0)?)
 }
 
-/// Precursor isotope (0..=3, within 0.05 isotope units) weights `[B, M]`.
+/// Precursor isotope (0..=3, within [`ISOTOPE_PPM`]) weights `[B, M]`.
 fn isotope_weights(b: &Batch, iso: &Tensor) -> Result<Tensor> {
-    let near = (iso.round()? - iso)?.abs()?.lt(0.05)?;
-    let range = iso.ge(-0.05)?.mul(&iso.le(3.05)?)?;
+    let z = b.precursor.narrow(1, 1, 1)?;
+    let off_da = ((iso.round()? - iso)?.abs()? * ISOTOPE_DA)?.broadcast_div(&z)?;
+    let near = off_da.lt(&(&b.ms1_mz * (ISOTOPE_PPM * 1e-6))?)?;
+    let range = iso.ge(-0.5)?.mul(&iso.le(3.5)?)?;
     near.mul(&range)?.to_dtype(DType::F32)? * &b.ms1_mask
 }
 

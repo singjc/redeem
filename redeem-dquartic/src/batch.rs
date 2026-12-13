@@ -61,11 +61,15 @@ impl Batch {
 
 pub const ISOTOPE_DA: f64 = 1.003_355;
 
-/// True if `mz` is isotope 0..=3 of the query precursor (within 0.05 isotope units).
+/// True if `mz` is isotope 0..=3 of the query precursor (within [`ISOTOPE_PPM`]).
 pub fn is_precursor_isotope(s: &Sample, mz: f32) -> bool {
     let iso = (mz as f64 - s.query.mz) * s.query.charge as f64 / ISOTOPE_DA;
-    (iso.round() - iso).abs() < 0.05 && (-0.05..=3.05).contains(&iso)
+    let off_da = (iso.round() - iso).abs() * ISOTOPE_DA / s.query.charge as f64;
+    off_da < ISOTOPE_PPM * 1e-6 * mz as f64 && (-0.5..=3.5).contains(&iso)
 }
+
+/// m/z tolerance (ppm) for a precursor isotope in MS1.
+pub const ISOTOPE_PPM: f64 = 15.0;
 
 /// Collates samples that share the same cycle count T. Keeps the `max_ms2` / `max_ms1` most
 /// intense tracks per sample; MS1 tracks in the own window or on the precursor's isotopes are
