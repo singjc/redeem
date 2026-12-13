@@ -12,4 +12,6 @@ set -uo pipefail
 cd /nfs/research/juan/singj/dquartic
 module load cuda/12.2.0
 export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}
-bin/dquartic-cuda deconvolve "$@" 2>&1
+# CPU (no GPU, add --device cpu): sbatch --gres=none -c 32 codon_deconvolve.sbatch ... --device cpu
+BIN=bin/dquartic-cuda; [[ " $* " == *" --device cpu "* ]] && BIN=bin/dquartic
+$BIN deconvolve "$@" 2>&1
