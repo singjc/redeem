@@ -82,6 +82,9 @@ pub struct TrainArgs {
     pub device: String,
     #[arg(long, default_value_t = 100)]
     pub log_every: usize,
+    /// Diffusion: validation shares are the mean of this many samples.
+    #[arg(long, default_value_t = 1)]
+    pub val_samples: usize,
     /// Diffusion over the shares with this many DDIM steps at inference (0: deterministic).
     /// With --init from a deterministic checkpoint, training starts from that model.
     #[arg(long, default_value_t = 0)]
@@ -184,14 +187,19 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
     if d > 0.0 { dot / d } else { 0.0 }
 }
 
-fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64) -> Result<Metrics> {
+/// `draws` > 1 (diffusion): shares are the mean of that many samples.
+fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64, draws: usize) -> Result<Metrics> {
     let mut m = Metrics::default();
     let (mut total, mut samples) = (0.0, 0usize);
     for b in val {
         let b = b.to_device(dev)?;
         let logits = model.forward(&b)?;
         m.loss += loss(&logits, &b, power)?.to_scalar::<f32>()? as f64 / val.len() as f64;
-        let p: Vec<Vec<Vec<f32>>> = sigmoid(&logits)?.to_vec3()?;
+        let mut p = sigmoid(&logits)?;
+        for _ in 1..draws {
+            p = (p + sigmoid(&model.forward(&b)?)?)?;
+        }
+        let p: Vec<Vec<Vec<f32>>> = (p / draws.max(1) as f64)?.to_vec3()?;
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
@@ -340,7 +348,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     let mut steps_log = OpenOptions::new().create(true).append(true).open(a.out.join("steps.tsv"))?;
     writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
-    report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev, a.loss_power)?, 0.0)?;
+    report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev, a.loss_power, a.val_samples)?, 0.0)?;
     snapshot(0, 0);
 
     let total = a.epochs * train_idx.len().div_ceil(a.batch);
@@ -377,7 +385,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
-        let m = evaluate(&model, &val, &dev, a.loss_power)?;
+        let m = evaluate(&model, &val, &dev, a.loss_power, a.val_samples)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
         snapshot(epoch, step);
         vm.save(a.out.join("last.safetensors"))?;
