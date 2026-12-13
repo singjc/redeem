@@ -2339,12 +2339,10 @@ fn spread_sample(indices: &[usize], n: usize) -> Vec<usize> {
     (0..n).map(|i| indices[i * indices.len() / n]).collect()
 }
 
-/// The record as a caller that only knows the peptide and charge would send it.
-fn blind_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
-    record.context.instrument_id = None;
-    record.context.instrument_name = None;
-    record.context.nce = None;
-    record
+/// The record as a caller that only knows the peptide and charge would send it (the
+/// theoretical precursor m/z replaces the measured one, as prediction fills it).
+fn blind_record(record: FoundationTrainingRecord) -> FoundationTrainingRecord {
+    super::runtime::blind_prediction_record(record)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2853,6 +2851,9 @@ mod tests {
         record.context.instrument_name = Some("Q Exactive HF|hcd".into());
         record.context.nce = Some(28.0);
         record.context.charge = Some(2);
+        record.context.precursor_mz = Some(1234.5);
+        let expected_mz =
+            super::super::runtime::theoretical_precursor_mz(&record.peptidoform, 2).unwrap();
         let blind = blind_record(record);
         assert_eq!(
             (
@@ -2860,9 +2861,11 @@ mod tests {
                 blind.context.instrument_name,
                 blind.context.nce
             ),
-            (None, None, None)
+            (Some(0), None, None)
         );
         assert_eq!(blind.context.charge, Some(2));
+        // Measured m/z replaced by the theoretical one, as prediction from peptide + charge.
+        assert_eq!(blind.context.precursor_mz, Some(expected_mz));
 
         let all: Vec<usize> = (100..110).collect();
         assert_eq!(spread_sample(&all, 3), [100, 103, 106]);

@@ -8,7 +8,7 @@
 //! - `{natural,unknown}_{peptide,rt,ccs,ms2}.f32`: row-major little-endian `f32` matrices
 //!   (`n_rows x dim`, dims in `dims.tsv`). `natural` uses the record's instrument (mapped to the
 //!   checkpoint vocabulary by name, unknown names -> 0); `unknown` forces instrument id 0;
-//!   `blind` sends only the peptide and charge (instrument 0, no NCE, no precursor m/z), what a
+//!   `blind` sends only the peptide and charge (instrument 0, no NCE, theoretical precursor m/z), what a
 //!   caller without acquisition metadata sends.
 //!   Comparing the two separates "the instrument token changes the embedding" from "datasets on
 //!   different instruments contain different peptides".
@@ -26,7 +26,8 @@ use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::acquisition_context::pride_accession;
 use redeem_properties::foundation::{
-    load_foundation_corpus, FoundationCorpusConfig, FoundationModel, FoundationTrainingRecord,
+    blind_prediction_record, load_foundation_corpus, FoundationCorpusConfig, FoundationModel,
+    FoundationTrainingRecord,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,18 +151,12 @@ fn write_matrix(path: &Path, m: &[Vec<f32>]) -> Result<()> {
     Ok(())
 }
 
-/// Peptide and charge only: instrument 0, no NCE, no precursor m/z.
+/// Peptide and charge only: instrument 0, no NCE, theoretical precursor m/z.
 fn blind(records: &[FoundationTrainingRecord]) -> Vec<FoundationTrainingRecord> {
     records
         .iter()
-        .map(|r| {
-            let mut r = r.clone();
-            r.context.instrument_id = Some(0);
-            r.context.instrument_name = None;
-            r.context.nce = None;
-            r.context.precursor_mz = None;
-            r
-        })
+        .cloned()
+        .map(blind_prediction_record)
         .collect()
 }
 

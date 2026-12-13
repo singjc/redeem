@@ -231,9 +231,10 @@ pub use normalization::{
 };
 
 pub use runtime::{
-    read_foundation_checkpoint_metadata, FoundationCheckpointMetadata, FoundationModel,
-    FoundationModelConfig, FoundationPeptideBackbone, FoundationRecordEmbeddings,
-    FoundationRecordPrediction, FoundationSpecialistConfig,
+    blind_prediction_record, read_foundation_checkpoint_metadata, theoretical_precursor_mz,
+    FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
+    FoundationPeptideBackbone, FoundationRecordEmbeddings, FoundationRecordPrediction,
+    FoundationSpecialistConfig,
 };
 
 pub use training::{

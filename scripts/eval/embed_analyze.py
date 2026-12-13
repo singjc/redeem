@@ -362,7 +362,7 @@ def main():
     md += [
         f"Cohort: {args.cohort_note}.",
         "`natural` = the record's own context (instrument/context key and NCE); `unknown` = instrument",
-        "forced to id 0, NCE kept; `blind` = peptide + charge only (no instrument, NCE or precursor m/z).",
+        "forced to id 0, NCE kept; `blind` = peptide + charge only (no instrument or NCE; theoretical precursor m/z).",
         "Grouped CV holds out whole dataset families.",
         f"Datasets held out of training: {', '.join(sorted(holdout)) or 'none'}.",
         f"Projections: t-SNE{' and UMAP' if umap is not None else ' (umap-learn not installed)'} on PCA-50 of standardized embeddings.",
