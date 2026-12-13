@@ -4038,6 +4038,7 @@ dependencies = [
  "parquet",
  "rand 0.8.8",
  "rayon",
+ "redeem-properties",
  "serde",
  "serde_json",
 ]

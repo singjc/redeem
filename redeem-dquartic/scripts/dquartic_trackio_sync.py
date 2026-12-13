@@ -138,6 +138,11 @@ def example_figure(ex: dict, a: dict, s: dict, epoch: int):
     ax.vlines(a["ms2_mz"], 0, raw / scale, color="0.8", lw=0.8, label="input")
     ax.vlines(a["ms2_mz"], 0, own / scale, color="tab:blue", lw=1, label="target")
     ax.vlines(a["ms2_mz"], 0, -pred / scale, color="tab:orange", lw=1, label="predicted")
+    lib = np.asarray(ex.get("lib", []), dtype=float)
+    if lib.size and lib.any():
+        hit = lib > 0
+        ax.scatter(a["ms2_mz"][hit], lib[hit] * own.max(initial=0) / scale, marker="v", s=14,
+                   color="tab:green", zorder=3, label="library (predicted)")
     ax.axhline(0, color="k", lw=0.5)
     ax.set(ylim=(-1.05, 1.05), xlabel="m/z", ylabel="relative intensity",
            title=f"Mirror: cosine {s['cosine']:.3f} (raw {s['cosine_raw']:.3f})")

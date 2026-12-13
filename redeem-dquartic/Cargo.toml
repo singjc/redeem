@@ -24,9 +24,11 @@ rand = "0.8"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Foundation model for predicted fragment spectra (`dquartic library`).
+redeem-properties = { path = "../redeem-properties", default-features = false }
 # Raw readers (mzML, Thermo .raw, Bruker .d, SCIEX .wiff) from andes, pinned.
 # Opening a .raw needs the .NET 8 runtime at run time only.
 andes-input = { package = "input", git = "https://github.com/bigbio/andes.git", rev = "20c537ee586883cb5d7ebaaeb2e689929de282aa", features = ["timstof", "sciex", "thermo"] }
 
 [features]
-cuda = ["candle-core/cuda", "candle-nn/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda"]

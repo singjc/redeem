@@ -26,6 +26,7 @@ use rayon::prelude::*;
 
 use crate::batch::{collate, is_precursor_isotope};
 use crate::extract::{item, list, Run};
+use crate::library;
 use crate::model::{DeconvModel, ModelConfig};
 use crate::window::{extract, pair, Params, Query, Sample};
 
@@ -64,6 +65,9 @@ pub struct DeconvolveArgs {
     /// Drop deconvoluted MS2 peaks below this mean share.
     #[arg(long, default_value_t = 0.05)]
     pub min_share: f32,
+    /// Predicted fragment library (required if the model was trained with one).
+    #[arg(long)]
+    pub library: Option<PathBuf>,
     /// "cpu" or a CUDA ordinal.
     #[arg(long, default_value = "0")]
     pub device: String,
@@ -105,12 +109,16 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         .collect::<Result<_, _>>()?;
     let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
     let half = a.own_width / 2.0;
+    let lib = a.library.as_deref().map(library::load).transpose()?.unwrap_or_default();
     let build = |q: &Query| -> Option<Sample> {
-        if a.merge > 0 {
-            return pair(&run, q, &p, a.merge);
-        }
-        let mut s = extract(&run, q, &p)?;
-        (s.own_lo, s.own_hi) = (q.mz as f32 - half, q.mz as f32 + half);
+        let mut s = if a.merge > 0 {
+            pair(&run, q, &p, a.merge)?
+        } else {
+            let mut s = extract(&run, q, &p)?;
+            (s.own_lo, s.own_hi) = (q.mz as f32 - half, q.mz as f32 + half);
+            s
+        };
+        s.library = lib.get(&q.precursor_id).cloned().unwrap_or_default();
         Some(s)
     };
 

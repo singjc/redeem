@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
 use crate::model::{elution, loss, spectrum_cosine, DeconvModel, ModelConfig};
+use crate::library::{self, Library};
 use crate::telemetry;
 use crate::window::{pair, Params, Query, Sample};
 
@@ -81,6 +82,9 @@ pub struct TrainArgs {
     pub device: String,
     #[arg(long, default_value_t = 100)]
     pub log_every: usize,
+    /// Predicted fragment library from `dquartic library` (library-guided mode).
+    #[arg(long)]
+    pub library: Option<PathBuf>,
     /// Validation examples written to telemetry/epoch_NNN.json each epoch (0: off).
     #[arg(long, default_value_t = 8)]
     pub telemetry_examples: usize,
@@ -104,6 +108,7 @@ struct Loader {
     batch: usize,
     max_tracks: usize,
     max_ms1: usize,
+    library: Arc<Library>,
 }
 
 impl Loader {
@@ -118,7 +123,9 @@ impl Loader {
                         let h = (i as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
                         let merge = l.merges[h as usize % l.merges.len()];
                         let (run, q) = (&l.runs[i / l.queries.len()], &l.queries[i % l.queries.len()]);
-                        pair(run, q, &l.params, merge).filter(|s| !s.ms2.mz.is_empty())
+                        let mut s = pair(run, q, &l.params, merge).filter(|s| !s.ms2.mz.is_empty())?;
+                        s.library = l.library.get(&q.precursor_id).cloned().unwrap_or_default();
+                        Some(s)
                     })
                     .collect();
                 if samples.is_empty() {
@@ -261,6 +268,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         batch: a.batch,
         max_tracks: a.max_tracks,
         max_ms1: a.max_ms1,
+        library: Arc::new(a.library.as_deref().map(library::load).transpose()?.unwrap_or_default()),
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;

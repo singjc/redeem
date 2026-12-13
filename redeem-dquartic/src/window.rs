@@ -60,6 +60,8 @@ pub struct Sample {
     pub ms2: Tracks,
     /// `[track, cycle]` share of each MS2 value from the precursor's own window(s), in [0, 1].
     pub ms2_target: Vec<f32>,
+    /// Predicted fragments `(mz, relative intensity)` sorted by m/z; empty without a library.
+    pub library: Vec<(f32, f32)>,
 }
 
 /// The precursor's window as acquired. `None` when no window covers it.
@@ -121,6 +123,7 @@ fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sampl
         ms1,
         ms2,
         ms2_target,
+        library: Vec::new(),
     })
 }
 

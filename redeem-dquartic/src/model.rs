@@ -125,6 +125,8 @@ pub struct DeconvModel {
     head: Linear,
     /// Weight of the elution-match prior added to the logits (see [`DeconvModel::forward`]).
     prior: Tensor,
+    /// Weight of the library-match prior (predicted relative intensity of the matched fragment).
+    lib_prior: Tensor,
 }
 
 /// Per-track features from `[B, N, T]` ln(1 + I): `[ln / 16, I / max_t I]`.
@@ -179,7 +181,7 @@ impl DeconvModel {
     pub fn new(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
         let (t, d) = (cfg.scans, cfg.dim);
         Ok(Self {
-            ms2_in: Mlp::new(3 * t + 6, d, d, vb.pp("ms2_in"))?,
+            ms2_in: Mlp::new(3 * t + 8, d, d, vb.pp("ms2_in"))?,
             ms1_in: Mlp::new(3 * t + 5, d, d, vb.pp("ms1_in"))?,
             prec_in: Mlp::new(2 * t + 4, d, d, vb.pp("prec_in"))?,
             blocks: (0..cfg.layers)
@@ -188,6 +190,7 @@ impl DeconvModel {
             ln_out: layer_norm(d, 1e-5, vb.pp("ln_out"))?,
             head: linear(d, t, vb.pp("head"))?,
             prior: vb.get_with_hints(1, "prior", Init::Const(10.0))?,
+            lib_prior: vb.get_with_hints(1, "lib_prior", Init::Const(2.0))?,
         })
     }
 
@@ -208,7 +211,15 @@ impl DeconvModel {
         let (sim, own_best, other_best) = elution(b)?;
         let margin = (&own_best - &other_best)?;
         let ms2 = Tensor::cat(
-            &[matched(&b.ms2)?, own_best, other_best, margin.clone(), (b.ms2_mz.unsqueeze(2)? / 1000.0)?],
+            &[
+                matched(&b.ms2)?,
+                own_best,
+                other_best,
+                margin.clone(),
+                b.ms2_lib.unsqueeze(2)?,
+                b.ms2_lib.gt(0f32)?.to_dtype(DType::F32)?.unsqueeze(2)?,
+                (b.ms2_mz.unsqueeze(2)? / 1000.0)?,
+            ],
             2,
         )?;
         let iso = (iso.clamp(-5f32, 10f32)? / 5.0)?;
@@ -228,7 +239,7 @@ impl DeconvModel {
         }
         // The network learns a correction on top of the elution-match baseline:
         // logit = prior * (best own-window match - best other match) + head(h).
-        let prior = margin.broadcast_mul(&self.prior)?;
+        let prior = (margin.broadcast_mul(&self.prior)? + b.ms2_lib.unsqueeze(2)?.broadcast_mul(&self.lib_prior)?)?;
         self.head.forward(&self.ln_out.forward(&h)?)?.broadcast_add(&prior)
     }
 }
@@ -284,6 +295,7 @@ mod tests {
                 ms1: Tracks { mz: vec![500.0, 502.0], int: peak(a).chain(peak(b)).collect() },
                 ms2: Tracks { mz: vec![300.0, 400.0], int: peak(x).chain(peak(y)).collect() },
                 ms2_target: (0..2 * t).map(|i| ((i < t) != swap) as u8 as f32).collect(),
+                library: Vec::new(),
             }
         };
         let samples: Vec<Sample> = (1..t - 1)

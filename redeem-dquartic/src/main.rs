@@ -49,6 +49,8 @@ enum Cmd {
     Train(redeem_dquartic::train::TrainArgs),
     /// Deconvolute precursors with a trained model (Parquet: MS2 spectrum and MS1 isotopes).
     Deconvolve(redeem_dquartic::deconvolve::DeconvolveArgs),
+    /// Predict fragment spectra of the query peptides with a redeem foundation checkpoint.
+    Library(redeem_dquartic::library::LibraryArgs),
 }
 
 #[derive(clap::Args)]
@@ -79,6 +81,7 @@ fn main() -> Result<()> {
         Cmd::Pairs { store, queries, merge, opts } => run_pairs(&store, &queries, merge, &opts),
         Cmd::Train(args) => redeem_dquartic::train::train(&args),
         Cmd::Deconvolve(args) => redeem_dquartic::deconvolve::deconvolve(&args),
+        Cmd::Library(args) => redeem_dquartic::library::build(&args),
     }
 }
 

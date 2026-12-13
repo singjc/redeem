@@ -3,6 +3,7 @@
 use candle_core::{Device, Result, Tensor};
 use serde::Serialize;
 
+use crate::library;
 use crate::window::{Sample, Tracks};
 
 /// One padded batch. `N` / `M` are the largest MS2 / MS1 track counts in the batch, capped.
@@ -21,6 +22,9 @@ pub struct Batch {
     pub ms1_mask: Tensor,
     /// `[B, M]` 1 if the MS1 track lies in the precursor's own isolation window.
     pub ms1_own: Tensor,
+    /// `[B, N]` predicted relative intensity of the library fragment each MS2 track matches
+    /// (20 ppm), 0 if none or without a library.
+    pub ms2_lib: Tensor,
     /// `[B, 2]` precursor m/z and charge.
     pub precursor: Tensor,
     /// `[B, 2]` widths (Th) of the MS2 window and of the own isolation window.
@@ -52,6 +56,7 @@ impl Batch {
             ms1_mz: self.ms1_mz.to_device(d)?,
             ms1_mask: self.ms1_mask.to_device(d)?,
             ms1_own: self.ms1_own.to_device(d)?,
+            ms2_lib: self.ms2_lib.to_device(d)?,
             precursor: self.precursor.to_device(d)?,
             width: self.width.to_device(d)?,
             meta: self.meta.clone(),
@@ -87,6 +92,12 @@ pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Devi
         .flat_map(|(s, mz)| mz.into_iter().map(move |m| own(s, m) as u8 as f32))
         .collect();
     let ms1_own = Tensor::from_vec(flags, ms1_mask.dims(), device)?.mul(&ms1_mask)?;
+    let lib: Vec<f32> = samples
+        .iter()
+        .zip(ms2_mz.to_vec2::<f32>()?)
+        .flat_map(|(s, mz)| mz.into_iter().map(move |m| if m > 0.0 { library::matched(&s.library, m, 20.0) } else { 0.0 }))
+        .collect();
+    let ms2_lib = Tensor::from_vec(lib, ms2_mask.dims(), device)?;
     let precursor: Vec<f32> =
         samples.iter().flat_map(|s| [s.query.mz as f32, s.query.charge as f32]).collect();
     let precursor = Tensor::from_vec(precursor, (samples.len(), 2), device)?;
@@ -105,7 +116,7 @@ pub fn collate(samples: &[Sample], max_ms2: usize, max_ms1: usize, device: &Devi
             own_hi: s.own_hi,
         })
         .collect();
-    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, precursor, width, meta })
+    Ok(Batch { ms2, ms2_mz, ms2_mask, target, ms1, ms1_mz, ms1_mask, ms1_own, ms2_lib, precursor, width, meta })
 }
 
 /// Keeps each sample's `cap` most intense tracks (`pin`ned first, in m/z order) and zero-pads
@@ -180,6 +191,7 @@ mod tests {
             own_hi: 501.0,
             rt: vec![0.0; t],
             ms2_target: vec![0.5; n * t],
+            library: vec![(102.0, 0.7)],
             ms1: Tracks { mz: vec![500.0], int: vec![1.0; t] },
             ms2: tracks,
         }
@@ -197,6 +209,8 @@ mod tests {
         assert_eq!(mask[1], vec![1.0, 1.0, 0.0]);
         let tgt: Vec<Vec<Vec<f32>>> = b.target.to_vec3().unwrap();
         assert_eq!((tgt[0][0][0], tgt[1][2][0]), (0.5, 0.0));
+        let lib: Vec<Vec<f32>> = b.ms2_lib.to_vec2().unwrap();
+        assert_eq!(lib[0], vec![0.7, 0.0, 0.0]);
         let int: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3().unwrap();
         assert!((int[0][2][0] - 5f32.ln_1p()).abs() < 1e-6);
     }

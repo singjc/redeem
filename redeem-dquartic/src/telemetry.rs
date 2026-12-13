@@ -29,6 +29,8 @@ struct Example<'a> {
     ms2: Vec<Vec<f32>>,
     target: Vec<Vec<f32>>,
     pred: Vec<Vec<f32>>,
+    /// Predicted relative intensity of the matched library fragment per track (0: none).
+    lib: Vec<f32>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +80,7 @@ pub fn write(
         let target: Vec<Vec<f32>> = b.target.get(0)?.to_vec2()?;
         let ms1_mz: Vec<f32> = b.ms1_mz.get(0)?.to_vec1()?;
         let ms1_own: Vec<f32> = b.ms1_own.get(0)?.to_vec1()?;
+        let lib: Vec<f32> = b.ms2_lib.get(0)?.to_vec1()?;
         examples.push(Example {
             meta: &val[bi].meta[0],
             ms1_mz: ms1_mz[..n1].to_vec(),
@@ -87,6 +90,7 @@ pub fn write(
             ms2: pick(&ms2),
             target: pick(&target),
             pred: pick(&pred),
+            lib: keep.iter().map(|&k| lib[k]).collect(),
         });
     }
     std::fs::create_dir_all(dir)?;

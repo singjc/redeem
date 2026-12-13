@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod deconvolve;
 pub mod extract;
+pub mod library;
 pub mod model;
 pub mod telemetry;
 pub mod train;
