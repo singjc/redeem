@@ -10,7 +10,8 @@ import re
 import sys
 from pathlib import Path
 
-import pandas as pd
+import csv
+import statistics
 
 
 def titles(mgf: Path) -> list[str]:
@@ -25,19 +26,17 @@ out = Path(sys.argv[1])
 rows = []
 for mode in ("model", "raw"):
     t = titles(out / f"{mode}.mgf")
-    df = pd.read_csv(out / f"sage_{mode}" / "results.sage.tsv", sep="\t")
-    df = df[(df["rank"] == 1)]
-    hits = df[(df["label"] == 1) & (df["spectrum_q"] <= 0.01)].copy()
+    with open(out / f"sage_{mode}" / "results.sage.tsv") as fh:
+        hits = [r for r in csv.DictReader(fh, delimiter="\t")
+                if r["rank"] == "1" and r["label"] == "1" and float(r["spectrum_q"]) <= 0.01]
     # scannr is the MGF SCANS (1-based order) or the TITLE, depending on the Sage version.
     def query(s):
         s = str(s)
         m = re.search(r"(\d+)$", s)
         return t[int(m.group(1)) - 1] if s not in t and m and 0 < int(m.group(1)) <= len(t) else s
-    hits["query"] = hits["scannr"].map(query)
-    same = (hits["peptide"].map(bare) == hits["query"].map(bare)).sum()
-    rows.append({"mode": mode, "spectra": len(t), "psms_1pct": len(hits), "match_query": int(same),
-                 "peptides_1pct": hits["peptide"].map(bare).nunique(),
-                 "median_peaks": None})
+    same = sum(bare(r["peptide"]) == bare(query(r["scannr"])) for r in hits)
+    rows.append({"mode": mode, "spectra": len(t), "psms_1pct": len(hits), "match_query": same,
+                 "peptides_1pct": len({bare(r["peptide"]) for r in hits}), "median_peaks": 0})
     # peaks per spectrum
     n, k = [], 0
     for line in (out / f"{mode}.mgf").read_text().splitlines():
@@ -47,5 +46,7 @@ for mode in ("model", "raw"):
             k += 1
         elif line == "END IONS":
             n.append(k)
-    rows[-1]["median_peaks"] = int(pd.Series(n).median()) if n else 0
-print(pd.DataFrame(rows).to_string(index=False))
+    rows[-1]["median_peaks"] = int(statistics.median(n)) if n else 0
+print("\t".join(rows[0]))
+for r in rows:
+    print("\t".join(str(v) for v in r.values()))
