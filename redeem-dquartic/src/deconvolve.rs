@@ -68,6 +68,10 @@ pub struct DeconvolveArgs {
     /// Predicted fragment library (required if the model was trained with one).
     #[arg(long)]
     pub library: Option<PathBuf>,
+    /// Diffusion models: shares are the mean of this many samples; `ms2_share_sd` is their
+    /// standard deviation per peak (0 for deterministic models).
+    #[arg(long, default_value_t = 1)]
+    pub samples: usize,
     /// Diffusion models: DDIM steps (default: as trained).
     #[arg(long)]
     pub steps: Option<usize>,
@@ -88,6 +92,7 @@ struct Rows {
     ms2_mz: Vec<Vec<f32>>,
     ms2_int: Vec<Vec<f32>>,
     ms2_share: Vec<Vec<f32>>,
+    ms2_share_sd: Vec<Vec<f32>>,
     ms1_mz: Vec<Vec<f32>>,
     ms1_int: Vec<Vec<f32>>,
 }
@@ -142,13 +147,24 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             continue;
         }
         let b = collate(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
-        let share: Vec<Vec<Vec<f32>>> = sigmoid(&model.forward(&b)?)?.to_vec3()?;
+        let draws = if cfg.diffusion_steps > 0 { a.samples.max(1) } else { 1 };
+        let draws: Vec<Vec<Vec<Vec<f32>>>> =
+            (0..draws).map(|_| sigmoid(&model.forward(&b)?)?.to_vec3()).collect::<candle_core::Result<_>>()?;
+        let share: Vec<Vec<Vec<f32>>> = draws[0]
+            .iter()
+            .enumerate()
+            .map(|(i, tr)| {
+                (tr.iter().enumerate())
+                    .map(|(k, cy)| (0..cy.len()).map(|c| draws.iter().map(|d| d[i][k][c]).sum::<f32>() / draws.len() as f32).collect())
+                    .collect()
+            })
+            .collect();
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let mz2: Vec<Vec<f32>> = b.ms2_mz.to_vec2()?;
         let target: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         for (i, s) in samples.iter().enumerate() {
             let n = s.ms2.mz.len().min(a.max_tracks);
-            let (mut out_mz, mut out_int, mut out_share) = (vec![], vec![], vec![]);
+            let (mut out_mz, mut out_int, mut out_share, mut out_sd) = (vec![], vec![], vec![], vec![]);
             let (mut pred, mut raw, mut own) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             for k in 0..n {
                 for c in 0..x[i][k].len() {
@@ -162,6 +178,13 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
                     out_mz.push(mz2[i][k]);
                     out_int.push(pred[k] as f32);
                     out_share.push(mean);
+                    // Spread of the peak's share (intensity-weighted over cycles) across draws.
+                    let per_draw: Vec<f64> = draws
+                        .iter()
+                        .map(|d| (0..x[i][k].len()).map(|c| x[i][k][c].exp_m1() as f64 * d[i][k][c] as f64).sum::<f64>() / raw[k].max(f64::MIN_POSITIVE))
+                        .collect();
+                    let mu = per_draw.iter().sum::<f64>() / per_draw.len() as f64;
+                    out_sd.push((per_draw.iter().map(|v| (v - mu).powi(2)).sum::<f64>() / per_draw.len() as f64).sqrt() as f32);
                 }
             }
             if a.merge > 0 {
@@ -178,6 +201,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             rows.ms2_mz.push(out_mz);
             rows.ms2_int.push(out_int);
             rows.ms2_share.push(out_share);
+            rows.ms2_share_sd.push(out_sd);
             rows.ms1_mz.push(iso.iter().map(|&m| s.ms1.mz[m]).collect());
             rows.ms1_int.push(iso.iter().map(|&m| s.ms1.int[m * t..(m + 1) * t].iter().sum()).collect());
         }
@@ -192,6 +216,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         f32_list("ms2_mz"),
         f32_list("ms2_int"),
         f32_list("ms2_share"),
+        f32_list("ms2_share_sd"),
         f32_list("ms1_mz"),
         f32_list("ms1_int"),
     ]));
@@ -203,6 +228,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         list::<Float32Type>(&rows.ms2_mz),
         list::<Float32Type>(&rows.ms2_int),
         list::<Float32Type>(&rows.ms2_share),
+        list::<Float32Type>(&rows.ms2_share_sd),
         list::<Float32Type>(&rows.ms1_mz),
         list::<Float32Type>(&rows.ms1_int),
     ];

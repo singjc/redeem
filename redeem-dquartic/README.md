@@ -66,8 +66,14 @@ baselines: raw (no deconvolution) and elution match (a track's share is 1 if its
 elution match lies in the own window). It writes `config.json`, `train_args.json`,
 `best/last.safetensors`, `metrics.tsv`, `steps.tsv` and `telemetry/epoch_NNN.json` (fixed
 validation examples). `deconvolve` writes one Parquet row per precursor: deconvoluted MS2
-(`ms2_mz`, `ms2_int` summed over cycles, mean `ms2_share`) and MS1 isotope traces; with
-`--merge N` it also scores against the narrow-window truth.
+(`ms2_mz`, `ms2_int` summed over cycles, mean `ms2_share`, `ms2_share_sd`) and MS1 isotope
+traces; with `--merge N` it also scores against the narrow-window truth.
+
+Diffusion (`train --diffusion-steps 8`): the same network denoises the share map (x0
+prediction, cosine schedule, deterministic DDIM from noise at inference). The noise and time
+inputs start at zero, so `--init` from a deterministic checkpoint starts from that model.
+`deconvolve --samples N` averages N samples and reports their spread per peak as
+`ms2_share_sd` (an uncertainty; 0 for deterministic models); `--steps` overrides the DDIM steps.
 
 ## Dashboards (Trackio)
 
