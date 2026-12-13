@@ -155,6 +155,13 @@ pub struct FoundationTrainingConfig {
     /// The validation loss keeps the historical prefix. `false` = historical behaviour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spread_validation_metrics: bool,
+    /// Opt-in with `spread_validation_metrics`: CCS labels are rare in Validation (about 40 of
+    /// 2,048 spread records), so per-epoch CCS metrics are noise. When the spread sample holds
+    /// fewer CCS-labelled records than this, CCS-labelled Validation records spread evenly over
+    /// all of them are added (the spread sample itself is unchanged, so RT/MS2 metrics stay
+    /// comparable) and the metric pass is extended to cover them. 0 = no floor.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub validation_metric_min_ccs_records: usize,
     /// Optional bounded smoke/debug mode; `None` trains the full partition.
     pub max_train_batches_per_epoch: Option<usize>,
     /// Opt-in v0.51/v0.52 training: two disjoint property batches per curriculum
@@ -225,6 +232,7 @@ impl Default for FoundationTrainingConfig {
             holdout_accessions: Vec::new(),
             blind_validation: false,
             spread_validation_metrics: false,
+            validation_metric_min_ccs_records: 0,
             max_train_batches_per_epoch: None,
             property_batch_size: None,
             mobility_batch_size: None,
@@ -641,10 +649,29 @@ pub fn train_foundation_model(
                 .copied()
                 .filter(|&index| fits_encoder(index))
                 .collect();
-            spread_sample(&fitting, batches.saturating_mul(training.batch_size))
+            let mut sample = spread_sample(&fitting, batches.saturating_mul(training.batch_size));
+            add_ccs_floor(
+                &mut sample,
+                &fitting,
+                &corpus.records,
+                training.validation_metric_min_ccs_records,
+            );
+            sample
         }
         _ => validation_indices.clone(),
     };
+    // A CCS floor can grow the metric sample past `max_validation_batches`; cover all of it.
+    let metric_max_batches = training
+        .max_validation_batches
+        .map(|batches| batches.max(metric_indices.len().div_ceil(training.batch_size.max(1))));
+    eprintln!(
+        "foundation_validation_metrics records={} ccs_records={}",
+        metric_indices.len(),
+        metric_indices
+            .iter()
+            .filter(|&&i| has_ccs_label(&corpus.records[i]))
+            .count()
+    );
     eprintln!(
         "foundation_train_overlength_skipped records={} max_sequence_len={max_sequence_len}",
         train_indices.len() - live_train_indices.len()
@@ -1053,7 +1080,7 @@ pub fn train_foundation_model(
             &corpus.records,
             &metric_indices,
             training.batch_size,
-            training.max_validation_batches,
+            metric_max_batches,
             training.inverse_evaluation_records,
             training.generation_evaluation_records,
             training.ms2_loss.cosine_epsilon,
@@ -1072,7 +1099,7 @@ pub fn train_foundation_model(
                 &corpus.records,
                 &metric_indices,
                 training.batch_size,
-                training.max_validation_batches,
+                metric_max_batches,
                 training.inverse_evaluation_records,
                 training.generation_evaluation_records,
                 training.ms2_loss.cosine_epsilon,
@@ -2339,6 +2366,39 @@ fn spread_sample(indices: &[usize], n: usize) -> Vec<usize> {
     (0..n).map(|i| indices[i * indices.len() / n]).collect()
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn has_ccs_label(record: &FoundationTrainingRecord) -> bool {
+    record.ccs.is_some_and(f32::is_finite)
+}
+
+/// Add CCS-labelled `pool` records, spread evenly over all of them, until `sample` holds
+/// `minimum` CCS-labelled records (or the pool is exhausted). `sample` stays sorted.
+fn add_ccs_floor(
+    sample: &mut Vec<usize>,
+    pool: &[usize],
+    records: &[FoundationTrainingRecord],
+    minimum: usize,
+) {
+    let have = sample
+        .iter()
+        .filter(|&&i| has_ccs_label(&records[i]))
+        .count();
+    if have >= minimum {
+        return;
+    }
+    let taken: std::collections::HashSet<usize> = sample.iter().copied().collect();
+    let candidates: Vec<usize> = pool
+        .iter()
+        .copied()
+        .filter(|i| has_ccs_label(&records[*i]) && !taken.contains(i))
+        .collect();
+    sample.extend(spread_sample(&candidates, minimum - have));
+    sample.sort_unstable();
+}
+
 /// The record as a caller that only knows the peptide and charge would send it (the
 /// theoretical precursor m/z replaces the measured one, as prediction fills it).
 fn blind_record(record: FoundationTrainingRecord) -> FoundationTrainingRecord {
@@ -2871,6 +2931,28 @@ mod tests {
         assert_eq!(spread_sample(&all, 3), [100, 103, 106]);
         assert_eq!(spread_sample(&all, 50), all);
         assert!(spread_sample(&all, 0).is_empty());
+
+        // CCS floor: 2 CCS records already sampled, 3 more spread over the other CCS records.
+        let mut records: Vec<FoundationTrainingRecord> =
+            (0..20).map(|_| corpus.records[0].clone()).collect();
+        for (i, r) in records.iter_mut().enumerate() {
+            r.ccs = (i % 2 == 1).then_some(400.0);
+        }
+        let pool: Vec<usize> = (0..20).collect();
+        let mut sample = vec![0, 1, 2, 3];
+        add_ccs_floor(&mut sample, &pool, &records, 5);
+        assert_eq!(
+            sample
+                .iter()
+                .filter(|&&i| has_ccs_label(&records[i]))
+                .count(),
+            5
+        );
+        assert!(sample.windows(2).all(|w| w[0] < w[1]));
+        assert!([0, 1, 2, 3].iter().all(|i| sample.contains(i)));
+        let before = sample.clone();
+        add_ccs_floor(&mut sample, &pool, &records, 3);
+        assert_eq!(sample, before);
 
         let errors = [(2, 1.0), (2, 3.0), (3, 4.0), (4, 8.0), (5, 6.0)];
         assert_eq!(median_relative_error(&errors, |_| true), Some(4.0));
