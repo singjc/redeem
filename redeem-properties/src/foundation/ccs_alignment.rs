@@ -200,17 +200,13 @@ impl CcsSourceAlignment {
         for &i in &self.duplicate_indices {
             records[i].ccs = None;
         }
-        let mut rescaled = 0;
-        for (record, origin) in records.iter_mut().zip(provenance) {
-            let Some(fit) = self.sources.get(&origin.source_id).filter(|f| f.aligned) else {
-                continue;
-            };
-            if let Some(ccs) = record.ccs.as_mut().filter(|v| v.is_finite()) {
-                *ccs = (f64::from(*ccs) * fit.scale()) as f32;
-                rescaled += 1;
-            }
-        }
-        rescaled
+        let scales: BTreeMap<String, f64> = self
+            .sources
+            .iter()
+            .filter(|(_, f)| f.aligned)
+            .map(|(name, f)| (name.clone(), f.scale()))
+            .collect();
+        rescale_ccs_labels(records, provenance, &scales)
     }
 
     /// TRAIN CCS labels removed as duplicates.
@@ -218,6 +214,53 @@ impl CcsSourceAlignment {
         self.duplicate_indices.len()
     }
 
+    /// Per-source scales of aligned sources from a `ccs_source_alignment.tsv` (see
+    /// [`Self::to_tsv`]), e.g. to score a checkpoint against the labels it was trained on.
+    pub fn read_scales_tsv(text: &str) -> anyhow::Result<BTreeMap<String, f64>> {
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
+        let col = |name: &str| {
+            header
+                .iter()
+                .position(|h| *h == name)
+                .ok_or_else(|| anyhow::anyhow!("ccs alignment table is missing column '{name}'"))
+        };
+        let (source, aligned, scale) = (col("source")?, col("aligned")?, col("scale")?);
+        let mut out = BTreeMap::new();
+        for line in lines.filter(|l| !l.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let get = |i: usize| fields.get(i).copied().unwrap_or("");
+            if get(aligned) != "1" {
+                continue;
+            }
+            let value: f64 = get(scale).parse()?;
+            anyhow::ensure!(value.is_finite() && value > 0.0, "bad scale {value}");
+            out.insert(get(source).to_owned(), value);
+        }
+        Ok(out)
+    }
+}
+
+/// Multiply the CCS label of every record whose source is in `scales`. Returns the count.
+pub fn rescale_ccs_labels(
+    records: &mut [FoundationTrainingRecord],
+    provenance: &[FoundationRecordProvenance],
+    scales: &BTreeMap<String, f64>,
+) -> usize {
+    let mut rescaled = 0;
+    for (record, origin) in records.iter_mut().zip(provenance) {
+        let Some(&scale) = scales.get(&origin.source_id) else {
+            continue;
+        };
+        if let Some(ccs) = record.ccs.as_mut().filter(|v| v.is_finite()) {
+            *ccs = (f64::from(*ccs) * scale) as f32;
+            rescaled += 1;
+        }
+    }
+    rescaled
+}
+
+impl CcsSourceAlignment {
     /// `ccs_source_alignment.tsv`: one row per CCS source.
     pub fn to_tsv(&self) -> String {
         let mut out = String::from(
@@ -305,7 +348,12 @@ mod tests {
             assert_eq!(c.ccs, None);
         }
         assert_eq!(records[18].ccs, before_d);
-        assert!(fit.to_tsv().lines().count() == 5);
+        let tsv = fit.to_tsv();
+        assert_eq!(tsv.lines().count(), 5);
+        let scales = CcsSourceAlignment::read_scales_tsv(&tsv).unwrap();
+        assert_eq!(scales.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert!((scales["a"] - fit.sources["a"].scale()).abs() < 1e-6);
+        assert!(CcsSourceAlignment::read_scales_tsv("source\tscale\n").is_err());
     }
 
     #[test]
