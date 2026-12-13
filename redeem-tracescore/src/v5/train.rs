@@ -285,7 +285,6 @@ pub fn predict(stems: &[Stem], ckpt: &Path, out: &Path, batch: usize) -> Result<
     let dev = device();
     let (model, _vm) = build(Some(ckpt), &dev)?;
     std::fs::create_dir_all(out)?;
-    let mut rng = ChaCha8Rng::seed_from_u64(0);
     for s in stems {
         let t0 = Instant::now();
         let rows: Vec<(usize, usize)> = (0..s.n).map(|r| (0, r)).collect();
@@ -293,13 +292,36 @@ pub fn predict(stems: &[Stem], ckpt: &Path, out: &Path, batch: usize) -> Result<
         // Encoder pass over all rows (embeddings kept on the device).
         let mut hs = Vec::new();
         let mut l0 = Vec::new();
-        for chunk in rows.chunks(batch) {
-            let e = Enc::build(one, chunk, None, &mut rng);
-            let x = enc_tensors(&e, &dev)?;
-            let o = model.encode(&x.tok, &x.meta, &x.im, &x.scal, &x.bias)?;
-            l0.extend(model.logit0(&o.h)?.to_vec1::<f32>()?);
-            hs.push(o.h.detach());
-        }
+        let chunks: Vec<&[(usize, usize)]> = rows.chunks(batch).collect();
+        // Host batches are built by worker threads (in chunk order through per-worker channels).
+        let nw = 12usize;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut rxs = Vec::new();
+            for wkr in 0..nw {
+                let (tx, rx) = sync_channel::<Enc>(2);
+                rxs.push(rx);
+                let chunks = &chunks;
+                scope.spawn(move || {
+                    let mut rng = ChaCha8Rng::seed_from_u64(wkr as u64);
+                    for c in (wkr..chunks.len()).step_by(nw) {
+                        if tx.send(Enc::build(one, chunks[c], None, &mut rng)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            for c in 0..chunks.len() {
+                let e = rxs[c % nw].recv()?;
+                let x = enc_tensors(&e, &dev)?;
+                let o = model.encode(&x.tok, &x.meta, &x.im, &x.scal, &x.bias).with_context(|| format!("chunk {c} of {} ({} rows)", chunks.len(), e.w))?;
+                l0.extend(model.logit0(&o.h)?.to_vec1::<f32>()?);
+                hs.push(o.h.detach());
+                if c % 200 == 0 {
+                    eprintln!("predict chunk {c}/{} {:.1} s", chunks.len(), t0.elapsed().as_secs_f64());
+                }
+            }
+            Ok(())
+        })?;
         let h = Tensor::cat(&hs, 0)?;
         drop(hs);
         let mut out_rows = vec![0.0f32; s.n * (2 + EMB)];
