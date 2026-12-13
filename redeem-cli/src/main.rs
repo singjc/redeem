@@ -282,7 +282,8 @@ fn main() -> Result<()> {
                         .arg(Arg::new("epochs").long("epochs").value_parser(clap::value_parser!(usize)))
                         .arg(Arg::new("batch").long("batch").value_parser(clap::value_parser!(usize)))
                         .arg(Arg::new("lr").long("lr").value_parser(clap::value_parser!(f64)))
-                        .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64))),
+                        .arg(Arg::new("seed").long("seed").value_parser(clap::value_parser!(u64)))
+                        .arg(Arg::new("base").long("base").action(clap::ArgAction::SetTrue).help("Train the base architecture (about 13x the inference cost of the default)")),
                 )
                 .subcommand(
                     Command::new("eval")

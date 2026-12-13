@@ -35,7 +35,12 @@ fn group_batches(groups: &[u32], data: &TraceData, size: usize) -> Vec<Vec<u32>>
 }
 
 /// Normalisation statistics from a sample of training rows.
-fn fit_config(data: &TraceData, train_groups: &[u32], rng: &mut ChaCha8Rng) -> ModelConfig {
+fn fit_config(
+    data: &TraceData,
+    train_groups: &[u32],
+    base: bool,
+    rng: &mut ChaCha8Rng,
+) -> ModelConfig {
     let mut sample: Vec<u32> = train_groups
         .iter()
         .flat_map(|&g| data.groups[g as usize].iter().copied())
@@ -43,7 +48,12 @@ fn fit_config(data: &TraceData, train_groups: &[u32], rng: &mut ChaCha8Rng) -> M
     sample.shuffle(rng);
     sample.truncate(50_000);
     let b = data.batch(&sample, None, rng);
-    let mut cfg = ModelConfig::new(data.scalar_names.clone(), data.run_names.clone());
+    let (k, r) = (data.scalar_names.clone(), data.run_names.clone());
+    let mut cfg = if base {
+        ModelConfig::base(k, r)
+    } else {
+        ModelConfig::new(k, r)
+    };
     (cfg.scalar_mean, cfg.scalar_inv_std) = column_stats(&b.scalars, b.k, Some(&data.scalar_names));
     (cfg.fmeta_mean, cfg.fmeta_inv_std) = fmeta_stats(&b.fmeta);
     // Early dumps carry almost no MS1 signal. A branch trained on zeros would map real MS1 at
@@ -110,7 +120,7 @@ pub fn train(
         t0.elapsed().as_secs_f64()
     );
 
-    let cfg = fit_config(&data, train_groups, &mut rng);
+    let cfg = fit_config(&data, train_groups, tc.base, &mut rng);
     let varmap = VarMap::new();
     let model = TraceScoreModel::new(cfg.clone(), VarBuilder::from_varmap(&varmap, DTYPE, device))?;
     log::info!("model parameters: {}", parameter_count(&varmap));

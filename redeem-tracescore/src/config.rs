@@ -16,6 +16,9 @@ pub struct ModelConfig {
     pub conv_channels: usize,
     /// Convolution kernel width (odd).
     pub kernel: usize,
+    /// Stride of the second fragment convolution (2 halves the RT bins before the projection).
+    #[serde(default = "one_usize")]
+    pub conv_stride: usize,
     /// Channels of the MS1 convolution.
     pub ms1_channels: usize,
     /// Width of the MS1 and scalar context representations.
@@ -46,21 +49,27 @@ fn one() -> f32 {
     1.0
 }
 
+fn one_usize() -> usize {
+    1
+}
+
 impl ModelConfig {
-    /// Default architecture for `k` scalars and `r` run descriptors, identity normalisation.
+    /// Default (small) architecture, identity normalisation. About 1 M multiply-adds per window,
+    /// so OpenDIA can score every candidate window on the CPU.
     pub fn new(scalar_names: Vec<String>, run_names: Vec<String>) -> Self {
         let k = scalar_names.len();
         let r = run_names.len();
         Self {
-            d_model: 192,
-            ff: 512,
-            blocks: 2,
-            conv_channels: 32,
+            d_model: 64,
+            ff: 128,
+            blocks: 1,
+            conv_channels: 16,
             kernel: 5,
-            ms1_channels: 16,
-            context: 64,
-            head: 64,
-            embedding: 32,
+            conv_stride: 2,
+            ms1_channels: 8,
+            context: 32,
+            head: 32,
+            embedding: 8,
             scalar_names,
             run_names,
             scalar_mean: vec![0.0; k],
@@ -71,6 +80,27 @@ impl ModelConfig {
             fmeta_inv_std: vec![1.0; crate::FMETA],
             ms1_scale: 1.0,
         }
+    }
+
+    /// Base architecture (about 13 M multiply-adds per window): 192 wide, 2 attention blocks.
+    pub fn base(scalar_names: Vec<String>, run_names: Vec<String>) -> Self {
+        Self {
+            d_model: 192,
+            ff: 512,
+            blocks: 2,
+            conv_channels: 32,
+            conv_stride: 1,
+            ms1_channels: 16,
+            context: 64,
+            head: 64,
+            embedding: 32,
+            ..Self::new(scalar_names, run_names)
+        }
+    }
+
+    /// RT bins after the second fragment convolution.
+    pub fn conv_bins(&self) -> usize {
+        (crate::RT_BINS + 2 * (self.kernel / 2) - self.kernel) / self.conv_stride + 1
     }
 
     pub fn scalars(&self) -> usize {
@@ -108,6 +138,9 @@ pub struct TrainConfig {
     /// Stop after this many epochs without a better validation AUC.
     pub patience: usize,
     pub seed: u64,
+    /// Train the base architecture instead of the small default.
+    #[serde(default)]
+    pub base: bool,
 }
 
 impl Default for TrainConfig {
@@ -124,6 +157,7 @@ impl Default for TrainConfig {
             validation_share: 0.05,
             patience: 4,
             seed: 1,
+            base: false,
         }
     }
 }

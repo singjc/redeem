@@ -24,6 +24,7 @@ pub fn run(m: &ArgMatches) -> Result<()> {
     if let Some(&v) = m.get_one::<u64>("seed") {
         tc.seed = v;
     }
+    tc.base = m.get_flag("base");
     let out = m.get_one::<PathBuf>("out").expect("required");
     let device = redeem_tracescore::model::device();
     log::info!("device {device:?}, {} runs in the manifests", entries.len());

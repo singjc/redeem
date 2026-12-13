@@ -12,7 +12,7 @@ pub struct FragmentEncoder {
     pub conv2: Conv1d,
     pub proj: Linear,
     pub meta: Linear,
-    channels: usize,
+    width: usize,
 }
 
 impl FragmentEncoder {
@@ -24,10 +24,19 @@ impl FragmentEncoder {
         };
         Ok(Self {
             conv1: conv1d(IM_BINS, c, cfg.kernel, conv, vb.pp("conv1"))?,
-            conv2: conv1d(c, c, cfg.kernel, conv, vb.pp("conv2"))?,
-            proj: linear(c * RT_BINS, cfg.d_model, vb.pp("proj"))?,
+            conv2: conv1d(
+                c,
+                c,
+                cfg.kernel,
+                Conv1dConfig {
+                    stride: cfg.conv_stride,
+                    ..conv
+                },
+                vb.pp("conv2"),
+            )?,
+            proj: linear(c * cfg.conv_bins(), cfg.d_model, vb.pp("proj"))?,
             meta: linear(FMETA, cfg.d_model, vb.pp("meta"))?,
-            channels: c,
+            width: c * cfg.conv_bins(),
         })
     }
 
@@ -40,7 +49,7 @@ impl FragmentEncoder {
                 .reshape((b * FRAGMENTS, IM_BINS, RT_BINS))?;
         let x = self.conv1.forward(&x)?.gelu_erf()?;
         let x = self.conv2.forward(&x)?.gelu_erf()?;
-        let x = x.reshape((b, FRAGMENTS, self.channels * RT_BINS))?;
+        let x = x.reshape((b, FRAGMENTS, self.width))?;
         self.proj.forward(&x)? + self.meta.forward(fmeta)?
     }
 }

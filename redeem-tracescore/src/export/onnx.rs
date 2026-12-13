@@ -96,6 +96,13 @@ impl Emitter {
         ops::conv1d(&mut self.g, x, &w, Some(&b), [pad, pad], [1], &o)
     }
 
+    fn conv1d_strided(&mut self, x: Value, prefix: &str, pad: i64, stride: i64) -> R<Value> {
+        let w = self.weight(&format!("{prefix}.weight"))?;
+        let b = self.weight(&format!("{prefix}.bias"))?;
+        let o = self.name(prefix);
+        ops::conv1d(&mut self.g, x, &w, Some(&b), [pad, pad], [stride], &o)
+    }
+
     fn gelu(&mut self, x: Value) -> R<Value> {
         let o = self.name("gelu");
         ops::gelu_erf(&mut self.g, x, &o)
@@ -225,11 +232,15 @@ pub fn build_graph(
     let x = e.reshape(x, &[-1, IM_BINS as i64, RT_BINS as i64], None)?;
     let x = e.conv1d(x, "encoder.conv1", pad)?;
     let x = e.gelu(x)?;
-    let x = e.conv1d(x, "encoder.conv2", pad)?;
+    let x = e.conv1d_strided(x, "encoder.conv2", pad, cfg.conv_stride as i64)?;
     let x = e.gelu(x)?;
     let x = e.reshape(
         x,
-        &[-1, FRAGMENTS as i64, (cfg.conv_channels * RT_BINS) as i64],
+        &[
+            -1,
+            FRAGMENTS as i64,
+            (cfg.conv_channels * cfg.conv_bins()) as i64,
+        ],
         None,
     )?;
     let x = e.linear_nd(x, "encoder.proj")?;
