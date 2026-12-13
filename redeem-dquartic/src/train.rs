@@ -21,9 +21,9 @@ use crate::window::{pair, Params, Query, Sample};
 
 #[derive(clap::Args, Debug, serde::Serialize)]
 pub struct TrainArgs {
-    /// Run store of a narrow-window DIA run.
-    #[arg(long)]
-    pub store: PathBuf,
+    /// Run stores of narrow-window DIA runs (comma-separated); every query is used in each.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub store: Vec<PathBuf>,
     /// TSV with columns precursor_id, mz, charge, rt (seconds), e.g. 1% FDR identifications.
     #[arg(long)]
     pub queries: PathBuf,
@@ -96,7 +96,8 @@ fn fnv(s: &str) -> u64 {
 /// Builds collated CPU batches on a background thread, a few batches ahead.
 #[derive(Clone)]
 struct Loader {
-    run: Arc<Run>,
+    /// Item `i` is query `i % queries.len()` in run `i / queries.len()`.
+    runs: Arc<Vec<Run>>,
     queries: Arc<Vec<Query>>,
     merges: Vec<usize>,
     params: Params,
@@ -116,7 +117,8 @@ impl Loader {
                     .filter_map(|&i| {
                         let h = (i as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
                         let merge = l.merges[h as usize % l.merges.len()];
-                        pair(&l.run, &l.queries[i], &l.params, merge).filter(|s| !s.ms2.mz.is_empty())
+                        let (run, q) = (&l.runs[i / l.queries.len()], &l.queries[i % l.queries.len()]);
+                        pair(run, q, &l.params, merge).filter(|s| !s.ms2.mz.is_empty())
                     })
                     .collect();
                 if samples.is_empty() {
@@ -217,7 +219,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     let dev = if a.device == "cpu" { Device::Cpu } else { Device::new_cuda(a.device.parse()?)? };
     std::fs::create_dir_all(&a.out)?;
     let t = Instant::now();
-    let run = Arc::new(Run::load(&a.store)?);
+    let runs: Vec<Run> = a.store.iter().map(|p| Run::load(p)).collect::<Result<_>>()?;
     let queries: Vec<Query> = csv::ReaderBuilder::new()
         .delimiter(b'\t')
         .from_path(&a.queries)?
@@ -228,10 +230,13 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         let peptide = q.precursor_id.split('/').next().unwrap_or("");
         (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
     };
+    // Validation items are ordered run by run, so `--val-max` draws from the first store.
+    let nq = queries.len();
     let (val_idx, train_idx): (Vec<usize>, Vec<usize>) =
-        (0..queries.len()).partition(|&i| is_val(&queries[i]));
+        (0..runs.len() * nq).partition(|&i| is_val(&queries[i % nq]));
     eprintln!(
-        "loaded store, {} train / {} val precursors ({:.1}s)",
+        "loaded {} store(s), {} train / {} val items ({:.1}s)",
+        runs.len(),
         train_idx.len(),
         val_idx.len(),
         t.elapsed().as_secs_f64()
@@ -249,7 +254,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
 
     let loader = Loader {
-        run,
+        runs: Arc::new(runs),
         queries: Arc::new(queries),
         merges: a.merge.clone(),
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
