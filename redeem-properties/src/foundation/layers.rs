@@ -148,17 +148,19 @@ impl Module for InstrumentContextEmbedding {
 pub const INSTRUMENT_CONTEXT_TABLE_SUFFIXES: [&str; 2] =
     ["context.instrument", "instrument_embedding"];
 
-/// Which instrument contexts a checkpoint's factorized instrument tables were trained on.
+/// Which instrument contexts each of a checkpoint's factorized instrument tables was trained on.
 ///
 /// Context base rows ([`InstrumentContextEmbedding`]) are zero-initialised and receive gradient
 /// only from records carrying that context (directly or through context dropout), so a context
-/// is trained when its base row is non-zero in any factorized table. Returns `None` when no
-/// factorized table is present. Feed the result to
-/// [`FoundationInstrumentContextSpec::trained_inference_ids`].
+/// is trained in a table when its base row there is non-zero. Tables train separately (e.g. an
+/// RT-only context reaches the encoder's table but not the MS2 specialist's), so flags are kept
+/// per table, as `(table base name, flags)` in name order. Tables with no trained row are unused
+/// by the model and are left out. Returns `None` when no factorized table is present. Feed the
+/// flags to [`FoundationInstrumentContextSpec::trained_inference_ids_per_table`].
 pub fn trained_instrument_contexts(
     tensors: &std::collections::HashMap<String, Tensor>,
     vocab_size: usize,
-) -> Result<Option<Vec<bool>>> {
+) -> Result<Option<Vec<(String, Vec<bool>)>>> {
     let bases: std::collections::BTreeSet<String> = tensors
         .keys()
         .filter_map(|name| {
@@ -167,7 +169,10 @@ pub fn trained_instrument_contexts(
             k.parse::<usize>().ok().map(|_| base.to_owned())
         })
         .collect();
-    let mut trained: Option<Vec<bool>> = None;
+    if bases.is_empty() {
+        return Ok(None);
+    }
+    let mut tables = Vec::new();
     for base in &bases {
         let table = [format!("{base}.weight"), base.clone()]
             .into_iter()
@@ -181,17 +186,19 @@ pub fn trained_instrument_contexts(
                 "instrument table `{base}` has {rows} rows, expected {vocab_size}"
             )));
         }
-        let used = table
+        let flags: Vec<bool> = table
             .to_dtype(DType::F32)?
             .abs()?
             .sum(1)?
-            .to_vec1::<f32>()?;
-        let flags = trained.get_or_insert_with(|| vec![false; vocab_size]);
-        for (flag, value) in flags.iter_mut().zip(used) {
-            *flag |= value > 0.0;
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(|v| v > 0.0)
+            .collect();
+        if flags.iter().any(|&t| t) {
+            tables.push((base.clone(), flags));
         }
     }
-    Ok(trained)
+    Ok(Some(tables))
 }
 
 /// Collapse factorized instrument-context tables into their plain base tables.

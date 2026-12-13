@@ -6,15 +6,17 @@
 //! vocabulary, but training only reaches the contexts (and component values) its corpus carries.
 //! A context whose instrument model was never trained, such as one only held-out datasets use,
 //! would embed that model's random initial factor row. Trained contexts are read from the
-//! checkpoint itself (non-zero context base rows, see `trained_instrument_contexts`), and
-//! `model.peptide.instrument_context.inference_ids` is rewritten so every context a caller names
-//! resolves to its nearest ancestor whose components are all trained (see
-//! `FoundationInstrumentContextSpec::trained_inference_ids`). Corpus-driven training and
+//! checkpoint itself, per instrument table (non-zero context base rows, see
+//! `trained_instrument_contexts`), and `model.peptide.instrument_context.inference_ids` is
+//! rewritten so every context a caller names resolves to its nearest ancestor whose components
+//! are all trained in every table (see
+//! `FoundationInstrumentContextSpec::trained_inference_ids_per_table`). Corpus-driven training and
 //! scoring read context ids directly and are unaffected; caller-named contexts
 //! (`PredictionInput`) and exported name-indexed tables follow `inference_ids`.
 //!
 //! OUT_DIR gets the rewritten `metadata.yaml`, `model.safetensors` (hard link, else copy) and
-//! `context_fallback.tsv` (one row per context: trained flag, old and new inference context).
+//! `context_fallback.tsv` (one row per context: trained flag per table in name order, old and
+//! new inference context).
 
 use anyhow::{Context, Result};
 use candle_core::Device;
@@ -59,11 +61,16 @@ fn main() -> Result<()> {
     let weights = input.join("model.safetensors");
     let tensors = candle_core::safetensors::load(&weights, &Device::Cpu)
         .with_context(|| format!("load {}", weights.display()))?;
-    let trained = trained_instrument_contexts(&tensors, spec.len())?
+    let tables = trained_instrument_contexts(&tensors, spec.len())?
         .context("checkpoint has no factorized instrument-context table")?;
     drop(tensors);
+    anyhow::ensure!(
+        !tables.is_empty(),
+        "no instrument-context table was trained"
+    );
+    let flags: Vec<Vec<bool>> = tables.iter().map(|(_, t)| t.clone()).collect();
     let fallback = spec
-        .trained_inference_ids(&trained)
+        .trained_inference_ids_per_table(&flags)
         .map_err(anyhow::Error::msg)?;
 
     let name = |id: u32| {
@@ -72,17 +79,18 @@ fn main() -> Result<()> {
             .cloned()
             .unwrap_or_else(|| id.to_string())
     };
-    let mut report =
-        String::from("id\tkey\ttrained\tinference_id\tinference_key\tfallback_id\tfallback_key\n");
+    let mut report = String::from(
+        "id\tkey\ttrained_per_table\tinference_id\tinference_key\tfallback_id\tfallback_key\n",
+    );
     let mut changed = 0usize;
     for (i, &new) in fallback.iter().enumerate() {
         let old = spec.inference_id(i as u32);
         changed += usize::from(old != new);
+        let per_table: String = flags.iter().map(|t| if t[i] { '1' } else { '0' }).collect();
         writeln!(
             report,
-            "{i}\t{}\t{}\t{old}\t{}\t{new}\t{}",
+            "{i}\t{}\t{per_table}\t{old}\t{}\t{new}\t{}",
             name(i as u32),
-            u8::from(trained[i]),
             name(old),
             name(new)
         )?;
@@ -99,10 +107,16 @@ fn main() -> Result<()> {
         std::fs::copy(&weights, &target)
             .with_context(|| format!("copy {} to {}", weights.display(), target.display()))?;
     }
+    for (table, trained) in &tables {
+        println!(
+            "table={table} trained_contexts={}",
+            trained.iter().filter(|&&t| t).count()
+        );
+    }
     println!(
-        "contexts={} trained={} remapped={changed} out={}",
+        "contexts={} tables={} remapped={changed} out={}",
         spec.len(),
-        trained.iter().filter(|&&t| t).count(),
+        tables.len(),
         out.display()
     );
     Ok(())
