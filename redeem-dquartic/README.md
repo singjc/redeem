@@ -74,6 +74,10 @@ prediction, cosine schedule, deterministic DDIM from noise at inference). The no
 inputs start at zero, so `--init` from a deterministic checkpoint starts from that model.
 `deconvolve --samples N` averages N samples and reports their spread per peak as
 `ms2_share_sd` (an uncertainty; 0 for deterministic models); `--steps` overrides the DDIM steps.
+Result (Astral 01+02, peptide target, 4 epochs, same validation): deterministic 0.648; diffusion
+sampled in 1 step 0.666, 8 steps 0.547, mean of 8 samples at 8 steps 0.631. The shares are
+nearly unimodal, so samples scatter around the posterior mean and extra steps only add
+variance: use `--steps 1` for point estimates, and samples only for `ms2_share_sd`.
 
 ## Dashboards (Trackio)
 
