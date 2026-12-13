@@ -168,6 +168,9 @@ struct Metrics {
     cosine: f64,
     cosine_raw: f64,
     cosine_match: f64,
+    /// Library rule on the wide window: share 1 for tracks whose XIC has cosine >= 0.8 to the summed
+    /// library-matched tracks (the --peptide-target rule, without narrow-window data).
+    cosine_lib: f64,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -188,6 +191,7 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64) -> Res
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let y: Vec<Vec<Vec<f32>>> = b.target.to_vec3()?;
         let mask: Vec<Vec<f32>> = b.ms2_mask.to_vec2()?;
+        let lib: Vec<Vec<f32>> = b.ms2_lib.to_vec2()?;
         let (_, own, other) = elution(&b)?;
         let heur: Vec<Vec<f32>> = sigmoid(&((own - other)? * 20.0)?)?.squeeze(2)?.to_vec2()?;
         for s in 0..x.len() {
@@ -210,6 +214,13 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64) -> Res
             m.cosine += cosine(&pred, &own);
             m.cosine_raw += cosine(&raw, &own);
             m.cosine_match += cosine(&matched, &own);
+            let xic = |k: usize| x[s][k].iter().map(|v| v.exp_m1() as f64).collect::<Vec<f64>>();
+            let mut reference = vec![0.0; x[s].first().map_or(0, |r| r.len())];
+            for k in (0..n).filter(|&k| lib[s][k] > 0.0) {
+                reference.iter_mut().zip(xic(k)).for_each(|(r, v)| *r += v);
+            }
+            let rule: Vec<f64> = (0..n).map(|k| if cosine(&xic(k), &reference) >= 0.8 { raw[k] } else { 0.0 }).collect();
+            m.cosine_lib += cosine(&rule, &own);
             samples += 1;
         }
     }
@@ -219,6 +230,7 @@ fn evaluate(model: &DeconvModel, val: &[Batch], dev: &Device, power: f64) -> Res
     m.cosine /= samples.max(1) as f64;
     m.cosine_raw /= samples.max(1) as f64;
     m.cosine_match /= samples.max(1) as f64;
+    m.cosine_lib /= samples.max(1) as f64;
     Ok(m)
 }
 
@@ -282,22 +294,23 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
-    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds")?;
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds\tcosine_lib")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
         eprintln!(
-            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%, match {:.1}%), cosine {:.3} (raw {:.3}, match {:.3}) [{secs:.0}s]",
+            "epoch {epoch}: val loss {:.4}, misassigned {:.1}% (raw {:.1}%, match {:.1}%), cosine {:.3} (raw {:.3}, match {:.3}, lib rule {:.3}) [{secs:.0}s]",
             m.loss,
             100.0 * m.misassigned,
             100.0 * m.misassigned_raw,
             100.0 * m.misassigned_match,
             m.cosine,
             m.cosine_raw,
-            m.cosine_match
+            m.cosine_match,
+            m.cosine_lib
         );
         writeln!(
             log,
-            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}",
-            m.loss, m.misassigned, m.misassigned_raw, m.misassigned_match, m.cosine, m.cosine_raw, m.cosine_match
+            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{secs:.1}\t{:.5}",
+            m.loss, m.misassigned, m.misassigned_raw, m.misassigned_match, m.cosine, m.cosine_raw, m.cosine_match, m.cosine_lib
         )?;
         Ok(())
     };
