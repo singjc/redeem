@@ -644,8 +644,8 @@ pub fn train_foundation_model(
         let rescaled = alignment.apply(&mut corpus.records, &corpus.provenance);
         for (source, fit) in alignment.sources.iter().filter(|(_, f)| f.aligned || f.duplicate_records > 0) {
             eprintln!(
-                "foundation_ccs_alignment source={source} train_ccs={} duplicates_dropped={} shared={} scale={:.6}",
-                fit.train_ccs_records, fit.duplicate_records, fit.shared_identities, fit.scale()
+                "foundation_ccs_alignment source={source} group={} train_ccs={} duplicates_dropped={} shared={} scale={:.6}",
+                fit.group, fit.train_ccs_records, fit.duplicate_records, fit.shared_identities, fit.scale()
             );
         }
         eprintln!(

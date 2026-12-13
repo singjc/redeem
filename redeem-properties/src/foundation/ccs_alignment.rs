@@ -8,9 +8,11 @@
 //! [`fit_ccs_source_alignment`] works on TRAIN records only:
 //! 1. Exact duplicates: when a later source (configuration order) carries the same CCS value as
 //!    an earlier source for the same identity, the later record's CCS label is dropped.
-//! 2. Scale: per source and identity the mean log CCS; then alternating medians fit
-//!    `log ccs[s, i] = offset[s] + identity[i]` over identities seen in at least two sources.
-//!    Sources with fewer than `min_shared_identities` shared identities keep offset 0.
+//!    A source that republishes at least half of another's labels joins its alignment group
+//!    (they are one measurement frame and share an offset).
+//! 2. Scale: per group and identity the mean log CCS; then alternating medians (median polish)
+//!    fit `log ccs[g, i] = offset[g] + identity[i]` over identities seen in at least two groups.
+//!    Groups with fewer than `min_shared_identities` shared identities keep offset 0.
 //! 3. Anchor: offsets are centred on their TRAIN-record-weighted mean over aligned sources, so
 //!    the corpus-wide mean log CCS of those sources is unchanged.
 //!
@@ -34,7 +36,10 @@ pub struct CcsSourceFit {
     pub train_ccs_records: usize,
     /// TRAIN CCS labels dropped as exact duplicates of an earlier source.
     pub duplicate_records: usize,
-    /// Identities this source shares with another source (after duplicate removal).
+    /// Alignment group: the first source (configuration order) of the sources this one shares
+    /// an offset with (itself unless it republishes, or is republished by, another source).
+    pub group: String,
+    /// Identities the source's group shares with other groups (after duplicate removal).
     pub shared_identities: usize,
     /// Fitted log offset (0 when not aligned). Labels are divided by `exp(offset)`.
     pub offset: f64,
@@ -93,11 +98,12 @@ pub fn fit_ccs_source_alignment(
     indices.sort_unstable();
 
     let mut sources: BTreeMap<String, CcsSourceFit> = BTreeMap::new();
-    // identity -> [(source index in config order, CCS bits)] of the sources kept so far.
+    // identity -> [(source slot in config order, CCS bits)] of the labels kept so far.
     let mut kept_values: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
     let mut duplicate_indices = Vec::new();
-    // (identity, source) -> (sum log ccs, count)
-    let mut cells: BTreeMap<(String, usize), (f64, usize)> = BTreeMap::new();
+    // (later slot, earlier slot) -> duplicate labels.
+    let mut duplicate_pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut kept: Vec<(usize, String, f64)> = Vec::new();
     let mut source_names: Vec<String> = Vec::new();
     let mut source_slot: HashMap<String, usize> = HashMap::new();
     for &i in &indices {
@@ -111,77 +117,106 @@ pub fn fit_ccs_source_alignment(
         fit.train_ccs_records += 1;
         let identity = peptidoform_charge_key(&records[i]);
         let values = kept_values.entry(identity.clone()).or_default();
-        if values
+        if let Some(&(earlier, _)) = values
             .iter()
-            .any(|&(other, bits)| other < slot && bits == ccs.to_bits())
+            .find(|&&(other, bits)| other < slot && bits == ccs.to_bits())
         {
             fit.duplicate_records += 1;
             duplicate_indices.push(i);
+            *duplicate_pairs.entry((slot, earlier)).or_default() += 1;
             continue;
         }
         values.push((slot, ccs.to_bits()));
-        let cell = cells.entry((identity, slot)).or_insert((0.0, 0));
-        cell.0 += f64::from(ccs).ln();
+        kept.push((slot, identity, f64::from(ccs).ln()));
+    }
+    drop(kept_values);
+
+    // A source republishing at least half of another's labels is the same measurement frame:
+    // the two share one offset (otherwise their disjoint remaining identities would split them).
+    let n = source_names.len();
+    let records_of = |slot: usize| sources[&source_names[slot]].train_ccs_records;
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(group: &mut [usize], mut g: usize) -> usize {
+        while group[g] != g {
+            group[g] = group[group[g]];
+            g = group[g];
+        }
+        g
+    }
+    for (&(later, earlier), &count) in &duplicate_pairs {
+        if 2 * count >= records_of(later).min(records_of(earlier)) {
+            let (a, b) = (root(&mut group, later), root(&mut group, earlier));
+            group[a.max(b)] = a.min(b);
+        }
+    }
+    let group: Vec<usize> = (0..n).map(|s| root(&mut group, s)).collect();
+
+    // (identity, group) -> (sum log ccs, count); identities observed in at least two groups.
+    let mut cells: BTreeMap<(String, usize), (f64, usize)> = BTreeMap::new();
+    for (slot, identity, log_ccs) in kept {
+        let cell = cells.entry((identity, group[slot])).or_insert((0.0, 0));
+        cell.0 += log_ccs;
         cell.1 += 1;
     }
-
-    // Identities observed in at least two sources.
     let mut by_identity: BTreeMap<&str, Vec<(usize, f64)>> = BTreeMap::new();
-    for ((identity, slot), (sum, count)) in &cells {
+    for ((identity, g), (sum, count)) in &cells {
         by_identity
             .entry(identity.as_str())
             .or_default()
-            .push((*slot, sum / *count as f64));
+            .push((*g, sum / *count as f64));
     }
     by_identity.retain(|_, obs| obs.len() >= 2);
-    let mut shared = vec![0usize; source_names.len()];
+    let mut shared = vec![0usize; n];
     for obs in by_identity.values() {
-        for &(slot, _) in obs {
-            shared[slot] += 1;
+        for &(g, _) in obs {
+            shared[g] += 1;
         }
     }
-    let aligned: Vec<bool> = shared.iter().map(|&n| n >= min_shared_identities).collect();
+    let aligned: Vec<bool> = (0..n)
+        .map(|g| group[g] == g && shared[g] >= min_shared_identities)
+        .collect();
+    let mut weight = vec![0f64; n];
+    for s in 0..n {
+        weight[group[s]] += records_of(s) as f64;
+    }
 
-    let mut offset = vec![0f64; source_names.len()];
+    let mut offset = vec![0f64; n];
     for _ in 0..ITERATIONS {
-        let mut residuals: Vec<Vec<f64>> = vec![Vec::new(); source_names.len()];
+        let mut residuals: Vec<Vec<f64>> = vec![Vec::new(); n];
         for obs in by_identity.values() {
-            let mut centred: Vec<f64> = obs.iter().map(|&(s, v)| v - offset[s]).collect();
+            let mut centred: Vec<f64> = obs.iter().map(|&(g, v)| v - offset[g]).collect();
             let level = median(&mut centred);
-            for &(s, v) in obs {
-                if aligned[s] {
-                    residuals[s].push(v - level);
+            for &(g, v) in obs {
+                if aligned[g] {
+                    residuals[g].push(v - level);
                 }
             }
         }
-        for (s, r) in residuals.iter_mut().enumerate() {
-            if aligned[s] {
-                offset[s] = median(r);
+        for (g, r) in residuals.iter_mut().enumerate() {
+            if aligned[g] {
+                offset[g] = median(r);
             }
         }
-        // Anchor on the TRAIN-record-weighted mean offset of the aligned sources.
-        let (mut num, mut den) = (0.0, 0.0);
-        for (s, name) in source_names.iter().enumerate() {
-            if aligned[s] {
-                let w = sources[name].train_ccs_records as f64;
-                num += w * offset[s];
-                den += w;
-            }
-        }
+        // Anchor on the TRAIN-record-weighted mean offset of the aligned groups.
+        let (num, den) = (0..n)
+            .filter(|&g| aligned[g])
+            .fold((0.0, 0.0), |(a, b), g| {
+                (a + weight[g] * offset[g], b + weight[g])
+            });
         if den > 0.0 {
             let anchor = num / den;
-            for (s, o) in offset.iter_mut().enumerate() {
-                if aligned[s] {
-                    *o -= anchor;
-                }
+            for g in (0..n).filter(|&g| aligned[g]) {
+                offset[g] -= anchor;
             }
         }
     }
     for (s, name) in source_names.iter().enumerate() {
+        let g = group[s];
         let fit = sources.get_mut(name).expect("source fit");
-        fit.shared_identities = shared[s];
-        fit.aligned = aligned[s];
-        fit.offset = offset[s];
+        fit.group = source_names[g].clone();
+        fit.shared_identities = shared[g];
+        fit.aligned = aligned[g];
+        fit.offset = offset[g];
     }
     CcsSourceAlignment {
         sources,
@@ -264,12 +299,13 @@ impl CcsSourceAlignment {
     /// `ccs_source_alignment.tsv`: one row per CCS source.
     pub fn to_tsv(&self) -> String {
         let mut out = String::from(
-            "source\ttrain_ccs_records\tduplicate_records\tshared_identities\taligned\toffset_pct\tscale\n",
+            "source\tgroup\ttrain_ccs_records\tduplicate_records\tshared_identities\taligned\toffset_pct\tscale\n",
         );
         for (name, fit) in &self.sources {
             let _ = writeln!(
                 out,
-                "{name}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}",
+                "{name}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}",
+                fit.group,
                 fit.train_ccs_records,
                 fit.duplicate_records,
                 fit.shared_identities,
@@ -332,12 +368,14 @@ mod tests {
 
         assert_eq!(fit.sources["c"].duplicate_records, 6);
         assert_eq!(fit.duplicate_records(), 6);
+        assert_eq!(fit.sources["c"].group, "a");
+        assert_eq!(fit.sources["b"].group, "b");
         assert!(fit.sources["a"].aligned && fit.sources["b"].aligned);
         assert!(!fit.sources["d"].aligned, "one shared identity");
-        // a and b have equal record counts, so the anchor sits halfway: a +0.5%, b -0.5%.
+        // The anchor weights groups by TRAIN CCS records: a+c (12) against b (6).
         let (oa, ob) = (fit.sources["a"].offset, fit.sources["b"].offset);
         assert!((oa - ob - (1.02f64 / 1.01).ln()).abs() < 1e-6, "{oa} {ob}");
-        assert!((oa + ob).abs() < 1e-9);
+        assert!((2.0 * oa + ob).abs() < 1e-9);
 
         let before_d = records[18].ccs;
         let rescaled = fit.apply(&mut records, &provenance);
@@ -351,7 +389,8 @@ mod tests {
         let tsv = fit.to_tsv();
         assert_eq!(tsv.lines().count(), 5);
         let scales = CcsSourceAlignment::read_scales_tsv(&tsv).unwrap();
-        assert_eq!(scales.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(scales.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(scales["c"], scales["a"], "c republishes a: one frame");
         assert!((scales["a"] - fit.sources["a"].scale()).abs() < 1e-6);
         assert!(CcsSourceAlignment::read_scales_tsv("source\tscale\n").is_err());
     }
