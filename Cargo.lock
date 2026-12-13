@@ -4030,6 +4030,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow",
+ "base64 0.22.1",
  "candle-core 0.8.4",
  "candle-nn 0.8.4",
  "clap",

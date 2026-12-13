@@ -287,34 +287,49 @@ pub fn matched(peaks: &[(f32, f32)], mz: f32, ppm: f32) -> f32 {
     peaks[i..].iter().take_while(|p| p.0 <= mz + tol).map(|p| p.1).fold(0.0, f32::max)
 }
 
+/// Cosine `[track]` of each row of `rows` (`[track, cycle]`, T cycles) to the summed rows of the
+/// library-matched tracks (`is_lib`); None if those carry no signal.
+fn library_coelution(rows: &[f32], t: usize, is_lib: &[bool]) -> Option<Vec<f32>> {
+    let mut reference = vec![0f32; t];
+    for (row, _) in rows.chunks(t).zip(is_lib).filter(|(_, &l)| l) {
+        reference.iter_mut().zip(row).for_each(|(r, x)| *r += x);
+    }
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let rn = norm(&reference);
+    (rn > 0.0).then(|| {
+        rows.chunks(t)
+            .map(|row| row.iter().zip(&reference).map(|(a, b)| a * b).sum::<f32>() / (norm(row) * rn).max(1e-12))
+            .collect()
+    })
+}
+
+fn library_tracks(s: &crate::window::Sample) -> Vec<bool> {
+    s.ms2.mz.iter().map(|&m| matched(&s.library, m, 20.0) > 0.0).collect()
+}
+
 /// Narrows a pair target to the peptide: the narrow window holds other co-isolated ions and
 /// background too (the peptide's top fragments are ~8 % of its intensity). The reference XIC is
 /// the summed own-window signal of library-matched tracks; tracks whose own-window XIC has cosine
 /// below `min_cos` to it get target 0. Returns false (drop the sample) unless at least 4 matched
 /// tracks co-elute with the reference, i.e. the peptide is actually there at the query RT.
 pub fn peptide_target(s: &mut crate::window::Sample, min_cos: f32) -> bool {
-    let t = s.rt.len();
     let own: Vec<f32> = s.ms2.int.iter().zip(&s.ms2_target).map(|(i, y)| i * y).collect();
-    let is_lib: Vec<bool> = s.ms2.mz.iter().map(|&m| matched(&s.library, m, 20.0) > 0.0).collect();
-    let mut reference = vec![0f32; t];
-    for (row, _) in own.chunks(t).zip(&is_lib).filter(|(_, &l)| l) {
-        reference.iter_mut().zip(row).for_each(|(r, x)| *r += x);
-    }
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let rn = norm(&reference);
-    if rn == 0.0 {
-        return false;
-    }
-    let mut hits = 0;
-    for ((row, target), &l) in own.chunks(t).zip(s.ms2_target.chunks_mut(t)).zip(&is_lib) {
-        let cos = row.iter().zip(&reference).map(|(a, b)| a * b).sum::<f32>() / (norm(row) * rn).max(1e-12);
-        if cos < min_cos {
+    let is_lib = library_tracks(s);
+    let Some(cos) = library_coelution(&own, s.rt.len(), &is_lib) else { return false };
+    for (target, &c) in s.ms2_target.chunks_mut(s.rt.len()).zip(&cos) {
+        if c < min_cos {
             target.fill(0.0);
-        } else if l {
-            hits += 1;
         }
     }
-    hits >= 4
+    cos.iter().zip(&is_lib).filter(|(&c, &l)| l && c >= min_cos).count() >= 4
+}
+
+/// Library-matched MS2 tracks of the window as acquired that co-elute (cosine >= `min_cos`) with
+/// their summed XIC: the inference-time presence check (no narrow-window data needed).
+pub fn coeluting_fragments(s: &crate::window::Sample, min_cos: f32) -> usize {
+    let is_lib = library_tracks(s);
+    library_coelution(&s.ms2.int, s.rt.len(), &is_lib)
+        .map_or(0, |cos| cos.iter().zip(&is_lib).filter(|(&c, &l)| l && c >= min_cos).count())
 }
 
 #[cfg(test)]

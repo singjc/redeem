@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod deconvolve;
+pub mod export;
 pub mod extract;
 pub mod library;
 pub mod model;

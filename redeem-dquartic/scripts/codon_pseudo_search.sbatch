@@ -1,0 +1,34 @@
+#!/bin/bash
+#SBATCH -t 06:00:00
+#SBATCH --mem=96G
+#SBATCH -c 32
+#SBATCH -J dquartic-search
+#SBATCH -o logs/search.%j.out
+# End to end: deconvolute a store into pseudo-spectra (model and raw baseline), search both MGFs
+# with Sage, and compare identifications. Env: STORE, QUERIES, MODEL, LIB, TAG; extra arguments
+# go to `deconvolve` (e.g. --steps 1 for diffusion models).
+set -uo pipefail
+W=/nfs/research/juan/singj/dquartic
+cd "$W"
+SAGE=/nfs/research/juan/singj/raw_reanalysis_pilot_20261204/bin/sage-v0.15.0-beta.1/sage
+FASTA=${FASTA:-/nfs/research/juan/singj/opendia/proteobench-astral-entrapment/fasta/ProteoBenchFASTA_Entrapment_Human_with_contaminants_entrapment_pep_100k_randomly_sampled.fasta}
+OUT=runs/search_${TAG:-$SLURM_JOB_ID}
+mkdir -p "$OUT"
+for mode in model raw; do
+  extra=(); [ $mode = raw ] && extra=(--raw)
+  bin/dquartic deconvolve --device cpu --store "$STORE" --queries "$QUERIES" --model "$MODEL" \
+    --library "$LIB" --min-coeluting 4 --out "$OUT/$mode.parquet" --mgf "$OUT/$mode.mgf" \
+    "${extra[@]}" "$@" 2>&1 | tail -2
+  # Sage: Orbitrap/Astral tolerances, trypsin, CAM fixed, Met-ox variable (as the pilot std profile).
+  cat > "$OUT/sage_$mode.json" <<EOF
+{"database": {"bucket_size": 16384, "fragment_min_mz": 150.0, "fragment_max_mz": 2000.0,
+  "enzyme": {"missed_cleavages": 2, "cleave_at": "KR", "restrict": "P"},
+  "static_mods": {"C": 57.021464}, "variable_mods": {"M": [15.9949]}, "max_variable_mods": 2,
+  "decoy_tag": "DECOY_", "generate_decoys": true, "fasta": "$FASTA"},
+ "deisotope": true, "chimera": false, "max_fragment_charge": 2, "report_psms": 1,
+ "precursor_tol": {"ppm": [-10, 10]}, "fragment_tol": {"ppm": [-20, 20]},
+ "isotope_errors": [-1, 3], "mzml_paths": ["$OUT/$mode.mgf"], "predict_rt": false}
+EOF
+  $SAGE "$OUT/sage_$mode.json" -o "$OUT/sage_$mode" --batch-size 32 2>&1 | tail -3
+done
+venv/bin/python redeem/redeem-dquartic/scripts/compare_search.py "$OUT"

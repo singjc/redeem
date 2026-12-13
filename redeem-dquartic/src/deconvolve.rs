@@ -26,6 +26,7 @@ use rayon::prelude::*;
 
 use crate::batch::{collate, is_precursor_isotope};
 use crate::extract::{item, list, Run};
+use crate::export::{write_mgf, write_mzml, Pseudo};
 use crate::library;
 use crate::model::{DeconvModel, ModelConfig};
 use crate::window::{extract, pair, Params, Query, Sample};
@@ -46,6 +47,21 @@ pub struct DeconvolveArgs {
     /// Output Parquet.
     #[arg(long)]
     pub out: PathBuf,
+    /// Baseline: skip the model and keep every peak of the window (share 1), e.g. to compare
+    /// search results with and without deconvolution.
+    #[arg(long)]
+    pub raw: bool,
+    /// Also write the pseudo-spectra as MGF (for Sage, andes, ...).
+    #[arg(long)]
+    pub mgf: Option<PathBuf>,
+    /// Also write the pseudo-spectra as mzML.
+    #[arg(long)]
+    pub mzml: Option<PathBuf>,
+    /// With --library: skip precursors with fewer library fragments co-eluting (cosine >= 0.8
+    /// with their summed XIC) in the window; ~half of the Astral queries are absent at their RT.
+    /// 4 matches the training filter; 0 keeps everything.
+    #[arg(long, default_value_t = 0)]
+    pub min_coeluting: usize,
     /// 0: windows as acquired. N: merge N narrow windows (evaluation against the narrow truth).
     #[arg(long, default_value_t = 0)]
     pub merge: usize,
@@ -88,6 +104,7 @@ struct Rows {
     id: Vec<String>,
     mz: Vec<f64>,
     charge: Vec<i32>,
+    query_rt: Vec<f64>,
     rt: Vec<Vec<f32>>,
     ms2_mz: Vec<Vec<f32>>,
     ms2_int: Vec<Vec<f32>>,
@@ -133,6 +150,9 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             s
         };
         s.library = lib.get(&q.precursor_id).cloned().unwrap_or_default();
+        if a.min_coeluting > 0 && library::coeluting_fragments(&s, 0.8) < a.min_coeluting {
+            return None;
+        }
         if let (true, Some(c)) = (a.merge > 0, a.peptide_target) {
             library::peptide_target(&mut s, c).then_some(())?;
         }
@@ -148,8 +168,11 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         }
         let b = collate(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
         let draws = if cfg.diffusion_steps > 0 { a.samples.max(1) } else { 1 };
-        let draws: Vec<Vec<Vec<Vec<f32>>>> =
-            (0..draws).map(|_| sigmoid(&model.forward(&b)?)?.to_vec3()).collect::<candle_core::Result<_>>()?;
+        let draws: Vec<Vec<Vec<Vec<f32>>>> = if a.raw {
+            vec![b.ms2.ones_like()?.to_vec3()?]
+        } else {
+            (0..draws).map(|_| sigmoid(&model.forward(&b)?)?.to_vec3()).collect::<candle_core::Result<_>>()?
+        };
         let share: Vec<Vec<Vec<f32>>> = draws[0]
             .iter()
             .enumerate()
@@ -197,6 +220,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             rows.id.push(s.query.precursor_id.clone());
             rows.mz.push(s.query.mz);
             rows.charge.push(s.query.charge);
+            rows.query_rt.push(s.query.rt);
             rows.rt.push(s.rt.clone());
             rows.ms2_mz.push(out_mz);
             rows.ms2_int.push(out_int);
@@ -221,7 +245,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         f32_list("ms1_int"),
     ]));
     let cols: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(std::mem::take(&mut rows.id))),
+        Arc::new(StringArray::from(rows.id.clone())),
         Arc::new(Float64Array::from(rows.mz.clone())),
         Arc::new(Int32Array::from(rows.charge.clone())),
         list::<Float32Type>(&rows.rt),
@@ -232,6 +256,21 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         list::<Float32Type>(&rows.ms1_mz),
         list::<Float32Type>(&rows.ms1_int),
     ];
+    let pseudo = || -> Vec<Pseudo> {
+        (0..rows.mz.len())
+            .map(|i| {
+                let mut peaks: Vec<(f32, f32)> = rows.ms2_mz[i].iter().copied().zip(rows.ms2_int[i].iter().copied()).collect();
+                peaks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                Pseudo { id: &rows.id[i], mz: rows.mz[i], charge: rows.charge[i], rt: rows.query_rt[i], peaks }
+            })
+            .collect()
+    };
+    if let Some(p) = &a.mgf {
+        write_mgf(p, &pseudo())?;
+    }
+    if let Some(p) = &a.mzml {
+        write_mzml(p, &pseudo())?;
+    }
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
     let mut w = ArrowWriter::try_new(File::create(&a.out)?, schema.clone(), Some(props))?;
     w.write(&RecordBatch::try_new(schema, cols)?)?;

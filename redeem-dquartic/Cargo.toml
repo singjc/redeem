@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 arrow = "60"
 candle-core = { version = "0.8.4", default-features = false }
 candle-nn = { version = "0.8.4", default-features = false }
