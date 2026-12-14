@@ -92,6 +92,35 @@ the order flips: deterministic 0.695 (4 epochs) vs 1-step diffusion 0.683 (6 epo
 nearly unimodal, so samples scatter around the posterior mean and extra steps only add
 variance: use `--steps 1` for point estimates, and samples only for `ms2_share_sd`.
 
+## Pretrained model, zero-shot and few-shot
+
+The production checkpoint (`runs/train_52970998`, ProteoBench Astral 15 min, 50 ng, 3
+replicates) is meant to be reused, not retrained per experiment. Unseen-dataset check:
+`scripts/codon_newdata.sbatch` fetches PXD046285 (Guzman et al. 2024: other lab, HEK, 60 min,
+100 ng; 2 Th replicates and a real 8 Th run), extracts stores and builds 57,013 queries from a
+Sage `wide_window` search of the 2 Th run. Cosine to the narrow-window truth on held-out
+peptides of that run (same split for every row):
+
+| model | cosine |
+|---|---|
+| raw window / library rule | 0.139 / 0.326 |
+| production, zero-shot | 0.723 |
+| production + 500 fine-tuning steps (`--init --max-steps 500 --lr 3e-4`, ~10 min) | 0.739 |
+| from scratch, 500 steps | 0.656 |
+| from scratch, 4 epochs on this run | FULL_SCRATCH |
+
+So zero-shot transfers across lab, gradient and load; fine-tuning needs only a few hundred
+steps on any 2 Th run of the new setup (`train --init <run>/best.safetensors --max-steps 500
+--warmup 50 --lr 3e-4`).
+
+`train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
+plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
+narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
+vs 0.648 with real pairs), but as pretraining they make fine-tuning cheap: overlay model + 500
+real steps reaches 0.642, against 0.579 for 500 steps from scratch and 0.648 for 4 full epochs.
+So a new instrument or method without 2 Th runs can be pretrained on its own DIA runs, then
+fine-tuned on one short narrow-window run.
+
 ## Dashboards (Trackio)
 
 `scripts/dquartic_trackio_sync.py` logs `steps.tsv` (train/*), `metrics.tsv` (val/*) and the
