@@ -334,6 +334,7 @@ pub fn supervised(runs: &[Run], init: &Path, out: &Path, o: &Opts, stage: &str, 
         hard: all.hard.clone(),
     };
     let (tr, va) = (split(false), split(true));
+    anyhow::ensure!(!tr.pos.is_empty() && !va.pos.is_empty() && !all.dec.is_empty(), "{stage}: no positive or decoy bags");
     eprintln!(
         "{stage}: runs {} positive bags train {} val {} decoy bags {} hard {}",
         (0..runs.len()).filter(|&r| use_run(r)).count(),
