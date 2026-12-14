@@ -63,7 +63,8 @@ pub struct Model {
     pub head_vars: VarMap,
 }
 
-pub fn build(init: Option<&Path>, dev: &Device) -> Result<Model> {
+/// `init`: checkpoint directory (tower weights; head weights too when `load_head` is set).
+pub fn build(init: Option<&Path>, load_head: bool, dev: &Device) -> Result<Model> {
     let cfg: Cfg = match init {
         Some(d) => serde_json::from_slice(&std::fs::read(d.join("model.json")).context("model.json")?)?,
         None => Cfg::default(),
@@ -74,7 +75,7 @@ pub fn build(init: Option<&Path>, dev: &Device) -> Result<Model> {
     let head = Head::new(&cfg, VarBuilder::from_varmap(&head_vars, DType::F32, dev))?;
     if let Some(d) = init {
         tower_vars.load(d.join("tower.safetensors"))?;
-        if d.join("head.safetensors").exists() {
+        if load_head {
             head_vars.load(d.join("head.safetensors"))?;
         }
     }
@@ -92,7 +93,7 @@ pub fn save(dir: &Path, m: &Model) -> Result<()> {
 /// Self-supervised tower pretraining on windows with real signal.
 pub fn ssl(runs: &[Run], out: &Path, o: &Opts) -> Result<()> {
     let dev = device();
-    let m = build(None, &dev)?;
+    let m = build(None, false, &dev)?;
     let mut opt = AdamW::new(m.tower_vars.all_vars(), ParamsAdamW { lr: o.lr, weight_decay: 0.01, ..Default::default() })?;
     let pool: Vec<(usize, usize, usize)> = runs
         .iter()
@@ -346,7 +347,8 @@ fn fold_of(stem: &Path, folds: u64) -> u64 {
 /// runs whose fold (of `folds`) differs.
 pub fn supervised(runs: &[Run], init: &Path, out: &Path, o: &Opts, stage: &str, holdout: Option<(u64, u64)>) -> Result<()> {
     let dev = device();
-    let m = build((init != Path::new("none")).then_some(init), &dev)?;
+    // Training always starts a new head (the tower stage saves an untrained one).
+    let m = build((init != Path::new("none")).then_some(init), false, &dev)?;
     let head_stage = stage == "head";
     let vars = if head_stage { m.head_vars.all_vars() } else { m.tower_vars.all_vars() };
     let mut opt = AdamW::new(vars, ParamsAdamW { lr: o.lr, weight_decay: 0.01, ..Default::default() })?;
@@ -440,7 +442,7 @@ pub fn supervised(runs: &[Run], init: &Path, out: &Path, o: &Opts, stage: &str, 
 /// `lib_noise` > 0: gate X library perturbation (see `Enc::perturb_lib`), seeded per chunk.
 pub fn predict(runs: &[Run], ckpt: &Path, out: &Path, batch: usize, holdout: Option<(u64, u64)>, lib_noise: f32) -> Result<()> {
     let dev = device();
-    let m = build(Some(ckpt), &dev)?;
+    let m = build(Some(ckpt), true, &dev)?;
     std::fs::create_dir_all(out)?;
     for r in runs {
         if holdout.is_some_and(|(k, f)| fold_of(&r.s.path, f) != k) {

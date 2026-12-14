@@ -207,28 +207,29 @@ pub struct HeadOut {
     pub emb: Tensor,
 }
 
-/// Library head and fusion on the (frozen) tower outputs.
+/// Library head and fusion on the (frozen) tower outputs. Fusion: a non-negative weighted sum of the signal and library
+/// logits (round 8), so it cannot cancel either one.
 pub struct Head {
     zproj: Linear,
     frag: (Linear, Linear),
     lib: (Linear, Linear),
-    pproj: Linear,
-    fuse1: Linear,
-    fuse2: Linear,
+    /// Raw fusion weights `[a, b]` (softplus) and offset `[c]`.
+    fw: Tensor,
+    fb: Tensor,
     emb: Linear,
 }
 
 impl Head {
     pub fn new(c: &Cfg, vb: VarBuilder) -> Result<Self> {
         let h = c.lh;
+        // softplus(0.5413) = 1.
         Ok(Self {
             zproj: linear(c.d, h, vb.pp("zproj"))?,
             frag: mlp(h + LIBF, h, h, vb.pp("frag"))?,
             lib: mlp(h + 1 + RTF + WF, h, 1, vb.pp("lib"))?,
-            pproj: linear(c.d, h, vb.pp("pproj"))?,
-            fuse1: linear(2 + 2 * h + RTF + WF, 2 * h, vb.pp("fuse1"))?,
-            fuse2: linear(2 * h, 1, vb.pp("fuse2"))?,
-            emb: linear(2 * h, EMB, vb.pp("emb"))?,
+            fw: vb.get_with_hints(2, "fuse_w", Init::Const(0.5413))?,
+            fb: vb.get_with_hints(1, "fuse_b", Init::Const(0.0))?,
+            emb: linear(h, EMB, vb.pp("emb"))?,
         })
     }
 
@@ -240,14 +241,11 @@ impl Head {
         let msum = (m.broadcast_mul(&pm)?.sum(1)? * POOL_SCALE)?;
         let n = (pm.sum(1)? * POOL_SCALE)?;
         let lib = run(&self.lib, &Tensor::cat(&[&msum, &n, &x.rtf, &x.wf], 1)?)?.squeeze(1)?;
-        let sig = t.logit.detach().unsqueeze(1)?;
-        let pp = self.pproj.forward(&t.pooled.detach())?;
-        let hdn = self
-            .fuse1
-            .forward(&Tensor::cat(&[&sig, &lib.unsqueeze(1)?, &pp, &msum, &x.rtf, &x.wf], 1)?)?
-            .gelu_erf()?;
-        let fused = (self.fuse2.forward(&hdn)?.squeeze(1)? + t.logit.detach())?;
-        Ok(HeadOut { lib, fused, emb: self.emb.forward(&hdn)? })
+        // softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+        let w = (self.fw.relu()? + (self.fw.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+        let both = Tensor::stack(&[&t.logit.detach(), &lib], 1)?; // [W,2]
+        let fused = both.broadcast_mul(&w.unsqueeze(0)?)?.sum(1)?.broadcast_add(&self.fb)?;
+        Ok(HeadOut { lib, fused, emb: self.emb.forward(&msum)? })
     }
 }
 
