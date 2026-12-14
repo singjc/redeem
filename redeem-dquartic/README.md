@@ -145,6 +145,13 @@ peptides of that run (same split for every row):
 | production + 500 fine-tuning steps (`--init --max-steps 500 --lr 3e-4`, ~10 min) | 0.739 |
 | from scratch, 500 steps | 0.656 |
 | from scratch, 4 epochs on this run | 0.738 |
+| corpus pretrain, zero-shot (epoch 1 / epoch 2) | 0.734 / **0.748** |
+
+The corpus pretrain (`runs/train_53966906`) starts from production and trains on 12 narrow Astral
+stores from 4 other studies (ProteoBench, ci-benchmark, PRIDE-bench D5 and D7; 486,647 items,
+union library of 294,550 precursors, instrument token `Orbitrap Astral|hcd`). PXD046285 and its
+sibling PXD046283 are held out. After 2 epochs it beats, zero-shot, a model trained on the target
+run itself.
 
 So zero-shot (no data from the new setup) is within 0.015 of a model trained on the new run for
 4 epochs, and 500 fine-tuning steps match it. Fine-tuning needs only a few hundred steps on any
