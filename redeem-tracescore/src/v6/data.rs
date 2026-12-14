@@ -75,6 +75,8 @@ pub struct Enc {
     pub recon: Vec<f32>,
     pub recon_mask: Vec<f32>,
     pub swapped: Vec<f32>,
+    /// `[W]` fragment window maximum above the noise level (log), to rebuild channel 2 of swapped traces.
+    flvl: Vec<f32>,
 }
 
 #[inline]
@@ -97,6 +99,7 @@ impl Enc {
             recon: vec![0.0; w * K * T],
             recon_mask: vec![0.0; w * K * T],
             swapped: vec![0.0; w * K],
+            flvl: vec![0.0; w],
         }
     }
 
@@ -134,6 +137,9 @@ impl Enc {
                 *logs.select_nth_unstable_by(m, |a, b| a.total_cmp(b)).1
             };
             let denom = maxlog.exp_m1().max(1e-6);
+            if tok0 == 0 {
+                self.flvl[i] = maxlog - noise;
+            }
             for c in 0..n {
                 let tok = tok0 + c;
                 if !present[c] {
@@ -267,8 +273,15 @@ impl Enc {
                     let lin = (self.tok[at(j, d, 1, t)] * scale).min(1.0);
                     self.tok[at(i, c, 1, t)] = lin;
                     self.tok[at(i, c, 0, t)] = if lin > 0.0 { (lin.ln() / 10.0 + 1.0).max(0.0) } else { 0.0 };
-                    self.tok[at(i, c, 2, t)] = self.tok[at(j, d, 2, t)];
+                    self.tok[at(i, c, 2, t)] =
+                        if lin > 0.0 { ((self.flvl[i] + lin.ln().max(-10.0)) / 5.0).clamp(-2.0, 2.0) } else { 0.0 };
                     self.tok[at(i, c, 3, t)] = self.tok[at(j, d, 3, t)];
+                }
+                // The swapped-in trace keeps its own signal share and mobility profile (no mismatch cue).
+                self.tsc[(i * TOK + c) * TSC] = self.tsc[(j * TOK + d) * TSC];
+                let (oi, oj) = ((i * TOK + c) * TIM, (j * TOK + d) * TIM);
+                for q in 0..TIM {
+                    self.im[oi + q] = self.im[oj + q];
                 }
                 self.swapped[i * K + c] = 1.0;
             }
