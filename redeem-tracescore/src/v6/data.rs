@@ -306,6 +306,37 @@ impl Enc {
         }
     }
 
+    /// Gate X: library intensity shares of present fragments multiplied by log-normal noise (`sd`), renormalised and
+    /// re-ranked. Returns (pairs with kept order, pairs compared).
+    pub fn perturb_lib(&mut self, sd: f32, rng: &mut impl Rng) -> (usize, usize) {
+        let (mut kept, mut total) = (0, 0);
+        for i in 0..self.w {
+            let o = |c: usize| (i * K + c) * LIBF;
+            let present: Vec<usize> = (0..K).filter(|&c| self.lib[o(c) + 2] > 0.0).collect();
+            let old: Vec<f32> = present.iter().map(|&c| self.lib[o(c)]).collect();
+            let new: Vec<f32> = old
+                .iter()
+                .map(|&v| {
+                    let z: f32 = (0..12).map(|_| rng.r#gen::<f32>()).sum::<f32>() - 6.0;
+                    v * (sd * z).exp()
+                })
+                .collect();
+            let sum: f32 = new.iter().sum();
+            for (a, &c) in present.iter().enumerate() {
+                self.lib[o(c)] = if sum > 0.0 { new[a] / sum } else { 0.0 };
+                let rank = (0..present.len()).filter(|&b| new[b] > new[a] || (new[b] == new[a] && b < a)).count();
+                self.lib[o(c) + 1] = rank as f32 / K as f32;
+                for b in a + 1..present.len() {
+                    if old[a] != old[b] {
+                        total += 1;
+                        kept += usize::from((old[a] > old[b]) == (new[a] > new[b]));
+                    }
+                }
+            }
+        }
+        (kept, total)
+    }
+
     /// Inputs of `rows` (run index, row, library row).
     pub fn build(runs: &[Run], rows: &[(usize, usize, usize)], ssl: bool, rng: &mut impl Rng) -> Self {
         let mut e = Self::new(rows.len());

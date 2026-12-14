@@ -408,7 +408,8 @@ pub fn supervised(runs: &[Run], init: &Path, out: &Path, o: &Opts, stage: &str, 
 
 /// Per row of each stem `[signal, library, fused, embedding (EMB)]` as f32 to `<out>/<stem name>.pred.f32`.
 /// `holdout`: only stems of fold K (of F).
-pub fn predict(runs: &[Run], ckpt: &Path, out: &Path, batch: usize, holdout: Option<(u64, u64)>) -> Result<()> {
+/// `lib_noise` > 0: gate X library perturbation (see `Enc::perturb_lib`), seeded per chunk.
+pub fn predict(runs: &[Run], ckpt: &Path, out: &Path, batch: usize, holdout: Option<(u64, u64)>, lib_noise: f32) -> Result<()> {
     let dev = device();
     let m = build(Some(ckpt), &dev)?;
     std::fs::create_dir_all(out)?;
@@ -422,24 +423,29 @@ pub fn predict(runs: &[Run], ckpt: &Path, out: &Path, batch: usize, holdout: Opt
         let chunks: Vec<std::ops::Range<usize>> = (0..n).step_by(batch).map(|s| s..(s + batch).min(n)).collect();
         let mut res = vec![0.0f32; n * PRED];
         let nw = 12usize;
+        let (mut kept, mut pairs) = (0usize, 0usize);
         std::thread::scope(|scope| -> Result<()> {
             let mut rxs = Vec::new();
             for wkr in 0..nw {
-                let (tx, rx) = sync_channel::<Enc>(2);
+                let (tx, rx) = sync_channel::<(Enc, usize, usize)>(2);
                 rxs.push(rx);
                 let chunks = &chunks;
                 scope.spawn(move || {
-                    let mut rng = ChaCha8Rng::seed_from_u64(wkr as u64);
                     for c in (wkr..chunks.len()).step_by(nw) {
+                        let mut rng = ChaCha8Rng::seed_from_u64(c as u64);
                         let rows: Vec<_> = chunks[c].clone().map(|x| (0, x, x)).collect();
-                        if tx.send(Enc::build(one, &rows, false, &mut rng)).is_err() {
+                        let mut e = Enc::build(one, &rows, false, &mut rng);
+                        let (k, p) = if lib_noise > 0.0 { e.perturb_lib(lib_noise, &mut rng) } else { (0, 0) };
+                        if tx.send((e, k, p)).is_err() {
                             break;
                         }
                     }
                 });
             }
             for (c, range) in chunks.iter().enumerate() {
-                let e = rxs[c % nw].recv()?;
+                let (e, k, p) = rxs[c % nw].recv()?;
+                kept += k;
+                pairs += p;
                 let x = inputs(&e, &dev)?;
                 let t = m.tower.forward(&x)?;
                 let hd = m.head.forward(&t, &x)?;
@@ -453,6 +459,9 @@ pub fn predict(runs: &[Run], ckpt: &Path, out: &Path, batch: usize, holdout: Opt
         let bytes: Vec<u8> = res.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out.join(format!("{name}.pred.f32")), bytes)?;
         eprintln!("predict {name}: {n} rows in {:.1} s", t0.elapsed().as_secs_f64());
+        if lib_noise > 0.0 {
+            eprintln!("gate X {name}: library pair order kept {:.3}", kept as f64 / pairs.max(1) as f64);
+        }
     }
     Ok(())
 }

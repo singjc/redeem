@@ -3,7 +3,8 @@
 //!   ts6 ssl     --list TRAIN.txt --out DIR [--steps 20000] [--batch 512]
 //!   ts6 tower   --list TRAIN.txt --init SSL_DIR --out DIR [--aux AUX_DIR] [--holdout K/F]
 //!   ts6 head    --list TRAIN.txt --init TOWER_DIR --out DIR [--aux AUX_DIR]
-//!   ts6 predict --list LIST.txt --ckpt DIR --out DIR [--holdout K/F]   (holdout: only stems of fold K)
+//!   ts6 predict --list LIST.txt --ckpt DIR --out DIR [--holdout K/F] [--lib-noise SD]   (holdout: only stems of fold K;
+//!               lib-noise: gate X log-normal library intensity noise)
 //!
 //! A list holds one prepared dump v3 stem per line. AUX_DIR holds optional `<stem name>.label.i8` (labels) and
 //! `<stem name>.hard.f32` (hard-pool score) files.
@@ -51,7 +52,14 @@ fn main() -> Result<()> {
         "ssl" => train::ssl(&runs, &out, &opts("20000", "512", "1e-3")?),
         "tower" => train::supervised(&runs, &init, &out, &opts("15000", "480", "3e-4")?, "tower", holdout),
         "head" => train::supervised(&runs, &init, &out, &opts("6000", "480", "1e-3")?, "head", holdout),
-        "predict" => train::predict(&runs, &PathBuf::from(get("ckpt", "")), &out, num("batch", "1024")? as usize, holdout),
+        "predict" => train::predict(
+            &runs,
+            &PathBuf::from(get("ckpt", "")),
+            &out,
+            num("batch", "1024")? as usize,
+            holdout,
+            num("lib-noise", "0")? as f32,
+        ),
         _ => bail!("unknown command {cmd}"),
     }
 }
