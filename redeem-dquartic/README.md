@@ -101,6 +101,27 @@ parameterisation, masked MSE weighted by `--eps-weight`) that drives DDIM; x0 is
 the original). `--ms1-weight` adds the original's MS1 consistency loss: 1 - cosine of the summed
 predicted own MS2 chromatogram to the precursor MS1 XIC, which needs no labels.
 
+Result (Astral 3 replicates, each variant initialised from production and trained 2 more
+epochs, then all scored on the same validation set, `runs/evals`):
+
+| model | cosine |
+|---|---|
+| production (start) | 0.701 |
+| deterministic, 2 more epochs (control) | **0.707** |
+| + MS1 consistency loss (0.3) | 0.693 |
+| map diffusion, x0, 1 DDIM step | 0.690 |
+| map diffusion, x0, 8 steps / mean of 8 samples | 0.565 / 0.658 |
+| map diffusion, eps, 1 / 8 / 32 steps | 0.130 / 0.280 / 0.266 |
+| map diffusion, eps, mean of 8 samples at 8 steps | 0.301 |
+
+So with labels, the posterior over shares is close to unimodal: the deterministic model
+estimates its mean, which is what spectrum cosine rewards, and every sampling step adds
+variance. eps prediction is worse still: at high noise x0 = (x_t - sqrt(1 - a) eps) / sqrt(a)
+amplifies the head's error, and more steps do not recover it. Diffusion stays available for
+uncertainty (`ms2_share_sd`) and would be the natural fit for a joint assignment of all
+precursors in a window (shares summing to at most 1), where the posterior is multimodal; it is
+not the way to better point estimates here.
+
 Instrument token (`--instrument-vocab <foundation instrument_context_vocab.tsv> --instrument
 KEY[,KEY per store]`): the foundation model's factorised instrument-context embedding (model,
 series, vendor, analyzer, activation, FAIMS), added to the precursor token through a gate that
