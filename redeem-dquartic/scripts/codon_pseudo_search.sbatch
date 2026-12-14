@@ -17,7 +17,9 @@ OUT=runs/search_${TAG:-$SLURM_JOB_ID}
 mkdir -p "$OUT"
 for mode in model raw; do
   extra=(); [ $mode = raw ] && extra=(--raw)
-  bin/dquartic deconvolve --device cpu --store "$STORE" --queries "$QUERIES" --model "$MODEL" \
+  # DEVICE=0 (submit with --gres=gpu:a100:1) runs the CUDA build; default CPU.
+  BIN=bin/dquartic; [ "${DEVICE:-cpu}" != cpu ] && { module load cuda/12.2.0; export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}; BIN=bin/dquartic-cuda; }
+  $BIN deconvolve --device "${DEVICE:-cpu}" --store "$STORE" --queries "$QUERIES" --model "$MODEL" \
     --library "$LIB" --min-coeluting 4 --out "$OUT/$mode.parquet" --mgf "$OUT/$mode.mgf" \
     "${extra[@]}" "$@" 2>&1 | tail -2
   # Sage: Orbitrap/Astral tolerances, trypsin, CAM fixed, Met-ox variable (as the pilot std profile).
