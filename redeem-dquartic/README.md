@@ -92,6 +92,22 @@ the order flips: deterministic 0.695 (4 epochs) vs 1-step diffusion 0.683 (6 epo
 nearly unimodal, so samples scatter around the posterior mean and extra steps only add
 variance: use `--steps 1` for point estimates, and samples only for `ms2_share_sd`.
 
+Diffusion v2, closer to the original D4 (`--diffusion-map`, `--eps`): diffuse the whole own-MS2
+map per (track, cycle), x0 = 2 * own / max_t(window) - 1, conditioned on the window and the
+precursor MS1 trace, so each value's signal-to-noise follows its intensity (the v1 per-track
+share had to be averaged over cycles to avoid a leak). `--eps` adds a noise head (the original
+parameterisation, masked MSE weighted by `--eps-weight`) that drives DDIM; x0 is clamped to
+[0, window], so nothing is invented, and the window minus own is the interference ("noise" in
+the original). `--ms1-weight` adds the original's MS1 consistency loss: 1 - cosine of the summed
+predicted own MS2 chromatogram to the precursor MS1 XIC, which needs no labels.
+
+Instrument token (`--instrument-vocab <foundation instrument_context_vocab.tsv> --instrument
+KEY[,KEY per store]`): the foundation model's factorised instrument-context embedding (model,
+series, vendor, analyzer, activation, FAIMS), added to the precursor token through a gate that
+starts at 0, with `--instrument-dropout` replacing a context by its coarser parent so unseen
+instruments fall back to series/vendor. `deconvolve --instrument KEY`. Training data for it:
+`DATASETS.md`.
+
 ## Pretrained model, zero-shot and few-shot
 
 The production checkpoint (`runs/train_52970998`, ProteoBench Astral 15 min, 50 ng, 3
