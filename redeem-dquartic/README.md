@@ -160,6 +160,9 @@ both (`runs/search_pxd046285_w8_D`):
 | deconvolved | 39,483 | 38,586 | 37,691 | 34,489 | 281 (~1.5%) | 143 |
 | raw window | 39,483 | 12,980 | 11,708 | 10,955 | 88 (~1.4%) | 2,048 |
 
+Deconvolving the 57,013 queries took 1,012 s on one A100 (`DEVICE=0`), against 3.6 h on 16 CPU
+cores, with identical search results (`runs/search_pxd046285_w8_D_gpu`).
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
