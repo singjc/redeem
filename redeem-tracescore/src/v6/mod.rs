@@ -25,6 +25,9 @@ pub const TSC: usize = 2;
 pub const LIBF: usize = 3;
 /// Window RT features of the library head: RT error / tolerance (clipped), finite flag.
 pub const RTF: usize = 2;
+/// Window shape features of the library head: apex coverage of present fragments, top fragment share of the apex
+/// signal, mean co-elution among apex fragments, cosine of apex intensities vs library intensities.
+pub const WF: usize = 4;
 /// Embedding width given to the per-run GBM.
 pub const EMB: usize = 16;
 /// Prediction columns per row: signal, library, fused logits and the embedding.

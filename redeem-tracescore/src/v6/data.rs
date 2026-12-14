@@ -5,7 +5,7 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use std::path::Path;
 
-use super::{CH, IMB, ISO, K, LIBF, RTF, T, TIM, TM, TOK, TSC};
+use super::{CH, IMB, ISO, K, LIBF, RTF, T, TIM, TM, TOK, TSC, WF};
 use crate::v5::data::{h, Stem};
 
 const FRAG: usize = 2 * K * T;
@@ -71,6 +71,8 @@ pub struct Enc {
     pub lib: Vec<f32>,
     /// `[W, RTF]`
     pub rtf: Vec<f32>,
+    /// `[W, WF]`
+    pub wf: Vec<f32>,
     /// Self-supervised targets: `[W, K, T]` linear share and its mask, `[W, K]` swapped flags.
     pub recon: Vec<f32>,
     pub recon_mask: Vec<f32>,
@@ -96,6 +98,7 @@ impl Enc {
             present: vec![0.0; w * TOK],
             lib: vec![0.0; w * K * LIBF],
             rtf: vec![0.0; w * RTF],
+            wf: vec![0.0; w * WF],
             recon: vec![0.0; w * K * T],
             recon_mask: vec![0.0; w * K * T],
             swapped: vec![0.0; w * K],
@@ -243,27 +246,67 @@ impl Enc {
                 }
             }
         }
+        self.window_features();
     }
 
-    /// Self-supervised augmentation: 1-3 present fragment traces of a third of the windows replaced by traces of another
-    /// window (shape only, scaled to the replaced trace's maximum), and 15 % of the valid slots of present fragment traces
-    /// masked (reconstruction targets).
+    /// Library head window features (see `WF`) from the linear-share channel, the co-elution matrix and the library
+    /// shares in use.
+    pub fn window_features(&mut self) {
+        for i in 0..self.w {
+            let present: Vec<usize> = (0..K).filter(|&c| self.present[i * TOK + c] > 0.0).collect();
+            let lin = |c: usize, t: usize| self.tok[at(i, c, 1, t)];
+            let apex: Vec<usize> = present.iter().copied().filter(|&c| (T / 2 - 1..=T / 2 + 1).any(|t| lin(c, t) > 0.0)).collect();
+            let area: Vec<f32> = present.iter().map(|&c| (T / 2 - 2..=T / 2 + 2).map(|t| lin(c, t)).sum()).collect();
+            let sum: f32 = area.iter().sum();
+            let top = area.iter().copied().fold(0.0f32, f32::max);
+            let (mut co, mut nco) = (0.0f32, 0usize);
+            for &a in &apex {
+                for &b in &apex {
+                    if a != b {
+                        co += self.coel[(i * TOK + a) * TOK + b];
+                        nco += 1;
+                    }
+                }
+            }
+            let libv: Vec<f32> = present.iter().map(|&c| self.lib[(i * K + c) * LIBF]).collect();
+            let dot: f32 = area.iter().zip(&libv).map(|(a, l)| a * l).sum();
+            let na: f32 = area.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let nl: f32 = libv.iter().map(|l| l * l).sum::<f32>().sqrt();
+            let o = i * WF;
+            self.wf[o] = apex.len() as f32 / present.len().max(1) as f32;
+            self.wf[o + 1] = if sum > 0.0 { top / sum } else { 0.0 };
+            self.wf[o + 2] = if nco > 0 { co / nco as f32 } else { 0.0 };
+            self.wf[o + 3] = if na > 0.0 && nl > 0.0 { dot / (na * nl) } else { 0.0 };
+        }
+    }
+
+    /// Self-supervised augmentation: in a third of the windows, 1-3 fragment traces with apex signal are replaced by
+    /// traces of another window that have a real peak (signal in >= 3 of the 5 central slots; shape only, scaled to the
+    /// replaced trace's maximum), keeping at least one original apex fragment; and 15 % of the valid slots of present
+    /// fragment traces masked (reconstruction targets).
     pub fn augment(&mut self, rng: &mut impl Rng) {
         let w = self.w;
+        let lin = |me: &Self, k: usize, c: usize, t: usize| me.tok[at(k, c, 1, t)];
         for i in 0..w {
             if w < 2 || rng.r#gen::<f32>() >= 0.33 {
                 continue;
             }
-            let mine: Vec<usize> = (0..K).filter(|&c| self.present[i * TOK + c] > 0.0).collect();
-            if mine.len() < 4 {
+            let mine: Vec<usize> = (0..K)
+                .filter(|&c| self.present[i * TOK + c] > 0.0 && (T / 2 - 1..=T / 2 + 1).any(|t| lin(self, i, c, t) > 0.0))
+                .collect();
+            if mine.len() < 2 {
                 continue;
             }
             let j = (i + 1 + rng.gen_range(0..w - 1)) % w;
-            let theirs: Vec<usize> = (0..K).filter(|&c| self.present[j * TOK + c] > 0.0).collect();
+            let theirs: Vec<usize> = (0..K)
+                .filter(|&c| {
+                    self.present[j * TOK + c] > 0.0 && (T / 2 - 2..=T / 2 + 2).filter(|&t| lin(self, j, c, t) > 0.0).count() >= 3
+                })
+                .collect();
             if theirs.is_empty() {
                 continue;
             }
-            let count = rng.gen_range(1..=3.min(mine.len() - 3));
+            let count = rng.gen_range(1..=3.min(mine.len() - 1));
             for &c in mine.choose_multiple(rng, count) {
                 let d = *theirs.choose(rng).unwrap();
                 let mx = |k: usize, c: usize, me: &Self| (0..T).map(|t| me.tok[at(k, c, 1, t)]).fold(0.0f32, f32::max);
@@ -334,6 +377,7 @@ impl Enc {
                 }
             }
         }
+        self.window_features();
         (kept, total)
     }
 

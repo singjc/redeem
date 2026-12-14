@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use super::data::{signal_rows, Enc, Run};
 use super::model::{present_frag, Cfg, Head, Inputs, Tower};
-use super::{CH, K, LIBF, PRED, RTF, T, TIM, TM, TOK, TSC};
+use super::{CH, K, LIBF, PRED, RTF, T, TIM, TM, TOK, TSC, WF};
 use crate::loss::{bag_max, bce_with_logits, listwise, pairwise};
 
 pub struct Opts {
@@ -50,6 +50,7 @@ fn inputs(e: &Enc, dev: &Device) -> Result<Inputs> {
         present: Tensor::from_slice(&e.present, (w, TOK), dev)?,
         lib: Tensor::from_slice(&e.lib, (w, K, LIBF), dev)?,
         rtf: Tensor::from_slice(&e.rtf, (w, RTF), dev)?,
+        wf: Tensor::from_slice(&e.wf, (w, WF), dev)?,
     })
 }
 
@@ -101,7 +102,7 @@ pub fn ssl(runs: &[Run], out: &Path, o: &Opts) -> Result<()> {
     eprintln!("ssl: {} signal windows", pool.len());
     std::fs::create_dir_all(out)?;
     let mut log = std::fs::File::create(out.join("ssl.tsv"))?;
-    writeln!(log, "step\tloss\trecon\tswap\tlr\twindows_per_s")?;
+    writeln!(log, "step\tloss\trecon\tswap\tswap_base\tlr\twindows_per_s")?;
     let t0 = Instant::now();
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = sync_channel::<Enc>(2 * o.workers);
@@ -119,9 +120,21 @@ pub fn ssl(runs: &[Run], out: &Path, o: &Opts) -> Result<()> {
             });
         }
         drop(tx);
-        let mut acc = [0.0f64; 3];
+        let mut acc = [0.0f64; 4];
         for step in 0..o.steps {
             let e = rx.recv()?;
+            // Constant-predictor BCE of the swap task on this batch (present fragments).
+            let (mut np_, mut ns_) = (0.0f64, 0.0f64);
+            for i in 0..e.w {
+                for c in 0..K {
+                    if e.present[i * TOK + c] > 0.0 {
+                        np_ += 1.0;
+                        ns_ += f64::from(e.swapped[i * K + c]);
+                    }
+                }
+            }
+            let p = (ns_ / np_.max(1.0)).clamp(1e-6, 1.0 - 1e-6);
+            acc[3] += -(p * p.ln() + (1.0 - p) * (1.0 - p).ln());
             let x = inputs(&e, &dev)?;
             let w = e.w;
             let out_ = m.tower.forward(&x)?;
@@ -140,10 +153,26 @@ pub fn ssl(runs: &[Run], out: &Path, o: &Opts) -> Result<()> {
             }
             if (step + 1) % 100 == 0 {
                 let rate = ((step + 1) * o.batch) as f64 / t0.elapsed().as_secs_f64();
-                writeln!(log, "{}\t{:.5}\t{:.5}\t{:.5}\t{:.2e}\t{rate:.0}", step + 1, acc[0] / 100.0, acc[1] / 100.0, acc[2] / 100.0, lr_at(o, step))?;
+                writeln!(
+                    log,
+                    "{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.2e}\t{rate:.0}",
+                    step + 1,
+                    acc[0] / 100.0,
+                    acc[1] / 100.0,
+                    acc[2] / 100.0,
+                    acc[3] / 100.0,
+                    lr_at(o, step)
+                )?;
                 log.flush()?;
-                eprintln!("ssl step {} loss {:.4} recon {:.5} swap {:.4} {rate:.0} win/s", step + 1, acc[0] / 100.0, acc[1] / 100.0, acc[2] / 100.0);
-                acc = [0.0; 3];
+                eprintln!(
+                    "ssl step {} loss {:.4} recon {:.5} swap {:.4} (constant {:.4}) {rate:.0} win/s",
+                    step + 1,
+                    acc[0] / 100.0,
+                    acc[1] / 100.0,
+                    acc[2] / 100.0,
+                    acc[3] / 100.0
+                );
+                acc = [0.0; 4];
             }
             if (step + 1) % 5000 == 0 || step + 1 == o.steps {
                 save(out, &m)?;
@@ -312,12 +341,12 @@ fn fold_of(stem: &Path, folds: u64) -> u64 {
     h % folds
 }
 
-/// `stage`: "tower" trains the tower (signal logit) from `init` (SSL checkpoint); "head" freezes the tower and trains the
+/// `stage`: "tower" trains the tower (signal logit) from `init` (SSL checkpoint, or `none` for random weights); "head" freezes the tower and trains the
 /// library head and fusion (fused logit + 0.5 library logit, with mismatched-library negatives). `holdout`: train only on
 /// runs whose fold (of `folds`) differs.
 pub fn supervised(runs: &[Run], init: &Path, out: &Path, o: &Opts, stage: &str, holdout: Option<(u64, u64)>) -> Result<()> {
     let dev = device();
-    let m = build(Some(init), &dev)?;
+    let m = build((init != Path::new("none")).then_some(init), &dev)?;
     let head_stage = stage == "head";
     let vars = if head_stage { m.head_vars.all_vars() } else { m.tower_vars.all_vars() };
     let mut opt = AdamW::new(vars, ParamsAdamW { lr: o.lr, weight_decay: 0.01, ..Default::default() })?;

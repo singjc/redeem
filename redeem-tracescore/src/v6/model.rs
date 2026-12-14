@@ -6,7 +6,7 @@ use candle_nn::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{CH, EMB, K, LIBF, RTF, T, TIM, TM, TOK, TSC};
+use super::{CH, EMB, K, LIBF, RTF, T, TIM, TM, TOK, TSC, WF};
 
 const LN_EPS: f64 = 1e-5;
 /// Scale of the gated sums (a window has at most 15 tokens).
@@ -88,6 +88,7 @@ pub struct Inputs {
     pub present: Tensor,
     pub lib: Tensor,
     pub rtf: Tensor,
+    pub wf: Tensor,
 }
 
 pub struct TowerOut {
@@ -223,9 +224,9 @@ impl Head {
         Ok(Self {
             zproj: linear(c.d, h, vb.pp("zproj"))?,
             frag: mlp(h + LIBF, h, h, vb.pp("frag"))?,
-            lib: mlp(h + 1 + RTF, h, 1, vb.pp("lib"))?,
+            lib: mlp(h + 1 + RTF + WF, h, 1, vb.pp("lib"))?,
             pproj: linear(c.d, h, vb.pp("pproj"))?,
-            fuse1: linear(2 + 2 * h + RTF, 2 * h, vb.pp("fuse1"))?,
+            fuse1: linear(2 + 2 * h + RTF + WF, 2 * h, vb.pp("fuse1"))?,
             fuse2: linear(2 * h, 1, vb.pp("fuse2"))?,
             emb: linear(2 * h, EMB, vb.pp("emb"))?,
         })
@@ -238,12 +239,12 @@ impl Head {
         let pm = x.lib.narrow(2, LIBF - 1, 1)?.contiguous()?; // present [W,K,1]
         let msum = (m.broadcast_mul(&pm)?.sum(1)? * POOL_SCALE)?;
         let n = (pm.sum(1)? * POOL_SCALE)?;
-        let lib = run(&self.lib, &Tensor::cat(&[&msum, &n, &x.rtf], 1)?)?.squeeze(1)?;
+        let lib = run(&self.lib, &Tensor::cat(&[&msum, &n, &x.rtf, &x.wf], 1)?)?.squeeze(1)?;
         let sig = t.logit.detach().unsqueeze(1)?;
         let pp = self.pproj.forward(&t.pooled.detach())?;
         let hdn = self
             .fuse1
-            .forward(&Tensor::cat(&[&sig, &lib.unsqueeze(1)?, &pp, &msum, &x.rtf], 1)?)?
+            .forward(&Tensor::cat(&[&sig, &lib.unsqueeze(1)?, &pp, &msum, &x.rtf, &x.wf], 1)?)?
             .gelu_erf()?;
         let fused = (self.fuse2.forward(&hdn)?.squeeze(1)? + t.logit.detach())?;
         Ok(HeadOut { lib, fused, emb: self.emb.forward(&hdn)? })
