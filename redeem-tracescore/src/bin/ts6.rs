@@ -1,11 +1,12 @@
 //! TraceScore v6 command line (round 6).
 //!
 //!   ts6 ssl     --list TRAIN.txt --out DIR [--steps 20000] [--batch 512]
-//!   ts6 tower   --list TRAIN.txt --init SSL_DIR --out DIR [--labels label6.i8] [--hard hard0.f32] [--holdout K/F]
-//!   ts6 head    --list TRAIN.txt --init TOWER_DIR --out DIR [--labels ...] [--hard ...]
+//!   ts6 tower   --list TRAIN.txt --init SSL_DIR --out DIR [--aux AUX_DIR] [--holdout K/F]
+//!   ts6 head    --list TRAIN.txt --init TOWER_DIR --out DIR [--aux AUX_DIR]
 //!   ts6 predict --list LIST.txt --ckpt DIR --out DIR [--holdout K/F]   (holdout: only stems of fold K)
 //!
-//! A list holds one prepared dump v3 stem per line. `--labels` / `--hard` are file suffixes next to each stem.
+//! A list holds one prepared dump v3 stem per line. AUX_DIR holds optional `<stem name>.label.i8` (labels) and
+//! `<stem name>.hard.f32` (hard-pool score) files.
 
 use anyhow::{bail, Context, Result};
 use redeem_tracescore::v6::{data, train};
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
         }
         None => None,
     };
-    let runs = data::open_list(&PathBuf::from(get("list", "")), kv.get("labels").map(String::as_str), kv.get("hard").map(String::as_str))?;
+    let runs = data::open_list(&PathBuf::from(get("list", "")), kv.get("aux").map(PathBuf::from).as_deref())?;
     eprintln!("{} stems, {} windows", runs.len(), runs.iter().map(|r| r.s.n).sum::<usize>());
     let opts = |steps: &str, batch: &str, lr: &str| -> Result<train::Opts> {
         Ok(train::Opts {

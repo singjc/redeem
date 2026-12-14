@@ -26,22 +26,24 @@ fn read_f32(p: &Path) -> Result<Vec<f32>> {
     Ok(std::fs::read(p)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// Stems of a list file; `labels` / `hard` are file suffixes (`<stem>.<suffix>`) of an alternative label set (i8) and
-/// a hard-pool score (f32). Missing files fall back to the dump labels and no hard pool.
-pub fn open_list(list: &Path, labels: Option<&str>, hard: Option<&str>) -> Result<Vec<Run>> {
+/// Stems of a list file. `aux`: a directory with optional per-stem files `<stem name>.label.i8` (label set replacing the
+/// dump labels) and `<stem name>.hard.f32` (hard-pool score; missing: no hard pool).
+pub fn open_list(list: &Path, aux: Option<&Path>) -> Result<Vec<Run>> {
     let text = std::fs::read_to_string(list).with_context(|| format!("read {}", list.display()))?;
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
             let s = Stem::open(l).with_context(|| format!("stem {l}"))?;
-            let label = match labels.map(|x| format!("{l}.{x}")) {
-                Some(p) if Path::new(&p).exists() => std::fs::read(&p)?.into_iter().map(|b| b as i8).collect(),
-                _ => s.label.clone(),
+            let name = s.path.file_name().unwrap().to_string_lossy().to_string();
+            let file = |ext: &str| aux.map(|d| d.join(format!("{name}.{ext}"))).filter(|p| p.exists());
+            let label = match file("label.i8") {
+                Some(p) => std::fs::read(&p)?.into_iter().map(|b| b as i8).collect(),
+                None => s.label.clone(),
             };
-            let hard = match hard.map(|x| format!("{l}.{x}")) {
-                Some(p) if Path::new(&p).exists() => read_f32(Path::new(&p))?,
-                _ => Vec::new(),
+            let hard = match file("hard.f32") {
+                Some(p) => read_f32(&p)?,
+                None => Vec::new(),
             };
             anyhow::ensure!(label.len() == s.n && (hard.is_empty() || hard.len() == s.n), "{l}: label/hard length");
             Ok(Run { s, label, hard })
