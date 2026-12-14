@@ -89,6 +89,10 @@ pub struct TrainArgs {
     /// signal. Combine with --library --peptide-target for peptide labels.
     #[arg(long)]
     pub overlay: Option<f64>,
+    /// Like --overlay, but only for wide-window stores (median window > 4 Th, e.g. real QE or
+    /// diaPASEF runs); narrow stores keep narrow-to-wide pairs, and validation uses only them.
+    #[arg(long, conflicts_with = "overlay")]
+    pub wide_overlay: Option<f64>,
     /// Stop after this many optimiser steps (few-shot fine-tuning with --init; 0: no limit).
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
@@ -157,6 +161,10 @@ struct Loader {
     instrument_dropout: f64,
     merges: Vec<usize>,
     overlay: Option<f64>,
+    /// Per run: true for wide-window stores (overlay only, never validated).
+    wide: Arc<Vec<bool>>,
+    /// --wide-overlay: overlay only on wide stores.
+    wide_only: bool,
     params: Params,
     batch: usize,
     max_tracks: usize,
@@ -178,7 +186,7 @@ impl Loader {
                         let merge = l.merges[h as usize % l.merges.len()];
                         let (ri, qi) = l.items[i];
                         let (run, q) = (&l.runs[ri], &l.queries[ri][qi]);
-                        let s = match l.overlay {
+                        let s = match l.overlay.filter(|_| l.wide[ri] || !l.wide_only) {
                             // Shift in +-[30, max] s, sign and size from the item hash.
                             Some(max) => {
                                 let u = (h % 10_000) as f64 / 10_000.0;
@@ -326,14 +334,24 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         let peptide = q.precursor_id.split('/').next().unwrap_or("");
         (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
     };
-    // Validation items are ordered run by run, so `--val-max` draws from the first store.
+    // Wide-window stores (only with --wide-overlay): median MS2 window wider than 4 Th.
+    let wide: Vec<bool> = runs
+        .iter()
+        .map(|r| {
+            let mut w: Vec<f64> = r.windows.iter().map(|w| w.hi - w.lo).collect();
+            w.sort_by(f64::total_cmp);
+            a.wide_overlay.is_some() && w.get(w.len() / 2).is_some_and(|&m| m > 4.0)
+        })
+        .collect();
     let items: Vec<(usize, usize)> =
         queries.iter().enumerate().flat_map(|(r, q)| (0..q.len()).map(move |i| (r, i))).collect();
-    let (val_idx, train_idx): (Vec<usize>, Vec<usize>) =
-        (0..items.len()).partition(|&i| is_val(&queries[items[i].0][items[i].1]));
+    let (val_idx, train_idx): (Vec<usize>, Vec<usize>) = (0..items.len())
+        .filter(|&i| !wide[items[i].0] || !is_val(&queries[items[i].0][items[i].1]))
+        .partition(|&i| is_val(&queries[items[i].0][items[i].1]));
     eprintln!(
-        "loaded {} store(s), {} train / {} val items ({:.1}s)",
+        "loaded {} store(s) ({} wide), {} train / {} val items ({:.1}s)",
         runs.len(),
+        wide.iter().filter(|&&w| w).count(),
         train_idx.len(),
         val_idx.len(),
         t.elapsed().as_secs_f64()
@@ -388,7 +406,9 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         parents: Arc::new(parents),
         instrument_dropout: a.instrument_dropout,
         merges: a.merge.clone(),
-        overlay: a.overlay,
+        overlay: a.overlay.or(a.wide_overlay),
+        wide: Arc::new(wide),
+        wide_only: a.wide_overlay.is_some(),
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
         batch: a.batch,
         max_tracks: a.max_tracks,
