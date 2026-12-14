@@ -15,19 +15,21 @@ use rayon::prelude::*;
 
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
-use crate::model::{elution, loss, spectrum_cosine, DeconvModel, ModelConfig};
+use crate::model::{elution, loss, ms1_consistency, spectrum_cosine, DeconvModel, ModelConfig};
+use redeem_properties::foundation::acquisition_context::InstrumentContextVocabulary;
 use crate::library::{self, Library};
 use crate::telemetry;
 use crate::window::{overlay, pair, Params, Query, Sample};
 
 #[derive(clap::Args, Debug, serde::Serialize)]
 pub struct TrainArgs {
-    /// Run stores of narrow-window DIA runs (comma-separated); every query is used in each.
+    /// Run stores of narrow-window DIA runs (comma-separated).
     #[arg(long, value_delimiter = ',', required = true)]
     pub store: Vec<PathBuf>,
-    /// TSV with columns precursor_id, mz, charge, rt (seconds), e.g. 1% FDR identifications.
-    #[arg(long)]
-    pub queries: PathBuf,
+    /// TSVs with columns precursor_id, mz, charge, rt (seconds), e.g. 1% FDR identifications:
+    /// one per store, or one used for every store.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub queries: Vec<PathBuf>,
     /// Output directory (config.json, best/last.safetensors, metrics.tsv).
     #[arg(long)]
     pub out: PathBuf,
@@ -97,9 +99,34 @@ pub struct TrainArgs {
     /// With --init from a deterministic checkpoint, training starts from that model.
     #[arg(long, default_value_t = 0)]
     pub diffusion_steps: usize,
-    /// Predicted fragment library from `dquartic library` (library-guided mode).
+    /// Predicted fragment libraries from `dquartic library` (library-guided mode; comma-separated,
+    /// merged by precursor id).
+    #[arg(long, value_delimiter = ',')]
+    pub library: Vec<PathBuf>,
+    /// Diffuse the per-(track, cycle) own map (the original dquartic) instead of track shares.
     #[arg(long)]
-    pub library: Option<PathBuf>,
+    pub diffusion_map: bool,
+    /// Predict the diffusion noise (eps, the original parameterisation); needs --diffusion-map.
+    #[arg(long, requires = "diffusion_map")]
+    pub eps: bool,
+    /// Weight of the eps MSE (with --eps).
+    #[arg(long, default_value_t = 1.0)]
+    pub eps_weight: f64,
+    /// Weight of the label-free MS1 consistency loss (1 - cosine of the summed predicted own MS2
+    /// chromatogram to the precursor MS1 XIC).
+    #[arg(long, default_value_t = 0.0)]
+    pub ms1_weight: f64,
+    /// Instrument-context vocabulary (foundation `instrument_context_vocab.tsv`) for an
+    /// instrument token.
+    #[arg(long)]
+    pub instrument_vocab: Option<PathBuf>,
+    /// Instrument-context keys (e.g. `Orbitrap Astral|hcd`), one per store or one for all.
+    #[arg(long, value_delimiter = ',', requires = "instrument_vocab")]
+    pub instrument: Vec<String>,
+    /// Probability of replacing a sample's instrument context by its coarser parent (series,
+    /// vendor, unknown), so related and unseen instruments share what was learned.
+    #[arg(long, default_value_t = 0.1)]
+    pub instrument_dropout: f64,
     /// With --library: peptide-specific target. Only own-window tracks whose elution has at least
     /// this cosine to the library-matched fragments count as own; samples without the peptide
     /// (fewer than 4 co-eluting matched fragments) are dropped.
@@ -120,9 +147,14 @@ fn fnv(s: &str) -> u64 {
 /// Builds collated CPU batches on a background thread, a few batches ahead.
 #[derive(Clone)]
 struct Loader {
-    /// Item `i` is query `i % queries.len()` in run `i / queries.len()`.
     runs: Arc<Vec<Run>>,
-    queries: Arc<Vec<Query>>,
+    /// Per-run queries; items are `(run, query)` pairs.
+    queries: Arc<Vec<Vec<Query>>>,
+    items: Arc<Vec<(usize, usize)>>,
+    /// Per-run instrument-context id and the vocabulary's parent ids (empty: no instrument).
+    instruments: Arc<Vec<u32>>,
+    parents: Arc<Vec<u32>>,
+    instrument_dropout: f64,
     merges: Vec<usize>,
     overlay: Option<f64>,
     params: Params,
@@ -144,7 +176,8 @@ impl Loader {
                     .filter_map(|&i| {
                         let h = (i as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
                         let merge = l.merges[h as usize % l.merges.len()];
-                        let (run, q) = (&l.runs[i / l.queries.len()], &l.queries[i % l.queries.len()]);
+                        let (ri, qi) = l.items[i];
+                        let (run, q) = (&l.runs[ri], &l.queries[ri][qi]);
                         let s = match l.overlay {
                             // Shift in +-[30, max] s, sign and size from the item hash.
                             Some(max) => {
@@ -156,6 +189,10 @@ impl Loader {
                         };
                         let mut s = s.filter(|s| !s.ms2.mz.is_empty())?;
                         s.library = l.library.get(&q.precursor_id).cloned().unwrap_or_default();
+                        if let Some(&id) = l.instruments.get(ri) {
+                            let drop = ((h >> 16) % 10_000) as f64 / 10_000.0 < l.instrument_dropout;
+                            s.instrument = if drop { l.parents.get(id as usize).copied().unwrap_or(0) } else { id };
+                        }
                         if let Some(c) = l.peptide_target {
                             library::peptide_target(&mut s, c).then_some(())?;
                         }
@@ -278,20 +315,22 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     std::fs::create_dir_all(&a.out)?;
     let t = Instant::now();
     let runs: Vec<Run> = a.store.iter().map(|p| Run::load(p)).collect::<Result<_>>()?;
-    let queries: Vec<Query> = csv::ReaderBuilder::new()
-        .delimiter(b'\t')
-        .from_path(&a.queries)?
-        .deserialize()
-        .collect::<Result<_, _>>()?;
+    let read = |p: &PathBuf| -> Result<Vec<Query>> {
+        Ok(csv::ReaderBuilder::new().delimiter(b'\t').from_path(p)?.deserialize().collect::<Result<_, _>>()?)
+    };
+    let files: Vec<Vec<Query>> = a.queries.iter().map(read).collect::<Result<_>>()?;
+    anyhow::ensure!(files.len() == 1 || files.len() == runs.len(), "--queries: one file, or one per store");
+    let queries: Vec<Vec<Query>> = (0..runs.len()).map(|r| files[r.min(files.len() - 1)].clone()).collect();
     // Split by peptide so charge states of one peptide stay on one side.
     let is_val = |q: &Query| {
         let peptide = q.precursor_id.split('/').next().unwrap_or("");
         (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
     };
     // Validation items are ordered run by run, so `--val-max` draws from the first store.
-    let nq = queries.len();
+    let items: Vec<(usize, usize)> =
+        queries.iter().enumerate().flat_map(|(r, q)| (0..q.len()).map(move |i| (r, i))).collect();
     let (val_idx, train_idx): (Vec<usize>, Vec<usize>) =
-        (0..runs.len() * nq).partition(|&i| is_val(&queries[i % nq]));
+        (0..items.len()).partition(|&i| is_val(&queries[items[i].0][items[i].1]));
     eprintln!(
         "loaded {} store(s), {} train / {} val items ({:.1}s)",
         runs.len(),
@@ -300,7 +339,24 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    let cfg = ModelConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, diffusion_steps: a.diffusion_steps };
+    let mut cfg = ModelConfig { diffusion_map: a.diffusion_map, eps: a.eps, ..ModelConfig::new(a.scans, a.dim, a.layers, a.heads, a.diffusion_steps) };
+    let mut parents = Vec::new();
+    if let Some(p) = &a.instrument_vocab {
+        let vocab = InstrumentContextVocabulary::from_tsv(p)?;
+        cfg.instrument_keys = vocab.keys().to_vec();
+        cfg.instrument_spec = Some(vocab.spec().clone());
+        parents = vocab.spec().parents.clone();
+    }
+    let instruments: Vec<u32> = match a.instrument.len() {
+        0 => Vec::new(),
+        n => {
+            anyhow::ensure!(n == 1 || n == runs.len(), "--instrument: one key, or one per store");
+            (0..runs.len()).map(|r| cfg.instrument_id(&a.instrument[r.min(n - 1)])).collect()
+        }
+    };
+    for (k, id) in a.instrument.iter().zip(&instruments) {
+        anyhow::ensure!(*id != 0 || k == "unknown", "instrument context '{k}' is not in the vocabulary");
+    }
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let vm = VarMap::new();
@@ -320,20 +376,28 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
 
+    let mut library = Library::default();
+    for p in &a.library {
+        library.extend(library::load(p)?);
+    }
     let loader = Loader {
         runs: Arc::new(runs),
         queries: Arc::new(queries),
+        items: Arc::new(items),
+        instruments: Arc::new(instruments),
+        parents: Arc::new(parents),
+        instrument_dropout: a.instrument_dropout,
         merges: a.merge.clone(),
         overlay: a.overlay,
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
         batch: a.batch,
         max_tracks: a.max_tracks,
         max_ms1: a.max_ms1,
-        library: Arc::new(a.library.as_deref().map(library::load).transpose()?.unwrap_or_default()),
+        library: Arc::new(library),
         peptide_target: a.peptide_target,
     };
     // Validation always scores real narrow-to-wide pairs, so overlay runs stay comparable.
-    let val_loader = Loader { overlay: None, ..loader.clone() };
+    let val_loader = Loader { overlay: None, instrument_dropout: 0.0, ..loader.clone() };
     let val: Vec<Batch> = val_loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
     writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds\tcosine_lib")?;
@@ -395,8 +459,14 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
-            let logits = model.train_logits(&b)?;
-            let l = (loss(&logits, &b, a.loss_power)? + spectrum_cosine(&logits, &b)?.affine(-a.cosine_weight, a.cosine_weight)?)?;
+            let (logits, eps_loss) = model.train_logits(&b)?;
+            let mut l = (loss(&logits, &b, a.loss_power)? + spectrum_cosine(&logits, &b)?.affine(-a.cosine_weight, a.cosine_weight)?)?;
+            if let Some(e) = eps_loss {
+                l = (l + (e * a.eps_weight)?)?;
+            }
+            if a.ms1_weight > 0.0 {
+                l = (l + (ms1_consistency(&logits, &b)? * a.ms1_weight)?)?;
+            }
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);

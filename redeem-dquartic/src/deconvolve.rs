@@ -91,6 +91,10 @@ pub struct DeconvolveArgs {
     /// Diffusion models: DDIM steps (default: as trained).
     #[arg(long)]
     pub steps: Option<usize>,
+    /// Instrument-context key of the run (e.g. `Orbitrap Astral|hcd`) for models trained with
+    /// an instrument vocabulary; unknown keys use the unknown context.
+    #[arg(long, default_value = "unknown")]
+    pub instrument: String,
     /// With --merge and --library: score against the peptide-specific target (see `train`).
     #[arg(long, requires = "library")]
     pub peptide_target: Option<f32>,
@@ -132,6 +136,10 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
     let mut vm = VarMap::new();
     let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     vm.load(a.model.join(&a.weights))?;
+    let instrument = cfg.instrument_id(&a.instrument);
+    if !cfg.instrument_keys.is_empty() {
+        eprintln!("instrument context '{}' -> id {instrument}", a.instrument);
+    }
     let run = Run::load(&a.store)?;
     let queries: Vec<Query> = csv::ReaderBuilder::new()
         .delimiter(b'\t')
@@ -150,6 +158,7 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             s
         };
         s.library = lib.get(&q.precursor_id).cloned().unwrap_or_default();
+        s.instrument = instrument;
         if a.min_coeluting > 0 && library::coeluting_fragments(&s, 0.8) < a.min_coeluting {
             return None;
         }

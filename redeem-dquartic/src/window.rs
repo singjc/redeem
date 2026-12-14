@@ -62,6 +62,8 @@ pub struct Sample {
     pub ms2_target: Vec<f32>,
     /// Predicted fragments `(mz, relative intensity)` sorted by m/z; empty without a library.
     pub library: Vec<(f32, f32)>,
+    /// Instrument-context id (foundation vocabulary; 0 = unknown).
+    pub instrument: u32,
 }
 
 /// The precursor's window as acquired. `None` when no window covers it.
@@ -146,6 +148,7 @@ fn assemble_shifted(run: &Run, q: &Query, p: &Params, block: &[&Window], donor: 
         ms2,
         ms2_target,
         library: Vec::new(),
+        instrument: 0,
     })
 }
 

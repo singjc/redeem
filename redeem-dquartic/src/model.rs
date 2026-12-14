@@ -19,11 +19,25 @@
 //! runs deterministic DDIM from noise. The
 //! noise and time inputs are zero-initialised, so a diffusion model initialised from a
 //! deterministic checkpoint starts out identical to it.
+//!
+//! `diffusion_map` diffuses, as the original dquartic did, the whole own-MS2 map conditioned on
+//! the window and the precursor MS1 trace: x0 = 2 * own / max_t(window) - 1 per (track, cycle),
+//! so each value's signal-to-noise follows its intensity. With `eps` a second head predicts the
+//! noise (the original parameterisation) and sampling uses it; the share head is still trained
+//! as an auxiliary. Either way x0 is clamped to [0, window] (never invents signal), and the
+//! not-own part ("noise" in the original) is window - own.
+//!
+//! Instrument context: an optional factorised embedding over the foundation model's
+//! instrument-context vocabulary (model, series, vendor, analyzer, activation, ...), added to
+//! the precursor token through a zero-initialised gate.
 
 use candle_core::{DType, Module, Result, Tensor, D};
 use candle_nn::{init::Init, linear, ops::softmax, Linear, VarBuilder};
 use redeem_properties::foundation::layers::FoundationLayerNorm as LayerNorm;
 use serde::{Deserialize, Serialize};
+
+use redeem_properties::foundation::acquisition_context::FoundationInstrumentContextSpec;
+use redeem_properties::foundation::layers::InstrumentContextEmbedding;
 
 use crate::batch::{Batch, ISOTOPE_DA, ISOTOPE_PPM};
 
@@ -37,6 +51,29 @@ pub struct ModelConfig {
     /// 0: deterministic. N: diffusion over the shares, N DDIM steps at inference.
     #[serde(default)]
     pub diffusion_steps: usize,
+    /// Diffuse the per-(track, cycle) own map instead of per-track shares.
+    #[serde(default)]
+    pub diffusion_map: bool,
+    /// Predict the noise (eps) instead of x0 (needs `diffusion_map`).
+    #[serde(default)]
+    pub eps: bool,
+    /// Instrument-context vocabulary keys (id = position) and factorised spec; empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instrument_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_spec: Option<FoundationInstrumentContextSpec>,
+}
+
+impl ModelConfig {
+    pub fn new(scans: usize, dim: usize, layers: usize, heads: usize, diffusion_steps: usize) -> Self {
+        Self { scans, dim, layers, heads, diffusion_steps, diffusion_map: false, eps: false, instrument_keys: Vec::new(), instrument_spec: None }
+    }
+
+    /// Context id of an instrument key (`Orbitrap Astral|hcd`, `Orbitrap Astral`, ...); 0 if unknown.
+    pub fn instrument_id(&self, key: &str) -> u32 {
+        let id = self.instrument_keys.iter().position(|k| k == key).unwrap_or(0) as u32;
+        self.instrument_spec.as_ref().map_or(id, |s| s.inference_id(id))
+    }
 }
 
 /// Linear layer initialised to zero (its output starts at 0).
@@ -171,9 +208,20 @@ pub struct DeconvModel {
     prior: Tensor,
     /// Weight of the library-match prior (predicted relative intensity of the matched fragment).
     lib_prior: Tensor,
-    /// Diffusion inputs: noisy shares `[T] -> D` per track and time embedding `16 -> D`.
+    /// Diffusion inputs: noisy shares `[1 or T] -> D` per track and time embedding `16 -> D`.
     noise: Option<(Linear, Linear, Linear)>,
     steps: usize,
+    map: bool,
+    /// eps head `D -> T` (`eps` mode).
+    eps_head: Option<Linear>,
+    /// Instrument-context embedding and its gate (starts at 0).
+    instrument: Option<(InstrumentContextEmbedding, Tensor)>,
+}
+
+/// Diffusion step outputs: share logits `[B, N, T]` and, in eps mode, the predicted noise.
+pub struct Denoised {
+    pub logits: Tensor,
+    pub eps: Option<Tensor>,
 }
 
 /// Per-track features from `[B, N, T]` ln(1 + I): `[ln / 16, I / max_t I]`.
@@ -185,6 +233,20 @@ fn profile(x: &Tensor) -> Result<Tensor> {
 fn relative(x: &Tensor) -> Result<Tensor> {
     let lin = (x.exp()? - 1.0)?;
     lin.broadcast_div(&(lin.max_keepdim(D::Minus1)? + 1.0)?)
+}
+
+/// x0 of the map diffusion: `2 * share * I / max_t I - 1` `[B, N, T]`.
+fn map_x0(share: &Tensor, b: &Batch) -> Result<Tensor> {
+    ((share * relative(&b.ms2)?)? * 2.0)? - 1.0
+}
+
+/// Share logits from a map x0, clamped to [0, window] (the inverse of [`map_x0`]).
+fn map_logits(x0: &Tensor, b: &Batch) -> Result<Tensor> {
+    let rel = relative(&b.ms2)?;
+    let share = ((x0 + 1.0)? / 2.0)?.broadcast_div(&(&rel + 1e-6)?)?;
+    // Values with no signal get share 0.
+    let share = share.mul(&rel.gt(1e-3)?.to_dtype(DType::F32)?)?.clamp(1e-4f32, 1.0 - 1e-4)?;
+    share.log()? - share.affine(-1.0, 1.0)?.log()?
 }
 
 /// Precursor isotope (0..=3, within [`ISOTOPE_PPM`]) weights `[B, M]`.
@@ -207,6 +269,14 @@ fn match_xic(rel: &Tensor, xic: &Tensor) -> Result<[Tensor; 2]> {
     let prod = rel.broadcast_mul(&xic.unsqueeze(1)?)?;
     let norm = rel.sqr()?.sum_keepdim(2)?.sqrt()?.broadcast_mul(&xic.sqr()?.sum_keepdim(1)?.sqrt()?.unsqueeze(1)?)?;
     Ok([prod.clone(), prod.sum_keepdim(2)?.broadcast_div(&(norm + 1e-6)?)?])
+}
+
+/// Summed precursor isotope MS1 XIC `[B, T]` (max 1).
+fn precursor_xic(b: &Batch) -> Result<Tensor> {
+    let pmz = b.precursor.narrow(1, 0, 1)?;
+    let z = b.precursor.narrow(1, 1, 1)?;
+    let iso = (b.ms1_mz.broadcast_sub(&pmz)?.broadcast_mul(&z)? / ISOTOPE_DA)?;
+    xic(b, &isotope_weights(b, &iso)?)
 }
 
 /// Pairwise elution cosine `[B, N, M]` of MS2 to MS1 tracks, and each MS2 track's best match
@@ -241,12 +311,24 @@ impl DeconvModel {
             noise: match cfg.diffusion_steps {
                 0 => None,
                 _ => Some((
-                    zero_linear(1, d, vb.pp("noisy_in"))?,
+                    zero_linear(if cfg.diffusion_map { t } else { 1 }, d, vb.pp("noisy_in"))?,
                     linear(16, d, vb.pp("time_a"))?,
                     zero_linear(d, d, vb.pp("time_b"))?,
                 )),
             },
             steps: cfg.diffusion_steps,
+            map: cfg.diffusion_map,
+            eps_head: match cfg.eps {
+                true => Some(linear(d, t, vb.pp("eps_head"))?),
+                false => None,
+            },
+            instrument: match &cfg.instrument_spec {
+                Some(spec) => Some((
+                    InstrumentContextEmbedding::new(spec.len(), d, Some(spec), vb.pp("instrument"))?,
+                    vb.get_with_hints(1, "instrument_gate", Init::Const(0.0))?,
+                )),
+                None => None,
+            },
         })
     }
 
@@ -254,18 +336,33 @@ impl DeconvModel {
     /// (diffusion: DDIM sample from noise).
     pub fn forward(&self, b: &Batch) -> Result<Tensor> {
         if self.noise.is_none() {
-            return self.denoise(b, None);
+            return Ok(self.denoise(b, None)?.logits);
         }
-        let (n, tracks, _) = b.target.dims3()?;
-        let mut x = Tensor::randn(0f32, 1f32, (n, tracks, 1), b.target.device())?;
+        let (n, tracks, t_len) = b.target.dims3()?;
+        let mut x = Tensor::randn(0f32, 1f32, (n, tracks, if self.map { t_len } else { 1 }), b.target.device())?;
         let mut logits = None;
         for i in (1..=self.steps).rev() {
             let (t, s) = (i as f64 / self.steps as f64, (i - 1) as f64 / self.steps as f64);
             let tt = Tensor::full(t as f32, n, b.target.device())?;
-            // Sampling needs no gradient: detach so the 8 step graphs are not all kept alive.
-            let l = self.denoise(b, Some((&x, &tt)))?.detach();
-            let x0 = ((track_share(&candle_nn::ops::sigmoid(&l)?, b)? * 2.0)? - 1.0)?;
             let (at, as_) = (alpha_bar(t), alpha_bar(s));
+            // Sampling needs no gradient: detach so the step graphs are not all kept alive.
+            let out = self.denoise(b, Some((&x, &tt)))?;
+            let (x0, l) = match (&out.eps, self.map) {
+                // eps: x0 from the predicted noise, clamped to [0, window].
+                (Some(e), _) => {
+                    let x0 = ((&x - (e.detach() * (1.0 - at).sqrt())?)? / at.sqrt())?;
+                    let l = map_logits(&x0, b)?;
+                    (map_x0(&candle_nn::ops::sigmoid(&l)?, b)?, l)
+                }
+                (None, true) => {
+                    let l = out.logits.detach();
+                    (map_x0(&candle_nn::ops::sigmoid(&l)?, b)?, l)
+                }
+                (None, false) => {
+                    let l = out.logits.detach();
+                    (((track_share(&candle_nn::ops::sigmoid(&l)?, b)? * 2.0)? - 1.0)?, l)
+                }
+            };
             let eps = ((&x - (&x0 * at.sqrt())?)? / (1.0 - at).sqrt())?;
             x = ((&x0 * as_.sqrt())? + (eps * (1.0 - as_).sqrt())?)?;
             logits = Some(l);
@@ -273,25 +370,37 @@ impl DeconvModel {
         Ok(logits.expect("diffusion_steps > 0"))
     }
 
-    /// Training logits: deterministic, or (diffusion) x0 predicted from the target noised at
-    /// random times.
-    pub fn train_logits(&self, b: &Batch) -> Result<Tensor> {
+    /// Training outputs: deterministic, or (diffusion) the denoiser on the target noised at
+    /// random times, with the eps-prediction loss (masked MSE) in eps mode.
+    pub fn train_logits(&self, b: &Batch) -> Result<(Tensor, Option<Tensor>)> {
         if self.noise.is_none() {
-            return self.denoise(b, None);
+            return Ok((self.denoise(b, None)?.logits, None));
         }
         let dev = b.target.device();
         let n = b.target.dim(0)?;
         let t = Tensor::rand(0f32, 1f32, n, dev)?;
         let ab: Vec<f32> = t.to_vec1::<f32>()?.iter().map(|&t| alpha_bar(t as f64) as f32).collect();
         let ab = Tensor::new(ab.as_slice(), dev)?.reshape((n, 1, 1))?;
-        let x0 = ((track_share(&b.target, b)? * 2.0)? - 1.0)?;
+        let x0 = match self.map {
+            true => map_x0(&b.target, b)?,
+            false => ((track_share(&b.target, b)? * 2.0)? - 1.0)?,
+        };
         let eps = Tensor::randn(0f32, 1f32, x0.shape(), dev)?;
         let xt = (x0.broadcast_mul(&ab.sqrt()?)? + eps.broadcast_mul(&ab.affine(-1.0, 1.0)?.sqrt()?)?)?;
-        self.denoise(b, Some((&xt, &t)))
+        let out = self.denoise(b, Some((&xt, &t)))?;
+        let eps_loss = match &out.eps {
+            Some(e) => {
+                let mask = b.ms2_mask.unsqueeze(2)?;
+                let se = (e - &eps)?.sqr()?.broadcast_mul(&mask)?.sum_all()?;
+                Some((se / (mask.sum_all()?.to_scalar::<f32>()? as f64 * x0.dim(2)? as f64 + 1.0))?)
+            }
+            None => None,
+        };
+        Ok((out.logits, eps_loss))
     }
 
-    /// The network; `noisy` is (x_t `[B, N, 1]`, t `[B]`) in diffusion mode.
-    fn denoise(&self, b: &Batch, noisy: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
+    /// The network; `noisy` is (x_t `[B, N, 1 or T]`, t `[B]`) in diffusion mode.
+    fn denoise(&self, b: &Batch, noisy: Option<(&Tensor, &Tensor)>) -> Result<Denoised> {
         let pmz = b.precursor.narrow(1, 0, 1)?;
         let z = b.precursor.narrow(1, 1, 1)?;
         let iso = (b.ms1_mz.broadcast_sub(&pmz)?.broadcast_mul(&z)? / ISOTOPE_DA)?;
@@ -331,6 +440,12 @@ impl DeconvModel {
             h = (h + noisy_in.forward(xt)?)?.broadcast_add(&temb)?;
         }
         let mut c = Tensor::cat(&[self.prec_in.forward(&prec)?, self.ms1_in.forward(&ms1)?], 1)?;
+        if let Some((emb, gate)) = &self.instrument {
+            // Added to the precursor token only (token 0).
+            let e = emb.forward(&b.instrument.contiguous()?)?.broadcast_mul(gate)?.unsqueeze(1)?;
+            let pad = Tensor::zeros((e.dim(0)?, c.dim(1)? - 1, e.dim(2)?), DType::F32, e.device())?;
+            c = (c + Tensor::cat(&[e, pad], 1)?)?;
+        }
         let ones = Tensor::ones((b.ms1_mask.dim(0)?, 1), DType::F32, b.ms1_mask.device())?;
         let c_mask = Tensor::cat(&[&ones, &b.ms1_mask], 1)?;
         let sim = Tensor::cat(&[sim.zeros_like()?.narrow(2, 0, 1)?, sim], 2)?;
@@ -340,8 +455,24 @@ impl DeconvModel {
         // The network learns a correction on top of the elution-match baseline:
         // logit = prior * (best own-window match - best other match) + head(h).
         let prior = (margin.broadcast_mul(&self.prior)? + b.ms2_lib.unsqueeze(2)?.broadcast_mul(&self.lib_prior)?)?;
-        self.head.forward(&self.ln_out.forward(&h)?)?.broadcast_add(&prior)
+        let h = self.ln_out.forward(&h)?;
+        Ok(Denoised {
+            logits: self.head.forward(&h)?.broadcast_add(&prior)?,
+            eps: self.eps_head.as_ref().map(|e| e.forward(&h)).transpose()?,
+        })
     }
+}
+
+/// MS1 consistency (the original dquartic's auxiliary loss): mean over samples of 1 - cosine
+/// between the summed predicted own MS2 chromatogram and the precursor's MS1 isotope XIC.
+/// Needs no labels.
+pub fn ms1_consistency(logits: &Tensor, b: &Batch) -> Result<Tensor> {
+    let lin = ((b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?))?;
+    let own = (&lin * candle_nn::ops::sigmoid(logits)?)?.sum(1)?;
+    let xic = precursor_xic(b)?;
+    let dot = (&own * &xic)?.sum(1)?;
+    let norm = (own.sqr()?.sum(1)?.sqrt()? * xic.sqr()?.sum(1)?.sqrt()?)?;
+    (dot / (norm + 1e-6)?)?.mean_all()?.affine(-1.0, 1.0)
 }
 
 /// Binary cross-entropy against the target share. Each observed, unpadded MS2 value is
@@ -396,6 +527,7 @@ mod tests {
                 ms2: Tracks { mz: vec![300.0, 400.0], int: peak(x).chain(peak(y)).collect() },
                 ms2_target: (0..2 * t).map(|i| ((i < t) != swap) as u8 as f32).collect(),
                 library: Vec::new(),
+                instrument: 0,
             }
         };
         let samples: Vec<Sample> = (1..t - 1)
@@ -404,27 +536,33 @@ mod tests {
             .map(|(i, (a, b))| sample(a, b, i % 2 == 1))
             .collect();
         let b = collate(&samples, 16, 16, &Device::Cpu).unwrap();
-        // Deterministic, and diffusion (trained on noised targets, scored on DDIM samples).
-        for diffusion_steps in [0, 4] {
-            let cfg = ModelConfig { scans: t, dim: 32, layers: 2, heads: 2, diffusion_steps };
+        // Deterministic, and diffusion (trained on noised targets, scored on DDIM samples):
+        // per-track shares, the per-(track, cycle) map, and the map with eps prediction.
+        for (diffusion_steps, map, eps) in [(0, false, false), (4, false, false), (4, true, false), (4, true, true)] {
+            let cfg = ModelConfig { diffusion_map: map, eps, ..ModelConfig::new(t, 32, 2, 2, diffusion_steps) };
             let vm = VarMap::new();
             let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
             let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 3e-3, ..Default::default() }).unwrap();
             let first = loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap().to_scalar::<f32>().unwrap();
             for _ in 0..300 {
-                opt.backward_step(&loss(&model.train_logits(&b).unwrap(), &b, 0.0).unwrap()).unwrap();
+                let (logits, eps_loss) = model.train_logits(&b).unwrap();
+                let mut l = loss(&logits, &b, 0.0).unwrap();
+                if let Some(e) = eps_loss {
+                    l = (l + e).unwrap();
+                }
+                opt.backward_step(&l).unwrap();
             }
             let last = loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap().to_scalar::<f32>().unwrap();
             assert_eq!(model.forward(&b).unwrap().dims(), &[samples.len(), 2, t]);
-            assert!(last < 0.25 * first, "diffusion_steps {diffusion_steps}: {first} -> {last}");
+            assert!(last < 0.25 * first, "diffusion {diffusion_steps} map {map} eps {eps}: {first} -> {last}");
         }
         // Every parameter gets a gradient, except where none is expected: key biases (softmax is
         // shift-invariant), ctx_self.elution (no sim there), the last block's context update
         // (nothing reads it), time_a (behind the zero-initialised time_b) and lib_prior (no library).
-        let cfg = ModelConfig { scans: t, dim: 32, layers: 2, heads: 2, diffusion_steps: 4 };
+        let cfg = ModelConfig::new(t, 32, 2, 2, 4);
         let vm = VarMap::new();
         let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
-        let grads = loss(&model.train_logits(&b).unwrap(), &b, 0.0).unwrap().backward().unwrap();
+        let grads = loss(&model.train_logits(&b).unwrap().0, &b, 0.0).unwrap().backward().unwrap();
         let data = vm.data().lock().unwrap();
         let exempt = ["k.bias", "ctx_self.elution", "block1.ff_ctx", "block1.ln6", "time_a", "lib_prior"];
         let dead: Vec<&String> = data
@@ -434,5 +572,25 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert!(dead.is_empty(), "no gradient: {dead:?}");
+
+        // Instrument context: unknown keys map to 0, and the zero-initialised gate is trainable.
+        let vocab = redeem_properties::foundation::acquisition_context::InstrumentContextVocabulary::from_reader(
+            "id\tkey\tparent_id\tseries_id\tvendor_id\n0\tunknown\t0\t0\t0\n1\tvendor:thermo\t0\t0\t1\n2\tOrbitrap Astral\t1\t1\t1\n".as_bytes(),
+        )
+        .unwrap();
+        let cfg = ModelConfig {
+            instrument_keys: vocab.keys().to_vec(),
+            instrument_spec: Some(vocab.spec().clone()),
+            ..ModelConfig::new(t, 32, 2, 2, 0)
+        };
+        assert_eq!((cfg.instrument_id("Orbitrap Astral"), cfg.instrument_id("Q Exactive")), (2, 0));
+        let vm = VarMap::new();
+        let model = DeconvModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut b = b;
+        b.instrument = Tensor::full(2u32, samples.len(), &Device::Cpu).unwrap();
+        let grads = loss(&model.forward(&b).unwrap(), &b, 0.0).unwrap().backward().unwrap();
+        let data = vm.data().lock().unwrap();
+        let g = grads.get(data["instrument_gate"].as_tensor()).unwrap();
+        assert!(g.abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap() > 0.0);
     }
 }
