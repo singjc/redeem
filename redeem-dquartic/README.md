@@ -114,6 +114,15 @@ So zero-shot (no data from the new setup) is within 0.015 of a model trained on 
 2 Th run of the new setup (`train --init <run>/best.safetensors --max-steps 500 --warmup 50
 --lr 3e-4`).
 
+End to end on the real 8 Th run of PXD046285, zero-shot production model, same 57,013 queries
+(from the 2 Th run, so this measures spectrum quality, not discovery) and presence filter for
+both (`runs/search_pxd046285_w8_D`):
+
+| | spectra | PSMs 1% | match query | peptides | entrapment (est. FDP) | median peaks |
+|---|---|---|---|---|---|---|
+| deconvolved | 39,483 | 38,586 | 37,691 | 34,489 | 281 (~1.5%) | 143 |
+| raw window | 39,483 | 12,980 | 11,708 | 10,955 | 88 (~1.4%) | 2,048 |
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
