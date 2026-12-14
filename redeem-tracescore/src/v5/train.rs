@@ -11,6 +11,8 @@ use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 use super::data::{Ctx, Enc, Ssl, Stem};
+use crate::loss::{bag_max, bce_with_logits, listwise, pairwise};
+use rand::seq::SliceRandom;
 use super::model::{Cfg, Model};
 use super::{CH, EDGE, EMB, K, KN, SCAL, T, TIM, TMETA, TOK};
 
@@ -49,11 +51,6 @@ fn enc_tensors(e: &Enc, dev: &Device) -> Result<EncT> {
         scal: Tensor::from_slice(&e.scal, (w, SCAL), dev)?,
         bias: Tensor::from_slice(&e.bias, (w, TOK + 1), dev)?,
     })
-}
-
-fn bce(logit: &Tensor, y: &Tensor) -> candle_core::Result<Tensor> {
-    let sp = (logit.abs()?.neg()?.exp()? + 1.0)?.log()?;
-    ((logit.relu()? - (logit * y)?)? + sp)?.mean_all()
 }
 
 pub fn save(dir: &Path, varmap: &VarMap, cfg: &Cfg) -> Result<()> {
@@ -162,79 +159,172 @@ pub fn pretrain(stems: &[Stem], out: &Path, o: &Opts) -> Result<()> {
     })
 }
 
-/// Anchor rows of a fine-tuning set: labelled (0/1) core rows, split into training and validation by pair hash.
-struct Anchors {
-    pos: Vec<(usize, usize)>,
-    neg: Vec<(usize, usize)>,
-    val: Vec<(usize, usize)>,
+/// A target-decoy pair group of one stem: core rows of the target bag and of the decoy bag.
+struct Group {
+    stem: usize,
+    target: Vec<u32>,
+    decoy: Vec<u32>,
 }
 
-fn anchors(stems: &[Stem], val_pct: u64) -> Anchors {
-    let mut a = Anchors { pos: Vec::new(), neg: Vec::new(), val: Vec::new() };
+/// Pair groups whose target bag has a consensus window (label 1) and whose decoy bag is not empty, split into training
+/// and validation by pair hash.
+fn groups(stems: &[Stem], val_pct: u64) -> (Vec<Group>, Vec<Group>) {
+    let (mut tr, mut va) = (Vec::new(), Vec::new());
     for (si, s) in stems.iter().enumerate() {
+        let mut by_pair: std::collections::HashMap<i64, (Vec<u32>, Vec<u32>)> = std::collections::HashMap::new();
         for r in 0..s.n {
-            let [_, pair, _, context] = s.wid[r];
-            if context != 0 || s.label[r] < 0 {
+            let [_, pair, decoy, context] = s.wid[r];
+            if context != 0 {
+                continue;
+            }
+            let e = by_pair.entry(pair).or_default();
+            if decoy != 0 { e.1.push(r as u32) } else { e.0.push(r as u32) }
+        }
+        let mut keys: Vec<i64> = by_pair.keys().copied().collect();
+        keys.sort_unstable();
+        for pair in keys {
+            let (target, decoy) = by_pair.remove(&pair).unwrap();
+            if decoy.is_empty() || !target.iter().any(|&r| s.label[r as usize] == 1) {
                 continue;
             }
             let hsh = (pair as u64 ^ ((si as u64) << 40)).wrapping_mul(0x9e3779b97f4a7c15) >> 40;
-            if hsh % 100 < val_pct {
-                a.val.push((si, r));
-            } else if s.label[r] == 1 {
-                a.pos.push((si, r));
-            } else {
-                a.neg.push((si, r));
+            let g = Group { stem: si, target, decoy };
+            if hsh % 100 < val_pct { va.push(g) } else { tr.push(g) }
+        }
+    }
+    (tr, va)
+}
+
+/// At most this many windows per bag: every consensus window, then other windows at random.
+const BAG_CAP: usize = 12;
+
+/// Context batch of whole pair groups (about `budget` anchors) with its bag structure.
+struct BagBatch {
+    ctx: Ctx,
+    /// Per anchor: 1 consensus window, 0 otherwise.
+    label: Vec<f32>,
+    /// Per anchor: dense bag index.
+    bag: Vec<u32>,
+    /// Per bag: 1 target, 0 decoy, and its group index.
+    bag_target: Vec<f32>,
+    bag_group: Vec<u32>,
+}
+
+fn bag_batch(stems: &[Stem], gs: &[&Group], rng: &mut impl Rng) -> BagBatch {
+    let (mut rows, mut label, mut bag, mut bag_target, mut bag_group) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (gi, g) in gs.iter().enumerate() {
+        let s = &stems[g.stem];
+        for (side, members) in [(1.0f32, &g.target), (0.0, &g.decoy)] {
+            let (mut keep, mut rest): (Vec<u32>, Vec<u32>) = members.iter().partition(|&&r| side > 0.5 && s.label[r as usize] == 1);
+            keep.truncate(BAG_CAP);
+            rest.shuffle(rng);
+            rest.truncate(BAG_CAP - keep.len());
+            let b = bag_target.len() as u32;
+            bag_target.push(side);
+            bag_group.push(gi as u32);
+            for r in keep.into_iter().chain(rest) {
+                rows.push((g.stem, r as usize));
+                label.push(f32::from(s.label[r as usize] == 1));
+                bag.push(b);
             }
         }
     }
-    a
+    BagBatch { ctx: Ctx::build(stems, &rows, rng), label, bag, bag_target, bag_group }
 }
 
-/// Loss of one context batch: context BCE + 0.5 encoder-only BCE of the anchors.
-fn ctx_loss(model: &Model, c: &Ctx, dev: &Device) -> Result<(Tensor, Tensor, Tensor)> {
+/// Bag objective (round 4): bag BCE on the max window logit (target 1, decoy 0) + pairwise target-over-decoy per group
+/// + 0.5 in-bag listwise (the consensus window among its bag's windows).
+fn bag_objective(b: &BagBatch, logit: &Tensor, dev: &Device) -> Result<Tensor> {
+    let n = b.label.len();
+    let bags = b.bag_target.len();
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); bags];
+    for (i, &g) in b.bag.iter().enumerate() {
+        members[g as usize].push(i as u32);
+    }
+    let k = members.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let mut index = vec![n as u32; bags * k];
+    for (j, m) in members.iter().enumerate() {
+        index[j * k..j * k + m.len()].copy_from_slice(m);
+    }
+    let bag_logit = bag_max(logit, &Tensor::from_vec(index, (bags, k), dev)?)?;
+    let mut loss = bce_with_logits(&bag_logit, &Tensor::from_slice(&b.bag_target, bags, dev)?)?;
+    let (mut ti, mut di) = (Vec::new(), Vec::new());
+    for t in 0..bags {
+        for d in 0..bags {
+            if b.bag_target[t] > 0.5 && b.bag_target[d] < 0.5 && b.bag_group[t] == b.bag_group[d] {
+                ti.push(t as u32);
+                di.push(d as u32);
+            }
+        }
+    }
+    if !ti.is_empty() {
+        let m = ti.len();
+        loss = (loss + pairwise(&bag_logit, &Tensor::from_vec(ti, m, dev)?, &Tensor::from_vec(di, m, dev)?)?)?;
+    }
+    let list = listwise(logit, &Tensor::from_slice(&b.label, n, dev)?, &Tensor::from_slice(&b.bag, n, dev)?, bags)?;
+    Ok((loss + (list * 0.5)?)?)
+}
+
+/// Loss of one batch: bag objective of the context logit + 0.5 bag objective of the encoder-only logit.
+fn ctx_loss(model: &Model, b: &BagBatch, dev: &Device) -> Result<(Tensor, Tensor, Tensor)> {
+    let c = &b.ctx;
     let x = enc_tensors(&c.enc, dev)?;
     let o = model.encode(&x.tok, &x.meta, &x.im, &x.scal, &x.bias)?;
     let (hs, hn) = model.split(&o.h, c.b)?;
     let edge = Tensor::from_slice(&c.edge, (c.b, KN, EDGE), dev)?;
     let nmask = Tensor::from_slice(&c.nmask, (c.b, KN), dev)?;
     let (logit, _) = model.context(&hs, &hn, &edge, &nmask)?;
-    let logit0 = model.logit0(&hs)?;
-    let y = Tensor::from_slice(&c.label, c.b, dev)?;
-    let l1 = bce(&logit, &y)?;
-    let l0 = bce(&logit0, &y)?;
+    let l1 = bag_objective(b, &logit, dev)?;
+    let l0 = bag_objective(b, &model.logit0(&hs)?, dev)?;
     Ok(((&l1 + (&l0 * 0.5)?)?, l1, l0))
+}
+
+/// Groups for about `budget` anchors (at least one group).
+fn take_groups<'a>(gs: &'a [Group], idx: &mut std::ops::Range<usize>, budget: usize) -> Vec<&'a Group> {
+    let mut out = Vec::new();
+    let mut n = 0;
+    for i in idx.by_ref() {
+        let g = &gs[i];
+        n += g.target.len().min(BAG_CAP) + g.decoy.len().min(BAG_CAP);
+        out.push(g);
+        if n >= budget {
+            break;
+        }
+    }
+    out
 }
 
 pub fn finetune(stems: &[Stem], init: Option<&Path>, out: &Path, o: &Opts) -> Result<()> {
     let dev = device();
     let (model, varmap) = build(init, &dev)?;
     let mut opt = AdamW::new(varmap.all_vars(), ParamsAdamW { lr: o.lr, weight_decay: 0.01, ..Default::default() })?;
-    let a = anchors(stems, 5);
-    eprintln!("finetune anchors: positives {} negatives {} validation {}", a.pos.len(), a.neg.len(), a.val.len());
+    let (train_g, mut val_g) = groups(stems, 5);
+    eprintln!("finetune pair groups: training {} validation {}", train_g.len(), val_g.len());
     std::fs::create_dir_all(out)?;
     let mut log = std::fs::File::create(out.join("finetune.tsv"))?;
-    writeln!(log, "step\tloss\tbce\tbce0\tval_bce\tval_bce0\tlr\tanchors_per_s")?;
+    writeln!(log, "step\tloss\tbag\tbag0\tval_bag\tval_bag0\tlr\tanchors_per_s")?;
     let mut rng = ChaCha8Rng::seed_from_u64(o.seed);
-    let mut val = a.val.clone();
-    for i in 0..val.len().min(40_000) {
-        let j = rng.gen_range(i..val.len());
-        val.swap(i, j);
-    }
-    val.truncate(40_000);
+    val_g.shuffle(&mut rng);
+    val_g.truncate(4000);
     let t0 = Instant::now();
     let mut best = f64::INFINITY;
+    let mut anchors = 0usize;
     std::thread::scope(|scope| -> Result<()> {
-        let (tx, rx) = sync_channel::<Ctx>(2 * o.workers);
+        let (tx, rx) = sync_channel::<BagBatch>(2 * o.workers);
         for wkr in 0..o.workers {
             let tx = tx.clone();
-            let (pos, neg) = (&a.pos, &a.neg);
+            let gs = &train_g;
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(o.seed * 1000 + 7 + wkr as u64);
                 loop {
-                    let rows: Vec<(usize, usize)> = (0..o.batch)
-                        .map(|i| if i % 2 == 0 { pos[rng.gen_range(0..pos.len())] } else { neg[rng.gen_range(0..neg.len())] })
-                        .collect();
-                    if tx.send(Ctx::build(stems, &rows, &mut rng)).is_err() {
+                    let mut picks = Vec::new();
+                    let mut n = 0;
+                    while n < o.batch {
+                        let g = &gs[rng.gen_range(0..gs.len())];
+                        n += g.target.len().min(BAG_CAP) + g.decoy.len().min(BAG_CAP);
+                        picks.push(g);
+                    }
+                    if tx.send(bag_batch(stems, &picks, &mut rng)).is_err() {
                         break;
                     }
                 }
@@ -244,8 +334,9 @@ pub fn finetune(stems: &[Stem], init: Option<&Path>, out: &Path, o: &Opts) -> Re
         let mut acc = [0.0f64; 3];
         let mut since = 0usize;
         for step in 0..o.steps {
-            let c = rx.recv()?;
-            let (loss, l1, l0) = ctx_loss(&model, &c, &dev)?;
+            let b = rx.recv()?;
+            anchors += b.label.len();
+            let (loss, l1, l0) = ctx_loss(&model, &b, &dev)?;
             opt.set_learning_rate(lr_at(o, step));
             opt.backward_step(&loss)?;
             for (s, v) in acc.iter_mut().zip([&loss, &l1, &l0]) {
@@ -254,18 +345,23 @@ pub fn finetune(stems: &[Stem], init: Option<&Path>, out: &Path, o: &Opts) -> Re
             since += 1;
             if (step + 1) % o.eval_every == 0 || step + 1 == o.steps {
                 let (mut vb, mut vb0, mut nb) = (0.0, 0.0, 0.0);
-                for chunk in val.chunks(o.batch) {
-                    let c = Ctx::build(stems, chunk, &mut rng);
-                    let (_, l1, l0) = ctx_loss(&model, &c, &dev)?;
-                    vb += f64::from(l1.to_scalar::<f32>()?) * chunk.len() as f64;
-                    vb0 += f64::from(l0.to_scalar::<f32>()?) * chunk.len() as f64;
-                    nb += chunk.len() as f64;
+                let mut it = 0..val_g.len();
+                loop {
+                    let gs = take_groups(&val_g, &mut it, o.batch);
+                    if gs.is_empty() {
+                        break;
+                    }
+                    let b = bag_batch(stems, &gs, &mut ChaCha8Rng::seed_from_u64(nb as u64));
+                    let (_, l1, l0) = ctx_loss(&model, &b, &dev)?;
+                    vb += f64::from(l1.to_scalar::<f32>()?);
+                    vb0 += f64::from(l0.to_scalar::<f32>()?);
+                    nb += 1.0;
                 }
                 let n = since as f64;
-                let rate = ((step + 1) * o.batch) as f64 / t0.elapsed().as_secs_f64();
+                let rate = anchors as f64 / t0.elapsed().as_secs_f64();
                 writeln!(log, "{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.2e}\t{rate:.0}", step + 1, acc[0] / n, acc[1] / n, acc[2] / n, vb / nb, vb0 / nb, lr_at(o, step))?;
                 log.flush()?;
-                eprintln!("finetune step {} loss {:.4} val_bce {:.4} val_bce0 {:.4} {rate:.0} anchors/s", step + 1, acc[0] / n, vb / nb, vb0 / nb);
+                eprintln!("finetune step {} loss {:.4} val_bag {:.4} val_bag0 {:.4} {rate:.0} anchors/s", step + 1, acc[0] / n, vb / nb, vb0 / nb);
                 acc = [0.0; 3];
                 since = 0;
                 save(&out.join("last"), &varmap, &model.cfg)?;
