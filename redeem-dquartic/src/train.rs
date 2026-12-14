@@ -332,7 +332,9 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         library: Arc::new(a.library.as_deref().map(library::load).transpose()?.unwrap_or_default()),
         peptide_target: a.peptide_target,
     };
-    let val: Vec<Batch> = loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
+    // Validation always scores real narrow-to-wide pairs, so overlay runs stay comparable.
+    let val_loader = Loader { overlay: None, ..loader.clone() };
+    let val: Vec<Batch> = val_loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
     writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds\tcosine_lib")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
