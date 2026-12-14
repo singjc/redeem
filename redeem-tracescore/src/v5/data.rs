@@ -36,10 +36,10 @@ fn map(path: &Path) -> Result<Mmap> {
 pub struct Stem {
     pub path: PathBuf,
     pub n: usize,
-    frag: Mmap,
-    ms1: Mmap,
-    im: Mmap,
-    rt: Mmap,
+    pub(crate) frag: Mmap,
+    pub(crate) ms1: Mmap,
+    pub(crate) im: Mmap,
+    pub(crate) rt: Mmap,
     wmeta: Mmap,
     nbrf: Mmap,
     pub nbr: Vec<i32>,
@@ -49,7 +49,7 @@ pub struct Stem {
 }
 
 #[inline]
-fn h(m: &Mmap, i: usize) -> f32 {
+pub(crate) fn h(m: &Mmap, i: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([m[2 * i], m[2 * i + 1]])).to_f32()
 }
 
@@ -102,7 +102,7 @@ impl Stem {
         Ok(s)
     }
 
-    fn wmeta(&self, row: usize, c: usize) -> f32 {
+    pub(crate) fn wmeta(&self, row: usize, c: usize) -> f32 {
         let i = 4 * (row * WMETA + c);
         f32::from_le_bytes(self.wmeta[i..i + 4].try_into().unwrap())
     }

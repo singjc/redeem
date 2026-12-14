@@ -16,6 +16,7 @@ pub mod loss;
 pub mod model;
 pub mod train;
 pub mod v5;
+pub mod v6;
 
 /// Fragment slots per window.
 pub const FRAGMENTS: usize = 12;
