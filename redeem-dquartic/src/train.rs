@@ -18,7 +18,7 @@ use crate::extract::Run;
 use crate::model::{elution, loss, spectrum_cosine, DeconvModel, ModelConfig};
 use crate::library::{self, Library};
 use crate::telemetry;
-use crate::window::{pair, Params, Query, Sample};
+use crate::window::{overlay, pair, Params, Query, Sample};
 
 #[derive(clap::Args, Debug, serde::Serialize)]
 pub struct TrainArgs {
@@ -82,6 +82,14 @@ pub struct TrainArgs {
     pub device: String,
     #[arg(long, default_value_t = 100)]
     pub log_every: usize,
+    /// Overlay augmentation instead of narrow-to-wide pairs (works on any DIA run): the
+    /// precursor's windows plus the same windows shifted by +-[30, this] seconds as not-own
+    /// signal. Combine with --library --peptide-target for peptide labels.
+    #[arg(long)]
+    pub overlay: Option<f64>,
+    /// Stop after this many optimiser steps (few-shot fine-tuning with --init; 0: no limit).
+    #[arg(long, default_value_t = 0)]
+    pub max_steps: usize,
     /// Diffusion: validation shares are the mean of this many samples.
     #[arg(long, default_value_t = 1)]
     pub val_samples: usize,
@@ -116,6 +124,7 @@ struct Loader {
     runs: Arc<Vec<Run>>,
     queries: Arc<Vec<Query>>,
     merges: Vec<usize>,
+    overlay: Option<f64>,
     params: Params,
     batch: usize,
     max_tracks: usize,
@@ -136,7 +145,16 @@ impl Loader {
                         let h = (i as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
                         let merge = l.merges[h as usize % l.merges.len()];
                         let (run, q) = (&l.runs[i / l.queries.len()], &l.queries[i % l.queries.len()]);
-                        let mut s = pair(run, q, &l.params, merge).filter(|s| !s.ms2.mz.is_empty())?;
+                        let s = match l.overlay {
+                            // Shift in +-[30, max] s, sign and size from the item hash.
+                            Some(max) => {
+                                let u = (h % 10_000) as f64 / 10_000.0;
+                                let shift = 30.0 + u * (max - 30.0).max(0.0);
+                                overlay(run, q, &l.params, if h & 1 == 0 { shift } else { -shift })
+                            }
+                            None => pair(run, q, &l.params, merge),
+                        };
+                        let mut s = s.filter(|s| !s.ms2.mz.is_empty())?;
                         s.library = l.library.get(&q.precursor_id).cloned().unwrap_or_default();
                         if let Some(c) = l.peptide_target {
                             library::peptide_target(&mut s, c).then_some(())?;
@@ -306,6 +324,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         runs: Arc::new(runs),
         queries: Arc::new(queries),
         merges: a.merge.clone(),
+        overlay: a.overlay,
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
         batch: a.batch,
         max_tracks: a.max_tracks,
@@ -351,11 +370,17 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev, a.loss_power, a.val_samples)?, 0.0)?;
     snapshot(0, 0);
 
-    let total = a.epochs * train_idx.len().div_ceil(a.batch);
+    let mut total = a.epochs * train_idx.len().div_ceil(a.batch);
+    if a.max_steps > 0 {
+        total = total.min(a.max_steps);
+    }
     let (mut step, mut best) = (0, f64::INFINITY);
     let mut rng = StdRng::seed_from_u64(a.seed);
     let t = Instant::now();
     for epoch in 1..=a.epochs {
+        if step >= total {
+            break;
+        }
         let mut order = train_idx.clone();
         order.shuffle(&mut rng);
         let (mut acc, mut k, mut epoch_loss, mut epoch_k) = (0.0, 0, 0.0, 0);
@@ -373,6 +398,9 @@ pub fn train(a: &TrainArgs) -> Result<()> {
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
+            if step >= total {
+                break;
+            }
             if step % a.log_every == 0 {
                 let secs = tick.elapsed().as_secs_f64().max(1e-9);
                 let (loss_avg, rate, wait) = (acc / k as f64, k as f64 / secs, waited / secs);

@@ -79,6 +79,18 @@ pub fn pair(run: &Run, q: &Query, p: &Params, merge: usize) -> Option<Sample> {
     assemble(run, q, p, &block)
 }
 
+/// Overlay augmentation for any DIA run (no narrow windows needed): the precursor's windows as
+/// acquired plus the same windows `shift` seconds away, summed (MS1 too). Values from the shifted
+/// copy have target 0, so every peak's source is known by construction; with a library,
+/// [`crate::library::peptide_target`] then narrows "own" to the peptide.
+pub fn overlay(run: &Run, q: &Query, p: &Params, shift: f64) -> Option<Sample> {
+    let block: Vec<&Window> = run.windows.iter().filter(|w| covers(w, q.mz)).collect();
+    let mut s = assemble_shifted(run, q, p, &block, Some(shift))?;
+    // Every window covers the precursor: own range = the block, as in `extract`.
+    (s.own_lo, s.own_hi) = (s.lo, s.hi);
+    Some(s)
+}
+
 fn covers(w: &Window, mz: f64) -> bool {
     w.lo <= mz && mz <= w.hi
 }
@@ -94,6 +106,11 @@ fn centred(scans: &[Scan], rt: f64, n: usize) -> &[Scan] {
 }
 
 fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sample> {
+    assemble_shifted(run, q, p, block, None)
+}
+
+/// `donor`: also add every scan `donor` seconds later (MS1 and MS2) as not-own signal.
+fn assemble_shifted(run: &Run, q: &Query, p: &Params, block: &[&Window], donor: Option<f64>) -> Option<Sample> {
     let t = p.scans.max(2);
     let reference = block.iter().find(|w| covers(w, q.mz) && w.scans.len() >= t)?;
     let rt: Vec<f64> = centred(&reference.scans, q.rt, t).iter().map(|s| s.rt).collect();
@@ -105,11 +122,16 @@ fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sampl
     let lo = block.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
     let hi = block.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
     let mut pts = Vec::new();
-    binned(&mut pts, &run.ms1, lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH, &edges, true);
+    let shifts: Vec<(f64, bool)> = std::iter::once((0.0, true)).chain(donor.map(|d| (d, false))).collect();
+    for &(shift, _) in &shifts {
+        binned(&mut pts, &run.ms1, lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH, &edges, true, shift);
+    }
     let (ms1, _) = group(&mut pts, t, p);
     pts.clear();
-    for w in block {
-        binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, covers(w, q.mz));
+    for &(shift, original) in &shifts {
+        for w in block {
+            binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, original && covers(w, q.mz), shift);
+        }
     }
     let (ms2, ms2_target) = group(&mut pts, t, p);
     let own = || block.iter().filter(|w| covers(w, q.mz));
@@ -127,7 +149,8 @@ fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sampl
     })
 }
 
-/// Adds the peaks of `scans` within `[lo, hi]` as `(mz, cycle, intensity, own)`.
+/// Adds the peaks of `scans` within `[lo, hi]` as `(mz, cycle, intensity, own)`, taking each
+/// scan from `shift` seconds later (0: as acquired).
 fn binned(
     pts: &mut Vec<(f64, usize, f32, bool)>,
     scans: &[Scan],
@@ -135,11 +158,12 @@ fn binned(
     hi: f64,
     edges: &[f64],
     own: bool,
+    shift: f64,
 ) {
-    let a = scans.partition_point(|s| s.rt < edges[0]);
-    let b = scans.partition_point(|s| s.rt < edges[edges.len() - 1]);
+    let a = scans.partition_point(|s| s.rt < edges[0] + shift);
+    let b = scans.partition_point(|s| s.rt < edges[edges.len() - 1] + shift);
     for s in &scans[a..b] {
-        let cycle = edges.partition_point(|&e| e <= s.rt) - 1;
+        let cycle = edges.partition_point(|&e| e <= s.rt - shift) - 1;
         let x = s.peaks.partition_point(|p| p.0 < lo);
         let y = s.peaks.partition_point(|p| p.0 <= hi);
         pts.extend(s.peaks[x..y].iter().filter(|p| p.1 > 0.0).map(|&(mz, i)| (mz, cycle, i, own)));
@@ -226,6 +250,15 @@ mod tests {
         let narrow = pair(&run, &q, &p, 1).unwrap();
         assert_eq!(narrow.ms2.mz, vec![300.1, 350.0]);
         assert!(narrow.ms2_target.iter().all(|&x| x == 1.0 || x == 0.0));
-        assert!(extract(&run, &Query { mz: 700.0, ..q }, &p).is_none());
+        assert!(extract(&run, &Query { mz: 700.0, ..q.clone() }, &p).is_none());
+
+        // Overlay: window 0 plus itself 30 s (10 cycles) later. Own intensity is exactly the
+        // window as acquired; the shifted copy only adds not-own signal.
+        let (ex, ov) = (extract(&run, &q, &p).unwrap(), overlay(&run, &q, &p, 30.0).unwrap());
+        let own: f32 = ov.ms2.int.iter().zip(&ov.ms2_target).map(|(i, y)| i * y).sum();
+        let total: f32 = ex.ms2.int.iter().sum();
+        assert!((own - total).abs() / total < 1e-5, "{own} vs {total}");
+        assert!(ov.ms2.int.iter().sum::<f32>() > 1.1 * total);
+        assert!(ov.ms2_target.iter().any(|&y| y > 0.0 && y < 1.0));
     }
 }
