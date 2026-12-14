@@ -398,7 +398,10 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     };
     // Validation always scores real narrow-to-wide pairs, so overlay runs stay comparable.
     let val_loader = Loader { overlay: None, instrument_dropout: 0.0, ..loader.clone() };
-    let val: Vec<Batch> = val_loader.batches(val_idx.into_iter().take(a.val_max).collect(), 0).iter().collect();
+    // Validation spread over all stores (a fixed stride), so --val-max covers every dataset.
+    let stride = (val_idx.len() / a.val_max.max(1)).max(1);
+    let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
+    let val: Vec<Batch> = val_loader.batches(val_pick, 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
     writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds\tcosine_lib")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
