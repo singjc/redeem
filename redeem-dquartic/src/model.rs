@@ -62,11 +62,14 @@ pub struct ModelConfig {
     pub instrument_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_spec: Option<FoundationInstrumentContextSpec>,
+    /// Ignore the library input (peptide-free shares, safe for discovery searches).
+    #[serde(default)]
+    pub no_lib: bool,
 }
 
 impl ModelConfig {
     pub fn new(scans: usize, dim: usize, layers: usize, heads: usize, diffusion_steps: usize) -> Self {
-        Self { scans, dim, layers, heads, diffusion_steps, diffusion_map: false, eps: false, instrument_keys: Vec::new(), instrument_spec: None }
+        Self { scans, dim, layers, heads, diffusion_steps, diffusion_map: false, eps: false, instrument_keys: Vec::new(), instrument_spec: None, no_lib: false }
     }
 
     /// Context id of an instrument key (`Orbitrap Astral|hcd`, `Orbitrap Astral`, ...); 0 if unknown.
@@ -212,6 +215,7 @@ pub struct DeconvModel {
     noise: Option<(Linear, Linear, Linear)>,
     steps: usize,
     map: bool,
+    no_lib: bool,
     /// eps head `D -> T` (`eps` mode).
     eps_head: Option<Linear>,
     /// Instrument-context embedding and its gate (starts at 0).
@@ -318,6 +322,7 @@ impl DeconvModel {
             },
             steps: cfg.diffusion_steps,
             map: cfg.diffusion_map,
+            no_lib: cfg.no_lib,
             eps_head: match cfg.eps {
                 true => Some(linear(d, t, vb.pp("eps_head"))?),
                 false => None,
@@ -414,6 +419,7 @@ impl DeconvModel {
             Tensor::cat(&[profile(x)?, p1, c1, c2], 2)
         };
         let (sim, own_best, other_best) = elution(b)?;
+        let lib = if self.no_lib { b.ms2_lib.zeros_like()? } else { b.ms2_lib.clone() };
         let margin = (&own_best - &other_best)?;
         let ms2 = Tensor::cat(
             &[
@@ -421,8 +427,8 @@ impl DeconvModel {
                 own_best,
                 other_best,
                 margin.clone(),
-                b.ms2_lib.unsqueeze(2)?,
-                b.ms2_lib.gt(0f32)?.to_dtype(DType::F32)?.unsqueeze(2)?,
+                lib.unsqueeze(2)?,
+                lib.gt(0f32)?.to_dtype(DType::F32)?.unsqueeze(2)?,
                 (b.ms2_mz.unsqueeze(2)? / 1000.0)?,
             ],
             2,
@@ -454,7 +460,7 @@ impl DeconvModel {
         }
         // The network learns a correction on top of the elution-match baseline:
         // logit = prior * (best own-window match - best other match) + head(h).
-        let prior = (margin.broadcast_mul(&self.prior)? + b.ms2_lib.unsqueeze(2)?.broadcast_mul(&self.lib_prior)?)?;
+        let prior = (margin.broadcast_mul(&self.prior)? + lib.unsqueeze(2)?.broadcast_mul(&self.lib_prior)?)?;
         let h = self.ln_out.forward(&h)?;
         Ok(Denoised {
             logits: self.head.forward(&h)?.broadcast_add(&prior)?,

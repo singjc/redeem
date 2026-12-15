@@ -181,6 +181,30 @@ The pretrained models give the same counts (PSMs 1% / peptides / entrapment): co
 production. With fixed queries this search is saturated (98% of the 39,483 deconvolved spectra
 already identify), so it no longer separates models; cosine to the narrow-window truth does.
 
+### Discovery: pseudo-spectra must not see the candidate peptide
+
+`scripts/codon_discovery.sbatch` uses nothing but the 8 Th run: a Sage `wide_window` search is the
+baseline, its target candidates up to q 0.1 (61,473 precursors, entrapment kept) are deconvolved
+(`runs/train_53986514`) and the pseudo-spectra re-searched (`runs/discovery_pxd046285_w8`):
+
+| peptides at 1% | peptides | entrapment hits (share) |
+|---|---|---|
+| direct Sage `wide_window` | 33,269 | 982 (3.0%) |
+| pseudo-spectra, model | 32,779 | 4,071 (12.4%) |
+| pseudo-spectra, raw window | 11,494 | 424 (3.7%) |
+| model only (not in direct) | 7,128 | 3,652 (51%) |
+
+The model's extra peptides are about half entrapment, so they are essentially all false. The
+reason is the library input: the model sees which MS2 tracks are predicted fragments of the query
+(`ms2_lib`, also a direct prior on the logits), so for a wrong candidate it keeps the peaks that
+look like that candidate and the pseudo-spectrum confirms it. With queries that are already
+confident (the 2 Th IDs above) this does not show, because the candidates are right. So: the
+library model is for targeted use (known precursors, quantification, cleaner spectra for
+confident IDs), and FDR must then come from decoy queries run through dquartic, not from a
+re-search. For discovery, `train --no-lib-input` removes the library from the model's inputs
+(the library still defines the training target), so shares depend only on co-elution and
+m/z, not on the candidate's sequence.
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546

@@ -120,6 +120,11 @@ pub struct TrainArgs {
     /// chromatogram to the precursor MS1 XIC).
     #[arg(long, default_value_t = 0.0)]
     pub ms1_weight: f64,
+    /// Do not show the model the library (whether each MS2 track is a predicted fragment of the
+    /// query). Shares then do not depend on the query's sequence, so pseudo-spectra from loose
+    /// discovery candidates cannot be pulled towards the candidate peptide.
+    #[arg(long)]
+    pub no_lib_input: bool,
     /// Instrument-context vocabulary (foundation `instrument_context_vocab.tsv`) for an
     /// instrument token.
     #[arg(long)]
@@ -357,7 +362,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    let mut cfg = ModelConfig { diffusion_map: a.diffusion_map, eps: a.eps, ..ModelConfig::new(a.scans, a.dim, a.layers, a.heads, a.diffusion_steps) };
+    let mut cfg = ModelConfig { diffusion_map: a.diffusion_map, eps: a.eps, no_lib: a.no_lib_input, ..ModelConfig::new(a.scans, a.dim, a.layers, a.heads, a.diffusion_steps) };
     let mut parents = Vec::new();
     if let Some(p) = &a.instrument_vocab {
         let vocab = InstrumentContextVocabulary::from_tsv(p)?;
