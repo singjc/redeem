@@ -2,6 +2,243 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.3] - 2026-12-15
+
+### 🚀 Features
+
+- *(cli)* Expose frozen streaming identifier
+- *(foundation)* Make unified RT target objective configurable
+- *(foundation)* Opt-in init seed, per-epoch checkpoints, stage gradient logging
+- *(foundation)* Opt-in per-term gradient probe (term_gradient_probe_every)
+- *(foundation)* Opt-in MS2 fragment tokens (specialists.ms2_fragment_tokens)
+- *(foundation)* Opt-in resume_from_epoch (exact data order + LR schedule continuation; AdamW moments reset)
+- *(foundation)* Opt-in CCS exposure (mobility_batch_size) and CCS length/mass prior (specialists.mobility_length_mass)
+- *(foundation)* Support compact teacher distillation
+- *(foundation)* Configurable specialist sizes (serde defaults = historical) + opt-in F2 scorecard warm timing
+- *(foundation)* Make early stopping conservative
+- *(foundation)* Add generic forward export contract
+- *(foundation)* Add opt-in ONNX input graph boundary
+- Export checkpoint-backed RT specialist graph
+- Export second native pair interaction block
+- *(foundation)* Adapt Andes peptide forms
+- *(foundation)* Expose UINT32 tensor boundary
+- *(featurizer)* Make candle optional; featurize_data builds plain Vecs
+- *(featurizer)* Add PrecursorContext and FoundationTensorBatch::set_context
+- *(foundation)* Opt-in charge_invariant_rt isolates RT from precursor context
+- *(foundation)* Harden charge_invariant_rt and verify it end to end
+- *(featurizer)* Exact chemistry for corpus UniMod 28/34/36/37/121/188/259/267
+- *(foundation)* Opt-in per-epoch training telemetry and Trackio sync
+
+### 🐛 Bug Fixes
+
+- *(container)* Package supported identifier with reproducible lockfile
+- *(foundation)* Reject warm starts across RT/CCS target spaces
+- *(foundation)* Configure compact distillation teacher
+- *(foundation)* Gate distillation terms and mask inverse distillation
+- *(foundation)* Use portable Candle exporter source
+- Interpolate pair interaction checkpoint namespaces
+- *(foundation)* Gate parity intermediates behind onnx-export
+- *(foundation)* Keep best checkpoint independent of early-stopping min_delta
+- *(foundation)* Harden F2 scorecard cohort validation and teacher loading
+- *(foundation-export)* Address PR #11 review (fail closed on unsupported configs, stable softplus, manifest target normalization)
+- *(foundation)* Adapt batch bridge and distillation to the stack 2 APIs
+- *(foundation)* Treat instrument id 0 as unknown in the Andes tensor bridge
+- *(foundation)* Address CodeRabbit review on Andes batch + distillation
+- Use Foundation v3 atom shape by default
+- *(featurizer)* Reject out-of-range modification indices; pin v3 tryptophan graph
+- *(featurizer)* Checked multiplication for declared tensor batch sizes
+- *(featurizer)* Validate tensor sizes and modification sites
+- *(foundation)* Let legacy checkpoints warm-start a charge_invariant_rt model
+- *(cli)* Reject malformed explicit foundation training config
+- *(featurizer)* Validate exact PTM placement and apply graph batches atomically
+- *(telemetry)* Import Trackio inbox fragments on network filesystems
+- *(telemetry)* Responsive Plotly figures sized for dashboard frames, shorter titles, line-buffered follow output
+- *(foundation)* Skip TRAIN records longer than max_sequence_len in live epochs and balanced sampling
+
+### 💼 Other
+
+- *(foundation)* Add external measured DEV identifier benchmark
+- *(foundation)* Add label-blind human reference catalog and DEV coverage audit
+- *(foundation)* Diagnose independent reference catalog coverage gaps
+- *(foundation)* Support three ProteomeTools synthesis worksheets
+- *(foundation)* Score PT2017 source catalog on disjoint external DEV
+- *(foundation)* Recover C2 catalog path within bound Singularity root
+- *(foundation)* Score frozen C2 once on prospective DEV3
+- *(foundation)* Preregister fixed C2 held-out TEST confirmation
+- *(foundation)* Add opt-in frozen C2 inference sidecar
+- *(foundation)* Recover pinned C4 ZIP with verified HTTP ranges
+- *(foundation)* Add read-only F1 RT target-contract audit
+- *(foundation)* Add SHA-pinned CPU Slurm launcher for F1 RT audit
+- *(foundation)* Add F1 RT arm scorer on common harmonized coordinate
+- *(foundation)* Add SHA-pinned CPU launcher for F1 RT arm scorer
+- *(foundation)* Add F1 RT-objective A/B launcher and arm-aware auditor
+- *(foundation)* F1 A/B launcher accepts F1_OUT_ROOT with free-space precheck
+- *(foundation)* F1 arm scorer accepts F1_OUT_ROOT
+- *(foundation)* F1 RT scorer reads frozen v0.52 checkpoints opt-in by metadata version
+- *(foundation)* F1 arm scorer launcher selects pinned binary by name
+- *(foundation)* F1-F MS2 error-shape analysis on 62823987 matched cohort
+- *(foundation)* F2-A fixed source-stratified scorecard (select/score) and summary
+- *(foundation)* F2-A scorecard CPU launcher
+- *(foundation)* F2-A launcher on standard partition, 12 h limit
+- *(foundation)* F2-B seed-replicate launcher for the 62709585 recipe
+- *(foundation)* F2-B step-1 CPU scoring of seed replicates on fixed F2-A cohort
+- *(foundation)* F2-B scoring labels ep6/ep8/ep10
+- *(foundation)* F2-B step-1 rules 2-5 evaluator
+- *(foundation)* F2-C 4-phase per-term gradient probe launcher
+- *(foundation)* F2-C per-term gradient summary
+- *(foundation)* F2-D scorecard TRAIN partition via F2_PARTITION=train
+- *(foundation)* F2-D TRAIN-sample fit-vs-generalize scoring launcher
+- *(foundation)* F2-D seen-record rebuild (checked against training_exposure) in launcher
+- *(foundation)* F2-D preregistered rule evaluator
+- *(foundation)* F2-D evaluator uses max(MDE, 2 x record CI half-width) as written in the rule
+- *(foundation)* F2-E training-budget launcher (F2E_EPOCHS, default 30)
+- *(foundation)* F2-E scoring launchers (val ep10/20/30, TRAIN ep30) and seen v2
+- *(foundation)* F2-E preregistered budget-rule evaluator
+- *(foundation)* F2-F arms in the budget launcher (F2F_MS2_TOKENS, F2F_ARM_TAG, F2F_EXPECTED_COMMIT)
+- *(foundation)* F2F_EXPERIMENT run-root option (default F2-E folder)
+- *(foundation)* F2-F scoring launchers (env-driven checkpoints) and rule evaluator
+- *(foundation)* F2-F scorers take F2F_BIN (token-head-aware scorer) and an optional F2-E control checkpoint
+- *(foundation)* Re-root F2 launchers to /nfs/research/juan/singj (project moved out of DIA/) and add opt-in F2F_RESUME_RUN/F2F_RESUME_EPOCH
+- *(foundation)* F2-F Val scorer reads later epochs from a resume folder (F2F_LATE_RUN0/1/2)
+- *(foundation)* F2-G numpy safetensors checkpoint averaging (uniform f32 mean) with self-test
+- *(foundation)* F2-G averaging accepts a single checkpoint (round-trip check)
+- *(foundation)* F2-G averaging score job and preregistered evaluator
+- *(foundation)* Opt-in F2H_RT_OBJECTIVE=Harmonized in the F2 launcher (default render unchanged)
+- *(foundation)* F2-H scorers (optional F2F_SCORE_EXPERIMENT, rtharm arm) and preregistered evaluator
+- *(foundation)* F2-I MS2 fragment-ladder coverage audit (read-only, TRAIN)
+- *(foundation)* Opt-in F2I_MOBILITY_BATCH and F2I_CCS_LENGTH_MASS in the F2 launcher (default render unchanged)
+- *(foundation)* F2-I scorers accept redeem_f2i_ccs_ms2_20261113 and arm ccsx; optional F2F_CONTROL_LABEL (default unchanged)
+- *(foundation)* F2-I preregistered evaluator (CCS primary, RT/MS2 guard, TRAIN CCS length-bias mechanism)
+- *(foundation)* F2-I arm tag ccslm (C2 length/mass prior only) in launcher and scorers
+- *(foundation)* F2-I evaluator takes optional F2I_ARM (ccsx default, ccslm for the C2-only arm)
+- *(foundation)* Remove legacy predictor path
+- Describe v3 pair encoder graph slice
+- Stabilize checkpoint tensor table export
+- Emit executable joint export heads
+- Add explicit model export hook
+- Add atom input export hook
+- Export atom input gemm slice
+- Export atom mask application
+- Export native graph message slice
+- Match graph degree clamp semantics
+- Export graph-to-residue pooling slice
+- Export residue embeddings to ONNX
+- Correct task token ONNX graph
+- Export native pair initialization slice
+- Fix pair relative projection export
+- Validate pair interaction export graph
+- Export final output normalization slice
+- Reject incomplete foundation forward composition
+- Lower specialist transformer feed-forward slice
+- Lower native mobility self-attention block
+- Report foundation composition blocker precisely
+- Add model-owned ONNX export boundary
+- Compose task and residue pair input
+- Compose pair interaction chain
+- Compose foundation post-encoder graph
+- Compose foundation RT specialist graph
+- Compose native CCS specialist graph
+- Wire native MS2 context transformers
+- Lower native MS2 fragment blocks
+- Report unsupported enabled MS2 variants
+- Add exact MS2 residual blend
+- Expose native encoder export boundary
+- Expose encoder model boundary
+- Document encoder export hook blocker
+- Add model-owned encoder export hook
+- Strengthen encoder export boundary blocker
+- Validate encoder checkpoint namespaces
+- Mask padded atoms in chemistry export
+- Derive specialist contexts from public inputs
+- Align contextual MS2 task dimensions
+- Keep task tokens active in export masks
+- Emit checkpoint-backed forward ONNX graph
+- Finish RT CCS MS2 ONNX parity
+- Make parity fixtures explicit
+- Reuse cached teacher labels; cap training threads
+- Add --size medium
+- Opt-in task_weights [rt, ccs, ms2] in FoundationDistillConfig
+- Add Foundation v3 tensor layout contract
+- Address CodeRabbit review on PR #22
+- Drop accidentally committed __pycache__
+- Document empty-bucket renormalisation and MS2/CCS overlap
+- Address review (raw spectra eligible, sampler before outputs, finite share sum)
+- Plan epochs on live TRAIN size; recompute mobility consensus metadata after filtering
+- Record_embeddings/instrument_embedding_tables API and foundation_embed probe example
+- Spread instrument-swap records across dataset families
+- Instrument ontology (PSI-MS) and per-raw-file acquisition metadata survey
+- Awk tuple counting in column order, uniform-SDRF conflict override, TOF beam CID
+- Consistent derived tuple layout, fragment rows, generic series terms, more filename tokens, Thermo CID
+- Export training-context sidecar (run/source/accession/label keys) and instrument-context vocabulary
+- Original-accession wins for reanalysed raw files; Orbitrap-only CID labels are HCD; source overrides
+- Merge reanalysed raw files by evidence strength; filename overrides copied project instruments; activation-aware hybrid analyzer
+- Structured acquisition context (factorized instrument-context embedding, corpus sidecar lookup, hierarchical context dropout, inference aliases, ONNX fold)
+- Apply acquisition context after benchmark validation so manifests and corpus fingerprints stay source-native
+- CodeRabbit fixes (energy units and CV annotations, FAIMS evidence, safe gzip|awk with status checks, .d name hints, (energy,unit) consensus, accession-qualified keys for reused raw names, source name alias, evidence-free source rows audit-only, hybrid MS2 analyzer variants)
+- CodeRabbit fixes (property-stage instrument dropout, coarser-parent validation, TSV quoting, UTF-8 safe accession, accession-qualified run keys, required/atomic factor folding, explicit-id inference alias, folded embedding tables, factor-compatible warm start, sidecar in embed probe)
+- F2_CONTEXT_ABLATION (full,no_nce,series,vendor,unknown) to score what callers may not know
+- Hybrid analyzer suffix only from SDRF evidence; unitless HCD energies are NCE only on Thermo Orbitrap/Astral; protocol model refines a same-series filename hint
+- Blind-context generalization (NCE dropout, blind peptide+charge views, dataset holdout, blind validation metrics + Trackio blind/*)
+- Opt-in spread_validation_metrics (per-epoch metrics over the whole Validation partition, not its first sources)
+- Acquisition-invariant CCS (MS2-key attention mask + NCE/instrument-free RT/CCS specialist context), CCS relative-error/bias/by-charge validation metrics, scorecard summary with CCS relative error
+- Import embedding probe analyzer (as used for f3a_ep9 report)
+- Blind mode, PRIDE accession column, exact context ids, cohort-bounded swaps for structured checkpoints
+- Embedding report with UMAP, blind context, held-out vs seen dataset clustering; Trackio uploader
+- Probe guard, pandas 3 string arrays, tribrid/ion-trap classes
+- Keep suptitle clear of panel titles
+- Bound t-SNE/UMAP/kNN neighbourhoods by cohort size, tolerate empty swap and all-unknown cohorts; uploader matches only analyzer PNG kinds (CodeRabbit)
+- Bound probe PCA/kNN by smallest training fold, drop classes under 5 records, exclude self by identity in kNN, never pair a record with itself in the reference, clear stale label assets (CodeRabbit)
+- Uniform weight averaging of checkpoints from one run
+- Per instrument class (--by-instrument) and held-out vs seen split (--holdout)
+- Optional CCS floor for per-epoch validation metrics (validation_metric_min_ccs_records)
+- CCS label agreement between CCS sources on shared identities
+
+### 🚜 Refactor
+
+- *(foundation)* Quarantine historical checkpoint implementations
+- *(foundation)* Port verified streaming identifier to develop
+- Move Foundation featurizer to top-level redeem-foundation-featurizer crate
+
+### 📚 Documentation
+
+- *(foundation)* Init_seed seeds the CUDA RNG for all later device draws
+- *(foundation)* Model card for the current best unified checkpoint (rtharm, F2-H)
+- *(foundation)* Clarify legacy predictor compatibility
+
+### 🎨 Styling
+
+- *(foundation)* Format export manifest
+- *(foundation)* Format ONNX export hooks
+
+### 🧪 Testing
+
+- *(foundation)* Preserve CCS target-space contract in production runtime
+- *(foundation)* Pin full-model-block requirement for rt_objective override
+- *(foundation)* Cover inverse distillation gating, frozen teacher, and compatible warm start
+- *(foundation)* Cover forward teacher distillation gating and frozen teacher
+- *(foundation)* Prove greedy prefix decoding matches teacher forcing
+- *(foundation)* Measure compact v3 encoder candidate
+- Dry-count compact foundation v4
+- Update foundation exporter error assertions
+- Assert exact MS2 export graph
+- *(foundation)* Align exporter graph contracts
+- *(foundation)* Lock specialist context contracts
+- Define Foundation v3 parity fixtures
+- *(featurizer)* Emit and pin golden v3 tensors for fixture cases
+- *(featurizer)* Commit golden v3 tensors (force-added past *.tsv ignore)
+- *(featurizer)* Keep fixture context consistent with training semantics
+- *(foundation)* Emit candle expected RT/CCS/MS2 for fixture cases and verify ONNX parity
+- *(foundation)* Assert record/collator path equals predict_tensor_batch; derive fixture context via set_context
+- *(featurizer)* Pin byte-level legacy tensor digest for slim and properties featurizers
+
+### ⚙️ Miscellaneous Tasks
+
+- Update CHANGELOG.md
+- Pin Python 3.12 in the Rust build job (PyO3 0.22 rejects the runner's Python 3.14)
+- *(foundation)* Keep PR library-only and update PyO3
+- Record redeem-foundation-featurizer in Cargo.lock
+- Bump all redeem crates to 0.1.3
+
 ## [foundation-v0770-production-freeze] - 2026-10-06
 
 ### 🚀 Features
