@@ -93,6 +93,11 @@ pub struct TrainArgs {
     /// diaPASEF runs); narrow stores keep narrow-to-wide pairs, and validation uses only them.
     #[arg(long, conflicts_with = "overlay")]
     pub wide_overlay: Option<f64>,
+    /// Fraction of training items made absent-precursor negatives: the query moved 120-600 s away
+    /// from its elution, target all zero, so the model learns to return (almost) nothing when the
+    /// precursor is not there. Every run reports the own-intensity fraction on such negatives.
+    #[arg(long, default_value_t = 0.0)]
+    pub negatives: f64,
     /// Stop after this many optimiser steps (few-shot fine-tuning with --init; 0: no limit).
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
@@ -176,6 +181,7 @@ struct Loader {
     max_ms1: usize,
     library: Arc<Library>,
     peptide_target: Option<f32>,
+    negatives: f64,
 }
 
 impl Loader {
@@ -191,6 +197,17 @@ impl Loader {
                         let merge = l.merges[h as usize % l.merges.len()];
                         let (ri, qi) = l.items[i];
                         let (run, q) = (&l.runs[ri], &l.queries[ri][qi]);
+                        // Absent-precursor negative: same m/z and charge, 120-600 s off its elution.
+                        let g = ((i as u64 ^ seed) ^ 0x5bd1_e995).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 32;
+                        let neg = (g % 10_000) as f64 / 10_000.0 < l.negatives;
+                        let shifted;
+                        let q = if neg {
+                            let off = 120.0 + ((g >> 16) % 10_000) as f64 / 10_000.0 * 480.0;
+                            shifted = Query { rt: q.rt + if g & (1 << 31) == 0 { off } else { -off }, ..q.clone() };
+                            &shifted
+                        } else {
+                            q
+                        };
                         let s = match l.overlay.filter(|_| l.wide[ri] || !l.wide_only) {
                             // Shift in +-[30, max] s, sign and size from the item hash.
                             Some(max) => {
@@ -206,7 +223,9 @@ impl Loader {
                             let drop = ((h >> 16) % 10_000) as f64 / 10_000.0 < l.instrument_dropout;
                             s.instrument = if drop { l.parents.get(id as usize).copied().unwrap_or(0) } else { id };
                         }
-                        if let Some(c) = l.peptide_target {
+                        if neg {
+                            s.ms2_target.fill(0.0);
+                        } else if let Some(c) = l.peptide_target {
                             library::peptide_target(&mut s, c).then_some(())?;
                         }
                         Some(s)
@@ -253,6 +272,20 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
     let d = norm(a) * norm(b);
     if d > 0.0 { dot / d } else { 0.0 }
+}
+
+/// Mean share of the window's MS2 intensity assigned to the query: the model's presence signal.
+fn own_fraction(model: &DeconvModel, val: &[Batch], dev: &Device) -> Result<f64> {
+    let (mut sum, mut n) = (0.0, 0);
+    for b in val {
+        let b = b.to_device(dev)?;
+        let p = sigmoid(&model.forward(&b)?)?;
+        let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+        let f: Vec<f32> = ((&lin * &p)?.sum((1, 2))? / (lin.sum((1, 2))? + 1e-6)?)?.to_vec1()?;
+        sum += f.iter().map(|&x| x as f64).sum::<f64>();
+        n += f.len();
+    }
+    Ok(sum / n.max(1) as f64)
 }
 
 /// `draws` > 1 (diffusion): shares are the mean of that many samples.
@@ -420,13 +453,17 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         max_ms1: a.max_ms1,
         library: Arc::new(library),
         peptide_target: a.peptide_target,
+        negatives: a.negatives,
     };
     // Validation always scores real narrow-to-wide pairs, so overlay runs stay comparable.
-    let val_loader = Loader { overlay: None, instrument_dropout: 0.0, ..loader.clone() };
+    let val_loader = Loader { overlay: None, instrument_dropout: 0.0, negatives: 0.0, ..loader.clone() };
     // Validation spread over all stores (a fixed stride), so --val-max covers every dataset.
     let stride = (val_idx.len() / a.val_max.max(1)).max(1);
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
-    let val: Vec<Batch> = val_loader.batches(val_pick, 0).iter().collect();
+    let val: Vec<Batch> = val_loader.batches(val_pick.clone(), 0).iter().collect();
+    // The same items as absent-precursor negatives (first 512), for the presence check.
+    let val_neg: Vec<Batch> =
+        Loader { negatives: 1.0, ..val_loader.clone() }.batches(val_pick.iter().take(512).copied().collect(), 0).iter().collect();
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
     writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tmisassigned\tmisassigned_raw\tmisassigned_match\tcosine\tcosine_raw\tcosine_match\tseconds\tcosine_lib")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &Metrics, secs: f64| -> Result<()> {
@@ -462,6 +499,12 @@ pub fn train(a: &TrainArgs) -> Result<()> {
     let mut steps_log = OpenOptions::new().create(true).append(true).open(a.out.join("steps.tsv"))?;
     writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
     report(&mut log, 0, 0, f64::NAN, &evaluate(&model, &val, &dev, a.loss_power, a.val_samples)?, 0.0)?;
+    let presence = |epoch: usize| -> Result<()> {
+        let (pos, neg) = (own_fraction(&model, &val, &dev)?, own_fraction(&model, &val_neg, &dev)?);
+        eprintln!("epoch {epoch}: own intensity fraction {pos:.3} for real queries, {neg:.3} for absent ones");
+        Ok(())
+    };
+    presence(0)?;
     snapshot(0, 0);
 
     let mut total = a.epochs * train_idx.len().div_ceil(a.batch);
@@ -515,6 +558,7 @@ pub fn train(a: &TrainArgs) -> Result<()> {
         }
         let m = evaluate(&model, &val, &dev, a.loss_power, a.val_samples)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
+        presence(epoch)?;
         snapshot(epoch, step);
         vm.save(a.out.join("last.safetensors"))?;
         // Best = highest validation cosine to the narrow-window truth.
