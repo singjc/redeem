@@ -1,8 +1,9 @@
 name: Publish Crates to crates.io
 
+# Not triggered on release: `redeem-properties` carries an optional `candle-onnx-export`
+# dependency pinned to a git fork (no crates.io version), which `cargo publish` rejects.
+# Publish manually via workflow_dispatch once that dependency is resolvable on crates.io.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       crates:
