@@ -176,6 +176,11 @@ both (`runs/search_pxd046285_w8_D`):
 Deconvolving the 57,013 queries took 1,012 s on one A100 (`DEVICE=0`), against 3.6 h on 16 CPU
 cores, with identical search results (`runs/search_pxd046285_w8_D_gpu`).
 
+The pretrained models give the same counts (PSMs 1% / peptides / entrapment): corpus 38,601 /
+34,515 / 277, mixed-instrument 38,234 / 34,181 / 299, against 38,586 / 34,489 / 281 for
+production. With fixed queries this search is saturated (98% of the 39,483 deconvolved spectra
+already identify), so it no longer separates models; cosine to the narrow-window truth does.
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
