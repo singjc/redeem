@@ -217,6 +217,14 @@ pub struct FoundationTrainingConfig {
     /// generation probes during validation and telemetry. Defaults to greedy.
     #[serde(default)]
     pub inverse_decode: FoundationInverseDecodeConfig,
+    /// Scheduled-sampling probability for the inverse (spectrum -> peptide)
+    /// decoder: at each prefix position, the model's own predicted residue is
+    /// fed back instead of the ground-truth residue with this probability during
+    /// training. `0.0` (default) is pure teacher forcing. Reduces exposure bias
+    /// so free generation resists the greedy early-EOS collapse. Only residue
+    /// tokens are substituted; PTM/terminal tokens stay ground-truth.
+    #[serde(default)]
+    pub inverse_scheduled_sampling_probability: f64,
 }
 
 impl Default for FoundationTrainingConfig {
@@ -280,6 +288,7 @@ impl Default for FoundationTrainingConfig {
             contrastive_temperature: 0.10,
             corruption: FoundationCorruptionConfig::default(),
             inverse_decode: FoundationInverseDecodeConfig::default(),
+            inverse_scheduled_sampling_probability: 0.0,
         }
     }
 }
@@ -424,6 +433,11 @@ impl FoundationTrainingConfig {
         }
         if !(self.contrastive_temperature > 0.0 && self.contrastive_temperature.is_finite()) {
             anyhow::bail!("foundation contrastive_temperature must be positive and finite");
+        }
+        if !(0.0..=1.0).contains(&self.inverse_scheduled_sampling_probability) {
+            anyhow::bail!(
+                "foundation inverse_scheduled_sampling_probability must be in [0, 1]"
+            );
         }
         self.ms2_loss.validate()?;
         self.distillation.validate().map_err(anyhow::Error::msg)?;
@@ -2100,8 +2114,28 @@ fn batch_loss(
         let inverse_output =
             model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, train)?;
         if native_inverse {
-            let token_loss =
-                super::causal::foundation_causal_next_token_loss(&inverse_output, &causal_batch)?;
+            // Scheduled sampling: feed the decoder its own residue predictions at a
+            // fraction of prefix positions so free generation learns to recover
+            // from its errors instead of collapsing (train only; eval stays
+            // teacher-forced for comparable metrics).
+            let token_logits_source = if train
+                && config.inverse_scheduled_sampling_probability > 0.0
+            {
+                model.inverse_scheduled_sampling_forward(
+                    &causal_batch,
+                    &spectrum_batch,
+                    &clean.context,
+                    &inverse_output,
+                    config.inverse_scheduled_sampling_probability,
+                    seed,
+                )?
+            } else {
+                inverse_output.clone()
+            };
+            let token_loss = super::causal::foundation_causal_next_token_loss(
+                &token_logits_source,
+                &causal_batch,
+            )?;
             let weighted = token_loss.affine(config.inverse_weight, 0.0)?;
             terms.push(("inverse", weighted.clone()));
             total = (total + weighted)?;

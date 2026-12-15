@@ -1055,6 +1055,70 @@ impl FoundationModel {
             .forward_t(&batch.input, spectrum, precursor, train)
     }
 
+    /// Scheduled-sampling forward for the inverse decoder.
+    ///
+    /// Given the teacher-forced `teacher_output`, replaces a fraction
+    /// (`substitution_probability`) of ground-truth prefix residues with the
+    /// decoder's own argmax prediction from the previous step, then re-runs the
+    /// decoder on the perturbed prefix. Only residue positions whose true and
+    /// predicted tokens are both residues are swapped, so the open-PTM sidecar
+    /// and terminal grammar stay valid. Substitution is deterministic given
+    /// `seed`. The returned logits are what the token loss is computed against.
+    pub(crate) fn inverse_scheduled_sampling_forward(
+        &self,
+        batch: &FoundationCausalBatch,
+        spectrum: &FoundationSpectrumBatch,
+        precursor: &PrecursorContextBatch,
+        teacher_output: &FoundationCausalOutput,
+        substitution_probability: f64,
+        seed: u64,
+    ) -> candle_core::Result<FoundationCausalOutput> {
+        let logits = teacher_output.token_logits.to_vec3::<f32>()?;
+        let true_tokens = batch.input.input_tokens.to_vec2::<u32>()?;
+        let rows = true_tokens.len();
+        let width = true_tokens.first().map_or(0, Vec::len);
+        let mut mixed = true_tokens.clone();
+        // Deterministic xorshift64* stream so a given (seed, batch) is reproducible.
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_unit = || -> f64 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let draw = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((draw >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        for row in 0..rows {
+            // Prefix position 0 is the START placeholder; positions >=1 hold the
+            // previous target, predicted by logits at the preceding step.
+            for position in 1..width {
+                if next_unit() >= substitution_probability {
+                    continue;
+                }
+                let true_token = true_tokens[row][position];
+                if foundation_diffusion_token_residue(true_token).is_none() {
+                    continue;
+                }
+                let step = &logits[row][position - 1];
+                let predicted = step
+                    .iter()
+                    .enumerate()
+                    .max_by(|left, right| left.1.total_cmp(right.1))
+                    .map_or(true_token, |(index, _)| index as u32);
+                if foundation_diffusion_token_residue(predicted).is_some() {
+                    mixed[row][position] = predicted;
+                }
+            }
+        }
+        let flat: Vec<u32> = mixed.into_iter().flatten().collect();
+        let mixed_tokens = Tensor::from_vec(flat, (rows, width), &self.device)?.to_dtype(DType::U32)?;
+        let mixed_input = FoundationCausalInputBatch {
+            input_tokens: mixed_tokens,
+            token_mask: batch.input.token_mask.clone(),
+            modification_features: batch.input.modification_features.clone(),
+        };
+        self.inverse.forward_t(&mixed_input, spectrum, precursor, true)
+    }
+
     pub(crate) fn inverse_mass_loss(
         &self,
         output: &FoundationCausalOutput,
@@ -3048,10 +3112,7 @@ mod tests {
         assert!(!inverse_mass_overshoots(1000.04, 1000.0, 0.05));
     }
 
-    #[test]
-    fn beam_decode_enforces_min_residues_and_mass_window() {
-        use super::super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext};
-
+    fn tiny_inverse_model() -> FoundationModel {
         let mut config = FoundationModelConfig::default();
         config.peptide = FoundationConfig {
             max_sequence_len: 16,
@@ -3071,17 +3132,18 @@ mod tests {
         config.inverse.spectrum_layers = 1;
         config.inverse.decoder_layers = 2;
         config.inverse.dropout = 0.0;
-        let mut model = FoundationModel::new(
+        FoundationModel::new(
             config,
             FoundationTargetNormalizationConfig::default(),
             Vec::new(),
             Device::Cpu,
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        let charge = 2;
-        let precursor_mz = 532.26f32;
-        let record = FoundationTrainingRecord {
+    fn tiny_inverse_record() -> FoundationTrainingRecord {
+        use super::super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext};
+        FoundationTrainingRecord {
             peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -3092,13 +3154,21 @@ mod tests {
                 .map(|(&mz, intensity)| ObservedSpectrumPeak { mz, intensity })
                 .collect(),
             context: TrainingContext {
-                charge: Some(charge),
-                precursor_mz: Some(precursor_mz),
+                charge: Some(2),
+                precursor_mz: Some(532.26),
                 nce: Some(27.0),
                 ..TrainingContext::default()
             },
             run_id: None,
-        };
+        }
+    }
+
+    #[test]
+    fn beam_decode_enforces_min_residues_and_mass_window() {
+        let mut model = tiny_inverse_model();
+        let record = tiny_inverse_record();
+        let charge = record.context.charge.unwrap();
+        let precursor_mz = record.context.precursor_mz.unwrap();
         let target = foundation_precursor_neutral_mass(f64::from(precursor_mz), charge).unwrap();
 
         // A permissive mass window keeps the gate active while leaving EOS reachable
@@ -3127,5 +3197,67 @@ mod tests {
             inverse_eos_mass_consistent(mass, target, tolerance + 1e-6),
             "beam decode mass {mass} must fall inside the precursor window around {target}"
         );
+    }
+
+    #[test]
+    fn inverse_scheduled_sampling_zero_probability_matches_teacher_forcing() {
+        let model = tiny_inverse_model();
+        let record = tiny_inverse_record();
+        let device = Device::Cpu;
+        let spectrum = model
+            .spectrum_collator
+            .collate(
+                &[FoundationSpectrum::from_training_record(&record).unwrap()],
+                &device,
+            )
+            .unwrap();
+        let peptide = model
+            .peptide_collator
+            .collate(std::slice::from_ref(&record), &device, 0)
+            .unwrap();
+        let causal = model
+            .causal_collator
+            .collate(&[record.peptidoform.clone()], &device)
+            .unwrap();
+        let teacher = model
+            .inverse_forward_t(&causal, &spectrum, &peptide.context, false)
+            .unwrap();
+
+        // Zero substitution probability must reproduce teacher forcing exactly
+        // (dropout is disabled), proving the prefix shift/reconstruction is faithful.
+        let unchanged = model
+            .inverse_scheduled_sampling_forward(&causal, &spectrum, &peptide.context, &teacher, 0.0, 7)
+            .unwrap();
+        let teacher_logits = teacher.token_logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let unchanged_logits = unchanged
+            .token_logits
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let max_diff = teacher_logits
+            .iter()
+            .zip(&unchanged_logits)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1.0e-5,
+            "zero-probability scheduled sampling must equal teacher forcing, got {max_diff}"
+        );
+
+        // Full substitution must still run end-to-end, keep the logits shape, and
+        // stay finite (grammar-safe residue swaps never corrupt the prefix).
+        let perturbed = model
+            .inverse_scheduled_sampling_forward(&causal, &spectrum, &peptide.context, &teacher, 1.0, 11)
+            .unwrap();
+        assert_eq!(perturbed.token_logits.dims(), teacher.token_logits.dims());
+        assert!(perturbed
+            .token_logits
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .iter()
+            .all(|value| value.is_finite()));
     }
 }
