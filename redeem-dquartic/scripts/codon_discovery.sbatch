@@ -9,7 +9,8 @@
 # (the baseline), its target candidates up to CAND_Q (entrapment kept) become queries, dquartic
 # deconvolutes them and Sage re-searches the pseudo-spectra. Reports peptides at 1% for the
 # baseline, the pseudo-spectra, and their union, each with entrapment hits.
-# Env: RAW, STORE, MODEL (run dir), TAG, INSTRUMENT, CAND_Q (default 0.1).
+# Env: RAW, STORE, MODEL (run dir), TAG, INSTRUMENT, CAND_Q (default 0.1), QUERY_SOURCE=features
+# (MS1 features instead of Sage candidates; for --no-lib-input models).
 set -uo pipefail
 W=/nfs/research/juan/singj/dquartic
 cd "$W"
@@ -35,22 +36,17 @@ cat > "$OUT/direct/config.json" <<EOF
  "isotope_errors": [-1, 3], "mzml_paths": ["$MZML"], "predict_rt": true}
 EOF
 [ -s "$OUT/direct/results.sage.tsv" ] || $SAGE "$OUT/direct/config.json" -o "$OUT/direct" --batch-size 32 2>&1 | tail -2
-python3 $S/sage_queries.py "$OUT/direct/results.sage.tsv" "$OUT/candidates.tsv" "${CAND_Q:-0.1}" all
-[ -s "$OUT/library.parquet" ] || bin/dquartic-cuda library --queries "$OUT/candidates.tsv" --checkpoint $CKPT \
-  --out "$OUT/library.parquet" --instrument "Orbitrap Astral" --nce 25 --batch 64 2>&1 | tail -1
-STORE=$STORE QUERIES=$OUT/candidates.tsv MODEL=$MODEL LIB=$OUT/library.parquet TAG=discovery_${TAG:-$SLURM_JOB_ID}_pseudo DEVICE=0 \
+if [ "${QUERY_SOURCE:-sage}" = features ]; then
+  # No peptide hypothesis at all: MS1 isotope features (biosaur2) as queries, no library filter.
+  [ -s "$OUT/features.tsv" ] || venv/bin/biosaur2 "$MZML" -o "$OUT/features.tsv" -nprocs 16 -minmz 300 -maxmz 1600 > "$OUT/biosaur2.log" 2>&1
+  python3 $S/features_queries.py "$OUT/features.tsv" "$OUT/candidates.tsv"
+  LIB=
+else
+  python3 $S/sage_queries.py "$OUT/direct/results.sage.tsv" "$OUT/candidates.tsv" "${CAND_Q:-0.1}" all
+  [ -s "$OUT/library.parquet" ] || bin/dquartic-cuda library --queries "$OUT/candidates.tsv" --checkpoint $CKPT \
+    --out "$OUT/library.parquet" --instrument "Orbitrap Astral" --nce 25 --batch 64 2>&1 | tail -1
+  LIB=$OUT/library.parquet
+fi
+STORE=$STORE QUERIES=$OUT/candidates.tsv MODEL=$MODEL LIB=$LIB TAG=discovery_${TAG:-$SLURM_JOB_ID}_pseudo DEVICE=0 \
   bash $S/codon_pseudo_search.sbatch ${INSTRUMENT:+--instrument "$INSTRUMENT"}
-python3 - "$OUT/direct/results.sage.tsv" "runs/search_discovery_${TAG:-$SLURM_JOB_ID}_pseudo" <<'EOF'
-import csv, re, sys
-bare = lambda s: re.sub(r"[^A-Z]", "", re.sub(r"\[.*?\]", "", s))
-def peps(path):
-    ok = {}
-    for r in csv.DictReader(open(path), delimiter="\t"):
-        if r["label"] == "1" and float(r["spectrum_q"]) <= 0.01:
-            ok[bare(r["peptide"])] = "_p_target" in r["proteins"]
-    return ok
-d, m, w = peps(sys.argv[1]), peps(f"{sys.argv[2]}/sage_model/results.sage.tsv"), peps(f"{sys.argv[2]}/sage_raw/results.sage.tsv")
-print("set\tpeptides_1pct\tentrapment")
-for name, s in [("direct wide_window", d), ("pseudo (model)", m), ("pseudo (raw window)", w), ("direct + model", {**d, **m}), ("model only", {k: v for k, v in m.items() if k not in d})]:
-    print(f"{name}\t{len(s)}\t{sum(s.values())}")
-EOF
+python3 $S/compare_discovery.py "$OUT/direct/results.sage.tsv" "runs/search_discovery_${TAG:-$SLURM_JOB_ID}_pseudo"

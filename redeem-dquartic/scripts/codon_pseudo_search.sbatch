@@ -5,7 +5,8 @@
 #SBATCH -J dquartic-search
 #SBATCH -o logs/search.%j.out
 # End to end: deconvolute a store into pseudo-spectra (model and raw baseline), search both MGFs
-# with Sage, and compare identifications. Env: STORE, QUERIES, MODEL, LIB, TAG; extra arguments
+# with Sage, and compare identifications. Env: STORE, QUERIES, MODEL, LIB (optional: without it no
+# library presence filter, e.g. MS1-feature queries for a --no-lib-input model), TAG; extra arguments
 # go to `deconvolve` (e.g. --steps 1 for diffusion models).
 set -uo pipefail
 W=/nfs/research/juan/singj/dquartic
@@ -17,10 +18,11 @@ OUT=runs/search_${TAG:-$SLURM_JOB_ID}
 mkdir -p "$OUT"
 for mode in model raw; do
   extra=(); [ $mode = raw ] && extra=(--raw)
+  [ -n "${LIB:-}" ] && extra+=(--library "$LIB" --min-coeluting 4)
   # DEVICE=0 (submit with --gres=gpu:a100:1) runs the CUDA build; default CPU.
   BIN=bin/dquartic; [ "${DEVICE:-cpu}" != cpu ] && { module load cuda/12.2.0; export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}; BIN=bin/dquartic-cuda; }
   $BIN deconvolve --device "${DEVICE:-cpu}" --store "$STORE" --queries "$QUERIES" --model "$MODEL" \
-    --library "$LIB" --min-coeluting 4 --out "$OUT/$mode.parquet" --mgf "$OUT/$mode.mgf" \
+    --out "$OUT/$mode.parquet" --mgf "$OUT/$mode.mgf" \
     "${extra[@]}" "$@" 2>&1 | tail -2
   # Sage: Orbitrap/Astral tolerances, trypsin, CAM fixed, Met-ox variable (as the pilot std profile).
   cat > "$OUT/sage_$mode.json" <<EOF
