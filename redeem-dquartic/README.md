@@ -205,6 +205,20 @@ re-search. For discovery, `train --no-lib-input` removes the library from the mo
 (the library still defines the training target), so shares depend only on co-elution and
 m/z, not on the candidate's sequence.
 
+The same weakness shows without any search: moving each held-out query 120-600 s away from its
+elution (`own_fraction` on absent queries, printed by every `train` run) leaves the share of window
+intensity the model assigns almost unchanged:
+
+| model | own intensity, real queries | own intensity, absent queries |
+|---|---|---|
+| production | 0.027 | 0.018 |
+| corpus pretrain | 0.032 | 0.023 |
+| + mixed-instrument stage | 0.033 | 0.025 |
+
+Training only ever saw precursors that are there, so the model never learned to return nothing.
+`train --negatives F` turns a fraction F of training items into such absent queries with an all-zero
+target.
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
