@@ -79,3 +79,13 @@ Plus synthetic labels from TimSim for timsTOF (no public narrow-window diaPASEF)
 Hold out whole datasets, not runs: PXD046285 stays the unseen-dataset benchmark (2 Th for
 cosine, 8 Th for Sage IDs), together with pb_d4 (PXD046283, the same study and lab). Report
 zero-shot and 500-step fine-tuning on it for every model.
+
+## Long pretrain
+
+Queries for every wide store come from a Sage `wide_window` search (`codon_queries.sbatch` on
+`runs/corpus/wide_queries.list`: Thermo .raw via TRFP, TOF mzML and Bruker .d directly, 20/40 ppm
+for TOF). Their precursors not already in `union.library.parquet` go into `wide.library.parquet`
+(`OUT=wide EXCLUDE=runs/corpus/union.queries.tsv codon_corpus_library.sbatch`).
+`codon_pretrain.sbatch` (one H200, up to 5 days; the GPU partition allows 30) then trains on every
+store with queries, resolved at job start by `pretrain_args.py`, each with its instrument key;
+wide stores get overlay labels (`--wide-overlay 180`) and only narrow stores are validated.
