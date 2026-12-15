@@ -38,4 +38,4 @@ cat > "$OUT/config.json" <<EOF
 EOF
 [ -s "$OUT/results.sage.tsv" ] || $SAGE "$OUT/config.json" -o "$OUT" --batch-size 32 2>&1 | tail -2
 python3 redeem/redeem-dquartic/scripts/sage_queries.py "$OUT/results.sage.tsv" "runs/corpus/$NAME.queries.tsv"
-[[ $RAWF == *.raw ]] && rm -f "$INPUT"
+if [[ $RAWF == *.raw ]]; then rm -f "$INPUT"; fi
