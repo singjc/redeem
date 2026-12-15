@@ -901,6 +901,52 @@ pub fn foundation_causal_sequence_mean_nlls(
     Tensor::stack(&refs, 0)
 }
 
+/// Per-sequence teacher-forced next-token accuracy over the active (unpadded) positions.
+///
+/// Returns `(correct_tokens, active_tokens)` per row, computed with argmax over the
+/// teacher-forced logits (ground-truth prefix). A row is "sequence exact" when
+/// `correct_tokens == active_tokens`. This isolates representation/training quality from
+/// free-running decoding: a high teacher-forced accuracy with low free-generation exactness
+/// points at a decoding/exposure-bias problem rather than an under-trained decoder.
+pub fn foundation_causal_sequence_token_accuracy(
+    output: &FoundationCausalOutput,
+    batch: &FoundationCausalBatch,
+) -> Result<Vec<(usize, usize)>> {
+    let (rows, width, classes) = output.token_logits.dims3()?;
+    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+        candle_core::bail!(
+            "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
+            FOUNDATION_DIFFUSION_VOCAB_SIZE,
+            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+        );
+    }
+    let (target_rows, target_width) = batch.target_tokens.dims2()?;
+    let (mask_rows, mask_width) = batch.input.token_mask.dims2()?;
+    if (target_rows, target_width) != (rows, width) || (mask_rows, mask_width) != (rows, width) {
+        candle_core::bail!(
+            "causal token-accuracy batch shape mismatch: logits=({rows},{width}) targets=({target_rows},{target_width}) mask=({mask_rows},{mask_width})"
+        );
+    }
+    let predicted = output.token_logits.argmax(2)?.to_dtype(DType::U32)?;
+    let predicted = predicted.to_vec2::<u32>()?;
+    let targets = batch.target_tokens.to_dtype(DType::U32)?.to_vec2::<u32>()?;
+    let masks = batch.input.token_mask.to_vec2::<f32>()?;
+    let mut accuracies = Vec::with_capacity(rows);
+    for ((prediction_row, target_row), mask_row) in
+        predicted.iter().zip(targets.iter()).zip(masks.iter())
+    {
+        let active = mask_row.iter().take_while(|&&value| value > 0.5).count();
+        let correct = prediction_row
+            .iter()
+            .zip(target_row.iter())
+            .take(active)
+            .filter(|(predicted, target)| predicted == target)
+            .count();
+        accuracies.push((correct, active));
+    }
+    Ok(accuracies)
+}
+
 /// Hinge penalty that makes causal next-token likelihood spectrum-discriminative.
 ///
 /// `matched_loss` and `shuffled_loss` are the same teacher-forced target loss
@@ -1021,3 +1067,69 @@ mod conditioning_margin_tests {
         assert!((loss - 0.15).abs() < 1.0e-6);
     }
 }
+
+#[cfg(test)]
+mod token_accuracy_tests {
+    use super::{
+        foundation_causal_sequence_token_accuracy, FoundationCausalBatch,
+        FoundationCausalInputBatch, FoundationCausalOutput, FOUNDATION_DIFFUSION_PAD,
+        FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    };
+    use candle_core::{DType, Device, Tensor};
+
+    #[test]
+    fn counts_active_tokens_and_flags_exact_rows() {
+        let device = Device::Cpu;
+        let classes = FOUNDATION_OPEN_PTM_VOCAB_SIZE;
+        let rows = 2usize;
+        let width = 3usize;
+        // Row 0 predicts both active targets (5, 2) correctly; row 1 misses the second (7 vs 2).
+        let winners = [[5u32, 2, 0], [5, 7, 0]];
+        let mut logits = vec![0f32; rows * width * classes];
+        for (row, row_winners) in winners.iter().enumerate() {
+            for (pos, &winner) in row_winners.iter().enumerate() {
+                logits[(row * width + pos) * classes + winner as usize] = 1.0;
+            }
+        }
+        let token_logits =
+            Tensor::from_vec(logits, (rows, width, classes), &device).unwrap();
+        let placeholder = Tensor::zeros((rows, width), DType::F32, &device).unwrap();
+        let output = FoundationCausalOutput {
+            token_logits,
+            decoder_hidden: placeholder.clone(),
+            spectrum_memory: placeholder.clone(),
+            spectrum_memory_mask: placeholder.clone(),
+            spectrum_embedding: placeholder.clone(),
+        };
+        let pad = FOUNDATION_DIFFUSION_PAD;
+        let targets = Tensor::from_vec(
+            vec![5u32, 2, pad, 5, 2, pad],
+            (rows, width),
+            &device,
+        )
+        .unwrap();
+        // Only the first two positions of each row are active prediction positions.
+        let mask = Tensor::from_vec(
+            vec![1f32, 1.0, 0.0, 1.0, 1.0, 0.0],
+            (rows, width),
+            &device,
+        )
+        .unwrap();
+        let batch = FoundationCausalBatch {
+            input: FoundationCausalInputBatch {
+                input_tokens: Tensor::zeros((rows, width), DType::U32, &device).unwrap(),
+                token_mask: mask,
+                modification_features: Tensor::zeros((rows, width, 2), DType::F32, &device)
+                    .unwrap(),
+            },
+            target_tokens: targets,
+            active_indices: Tensor::zeros(4, DType::U32, &device).unwrap(),
+            target_classes: Tensor::zeros(4, DType::U32, &device).unwrap(),
+            target_modification_mass_scaled: placeholder.clone(),
+            target_modification_mask: placeholder,
+        };
+        let accuracies = foundation_causal_sequence_token_accuracy(&output, &batch).unwrap();
+        assert_eq!(accuracies, vec![(2, 2), (1, 2)]);
+    }
+}
+

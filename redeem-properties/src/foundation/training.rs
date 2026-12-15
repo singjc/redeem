@@ -9,7 +9,7 @@ use super::auxiliary_supervision::{
     chemistry_summary_targets, conformation_proxy_targets_v0520, masked_bce_with_logits,
     masked_mse, pair_interaction_targets,
 };
-use super::causal::foundation_causal_sequence_mean_nlls;
+use super::causal::{foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy};
 use super::ccs_alignment::fit_ccs_source_alignment;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
@@ -552,6 +552,8 @@ pub struct FoundationEvaluationMetrics {
     pub ms2_pearson: Option<f64>,
     pub inverse_sequence_count: usize,
     pub inverse_mean_nll: Option<f64>,
+    pub inverse_teacher_forced_token_accuracy: Option<f64>,
+    pub inverse_teacher_forced_sequence_exact_rate: Option<f64>,
     pub inverse_ptm_site_count: usize,
     pub inverse_ptm_mass_rmse_da: Option<f64>,
     pub retrieval_queries: usize,
@@ -972,7 +974,7 @@ pub fn train_foundation_model(
     for path in std::iter::once(&validation_metrics_path).chain(&blind_validation_metrics_path) {
         fs::write(
         path,
-        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\tccs_bias\tccs_median_relative_error_pct\tccs_mean_relative_error_pct\tccs_median_relative_error_pct_z2\tccs_median_relative_error_pct_z3\tccs_median_relative_error_pct_z4plus\n",
+        "epoch\trecords\trt_count\trt_mae_native\trt_rmse_native\tccs_count\tccs_mae\tccs_rmse\tms2_point_count\tms2_rmse\tms2_spectrum_count\tms2_cosine_similarity\tms2_spectral_angle\tms2_pearson\tinverse_sequence_count\tinverse_mean_nll\tinverse_teacher_forced_token_accuracy\tinverse_teacher_forced_sequence_exact_rate\tinverse_ptm_site_count\tinverse_ptm_mass_rmse_da\tretrieval_queries\tretrieval_top1_accuracy\tretrieval_mrr\tgeneration_attempts\tgeneration_success_rate\tgeneration_sequence_exact_rate\tgeneration_sequence_il_equivalent_rate\tgeneration_mean_length\tccs_bias\tccs_median_relative_error_pct\tccs_mean_relative_error_pct\tccs_median_relative_error_pct_z2\tccs_median_relative_error_pct_z3\tccs_median_relative_error_pct_z4plus\n",
     )?;
     }
 
@@ -1224,7 +1226,7 @@ pub fn train_foundation_model(
             }
         }
         eprintln!(
-            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} retrieval_mrr={} generation_exact={}",
+            "foundation epoch={} train_loss={:.6} validation_loss={:.6} rt_mae={} ccs_mae={} ccs_median_rel_pct={} ms2_cosine={} inverse_nll={} inverse_tf_token_acc={} inverse_tf_seq_exact={} retrieval_mrr={} generation_exact={}",
             completed_epochs,
             train_losses.total,
             validation_losses.total,
@@ -1233,6 +1235,8 @@ pub fn train_foundation_model(
             optional_metric(validation_metrics.ccs_median_relative_error_pct),
             optional_metric(validation_metrics.ms2_cosine_similarity),
             optional_metric(validation_metrics.inverse_mean_nll),
+            optional_metric(validation_metrics.inverse_teacher_forced_token_accuracy),
+            optional_metric(validation_metrics.inverse_teacher_forced_sequence_exact_rate),
             optional_metric(validation_metrics.retrieval_mrr),
             optional_metric(validation_metrics.generation_sequence_exact_rate),
         );
@@ -2290,6 +2294,10 @@ struct EvaluationAccumulator {
     ms2_spectrum_count: usize,
     inverse_nll_sum: f64,
     inverse_sequence_count: usize,
+    inverse_tf_token_correct: usize,
+    inverse_tf_token_total: usize,
+    inverse_tf_sequence_exact: usize,
+    inverse_tf_sequence_count: usize,
     inverse_ptm_scaled_squared_error_sum: f64,
     inverse_ptm_site_count: usize,
     retrieval_top1_count: usize,
@@ -2340,6 +2348,14 @@ impl EvaluationAccumulator {
             ms2_pearson: ratio(self.ms2_pearson_sum, self.ms2_pearson_count),
             inverse_sequence_count: self.inverse_sequence_count,
             inverse_mean_nll: ratio(self.inverse_nll_sum, self.inverse_sequence_count),
+            inverse_teacher_forced_token_accuracy: ratio(
+                self.inverse_tf_token_correct as f64,
+                self.inverse_tf_token_total,
+            ),
+            inverse_teacher_forced_sequence_exact_rate: ratio(
+                self.inverse_tf_sequence_exact as f64,
+                self.inverse_tf_sequence_count,
+            ),
             inverse_ptm_site_count: self.inverse_ptm_site_count,
             inverse_ptm_mass_rmse_da: ratio(
                 self.inverse_ptm_scaled_squared_error_sum,
@@ -2565,6 +2581,20 @@ fn evaluate_partition(
             if value.is_finite() {
                 aggregate.inverse_nll_sum += f64::from(value);
                 aggregate.inverse_sequence_count += 1;
+            }
+        }
+
+        for (correct, active) in
+            foundation_causal_sequence_token_accuracy(&inverse_output, &causal_batch)?
+        {
+            if active == 0 {
+                continue;
+            }
+            aggregate.inverse_tf_token_correct += correct;
+            aggregate.inverse_tf_token_total += active;
+            aggregate.inverse_tf_sequence_count += 1;
+            if correct == active {
+                aggregate.inverse_tf_sequence_exact += 1;
             }
         }
 
@@ -2859,7 +2889,7 @@ fn append_validation_metrics(
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
         file,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         epoch,
         metrics.records,
         metrics.rt_count,
@@ -2876,6 +2906,8 @@ fn append_validation_metrics(
         tsv_metric(metrics.ms2_pearson),
         metrics.inverse_sequence_count,
         tsv_metric(metrics.inverse_mean_nll),
+        tsv_metric(metrics.inverse_teacher_forced_token_accuracy),
+        tsv_metric(metrics.inverse_teacher_forced_sequence_exact_rate),
         metrics.inverse_ptm_site_count,
         tsv_metric(metrics.inverse_ptm_mass_rmse_da),
         metrics.retrieval_queries,
