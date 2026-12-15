@@ -145,13 +145,19 @@ peptides of that run (same split for every row):
 | production + 500 fine-tuning steps (`--init --max-steps 500 --lr 3e-4`, ~10 min) | 0.739 |
 | from scratch, 500 steps | 0.656 |
 | from scratch, 4 epochs on this run | 0.738 |
-| corpus pretrain, zero-shot (epoch 1 / epoch 2) | 0.734 / **0.748** |
+| corpus pretrain, zero-shot (epoch 1 / epoch 2) | 0.734 / 0.748 |
+| + mixed-instrument stage, zero-shot | **0.759** |
 
 The corpus pretrain (`runs/train_53966906`) starts from production and trains on 12 narrow Astral
 stores from 4 other studies (ProteoBench, ci-benchmark, PRIDE-bench D5 and D7; 486,647 items,
 union library of 294,550 precursors, instrument token `Orbitrap Astral|hcd`). PXD046285 and its
 sibling PXD046283 are held out. After 2 epochs it beats, zero-shot, a model trained on the target
-run itself.
+run itself. A second stage (`runs/train_53986514`, 2 epochs) adds 2 Q Exactive HF AIF runs and
+one timsTOF diaPASEF run with overlay labels and their own instrument tokens; the narrow Astral
+validation goes 0.722 -> 0.733 and the held-out study 0.748 -> 0.759. Part of that is just more
+steps, but the other instruments clearly do not dilute the Astral model. The checkpoint for new
+data is now
+`runs/train_53986514/best.safetensors` (`deconvolve --instrument 'Orbitrap Astral|hcd'`).
 
 So zero-shot (no data from the new setup) is within 0.015 of a model trained on the new run for
 4 epochs, and 500 fine-tuning steps match it. Fine-tuning needs only a few hundred steps on any
