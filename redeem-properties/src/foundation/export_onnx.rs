@@ -5907,6 +5907,87 @@ pub fn build_foundation_forward_graph(
     ))
 }
 
+/// Internal name of `instrument_present` after [`append_instrument_present_resolution`].
+#[cfg(feature = "onnx-export")]
+const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolved";
+
+/// Native inference resolves a caller's instrument id through the structured context's
+/// `inference_ids` alias and then re-encodes it with `set_context`, so a context that aliases to
+/// id 0 (an untrained combination) runs as fully unknown, `instrument_present = 0`. The folded
+/// tables already read the alias row; this masks the presence flag the same way:
+/// `instrument_present_resolved = instrument_present * known[instrument_ids]` with
+/// `known[i] = (alias(i) != 0)`.
+#[cfg(feature = "onnx-export")]
+fn append_instrument_present_resolution(
+    graph: &mut OnnxGraph,
+    metadata: &FoundationCheckpointMetadata,
+) -> candle_onnx_export::Result<()> {
+    let vocab = metadata.model.peptide.instrument_vocab_size;
+    let spec = metadata.model.peptide.instrument_context.as_ref();
+    let known: Vec<f32> = (0..vocab as u32)
+        .map(|id| {
+            let alias = spec.map_or(id, |spec| spec.inference_id(id));
+            if alias == 0 { 0.0 } else { 1.0 }
+        })
+        .collect();
+    graph.add_initializer(
+        TensorData::from_f32("instrument_present_resolve.known", &[vocab as i64], &known)
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        graph,
+        "Cast",
+        "instrument_present_resolve.ids_i64",
+        vec!["instrument_ids".into()],
+        vec![Attribute::int("to", 7)],
+    );
+    add_raw_node(
+        graph,
+        "Gather",
+        "instrument_present_resolve.gathered",
+        vec![
+            "instrument_present_resolve.known".into(),
+            "instrument_present_resolve.ids_i64".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        graph,
+        "Mul",
+        INSTRUMENT_PRESENT_RESOLVED,
+        vec![
+            "instrument_present".into(),
+            "instrument_present_resolve.gathered".into(),
+        ],
+        vec![],
+    );
+    Ok(())
+}
+
+/// [`splice_encoder_graph`] with fragment `instrument_present` inputs read from
+/// [`INSTRUMENT_PRESENT_RESOLVED`].
+#[cfg(feature = "onnx-export")]
+fn splice_resolved_context(
+    graph: &mut OnnxGraph,
+    fragment: &OnnxGraph,
+    prefix: &str,
+    input_map: HashMap<String, String>,
+    output_map: HashMap<String, String>,
+) {
+    let input_map = input_map
+        .into_iter()
+        .map(|(inner, outer)| {
+            let outer = if outer == "instrument_present" {
+                INSTRUMENT_PRESENT_RESOLVED.to_string()
+            } else {
+                outer
+            };
+            (inner, outer)
+        })
+        .collect();
+    splice_encoder_graph(graph, fragment, prefix, input_map, output_map);
+}
+
 /// Build the complete checkpoint-backed forward graph from the native public input boundary.
 ///
 /// This API is intentionally separate from `build_foundation_forward_graph`, whose historical
@@ -5939,8 +6020,9 @@ pub fn build_foundation_forward_graph_from_tensors(
     }
 
     let mut graph = build_foundation_input_graph(metadata);
+    append_instrument_present_resolution(&mut graph, metadata)?;
     let derived = build_foundation_derived_pair_inputs_graph(metadata)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &derived,
         "derived_inputs",
@@ -5964,7 +6046,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     );
 
     let context = build_foundation_specialist_context_graph(metadata)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &context,
         "specialist_context",
@@ -6023,7 +6105,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     );
 
     let residue = build_foundation_public_residue_encoder_graph(metadata, tensors)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &residue,
         "public_residue",
@@ -6039,7 +6121,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     );
 
     let backbone = build_foundation_encoder_backbone_graph(metadata, tensors)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &backbone,
         "encoder_backbone",
@@ -6084,7 +6166,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     )?;
 
     let ccs = build_foundation_ccs_composed_graph(metadata, tensors)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &ccs,
         "ccs_composed",
@@ -6109,7 +6191,7 @@ pub fn build_foundation_forward_graph_from_tensors(
         HashMap::from([("ccs".into(), "ccs".into())]),
     );
     let ms2 = build_foundation_ms2_composed_graph(metadata, tensors)?;
-    splice_encoder_graph(
+    splice_resolved_context(
         &mut graph,
         &ms2,
         "ms2_composed",
