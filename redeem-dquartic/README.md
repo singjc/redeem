@@ -252,6 +252,11 @@ Sage search knows a sequence. No-library model (`runs/train_55748570`), peptides
 | direct + model | 46,127 | 1,360 (2.9%) |
 | model only (not in direct) | 12,858 | 378 (2.9%) |
 
+The negatives model (`runs/train_55923301`) gives the same picture: 39,858 peptides at 1.0%
+entrapment, 12,655 not in the direct search. Better presence does not change the identification
+count, because Sage's own FDR already drops the empty pseudo-spectra of absent features; its
+value is a usable presence score for filtering before the search.
+
 This is the result dquartic is for: from the raw 8 Th run alone, the deconvolved pseudo-spectra
 identify 21% more peptides than Sage's own wide-window search at a third of its entrapment rate,
 and the union adds 12,858 peptides (+39%) at the direct search's error level. For comparison, the
