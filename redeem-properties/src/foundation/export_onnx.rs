@@ -7858,8 +7858,8 @@ mod tests {
             graph.outputs()[0].shape.dims,
             vec![
                 Dim::from("batch"),
-                Dim::from(sequence + 4),
-                Dim::from(sequence + 4),
+                Dim::from("tokens"),
+                Dim::from("tokens"),
                 Dim::from(128usize)
             ]
         );
@@ -8014,7 +8014,7 @@ mod tests {
     }
 
     #[test]
-    fn interaction_chain_rejects_unsupported_depth_before_building() {
+    fn interaction_chain_accepts_configured_depth() {
         let mut metadata = metadata();
         metadata.model.peptide.transformer_layers = 4;
         let error = build_foundation_pair_interaction_chain_graph(
@@ -8022,7 +8022,7 @@ mod tests {
             &FoundationTensorTable::from_tensors(HashMap::new()),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("transformer_layers=4"));
+        assert!(error.to_string().contains("missing Foundation checkpoint tensor"));
     }
 
     #[test]
