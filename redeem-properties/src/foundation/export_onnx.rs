@@ -3422,7 +3422,7 @@ pub fn build_foundation_ms2_composed_graph(
     let base_task = ops::squeeze_axes(&mut graph, base_task, &[1], "base_task")?;
     let base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
     graph.add_initializer(
-        TensorData::from_i64("base_task_batch_index", &[1], &[0])
+        TensorData::from_i64("base_task_batch_index", &[], &[0])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
