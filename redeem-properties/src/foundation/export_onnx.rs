@@ -4795,18 +4795,6 @@ fn build_foundation_pair_interaction_graph_at(
         ("shape.query.flat", vec![-1, model_dim as i64]),
         ("shape.key.flat", vec![-1, model_dim as i64]),
         ("shape.value.flat", vec![-1, model_dim as i64]),
-        (
-            "shape.query",
-            vec![-1, tokens as i64, heads as i64, head_dim as i64],
-        ),
-        (
-            "shape.key",
-            vec![-1, tokens as i64, heads as i64, head_dim as i64],
-        ),
-        (
-            "shape.value",
-            vec![-1, tokens as i64, heads as i64, head_dim as i64],
-        ),
         ("shape.pair.flat", vec![-1, pair_dim as i64]),
         ("shape.pair.rows", vec![-1, tokens as i64, pair_dim as i64]),
         (
@@ -4821,6 +4809,75 @@ fn build_foundation_pair_interaction_graph_at(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
+    graph.add_initializer(
+        TensorData::from_i64("shape.attention.batch", &[1], &[-1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64(
+            "shape.attention.tail",
+            &[2],
+            &[heads as i64, head_dim as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "shape.attention.hidden",
+        vec!["residue_hidden".into()],
+        vec![],
+    );
+    graph.add_initializer(
+        TensorData::from_i64("shape.attention.token_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "shape.attention.token_scalar",
+        vec!["shape.attention.hidden".into(), "shape.attention.token_index".into()],
+        vec![Attribute::int("axis", 0)],
+    );
+    graph.add_initializer(
+        TensorData::from_i64("shape.attention.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "shape.attention.token",
+        vec![
+            "shape.attention.token_scalar".into(),
+            "shape.attention.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.query",
+        vec![
+            "shape.attention.batch".into(),
+            "shape.attention.token".into(),
+            "shape.attention.tail".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Identity",
+        "shape.key",
+        vec!["shape.query".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Identity",
+        "shape.value",
+        vec!["shape.query".into()],
+        vec![],
+    );
     for (name, value) in [
         ("attention_scale", (head_dim as f32).sqrt()),
         ("mask.one", 1.0),
