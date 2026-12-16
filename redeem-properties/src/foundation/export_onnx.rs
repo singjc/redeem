@@ -3380,32 +3380,31 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from(1usize), Dim::from(d)]),
     ));
-    let left = ops::slice_i64(
+    let normalized_hidden = Value::new(
+        "normalized_hidden",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
+    );
+    let left = add_runtime_end_slice(
         &mut graph,
-        Value::new(
-            "normalized_hidden",
-            TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
-        ),
-        &[4],
-        &[(tokens - 1) as i64],
-        Some(&[1]),
-        None,
+        &normalized_hidden,
+        4,
+        1,
+        &normalized_hidden,
         "base_left",
-    )?;
-    let right = ops::slice_i64(
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        true,
+    );
+    let right = add_runtime_end_slice(
         &mut graph,
-        Value::new(
-            "normalized_hidden",
-            TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
-        ),
-        &[5],
-        &[tokens as i64],
-        Some(&[1]),
-        None,
+        &normalized_hidden,
+        5,
+        1,
+        &normalized_hidden,
         "base_right",
-    )?;
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        false,
+    );
     let base_task = ops::slice_i64(
         &mut graph,
         Value::new(
