@@ -16,11 +16,17 @@ SEQ_INPUTS = {"atom_features": (1,), "adjacency": (1, 2), "atom_mask": (1,),
 
 def load_case(case, inputs):
     out = {}
+    rank_tail = {"atom_features": [24, 12], "adjacency": [24, 24], "atom_mask": [24],
+                 "residue_ids": [], "residue_mask": []}
     for i in inputs:
         dt = np.uint32 if i.name in U32 else np.float32
         a = np.fromfile(case / i.name, dt)
-        shape = [1] + [d for d in i.shape[1:] if isinstance(d, int)]
-        out[i.name] = a.reshape(shape) if len(shape) > 1 else a.reshape(1)
+        tail = rank_tail.get(i.name)
+        if tail is not None:
+            width = int(np.prod(tail)) if tail else 1
+            out[i.name] = a.reshape([1, a.size // width] + tail)
+        else:
+            out[i.name] = a.reshape([1, -1]) if a.size > 1 else a.reshape(1)
     return out
 
 def crop(feed, length):
