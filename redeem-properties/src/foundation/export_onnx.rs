@@ -2388,16 +2388,16 @@ pub fn build_foundation_residue_embedding_graph(
         0,
         "position_embedding",
     )?;
-    let position_embedding = add_runtime_end_slice(
-        &mut graph,
-        &position_embedding,
-        0,
-        1,
-        &residue_ids,
-        "position_embedding_runtime",
-        Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]),
-        false,
-    );
+    graph.add_initializer(TensorData::from_i64("position_embedding.length_index", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("position_embedding.unsqueeze_axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("position_embedding.slice_start", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("position_embedding.slice_axis", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("position_embedding.slice_step", &[1], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Shape", "position_embedding.residue_shape", vec![residue_ids.name.clone()], vec![]);
+    add_raw_node(&mut graph, "Gather", "position_embedding.length", vec!["position_embedding.residue_shape".into(), "position_embedding.length_index".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(&mut graph, "Unsqueeze", "position_embedding.length_vec", vec!["position_embedding.length".into(), "position_embedding.unsqueeze_axes".into()], vec![]);
+    add_raw_node(&mut graph, "Slice", "position_embedding_runtime", vec![position_embedding.name, "position_embedding.slice_start".into(), "position_embedding.length_vec".into(), "position_embedding.slice_axis".into(), "position_embedding.slice_step".into()], vec![]);
+    let position_embedding = Value::new("position_embedding_runtime", TensorElementType::Float32, Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]));
     let summed = ops::add(&mut graph, chemistry, sequence_embedding, "residue_input")?;
     let summed = ops::add(
         &mut graph,
