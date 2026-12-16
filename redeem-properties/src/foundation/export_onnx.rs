@@ -6124,6 +6124,10 @@ pub fn build_foundation_specialist_context_graph(
         TensorData::from_i64("cleavage.steps", &[1], &[1])
             .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
     );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.unsqueeze_axes", &[1], &[0])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
     add_raw_node(
         &mut graph,
         "Shape",
@@ -6142,8 +6146,11 @@ pub fn build_foundation_specialist_context_graph(
         &mut graph,
         "Unsqueeze",
         "cleavage.sequence_end",
-        vec!["cleavage.sequence_scalar".into()],
-        vec![Attribute::ints("axes", vec![0])],
+        vec![
+            "cleavage.sequence_scalar".into(),
+            "cleavage.unsqueeze_axes".into(),
+        ],
+        vec![],
     );
     add_raw_node(
         &mut graph,
