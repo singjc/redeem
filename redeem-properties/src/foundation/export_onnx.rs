@@ -4936,7 +4936,6 @@ fn build_foundation_pair_interaction_graph_at(
             "shape.pair",
             vec![-1, tokens as i64, tokens as i64, pair_dim as i64],
         ),
-        ("shape.pair.bias", vec![-1, tokens as i64, tokens as i64]),
         ("shape.context.flat", vec![-1, model_dim as i64]),
     ] {
         graph.add_initializer(
@@ -4944,6 +4943,56 @@ fn build_foundation_pair_interaction_graph_at(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
+    for (name, value) in [
+        ("shape.pair.bias.batch_index", 0i64),
+        ("shape.pair.bias.token_index", 1i64),
+    ] {
+        graph.add_initializer(
+            TensorData::from_i64(name, &[], &[value])
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
+    graph.add_initializer(
+        TensorData::from_i64("shape.pair.bias.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "shape.pair.input_shape",
+        vec!["pair_state".into()],
+        vec![],
+    );
+    for (name, index) in [
+        ("shape.pair.bias.batch", "shape.pair.bias.batch_index"),
+        ("shape.pair.bias.token", "shape.pair.bias.token_index"),
+    ] {
+        add_raw_node(
+            &mut graph,
+            "Gather",
+            name,
+            vec!["shape.pair.input_shape".into(), index.into()],
+            vec![Attribute::int("axis", 0)],
+        );
+        add_raw_node(
+            &mut graph,
+            "Unsqueeze",
+            &format!("{name}_vec"),
+            vec![name.into(), "shape.pair.bias.unsqueeze_axes".into()],
+            vec![],
+        );
+    }
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.pair.bias",
+        vec![
+            "shape.pair.bias.batch_vec".into(),
+            "shape.pair.bias.token_vec".into(),
+            "shape.pair.bias.token_vec".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
     graph.add_initializer(
         TensorData::from_i64("shape.attention.batch", &[1], &[-1])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
