@@ -6769,11 +6769,15 @@ fn add_runtime_end_slice(
     let axis_name = format!("{prefix}.axis");
     let step_name = format!("{prefix}.step");
     let unsqueeze_axes = format!("{prefix}.unsqueeze_axes");
+    let minus_one = format!("{prefix}.minus_one");
     graph.add_initializer(TensorData::from_i64(&axis_index, &[], &[axis]).expect("valid runtime slice axis"));
     graph.add_initializer(TensorData::from_i64(&start_name, &[1], &[start]).expect("valid runtime slice start"));
     graph.add_initializer(TensorData::from_i64(&axis_name, &[1], &[axis]).expect("valid runtime slice axis vector"));
     graph.add_initializer(TensorData::from_i64(&step_name, &[1], &[1]).expect("valid runtime slice step"));
     graph.add_initializer(TensorData::from_i64(&unsqueeze_axes, &[1], &[0]).expect("valid runtime unsqueeze axis"));
+    if start == 0 {
+        graph.add_initializer(TensorData::from_i64(&minus_one, &[], &[1]).expect("valid runtime slice decrement"));
+    }
     add_raw_node(
         graph,
         "Shape",
@@ -6788,11 +6792,24 @@ fn add_runtime_end_slice(
         vec![format!("{prefix}.shape"), axis_index],
         vec![Attribute::int("axis", 0)],
     );
+    let end_scalar = if start == 0 {
+        let name = format!("{prefix}.end_scalar_minus_one");
+        add_raw_node(
+            graph,
+            "Sub",
+            &name,
+            vec![format!("{prefix}.end_scalar"), minus_one],
+            vec![],
+        );
+        name
+    } else {
+        format!("{prefix}.end_scalar")
+    };
     add_raw_node(
         graph,
         "Unsqueeze",
         &format!("{prefix}.end"),
-        vec![format!("{prefix}.end_scalar"), unsqueeze_axes],
+        vec![end_scalar, unsqueeze_axes],
         vec![],
     );
     add_raw_node(
