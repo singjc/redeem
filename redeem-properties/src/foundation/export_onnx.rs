@@ -699,6 +699,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         &residues,
         "left_residues",
         Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        true,
     );
     let right = add_runtime_end_slice(
         &mut graph,
@@ -708,6 +709,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         &residues,
         "right_residues",
         Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+        true,
     );
     let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
     graph.add_initializer(
@@ -2352,7 +2354,7 @@ pub fn build_foundation_residue_embedding_graph(
     // UINT32 residue ids. Keep the public input dtype unchanged and cast only at the graph edge.
     let residue_indices = ops::cast(
         &mut graph,
-        residue_ids,
+        residue_ids.clone(),
         TensorElementType::Int64,
         "residue_indices_i64",
     )?;
@@ -2377,6 +2379,16 @@ pub fn build_foundation_residue_embedding_graph(
         0,
         "position_embedding",
     )?;
+    let position_embedding = add_runtime_end_slice(
+        &mut graph,
+        &position_embedding,
+        0,
+        0,
+        &residue_ids,
+        "position_embedding_runtime",
+        Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]),
+        false,
+    );
     let summed = ops::add(&mut graph, chemistry, sequence_embedding, "residue_input")?;
     let summed = ops::add(
         &mut graph,
@@ -6772,6 +6784,7 @@ fn add_runtime_end_slice(
     end_source: &Value,
     output: &str,
     shape: Shape,
+    subtract_one: bool,
 ) -> Value {
     let prefix = output.replace('.', "_");
     let axis_index = format!("{prefix}.axis_index");
@@ -6785,7 +6798,7 @@ fn add_runtime_end_slice(
     graph.add_initializer(TensorData::from_i64(&axis_name, &[1], &[axis]).expect("valid runtime slice axis vector"));
     graph.add_initializer(TensorData::from_i64(&step_name, &[1], &[1]).expect("valid runtime slice step"));
     graph.add_initializer(TensorData::from_i64(&unsqueeze_axes, &[1], &[0]).expect("valid runtime unsqueeze axis"));
-    if start == 0 {
+    if subtract_one {
         graph.add_initializer(TensorData::from_i64(&minus_one, &[], &[1]).expect("valid runtime slice decrement"));
     }
     add_raw_node(
@@ -6802,7 +6815,7 @@ fn add_runtime_end_slice(
         vec![format!("{prefix}.shape"), axis_index],
         vec![Attribute::int("axis", 0)],
     );
-    let end_scalar = if start == 0 {
+    let end_scalar = if subtract_one {
         let name = format!("{prefix}.end_scalar_minus_one");
         add_raw_node(
             graph,
