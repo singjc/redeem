@@ -753,13 +753,27 @@ pub fn build_foundation_ms2_specialist_head_graph(
         ],
         vec![Attribute::int("axis", 0)],
     );
+    graph.add_initializer(
+        TensorData::from_i64("ms2_cleavage_unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "ms2_cleavage_dim_vector",
+        vec![
+            "ms2_cleavage_dim".into(),
+            "ms2_cleavage_unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
     add_raw_node(
         &mut graph,
         "Concat",
         "ms2_task_shape",
         vec![
             "ms2_task_batch_dim".into(),
-            "ms2_cleavage_dim".into(),
+            "ms2_cleavage_dim_vector".into(),
             "ms2_task_shape_dim".into(),
         ],
         vec![Attribute::int("axis", 0)],
