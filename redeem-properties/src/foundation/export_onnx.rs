@@ -3729,6 +3729,11 @@ fn compose_fragment(
         .iter()
         .map(|input| input.name.clone())
         .collect();
+    let graph_outputs: std::collections::HashSet<String> = graph
+        .nodes()
+        .iter()
+        .flat_map(|node| node.outputs.iter().cloned())
+        .collect();
     let rename_input = |name: &str| {
         if fragment_inputs.contains(name) {
             input_map
@@ -3741,6 +3746,7 @@ fn compose_fragment(
                 .get(name)
                 .cloned()
                 .or_else(|| output_map.get(name).cloned())
+                .or_else(|| graph_outputs.contains(name).then(|| name.to_string()))
                 .unwrap_or_else(|| format!("{prefix}.{name}"))
         }
     };
@@ -3759,6 +3765,15 @@ fn compose_fragment(
         graph.add_value_info(Value::new(name, value.elem_type, value.shape.clone()));
     }
     for node in fragment.nodes() {
+        // The forward graph builds the post-encoder once under `encoder_backbone` and then
+        // composes CCS and MS2 heads that historically carried private copies of the same
+        // fragment. Their final values are the shared `normalized_hidden`/`pair_state` outputs.
+        // Skip only the nested post-encoder section when those outputs already exist.
+        if (prefix == "ccs_composed" || prefix == "ms2_composed")
+            && node.name.starts_with("post_encoder.")
+        {
+            continue;
+        }
         graph.add_node(Node {
             name: format!("{prefix}.{}", node.name),
             op_type: node.op_type.clone(),
