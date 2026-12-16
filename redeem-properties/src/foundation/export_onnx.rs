@@ -715,15 +715,12 @@ pub fn build_foundation_ms2_specialist_head_graph(
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
-        TensorData::from_i64(
-            "ms2_task_shape_tail",
-            &[2],
-            &[
-                (metadata.model.peptide.max_sequence_len - 1) as i64,
-                d as i64,
-            ],
-        )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        TensorData::from_i64("ms2_task_cleavage_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("ms2_task_shape_dim", &[1], &[d as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -741,9 +738,30 @@ pub fn build_foundation_ms2_specialist_head_graph(
     );
     add_raw_node(
         &mut graph,
+        "Shape",
+        "ms2_cleavage_shape",
+        vec![cleavage_mask.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "ms2_cleavage_dim",
+        vec![
+            "ms2_cleavage_shape".into(),
+            "ms2_task_cleavage_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
         "Concat",
         "ms2_task_shape",
-        vec!["ms2_task_batch_dim".into(), "ms2_task_shape_tail".into()],
+        vec![
+            "ms2_task_batch_dim".into(),
+            "ms2_cleavage_dim".into(),
+            "ms2_task_shape_dim".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
