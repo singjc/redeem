@@ -3602,12 +3602,18 @@ pub fn build_foundation_ms2_composed_graph(
         Some("specialists.ms2.blend_gate.bias"),
         "blend_gate_logits_flat",
     )?;
-    let gate_logits = ops::reshape_to(
+    add_raw_node(
         &mut graph,
-        gate_logits_flat,
-        &[-1, (tokens - 5) as i64, channels as i64],
+        "Reshape",
         "blend_gate_logits",
-    )?;
+        vec![gate_logits_flat.name, "ms2_shape.logits".into()],
+        vec![],
+    );
+    let gate_logits = Value::new(
+        "blend_gate_logits",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]),
+    );
     let gate = ops::sigmoid(&mut graph, gate_logits, "blend_gate_sigmoid")?;
     graph.add_initializer(
         TensorData::from_f32("blend_gate_two", &[], &[2.0])
