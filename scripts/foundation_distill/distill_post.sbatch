@@ -27,7 +27,8 @@ if [ "${INCLUDE_TEACHER:-0}" = 1 ]; then SPECS+=("teacher=$TEACHER"); fi
 for spec in $RUNS; do
   arm=${spec%%=*}; run=${spec#*=}
   dirs=(); for e in $AVG_EPOCHS; do dirs+=("$run/model/epoch_$(printf %03d "$e")"); done
-  avg=$O/avg_${arm}; "$AVG" "$avg" "${dirs[@]}"
+  avg=$O/avg_${arm}
+  if [ ${#dirs[@]} -eq 1 ]; then avg=${dirs[0]}; else "$AVG" "$avg" "${dirs[@]}"; fi
   fb=$O/student_${arm}; "$FALLBACK" "$avg" "$fb"
   awk -F'\t' 'NR>1 && $4!=$6 && $2 !~ /^unknown/ {n++} END {print "remapped_named_contexts=" n+0}' "$fb/context_fallback.tsv"
   sha256sum "$fb/model.safetensors"
