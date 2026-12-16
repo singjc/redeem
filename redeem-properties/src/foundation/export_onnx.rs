@@ -4926,16 +4926,10 @@ fn build_foundation_pair_interaction_graph_at(
     }
     for (name, values) in [
         ("shape.hidden.flat", vec![-1, model_dim as i64]),
-        ("shape.hidden", vec![-1, tokens as i64, model_dim as i64]),
         ("shape.query.flat", vec![-1, model_dim as i64]),
         ("shape.key.flat", vec![-1, model_dim as i64]),
         ("shape.value.flat", vec![-1, model_dim as i64]),
         ("shape.pair.flat", vec![-1, pair_dim as i64]),
-        ("shape.pair.rows", vec![-1, tokens as i64, pair_dim as i64]),
-        (
-            "shape.pair",
-            vec![-1, tokens as i64, tokens as i64, pair_dim as i64],
-        ),
         ("shape.context.flat", vec![-1, model_dim as i64]),
     ] {
         graph.add_initializer(
@@ -4943,6 +4937,36 @@ fn build_foundation_pair_interaction_graph_at(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
+    for (name, value) in [
+        ("shape.runtime.batch_index", 0i64),
+        ("shape.runtime.token_index", 1i64),
+        ("shape.runtime.unsqueeze_axes", 0i64),
+    ] {
+        graph.add_initializer(
+            TensorData::from_i64(name, &[], &[value])
+                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        );
+    }
+    add_raw_node(&mut graph, "Shape", "shape.runtime.hidden", vec!["residue_hidden".into()], vec![]);
+    add_raw_node(&mut graph, "Shape", "shape.runtime.pair", vec!["pair_state".into()], vec![]);
+    for (name, source, index) in [
+        ("shape.runtime.batch", "shape.runtime.hidden", "shape.runtime.batch_index"),
+        ("shape.runtime.token", "shape.runtime.hidden", "shape.runtime.token_index"),
+    ] {
+        add_raw_node(&mut graph, "Gather", name, vec![source.into(), index.into()], vec![Attribute::int("axis", 0)]);
+        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "shape.runtime.unsqueeze_axes".into()], vec![]);
+    }
+    graph.add_initializer(
+        TensorData::from_i64("shape.runtime.model_dim", &[1], &[model_dim as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("shape.runtime.pair_dim", &[1], &[pair_dim as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(&mut graph, "Concat", "shape.hidden", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.model_dim".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(&mut graph, "Concat", "shape.pair", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.pair_dim".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(&mut graph, "Concat", "shape.pair.rows", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.pair_dim".into()], vec![Attribute::int("axis", 0)]);
     for (name, value) in [
         ("shape.pair.bias.batch_index", 0i64),
         ("shape.pair.bias.token_index", 1i64),
