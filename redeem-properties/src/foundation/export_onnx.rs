@@ -2468,6 +2468,57 @@ pub fn build_foundation_pair_initialization_graph(
         1,
         "pair_hidden",
     )?;
+    graph.add_initializer(
+        TensorData::from_i64("pair_rows.batch", &[1], &[-1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_rows.tail", &[1], &[pair_dim as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_rows.token_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_rows.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "pair_rows.hidden_shape",
+        vec![hidden.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "pair_rows.token_scalar",
+        vec!["pair_rows.hidden_shape".into(), "pair_rows.token_index".into()],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "pair_rows.token",
+        vec![
+            "pair_rows.token_scalar".into(),
+            "pair_rows.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "pair_rows.shape",
+        vec![
+            "pair_rows.batch".into(),
+            "pair_rows.token".into(),
+            "pair_rows.tail".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
     let chemistry = graph.add_input(
         "relative_pair_chemistry",
         TensorElementType::Float32,
@@ -2517,12 +2568,18 @@ pub fn build_foundation_pair_initialization_graph(
         Some("pair.init_left.bias"),
         "pair_init_left_flat",
     )?;
-    let left = ops::reshape_to(
+    add_raw_node(
         &mut graph,
-        left,
-        &[-1, tokens as i64, pair_dim as i64],
+        "Reshape",
         "pair_init_left_rows",
-    )?;
+        vec![left.name, "pair_rows.shape".into()],
+        vec![],
+    );
+    let left = Value::new(
+        "pair_init_left_rows",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(pair_dim)]),
+    );
     let left = ops::unsqueeze_axes(&mut graph, left, &[2], "pair_init_left_unsqueezed")?;
     let right = ops::linear(
         &mut graph,
@@ -2531,12 +2588,18 @@ pub fn build_foundation_pair_initialization_graph(
         Some("pair.init_right.bias"),
         "pair_init_right_flat",
     )?;
-    let right = ops::reshape_to(
+    add_raw_node(
         &mut graph,
-        right,
-        &[-1, tokens as i64, pair_dim as i64],
+        "Reshape",
         "pair_init_right_rows",
-    )?;
+        vec![right.name, "pair_rows.shape".into()],
+        vec![],
+    );
+    let right = Value::new(
+        "pair_init_right_rows",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(pair_dim)]),
+    );
     let right = ops::unsqueeze_axes(&mut graph, right, &[1], "pair_init_right_unsqueezed")?;
     let chemistry_flat = ops::reshape_to(
         &mut graph,
@@ -2551,12 +2614,18 @@ pub fn build_foundation_pair_initialization_graph(
         Some("pair.chemistry_left.bias"),
         "pair_chemistry_left_flat",
     )?;
-    let chemistry_left = ops::reshape_to(
+    add_raw_node(
         &mut graph,
-        chemistry_left,
-        &[-1, tokens as i64, pair_dim as i64],
+        "Reshape",
         "pair_chemistry_left_rows",
-    )?;
+        vec![chemistry_left.name, "pair_rows.shape".into()],
+        vec![],
+    );
+    let chemistry_left = Value::new(
+        "pair_chemistry_left_rows",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(pair_dim)]),
+    );
     let chemistry_right = ops::linear(
         &mut graph,
         chemistry_flat,
@@ -2564,12 +2633,18 @@ pub fn build_foundation_pair_initialization_graph(
         Some("pair.chemistry_right.bias"),
         "pair_chemistry_right_flat",
     )?;
-    let chemistry_right = ops::reshape_to(
+    add_raw_node(
         &mut graph,
-        chemistry_right,
-        &[-1, tokens as i64, pair_dim as i64],
+        "Reshape",
         "pair_chemistry_right_rows",
-    )?;
+        vec![chemistry_right.name, "pair_rows.shape".into()],
+        vec![],
+    );
+    let chemistry_right = Value::new(
+        "pair_chemistry_right_rows",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(pair_dim)]),
+    );
     // Native initialization projects residue chemistry only, then prepends four zero task rows.
     // Projecting token-aligned zero chemistry would incorrectly retain the projection bias in those
     // task rows and changes the pair state before the first interaction block.
