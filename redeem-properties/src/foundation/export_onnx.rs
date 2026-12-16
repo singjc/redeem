@@ -2727,7 +2727,7 @@ pub fn build_foundation_pair_initialization_graph(
     let relative = ops::reshape_to(
         &mut graph,
         relative,
-        &[(tokens * tokens) as i64, 6],
+        &[-1, 6],
         "relative_pair_features_flat",
     )?;
     let relative = ops::linear(
