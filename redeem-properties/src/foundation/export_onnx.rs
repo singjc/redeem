@@ -3470,6 +3470,16 @@ pub fn build_foundation_ms2_composed_graph(
     );
     add_raw_node(
         &mut graph,
+        "Unsqueeze",
+        "base_task_batch_vec",
+        vec![
+            "base_task_batch_dim".into(),
+            "base_task_shape_unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
         "Sub",
         "base_task_cleavage_dim",
         vec!["base_task_token_dim".into(), "base_task_shape_minus_five".into()],
@@ -3493,7 +3503,7 @@ pub fn build_foundation_ms2_composed_graph(
         &mut graph,
         "Concat",
         "base_task_shape",
-        vec!["base_task_batch_dim".into(), "base_task_shape_tail".into()],
+        vec!["base_task_batch_vec".into(), "base_task_shape_tail".into()],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
