@@ -2557,7 +2557,7 @@ pub fn build_foundation_pair_initialization_graph(
     }
     let hidden_flat = ops::reshape_to(
         &mut graph,
-        hidden,
+        hidden.clone(),
         &[-1, model_dim as i64],
         "pair_hidden_flat",
     )?;
@@ -2737,12 +2737,72 @@ pub fn build_foundation_pair_initialization_graph(
         Some("pair.relative_projection.bias"),
         "pair_relative_projection_flat",
     )?;
-    let relative = ops::reshape_to(
+    graph.add_initializer(
+        TensorData::from_i64("pair_shape.token_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_shape.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_shape.batch", &[1], &[-1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("pair_shape.tail", &[1], &[pair_dim as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
         &mut graph,
-        relative,
-        &[1, tokens as i64, tokens as i64, pair_dim as i64],
+        "Shape",
+        "pair_shape.hidden_shape",
+        vec![hidden.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "pair_shape.token_scalar",
+        vec!["pair_shape.hidden_shape".into(), "pair_shape.token_index".into()],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "pair_shape.token",
+        vec!["pair_shape.token_scalar".into(), "pair_shape.unsqueeze_axes".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "pair_shape.tokens",
+        vec![
+            "pair_shape.batch".into(),
+            "pair_shape.token".into(),
+            "pair_shape.token".into(),
+            "pair_shape.tail".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Reshape",
         "pair_relative_projection",
-    )?;
+        vec![relative.name, "pair_shape.tokens".into()],
+        vec![],
+    );
+    let relative = Value::new(
+        "pair_relative_projection",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
+            Dim::from(pair_dim),
+        ]),
+    );
     let pair = ops::add(&mut graph, left, right, "pair_init_sum")?;
     let pair = ops::add(&mut graph, pair, chemistry_left, "pair_chemistry_left_sum")?;
     let pair = ops::add(&mut graph, pair, chemistry_right, "pair_chemistry_sum")?;
