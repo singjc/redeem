@@ -7305,6 +7305,55 @@ mod tests {
     }
 
     #[test]
+    fn instrument_present_is_masked_where_the_alias_is_unknown() {
+        use crate::foundation::acquisition_context::FoundationInstrumentContextSpec;
+        let mut metadata = metadata();
+        metadata.model.peptide.instrument_vocab_size = 4;
+        metadata.model.peptide.instrument_context = Some(FoundationInstrumentContextSpec {
+            component_names: vec!["instrument_model".into()],
+            component_cardinalities: vec![4],
+            components: vec![vec![0], vec![1], vec![2], vec![3]],
+            parents: vec![0, 0, 0, 0],
+            // Context 1 is untrained and resolves to unknown; context 3 reads context 2.
+            inference_ids: vec![0, 0, 2, 2],
+        });
+        let mut graph = build_foundation_input_graph(&metadata);
+        append_instrument_present_resolution(&mut graph, &metadata).unwrap();
+        let known = graph
+            .initializers()
+            .iter()
+            .find(|init| init.tensor.name == "instrument_present_resolve.known")
+            .expect("known table");
+        let values: Vec<f32> = known
+            .tensor
+            .raw_data
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, [0.0, 0.0, 1.0, 1.0]);
+        let mul = graph
+            .nodes()
+            .iter()
+            .find(|node| node.outputs == [INSTRUMENT_PRESENT_RESOLVED])
+            .expect("resolved presence node");
+        assert_eq!(mul.op_type, "Mul");
+        assert_eq!(mul.inputs[0], "instrument_present");
+
+        // Without a structured context only id 0 is unknown.
+        let mut plain = super::tests::metadata();
+        plain.model.peptide.instrument_vocab_size = 3;
+        let mut graph = build_foundation_input_graph(&plain);
+        append_instrument_present_resolution(&mut graph, &plain).unwrap();
+        let known = graph
+            .initializers()
+            .iter()
+            .find(|init| init.tensor.name == "instrument_present_resolve.known")
+            .unwrap();
+        assert_eq!(known.tensor.raw_data[..4], 0f32.to_le_bytes());
+        assert_eq!(known.tensor.raw_data[4..8], 1f32.to_le_bytes());
+    }
+
+    #[test]
     fn tensor_table_supplies_required_initializer_by_opaque_name() {
         let initializer = tensor_table()
             .initializer("heads.rt.weight", "onnx.rt.weight")
