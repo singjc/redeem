@@ -709,7 +709,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         &residues,
         "right_residues",
         Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
-        true,
+        false,
     );
     let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
     graph.add_initializer(
