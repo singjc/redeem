@@ -4398,7 +4398,7 @@ pub(crate) fn append_residue_sequence_reshape(
         TensorData::from_i64("residue_sequence.unsqueeze_axes", &[1], &[0])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
-    add_raw_node(graph, "Shape", "residue_sequence.input_shape", vec!["atom_features".into()], vec![]);
+    add_raw_node(graph, "Shape", "residue_sequence.input_shape", vec!["residue_ids".into()], vec![]);
     add_raw_node(graph, "Gather", "residue_sequence.batch_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.batch_index".into()], vec![Attribute::int("axis", 0)]);
     add_raw_node(graph, "Gather", "residue_sequence.length_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.length_index".into()], vec![Attribute::int("axis", 0)]);
     add_raw_node(graph, "Unsqueeze", "residue_sequence.batch", vec!["residue_sequence.batch_scalar".into(), "residue_sequence.unsqueeze_axes".into()], vec![]);
