@@ -662,7 +662,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from("sequence"),
             Dim::from(d),
         ]),
     );
@@ -676,7 +676,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
         ]),
     );
     for (name, expected) in specs {
@@ -758,7 +758,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(d),
         ]),
     );
@@ -792,7 +792,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(d),
         ]),
     );
@@ -801,7 +801,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(d),
         ]),
     ));
@@ -824,7 +824,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
             TensorElementType::Float32,
             Shape::from_dims([
                 Dim::from("batch"),
-                Dim::from(metadata.model.peptide.max_sequence_len - 1),
+                Dim::from("cleavage"),
                 Dim::from(d),
             ]),
         ));
@@ -864,7 +864,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(channels),
         ]),
     );
@@ -898,7 +898,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(channels),
         ]),
     );
@@ -1690,7 +1690,7 @@ fn build_foundation_transformer_graph_with_namespace(
         graph.add_value_info(Value::new(
             name,
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(sequence), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
         ));
     }
     graph.add_output(Value::new(
@@ -2298,19 +2298,19 @@ pub fn build_foundation_residue_embedding_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(sequence),
+            Dim::from("sequence"),
             Dim::from(model_dim),
         ]),
     );
     let residue_ids = graph.add_input(
         "residue_ids",
         TensorElementType::Uint32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     let residue_mask = graph.add_input(
         "residue_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     graph.add_initializer(residue_weight);
     graph.add_initializer(position_weight);
@@ -2368,7 +2368,7 @@ pub fn build_foundation_residue_embedding_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(sequence),
+            Dim::from("sequence"),
             Dim::from(model_dim),
         ]),
     ));
@@ -2414,7 +2414,7 @@ pub fn build_foundation_pair_initialization_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(sequence),
+            Dim::from("sequence"),
             Dim::from(model_dim),
         ]),
     );
@@ -2429,7 +2429,7 @@ pub fn build_foundation_pair_initialization_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
+            Dim::from("tokens"),
             Dim::from(atom_features),
         ]),
     );
@@ -2438,15 +2438,15 @@ pub fn build_foundation_pair_initialization_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from(1usize),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(6usize),
         ]),
     );
     let pair_mask = graph.add_input(
         "pair_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
     );
     for (name, expected) in names {
         let initializer = tensors
@@ -2644,8 +2644,8 @@ pub fn build_foundation_pair_initialization_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(pair_dim),
         ]),
     ));
@@ -2671,7 +2671,7 @@ pub fn build_foundation_pair_interaction_1_graph(
     build_foundation_pair_interaction_graph_at(metadata, tensors, 1)
 }
 
-/// Compose pair initialization with the first two native pair interaction blocks.
+/// Compose pair initialization with all native pair interaction blocks.
 ///
 /// The composition keeps the task-plus-residue `pair_hidden` boundary from pair initialization,
 /// carries the exact checkpoint initializer names through both interaction fragments, and exposes
@@ -2681,14 +2681,12 @@ pub fn build_foundation_pair_interaction_chain_graph(
     tensors: &FoundationTensorTable,
 ) -> candle_onnx_export::Result<OnnxGraph> {
     let layers = metadata.model.peptide.transformer_layers;
-    if layers != FOUNDATION_EXPORT_INTERACTION_LAYERS {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
-            "Foundation export composes exactly {FOUNDATION_EXPORT_INTERACTION_LAYERS} pair interaction blocks, but the checkpoint configures transformer_layers={layers}; refusing to emit a graph that drops or invents blocks"
-        )));
+    if layers == 0 {
+        return Err(candle_onnx_export::Error::InvalidGraph(
+            "Foundation export requires at least one pair interaction block".into(),
+        ));
     }
     let initialization = build_foundation_pair_initialization_graph(metadata, tensors)?;
-    let interaction_0 = build_foundation_pair_interaction_graph(metadata, tensors)?;
-    let interaction_1 = build_foundation_pair_interaction_1_graph(metadata, tensors)?;
     let model_dim = metadata.model.peptide.model_dim;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     let atom_features = metadata.model.peptide.atom_feature_dim;
@@ -2702,7 +2700,7 @@ pub fn build_foundation_pair_interaction_chain_graph(
             "residue_embeddings",
             Shape::from_dims([
                 Dim::from("batch"),
-                Dim::from(metadata.model.peptide.max_sequence_len),
+                Dim::from("sequence"),
                 Dim::from(model_dim),
             ]),
         ),
@@ -2710,7 +2708,7 @@ pub fn build_foundation_pair_interaction_chain_graph(
             "relative_pair_chemistry",
             Shape::from_dims([
                 Dim::from("batch"),
-                Dim::from(tokens),
+                Dim::from("tokens"),
                 Dim::from(atom_features),
             ]),
         ),
@@ -2718,18 +2716,18 @@ pub fn build_foundation_pair_interaction_chain_graph(
             "relative_pair_features",
             Shape::from_dims([
                 Dim::from(1usize),
-                Dim::from(tokens),
-                Dim::from(tokens),
+                Dim::from("tokens"),
+                Dim::from("tokens"),
                 Dim::from(6usize),
             ]),
         ),
         (
             "token_mask",
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
         ),
         (
             "pair_mask",
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
         ),
     ] {
         graph.add_input(name, TensorElementType::Float32, shape);
@@ -2744,60 +2742,50 @@ pub fn build_foundation_pair_interaction_chain_graph(
             ("pair_state".to_string(), "pair_state_0".to_string()),
         ]),
     );
-    compose_fragment(
-        &mut graph,
-        &interaction_0,
-        "interaction_0",
-        HashMap::from([
-            ("residue_hidden".to_string(), "pair_hidden".to_string()),
-            ("pair_state".to_string(), "pair_state_0".to_string()),
-            ("token_mask".to_string(), "token_mask".to_string()),
-            ("pair_mask".to_string(), "pair_mask".to_string()),
-        ]),
-        HashMap::from([
-            (
-                "residue_transition_masked".to_string(),
-                "residue_hidden_1".to_string(),
-            ),
-            (
-                "pair_transition_masked".to_string(),
-                "pair_state_1".to_string(),
-            ),
-        ]),
-    );
-    compose_fragment(
-        &mut graph,
-        &interaction_1,
-        "interaction_1",
-        HashMap::from([
-            ("residue_hidden".to_string(), "residue_hidden_1".to_string()),
-            ("pair_state".to_string(), "pair_state_1".to_string()),
-            ("token_mask".to_string(), "token_mask".to_string()),
-            ("pair_mask".to_string(), "pair_mask".to_string()),
-        ]),
-        HashMap::from([
-            (
-                "residue_transition_masked".to_string(),
-                "residue_hidden".to_string(),
-            ),
-            (
-                "pair_transition_masked".to_string(),
-                "pair_state".to_string(),
-            ),
-        ]),
-    );
+    let mut residue_name = "pair_hidden".to_string();
+    let mut pair_name = "pair_state_0".to_string();
+    for index in 0..layers {
+        let interaction = build_foundation_pair_interaction_graph_at(metadata, tensors, index)?;
+        let next_residue = if index + 1 == layers {
+            "residue_hidden".to_string()
+        } else {
+            format!("residue_hidden_{}", index + 1)
+        };
+        let next_pair = if index + 1 == layers {
+            "pair_state".to_string()
+        } else {
+            format!("pair_state_{}", index + 1)
+        };
+        compose_fragment(
+            &mut graph,
+            &interaction,
+            &format!("interaction_{index}"),
+            HashMap::from([
+                ("residue_hidden".to_string(), residue_name.clone()),
+                ("pair_state".to_string(), pair_name.clone()),
+                ("token_mask".to_string(), "token_mask".to_string()),
+                ("pair_mask".to_string(), "pair_mask".to_string()),
+            ]),
+            HashMap::from([
+                ("residue_transition_masked".to_string(), next_residue.clone()),
+                ("pair_transition_masked".to_string(), next_pair.clone()),
+            ]),
+        );
+        residue_name = next_residue;
+        pair_name = next_pair;
+    }
     graph.add_output(Value::new(
         "residue_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     ));
     graph.add_output(Value::new(
         "pair_state",
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(128usize),
         ]),
     ));
@@ -2863,15 +2851,15 @@ pub fn build_foundation_post_encoder_graph(
     graph.add_output(Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     ));
     graph.add_output(Value::new(
         "pair_state",
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(128usize),
         ]),
     ));
@@ -2919,7 +2907,7 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from("sequence"),
         ]),
     );
     graph.add_input(
@@ -3010,7 +2998,7 @@ pub fn build_foundation_ms2_composed_graph(
     let hidden = Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
     );
     let ms2_embedding = ops::slice_i64(
         &mut graph,
@@ -3156,14 +3144,14 @@ pub fn build_foundation_ms2_composed_graph(
             TensorElementType::Float32,
             Shape::from_dims([
                 Dim::from("batch"),
-                Dim::from(metadata.model.peptide.max_sequence_len),
+                Dim::from("sequence"),
                 Dim::from(d),
             ]),
         ));
         contextual_residues = Value::new(
             format!("ms2_context_{index}"),
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
         );
     }
     compose_fragment(
@@ -3195,7 +3183,7 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(d),
         ]),
     ));
@@ -3204,7 +3192,7 @@ pub fn build_foundation_ms2_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len - 1),
+            Dim::from("cleavage"),
             Dim::from(d),
         ]),
     ));
@@ -3218,7 +3206,7 @@ pub fn build_foundation_ms2_composed_graph(
         Value::new(
             "normalized_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
         ),
         &[4],
         &[(tokens - 1) as i64],
@@ -3231,7 +3219,7 @@ pub fn build_foundation_ms2_composed_graph(
         Value::new(
             "normalized_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
         ),
         &[5],
         &[tokens as i64],
@@ -3244,7 +3232,7 @@ pub fn build_foundation_ms2_composed_graph(
         Value::new(
             "normalized_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
         ),
         &[2],
         &[3],
@@ -3552,15 +3540,15 @@ pub fn build_foundation_rt_composed_graph(
     graph.add_output(Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     ));
     graph.add_output(Value::new(
         "pair_state",
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(128usize),
         ]),
     ));
@@ -3614,7 +3602,7 @@ pub fn build_foundation_ccs_composed_graph(
     let hidden = Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(d)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(d)]),
     );
     let ccs_embedding = add_named_slice_i64(
         &mut graph,
@@ -3660,7 +3648,7 @@ pub fn build_foundation_ccs_composed_graph(
     let token_mask = Value::new(
         "token_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
     let residue_mask = add_named_slice_i64(
         &mut graph,
@@ -4018,7 +4006,7 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from("sequence"),
             Dim::from(metadata.model.peptide.model_dim),
         ]),
     );
@@ -4027,7 +4015,7 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from("tokens"),
             Dim::from(metadata.model.peptide.atom_feature_dim),
         ]),
     );
@@ -4036,8 +4024,8 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from(1usize),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(6usize),
         ]),
     );
@@ -4046,7 +4034,7 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from("tokens"),
         ]),
     );
     graph.add_input(
@@ -4054,8 +4042,8 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
-            Dim::from(metadata.model.peptide.max_sequence_len + 4),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
         ]),
     );
     splice_encoder_graph(
@@ -4386,7 +4374,7 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
         TensorElementType::Uint32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from("sequence"),
         ]),
     );
     graph.add_input(
@@ -4394,7 +4382,7 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(metadata.model.peptide.max_sequence_len),
+            Dim::from("sequence"),
         ]),
     );
     splice_encoder_graph(
@@ -4697,27 +4685,27 @@ fn build_foundation_pair_interaction_graph_at(
     let hidden = graph.add_input(
         "residue_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     );
     let pair = graph.add_input(
         "pair_state",
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(pair_dim),
         ]),
     );
     let token_mask = graph.add_input(
         "token_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
     let pair_mask = graph.add_input(
         "pair_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
     );
     for (name, expected) in names {
         let init = tensors
@@ -5262,15 +5250,15 @@ fn build_foundation_pair_interaction_graph_at(
     graph.add_output(Value::new(
         "residue_transition_masked",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     ));
     graph.add_output(Value::new(
         "pair_transition_masked",
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(pair_dim),
         ]),
     ));
@@ -5306,12 +5294,12 @@ pub fn build_foundation_output_normalization_graph(
     graph.add_input(
         "hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     );
     graph.add_input(
         "token_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
     for name in ["output.residue_norm.weight", "output.residue_norm.bias"] {
         graph.add_initializer(
@@ -5339,7 +5327,7 @@ pub fn build_foundation_output_normalization_graph(
         Value::new(
             "token_mask",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
         ),
         &[2],
         "token_mask_expanded",
@@ -5349,7 +5337,7 @@ pub fn build_foundation_output_normalization_graph(
         Value::new(
             "normalized_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
         ),
         mask,
         "output_hidden",
@@ -5357,7 +5345,7 @@ pub fn build_foundation_output_normalization_graph(
     graph.add_output(Value::new(
         output.name,
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(model_dim)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
     ));
     Ok(graph)
 }
@@ -5613,7 +5601,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     let token_chemistry = Value::new(
         "token_aligned_chemistry",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(features)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(features)]),
     );
     let residue_chemistry = add_named_slice_i64(
         &mut graph,
@@ -5622,7 +5610,7 @@ pub fn build_foundation_forward_graph_from_tensors(
         &[tokens as i64],
         &[1],
         "residue_raw_chemistry",
-        Shape::from_dims([Dim::from("batch"), Dim::from(sequence), Dim::from(features)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(features)]),
     );
     let raw_shape = "raw_chemistry_shape";
     graph.add_initializer(
@@ -5784,7 +5772,7 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
     let manifest = FoundationExportManifest::for_model(&metadata.model);
     let mut graph = OnnxGraph::new("redeem_foundation_forward");
     let batch = Dim::from("batch");
-    let sequence = Dim::from(manifest.sequence_length);
+    let sequence = Dim::from("sequence");
     let atoms = Dim::from(manifest.atoms_per_residue);
     let features = Dim::from(manifest.atom_feature_dim);
     let scalar = Shape::from_dims([batch.clone()]);
@@ -5872,7 +5860,7 @@ pub fn build_foundation_derived_pair_inputs_graph(
         Value::new(
             "chemistry_count_clamped",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(sequence)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
         )
     };
     let denominator =
@@ -5987,25 +5975,25 @@ pub fn build_foundation_derived_pair_inputs_graph(
     graph.add_output(Value::new(
         token_aligned_chemistry.name,
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(features)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(features)]),
     ));
     graph.add_output(Value::new(
         "token_mask",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     ));
     graph.add_output(Value::new(
         pair_mask.name,
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens), Dim::from(tokens)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
     ));
     graph.add_output(Value::new(
         relative.name,
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from(1usize),
-            Dim::from(tokens),
-            Dim::from(tokens),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
             Dim::from(6usize),
         ]),
     ));
@@ -7860,7 +7848,7 @@ mod tests {
         assert_eq!(graph.inputs()[1].name, "residue_embeddings");
         assert_eq!(
             graph.inputs()[1].shape.dims,
-            vec![Dim::from("batch"), Dim::from(sequence), Dim::from(d)]
+            vec![Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]
         );
         assert!(graph
             .nodes()
