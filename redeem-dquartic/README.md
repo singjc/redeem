@@ -234,6 +234,31 @@ Without the library the pseudo-spectra are honest again (3.3% entrapment, like d
 which peaks belong to the peptide. Its extra peptides over direct Sage are still mostly false,
 so on Sage's own candidates it does not add identifications.
 
+With 20% absent-precursor negatives (`runs/train_55923301`, `--no-lib-input --negatives 0.2`) the
+model learns presence at no cosine cost: held-out cosine 0.657 (0.655 without), own intensity
+0.028 for real queries against 0.009 for absent ones (was 0.031 / 0.021).
+
+### Discovery from MS1 features, no peptide hypothesis
+
+`QUERY_SOURCE=features` takes the queries from biosaur2 MS1 isotope features of the 8 Th run
+(260,464 features, charge 2-4, 3 min) instead of from a search; nothing upstream of the final
+Sage search knows a sequence. No-library model (`runs/train_55748570`), peptides at 1%:
+
+| | peptides | entrapment (share) |
+|---|---|---|
+| direct Sage `wide_window` | 33,269 | 982 (3.0%) |
+| pseudo-spectra from MS1 features, model | **40,348** | 426 (**1.1%**) |
+| pseudo-spectra from MS1 features, raw window | 8,611 | 102 (1.2%) |
+| direct + model | 46,127 | 1,360 (2.9%) |
+| model only (not in direct) | 12,858 | 378 (2.9%) |
+
+This is the result dquartic is for: from the raw 8 Th run alone, the deconvolved pseudo-spectra
+identify 21% more peptides than Sage's own wide-window search at a third of its entrapment rate,
+and the union adds 12,858 peptides (+39%) at the direct search's error level. For comparison, the
+same model on Sage's q <= 0.1 candidates (`runs/discovery_pxd046285_w8_nolibneg`, negatives
+model) gives 25,683 peptides at 1.8%: feature queries are both more complete and cleaner than
+re-scoring a search's own candidates.
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
