@@ -6097,24 +6097,97 @@ pub fn build_foundation_specialist_context_graph(
         "specialist_scalar_context",
     )?;
 
-    let left_mask = ops::slice_i64(
+    // Derive Slice ends from the runtime residue-mask shape. Keeping these ends symbolic is
+    // required for short peptides and mixed batch-max padding, where the configured checkpoint
+    // maximum is only an upper bound.
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.shape_axis", &[], &[1])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.one", &[1], &[1])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.starts_left", &[1], &[0])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.starts_right", &[1], &[1])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.axes", &[1], &[1])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("cleavage.steps", &[1], &[1])
+            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+    );
+    add_raw_node(
         &mut graph,
-        residue_mask.clone(),
-        &[0],
-        &[(sequence - 1) as i64],
-        Some(&[1]),
-        None,
+        "Shape",
+        "cleavage.residue_mask_shape",
+        vec![residue_mask.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "cleavage.sequence_scalar",
+        vec!["cleavage.residue_mask_shape".into(), "cleavage.shape_axis".into()],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "cleavage.sequence_end",
+        vec!["cleavage.sequence_scalar".into()],
+        vec![Attribute::ints("axes", vec![0])],
+    );
+    add_raw_node(
+        &mut graph,
+        "Sub",
+        "cleavage.left_end",
+        vec!["cleavage.sequence_end".into(), "cleavage.one".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Slice",
         "cleavage_left_mask",
-    )?;
-    let right_mask = ops::slice_i64(
+        vec![
+            residue_mask.name.clone(),
+            "cleavage.starts_left".into(),
+            "cleavage.left_end".into(),
+            "cleavage.axes".into(),
+            "cleavage.steps".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
         &mut graph,
-        residue_mask,
-        &[1],
-        &[sequence as i64],
-        Some(&[1]),
-        None,
+        "Slice",
         "cleavage_right_mask",
-    )?;
+        vec![
+            residue_mask.name,
+            "cleavage.starts_right".into(),
+            "cleavage.sequence_end".into(),
+            "cleavage.axes".into(),
+            "cleavage.steps".into(),
+        ],
+        vec![],
+    );
+    let left_mask = Value::new(
+        "cleavage_left_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
+    );
+    let right_mask = Value::new(
+        "cleavage_right_mask",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
+    );
     let cleavage_mask = ops::mul(&mut graph, left_mask, right_mask, "cleavage_mask")?;
 
     for name in ["rt_context", "ccs_context", "ms2_scalar_context"] {
