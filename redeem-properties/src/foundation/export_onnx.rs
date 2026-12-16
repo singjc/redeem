@@ -1537,17 +1537,26 @@ fn build_foundation_transformer_graph_with_namespace(
     }
     for (name, values) in [
         ("shape.flat", vec![-1, d as i64]),
-        ("shape.hidden", vec![0, sequence as i64, d as i64]),
-        (
-            "shape.heads",
-            vec![0, sequence as i64, heads as i64, h as i64],
-        ),
+        ("shape.heads_tail", vec![heads as i64, h as i64]),
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[values.len() as i64], &values)
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
+    graph.add_initializer(TensorData::from_i64("shape.batch_index", &[], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("shape.sequence_index", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("shape.axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Shape", "shape.input", vec!["hidden".into()], vec![]);
+    for (name, index) in [("shape.batch", "shape.batch_index"), ("shape.sequence", "shape.sequence_index")] {
+        add_raw_node(&mut graph, "Gather", name, vec!["shape.input".into(), index.into()], vec![Attribute::int("axis", 0)]);
+        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "shape.axes".into()], vec![]);
+    }
+    add_raw_node(&mut graph, "Concat", "shape.hidden", vec!["shape.batch_vec".into(), "shape.sequence_vec".into(), format!("{namespace}.shape_dim"),].into_iter().collect(), vec![Attribute::int("axis", 0)]);
+    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.shape_dim"), &[1], &[d as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Concat", "shape.heads", vec!["shape.batch_vec".into(), "shape.sequence_vec".into(), format!("{namespace}.heads_dim"), format!("{namespace}.head_dim")], vec![Attribute::int("axis", 0)]);
+    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.heads_dim"), &[1], &[heads as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.head_dim"), &[1], &[h as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
     for (name, value) in [
         ("scale", (h as f32).sqrt()),
         ("one", 1.0),
