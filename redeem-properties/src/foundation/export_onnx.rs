@@ -3434,6 +3434,10 @@ pub fn build_foundation_ms2_composed_graph(
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
+        TensorData::from_i64("base_task_shape_unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
         TensorData::from_i64("base_task_shape_tail_dim", &[1], &[d as i64])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
@@ -3475,7 +3479,7 @@ pub fn build_foundation_ms2_composed_graph(
         &mut graph,
         "Unsqueeze",
         "base_task_cleavage_vec",
-        vec!["base_task_cleavage_dim".into(), "base_task_shape_length_index".into()],
+        vec!["base_task_cleavage_dim".into(), "base_task_shape_unsqueeze_axes".into()],
         vec![],
     );
     add_raw_node(
