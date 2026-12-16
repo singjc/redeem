@@ -691,24 +691,24 @@ pub fn build_foundation_ms2_specialist_head_graph(
         }
         graph.add_initializer(initializer);
     }
-    let left = ops::slice_i64(
+    let left = add_runtime_end_slice(
         &mut graph,
-        residues.clone(),
-        &[0],
-        &[(metadata.model.peptide.max_sequence_len - 1) as i64],
-        Some(&[1]),
-        None,
+        &residues,
+        0,
+        1,
+        &residues,
         "left_residues",
-    )?;
-    let right = ops::slice_i64(
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+    );
+    let right = add_runtime_end_slice(
         &mut graph,
-        residues,
-        &[1],
-        &[metadata.model.peptide.max_sequence_len as i64],
-        Some(&[1]),
-        None,
+        &residues,
+        1,
+        1,
+        &residues,
         "right_residues",
-    )?;
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
+    );
     let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
     graph.add_initializer(
         TensorData::from_i64("ms2_task_batch_index", &[1], &[0])
@@ -6628,6 +6628,64 @@ fn add_named_slice_i64(
         "Slice",
         output,
         vec![input.name.clone(), starts_name, ends_name, axes_name],
+        vec![],
+    );
+    Value::new(output, TensorElementType::Float32, shape)
+}
+
+/// Add a one-axis Slice whose end is read from a runtime input dimension.
+fn add_runtime_end_slice(
+    graph: &mut OnnxGraph,
+    input: &Value,
+    start: i64,
+    axis: i64,
+    end_source: &Value,
+    output: &str,
+    shape: Shape,
+) -> Value {
+    let prefix = output.replace('.', "_");
+    let axis_index = format!("{prefix}.axis_index");
+    let start_name = format!("{prefix}.start");
+    let axis_name = format!("{prefix}.axis");
+    let step_name = format!("{prefix}.step");
+    let unsqueeze_axes = format!("{prefix}.unsqueeze_axes");
+    graph.add_initializer(TensorData::from_i64(&axis_index, &[], &[axis]).expect("valid runtime slice axis"));
+    graph.add_initializer(TensorData::from_i64(&start_name, &[1], &[start]).expect("valid runtime slice start"));
+    graph.add_initializer(TensorData::from_i64(&axis_name, &[1], &[axis]).expect("valid runtime slice axis vector"));
+    graph.add_initializer(TensorData::from_i64(&step_name, &[1], &[1]).expect("valid runtime slice step"));
+    graph.add_initializer(TensorData::from_i64(&unsqueeze_axes, &[1], &[0]).expect("valid runtime unsqueeze axis"));
+    add_raw_node(
+        graph,
+        "Shape",
+        &format!("{prefix}.shape"),
+        vec![end_source.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        graph,
+        "Gather",
+        &format!("{prefix}.end_scalar"),
+        vec![format!("{prefix}.shape"), axis_index],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        graph,
+        "Unsqueeze",
+        &format!("{prefix}.end"),
+        vec![format!("{prefix}.end_scalar"), unsqueeze_axes],
+        vec![],
+    );
+    add_raw_node(
+        graph,
+        "Slice",
+        output,
+        vec![
+            input.name.clone(),
+            start_name,
+            format!("{prefix}.end"),
+            axis_name,
+            step_name,
+        ],
         vec![],
     );
     Value::new(output, TensorElementType::Float32, shape)
