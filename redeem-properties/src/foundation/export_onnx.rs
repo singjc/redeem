@@ -3426,12 +3426,16 @@ pub fn build_foundation_ms2_composed_graph(
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
-        TensorData::from_i64(
-            "base_task_shape_tail",
-            &[2],
-            &[(tokens - 5) as i64, d as i64],
-        )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        TensorData::from_i64("base_task_shape_length_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("base_task_shape_minus_five", &[], &[5])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("base_task_shape_tail_dim", &[1], &[d as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -3448,6 +3452,37 @@ pub fn build_foundation_ms2_composed_graph(
             "base_task_input_shape".into(),
             "base_task_batch_index".into(),
         ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "base_task_token_dim",
+        vec![
+            "base_task_input_shape".into(),
+            "base_task_shape_length_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Sub",
+        "base_task_cleavage_dim",
+        vec!["base_task_token_dim".into(), "base_task_shape_minus_five".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "base_task_cleavage_vec",
+        vec!["base_task_cleavage_dim".into(), "base_task_shape_length_index".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "base_task_shape_tail",
+        vec!["base_task_cleavage_vec".into(), "base_task_shape_tail_dim".into()],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
