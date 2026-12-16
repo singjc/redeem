@@ -219,6 +219,21 @@ Training only ever saw precursors that are there, so the model never learned to 
 `train --negatives F` turns a fraction F of training items into such absent queries with an all-zero
 target.
 
+Without the library input (`runs/train_55748570`: `--no-lib-input`, 30k steps from the
+mixed-instrument checkpoint):
+
+| | library model | no library input |
+|---|---|---|
+| held-out cosine (PXD046285) | 0.759 | 0.655 |
+| own intensity, real / absent queries | 0.033 / 0.025 | 0.031 / 0.021 |
+| discovery: pseudo-spectra peptides (entrapment share) | 32,779 (12.4%) | 26,862 (3.3%) |
+| discovery: peptides not in direct Sage (entrapment) | 7,128 (51%) | 2,450 (31%) |
+
+Without the library the pseudo-spectra are honest again (3.3% entrapment, like direct Sage's
+3.0%), at a cost of 0.10 cosine: much of the library model's accuracy was the library telling it
+which peaks belong to the peptide. Its extra peptides over direct Sage are still mostly false,
+so on Sage's own candidates it does not add identifications.
+
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
 narrow-to-wide pairs. Overlay labels alone transfer only partly (Astral 01+02, 4 epochs: 0.546
