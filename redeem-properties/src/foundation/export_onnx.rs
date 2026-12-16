@@ -8537,8 +8537,10 @@ mod tests {
         let constant = graph
             .nodes()
             .iter()
-            .find(|node| node.op_type == "Constant" && node.outputs == ["relative_pair_features"])
-            .expect("relative features are a graph Constant");
+            .find(|node| {
+                node.op_type == "Constant" && node.outputs == ["relative_pair_features_full"]
+            })
+            .expect("relative features are a graph Constant sliced to runtime tokens");
         let Attribute::Tensor { tensor, .. } = &constant.attributes[0] else {
             panic!("relative Constant has tensor value")
         };
