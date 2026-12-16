@@ -2392,7 +2392,7 @@ pub fn build_foundation_residue_embedding_graph(
         &mut graph,
         &position_embedding,
         0,
-        0,
+        1,
         &residue_ids,
         "position_embedding_runtime",
         Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]),
