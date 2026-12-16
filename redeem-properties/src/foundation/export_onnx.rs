@@ -3531,16 +3531,19 @@ pub fn build_foundation_ms2_composed_graph(
         Some("heads.ms2.hidden.bias"),
         "base_hidden_linear_flat",
     )?;
-    let base_hidden = ops::reshape_to(
-        &mut graph,
-        base_hidden_flat,
-        &[
-            -1,
-            (tokens - 5) as i64,
-            metadata.model.peptide.transformer_ff_dim as i64,
-        ],
-        "base_hidden_linear",
-    )?;
+    graph.add_initializer(TensorData::from_i64("ms2_shape.index_batch", &[], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("ms2_shape.index_length", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("ms2_shape.axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("ms2_shape.ff", &[1], &[metadata.model.peptide.transformer_ff_dim as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    graph.add_initializer(TensorData::from_i64("ms2_shape.channels", &[1], &[channels as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(&mut graph, "Shape", "ms2_shape.task", vec!["base_task_broadcast".into()], vec![]);
+    for (name, index) in [("ms2_shape.batch", "ms2_shape.index_batch"), ("ms2_shape.length", "ms2_shape.index_length")] {
+        add_raw_node(&mut graph, "Gather", name, vec!["ms2_shape.task".into(), index.into()], vec![Attribute::int("axis", 0)]);
+        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "ms2_shape.axes".into()], vec![]);
+    }
+    add_raw_node(&mut graph, "Concat", "ms2_shape.hidden", vec!["ms2_shape.batch_vec".into(), "ms2_shape.length_vec".into(), "ms2_shape.ff".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(&mut graph, "Reshape", "base_hidden_linear", vec![base_hidden_flat.name, "ms2_shape.hidden".into()], vec![]);
+    let base_hidden = Value::new("base_hidden_linear", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(metadata.model.peptide.transformer_ff_dim)]));
     let base_hidden = ops::relu(&mut graph, base_hidden, "base_hidden")?;
     let base_hidden_flat = ops::reshape_to(
         &mut graph,
@@ -3555,12 +3558,9 @@ pub fn build_foundation_ms2_composed_graph(
         Some("heads.ms2.output.bias"),
         "base_logits_flat",
     )?;
-    let base_logits = ops::reshape_to(
-        &mut graph,
-        base_logits_flat,
-        &[-1, (tokens - 5) as i64, channels as i64],
-        "base_logits",
-    )?;
+    add_raw_node(&mut graph, "Concat", "ms2_shape.logits", vec!["ms2_shape.batch_vec".into(), "ms2_shape.length_vec".into(), "ms2_shape.channels".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(&mut graph, "Reshape", "base_logits", vec![base_logits_flat.name, "ms2_shape.logits".into()], vec![]);
+    let base_logits = Value::new("base_logits", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]));
     let base = match metadata.model.peptide.ms2_output_activation {
         FoundationMs2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
         FoundationMs2OutputActivation::SoftplusV0138 => {
