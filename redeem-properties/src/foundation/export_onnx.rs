@@ -5994,16 +5994,104 @@ pub fn build_foundation_derived_pair_inputs_graph(
             ]);
         }
     }
-    let relative = ops::constant(
+    let relative_full = ops::constant(
         &mut graph,
         TensorData::from_f32(
-            "relative_pair_features",
+            "relative_pair_features_full",
             &[1, tokens as i64, tokens as i64, 6],
             &relative_values,
         )
         .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
-        "relative_pair_features",
+        "relative_pair_features_full",
     )?;
+    graph.add_initializer(
+        TensorData::from_i64("relative.sequence_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("relative.task_count", &[], &[4])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("relative.starts", &[2], &[0, 0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("relative.axes", &[2], &[1, 2])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("relative.steps", &[2], &[1, 1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("relative.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "relative.residue_mask_shape",
+        vec![residue_mask.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "relative.sequence_scalar",
+        vec![
+            "relative.residue_mask_shape".into(),
+            "relative.sequence_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Add",
+        "relative.token_scalar",
+        vec!["relative.sequence_scalar".into(), "relative.task_count".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "relative.token_end",
+        vec![
+            "relative.token_scalar".into(),
+            "relative.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "relative.token_ends",
+        vec!["relative.token_end".into(), "relative.token_end".into()],
+        vec![Attribute::int("axis", 0)],
+    );
+    let relative = Value::new(
+        "relative_pair_features",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from(1usize),
+            Dim::from("tokens"),
+            Dim::from("tokens"),
+            Dim::from(6usize),
+        ]),
+    );
+    add_raw_node(
+        &mut graph,
+        "Slice",
+        "relative_pair_features",
+        vec![
+            relative_full.name,
+            "relative.starts".into(),
+            "relative.token_ends".into(),
+            "relative.axes".into(),
+            "relative.steps".into(),
+        ],
+        vec![],
+    );
 
     graph.add_output(Value::new(
         token_aligned_chemistry.name,
