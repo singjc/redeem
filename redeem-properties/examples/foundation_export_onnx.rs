@@ -2,8 +2,11 @@
 //!
 //! Usage: foundation_export_onnx <checkpoint_dir> <out_dir>
 //!
-//! Writes `<out_dir>/model.onnx` (embedded weights) and `<out_dir>/manifest.json`
-//! (input/output contract plus the RT/CCS de-normalization constants).
+//! Writes `<out_dir>/model.onnx` (embedded weights), `<out_dir>/manifest.json`
+//! (input/output contract plus the RT/CCS de-normalization constants) and
+//! `<out_dir>/instrument_contexts.tsv` (`instrument_ids` value for each acquisition-context key;
+//! id 0 is `unknown`, pass it with `instrument_present = 0`). Untrained contexts are already
+//! aliased to their trained parent inside the graph when the checkpoint carries a fallback table.
 use anyhow::{bail, Context, Result};
 use candle_core::Device;
 use redeem_properties::foundation::FoundationModel;
@@ -28,6 +31,11 @@ fn main() -> Result<()> {
         out.join("manifest.json"),
         serde_json::to_string_pretty(&manifest)?,
     )?;
+    let mut contexts = String::from("instrument_id\tkey\n");
+    for (id, key) in model.instrument_names().iter().enumerate() {
+        contexts.push_str(&format!("{id}\t{key}\n"));
+    }
+    fs::write(out.join("instrument_contexts.tsv"), contexts)?;
     let bytes = fs::metadata(out.join("model.onnx"))?.len();
     println!(
         "exported {} ({:.1} MB) in {:.1}s",
