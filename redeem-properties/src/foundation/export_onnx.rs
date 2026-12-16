@@ -3445,7 +3445,7 @@ pub fn build_foundation_ms2_composed_graph(
         &mut graph,
         "Shape",
         "base_task_input_shape",
-        vec!["base_task_expanded".into()],
+        vec!["normalized_hidden".into()],
         vec![],
     );
     add_raw_node(
