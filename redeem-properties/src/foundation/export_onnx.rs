@@ -4382,23 +4382,33 @@ pub(crate) fn append_residue_sequence_reshape(
     input: &str,
     output: &str,
 ) -> candle_onnx_export::Result<()> {
-    let shape_name = "residue_sequence_shape";
-    let shape = TensorData::from_i64(
-        shape_name,
-        &[3],
-        &[
-            -1,
-            metadata.model.peptide.max_sequence_len as i64,
-            metadata.model.peptide.model_dim as i64,
-        ],
-    )
-    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
-    graph.add_initializer(shape);
+    graph.add_initializer(
+        TensorData::from_i64("residue_sequence.batch_index", &[], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("residue_sequence.length_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("residue_sequence.model_dim", &[1], &[metadata.model.peptide.model_dim as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("residue_sequence.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(graph, "Shape", "residue_sequence.input_shape", vec!["atom_features".into()], vec![]);
+    add_raw_node(graph, "Gather", "residue_sequence.batch_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.batch_index".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(graph, "Gather", "residue_sequence.length_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.length_index".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(graph, "Unsqueeze", "residue_sequence.batch", vec!["residue_sequence.batch_scalar".into(), "residue_sequence.unsqueeze_axes".into()], vec![]);
+    add_raw_node(graph, "Unsqueeze", "residue_sequence.length", vec!["residue_sequence.length_scalar".into(), "residue_sequence.unsqueeze_axes".into()], vec![]);
+    add_raw_node(graph, "Concat", "residue_sequence_shape", vec!["residue_sequence.batch".into(), "residue_sequence.length".into(), "residue_sequence.model_dim".into()], vec![Attribute::int("axis", 0)]);
     add_raw_node(
         graph,
         "Reshape",
         output,
-        vec![input.to_string(), shape_name.to_string()],
+        vec![input.to_string(), "residue_sequence_shape".to_string()],
         vec![],
     );
     Ok(())
