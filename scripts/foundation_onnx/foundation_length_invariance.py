@@ -11,7 +11,7 @@ import numpy as np
 import onnxruntime as ort
 
 U32 = {"residue_ids", "instrument_ids"}
-SEQ_INPUTS = {"atom_features": (1,), "adjacency": (1, 2), "atom_mask": (1,),
+SEQ_INPUTS = {"atom_features": (1,), "adjacency": (1,), "atom_mask": (1,),
               "residue_ids": (1,), "residue_mask": (1,)}
 
 def load_case(case, inputs):
@@ -77,7 +77,7 @@ def main():
                 for row, n in zip(rows, lengths):
                     x = row[k]
                     if k == "adjacency":
-                        pad = ((0, 0), (0, batch_len-n), (0, batch_len-n), (0, 0))
+                        pad = ((0, 0), (0, batch_len-n), (0, 0), (0, 0))
                     elif k in SEQ_INPUTS:
                         pad = ((0, 0), (0, batch_len-n)) + ((0, 0),) * (x.ndim-2)
                     else:

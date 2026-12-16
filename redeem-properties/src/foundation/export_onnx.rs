@@ -3288,7 +3288,7 @@ pub fn build_foundation_ms2_composed_graph(
     let base_task = Value::new(
         "base_task_broadcast",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 5), Dim::from(d)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     );
     let base_features = ops::concat(&mut graph, &[left, right, base_task], 2, "base_features")?;
     let base_features_flat = ops::reshape_to(
@@ -3343,7 +3343,7 @@ pub fn build_foundation_ms2_composed_graph(
                 TensorElementType::Float32,
                 Shape::from_dims([
                     Dim::from("batch"),
-                    Dim::from(tokens - 5),
+                    Dim::from("cleavage"),
                     Dim::from(channels),
                 ]),
             )
@@ -3354,7 +3354,7 @@ pub fn build_foundation_ms2_composed_graph(
         Value::new(
             "fragment_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 5), Dim::from(d)]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
         ),
         &[-1, d as i64],
         "blend_gate_input_flat",
@@ -3643,7 +3643,7 @@ pub fn build_foundation_ccs_composed_graph(
         &[tokens as i64],
         &[1],
         "ccs_residue_embeddings",
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 4), Dim::from(d)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
     );
     let token_mask = Value::new(
         "token_mask",
@@ -3657,7 +3657,7 @@ pub fn build_foundation_ccs_composed_graph(
         &[tokens as i64],
         &[1],
         "residue_mask",
-        Shape::from_dims([Dim::from("batch"), Dim::from(tokens - 4)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     compose_fragment(
         &mut graph,
@@ -5760,7 +5760,7 @@ pub fn build_foundation_forward_graph_from_tensors(
         TensorElementType::Float32,
         Shape::from_dims([
             Dim::from("batch"),
-            Dim::from(sequence - 1),
+            Dim::from("cleavage"),
             Dim::from(metadata.model.peptide.ms2_fragment_channels),
         ]),
     ));
@@ -6112,7 +6112,7 @@ pub fn build_foundation_specialist_context_graph(
     graph.add_output(Value::new(
         cleavage_mask.name,
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from(sequence - 1)]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
     ));
     let ccs_alias_node = graph.unique_name("context_alias_ccs");
     graph.add_node(Node::new(
@@ -7943,7 +7943,7 @@ mod tests {
         );
         assert_eq!(
             graph.outputs()[3].shape.dims,
-            vec![Dim::from("batch"), Dim::from(sequence - 1)]
+            vec![Dim::from("batch"), Dim::from("cleavage")]
         );
         assert_eq!(
             graph
