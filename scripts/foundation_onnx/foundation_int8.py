@@ -4,6 +4,7 @@
   foundation_int8.py quantize fp32.onnx int8.onnx --mode dynamic|static [--calib expected_dir]
                     [--scope backbone|all]
   foundation_int8.py check int8.onnx expected_dir [--batch 16]
+  foundation_int8.py rebase int8.onnx expected_dir out_dir
 
 `dynamic`: int8 weights, activations quantized per tensor at run time. Fast, but the activation
 scale is taken over the whole batch, so a peptide's output depends slightly on its batch mates.
@@ -123,6 +124,45 @@ def check(a):
     print("batch_invariance " + " ".join(f"{k}={inv[k]:.3g}{unit[k]}" for k in inv))
 
 
+def rebase(a):
+    """Copy a candle fixture dir, replacing its outputs with this model's own (full-length) outputs.
+
+    Downstream parity tests (OpenMS, Andes) then check that their featurization + ORT reproduce
+    the int8 artifact exactly; fidelity to candle is reported separately by `check`.
+    """
+    import shutil
+
+    s = session(a.model)
+    src, dst = Path(a.expected), Path(a.output)
+    shutil.copytree(src, dst)
+    man = json.loads((Path(a.model).parent / "manifest.json").read_text())["target_normalization"]
+    rows = {}
+    for name, n, full, _ in cases(src, s.get_inputs()):
+        rt, ccs, ms2 = s.run(["rt", "ccs", "ms2"], full)
+        d = dst / name
+        np.float32(rt[0, 0]).tofile(d / "rt_norm")
+        np.float32(ccs[0, 0]).tofile(d / "ccs_norm")
+        ms2[0].astype(np.float32).tofile(d / "ms2")
+        with open(d / "ms2.tsv", "w") as f:
+            f.write("cleavage\tchannel\tintensity\n")
+            for k in range(ms2.shape[1]):
+                for c in range(ms2.shape[2]):
+                    f.write(f"{k}\t{c}\t{ms2[0, k, c]:.7e}\n")
+        rows[name] = (rt[0, 0], ccs[0, 0], ms2.shape[1:])
+    tsv = dst / "expected.tsv"
+    if tsv.exists():
+        lines = tsv.read_text().splitlines()
+        out = [lines[0]]
+        for line in lines[1:]:
+            f = line.split("\t")
+            rt, ccs, shape = rows[f[0]]
+            out.append("\t".join([f[0], f"{rt * man['rt']['standard_deviation'] + man['rt']['mean']:.7e}",
+                                   f"{ccs * man['ccs']['standard_deviation'] + man['ccs']['mean']:.7e}",
+                                   f"{rt:.7e}", f"{ccs:.7e}", f"{shape[0]}x{shape[1]}"]))
+        tsv.write_text("\n".join(out) + "\n")
+    print(f"rebased {len(rows)} cases into {dst}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -136,10 +176,14 @@ def main():
     c.add_argument("model")
     c.add_argument("expected")
     c.add_argument("--batch", type=int, default=16)
+    r = sub.add_parser("rebase")
+    r.add_argument("model")
+    r.add_argument("expected")
+    r.add_argument("output")
     a = ap.parse_args()
     if a.cmd == "quantize" and a.mode == "static" and not a.calib:
         ap.error("--calib is required for static mode")
-    {"quantize": quantize, "check": check}[a.cmd](a)
+    {"quantize": quantize, "check": check, "rebase": rebase}[a.cmd](a)
 
 
 if __name__ == "__main__":

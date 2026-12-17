@@ -1792,6 +1792,13 @@ mod tests {
         let mut metadata = read_metadata(Path::new(&from)).unwrap();
         metadata.model.peptide.pair_dim = Some(width("SLIM_PAIR_DIM", 64));
         metadata.model.peptide.pair_ff_dim = Some(width("SLIM_PAIR_FF_DIM", 128));
+        // Optional further slimming of the atom graph and every residue feed-forward.
+        if let Ok(v) = std::env::var("SLIM_GRAPH_HIDDEN_DIM") {
+            metadata.model.peptide.graph_hidden_dim = v.parse().unwrap();
+        }
+        if let Ok(v) = std::env::var("SLIM_TRANSFORMER_FF_DIM") {
+            metadata.model.peptide.transformer_ff_dim = v.parse().unwrap();
+        }
         let mut model = FoundationModel::new(
             metadata.model.clone(),
             metadata.target_normalization.clone(),

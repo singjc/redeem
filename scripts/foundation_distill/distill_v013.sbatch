@@ -13,6 +13,7 @@
 #   ARM=l1 : 1 pair-interaction layer, 2 graph layers, 1/1/1 specialist blocks (fastest)
 #   ARM=l2p<P>/l1p<P> : the same with a slim pair state of width P (pair transition 2P); the pair
 #            stack dominates inference time. Mismatched pair tensors start from random init.
+#   ARM=l2p<P>s : additionally halves the atom-graph width and every residue feed-forward.
 #   MODE=smoke : 1 epoch x 64 batches; MODE=full : EPOCHS (default 40)
 #   RESUME_RUN=<run dir(s) joined by +> resumes from the newest epoch checkpoint (chained links).
 set -euo pipefail
@@ -63,7 +64,7 @@ echo "BUILD_PASS $(sha256sum "$B") $(date -Is)"
 module load singularityce/4.1.0
 RUN=$D/run_${ARM}_s${SEED}_${MODE}_$SLURM_JOB_ID; mkdir -p "$RUN"
 python3 - "$SRC_CFG" "$RUN/foundation_train.json" "$RUN/model" "$CORPUS" "$TEACHER" "$MODE" "$ARM" "$SEED" "$EPOCHS" "$RESUME_CKPT" "$RESUME_EPOCH" <<'PY'
-import copy, json, sys
+import copy, json, re, sys
 src, dst, model, corpus, teacher, mode, arm, seed, epochs, resume_ckpt, resume_epoch = sys.argv[1:12]
 c = json.load(open(src))
 c["output_file"] = model
@@ -74,11 +75,14 @@ f.pop("resume_from_epoch", None)
 teacher_model = copy.deepcopy(f["model"])
 m = f["model"]
 p = m["peptide"]
-base, _, pair = arm.partition("p")
+base, pair, slim = re.fullmatch(r"(l[12])(?:p(\d+))?(s?)", arm).groups()
 p["transformer_layers"] = {"l2": 2, "l1": 1}[base]
 if pair:
     p["pair_dim"] = int(pair)
     p["pair_ff_dim"] = 2 * int(pair)
+if slim:
+    p["graph_hidden_dim"] = p["graph_hidden_dim"] // 2
+    p["transformer_ff_dim"] = p["transformer_ff_dim"] // 2
 p["graph_layers"] = 2
 m["specialists"].update(ms2_context_layers=1, ms2_fragment_layers=1, mobility_layers=1)
 m["inverse"].update(spectrum_layers=2, decoder_layers=2)
@@ -96,7 +100,7 @@ if mode == "smoke":
 if resume_ckpt:
     c["checkpoint_file"] = resume_ckpt
     f["resume_from_epoch"] = int(resume_epoch)
-print("DISTILL_CONFIG", json.dumps(dict(peptide={k: p[k] for k in ("transformer_layers", "graph_layers", "model_dim", "graph_hidden_dim", "pair_dim", "pair_ff_dim") if k in p},
+print("DISTILL_CONFIG", json.dumps(dict(peptide={k: p[k] for k in ("transformer_layers", "graph_layers", "model_dim", "graph_hidden_dim", "transformer_ff_dim", "pair_dim", "pair_ff_dim") if k in p},
       specialists=m["specialists"], inverse=m["inverse"], distillation=f["distillation"], epochs=f["epochs"], seed=f["seed"])))
 json.dump(c, open(dst, "w"), indent=2)
 PY
