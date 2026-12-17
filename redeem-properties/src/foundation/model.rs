@@ -255,6 +255,7 @@ pub struct PeptideFoundationMultiTaskModel {
     ccs_head: Linear,
     instrument_embedding: InstrumentContextEmbedding,
     ms2_head: Linear,
+    ms2_hidden: Option<Linear>,
     residue_head: Linear,
     chemistry_head: Linear,
     contrastive_head: Linear,
@@ -275,8 +276,21 @@ impl PeptideFoundationMultiTaskModel {
                 config.instrument_context.as_ref(),
                 vb.pp("context.instrument"),
             )?,
+            ms2_hidden: if config.ms2_head_hidden_dim > 0 {
+                Some(linear(
+                    config.model_dim * 2 + 21,
+                    config.ms2_head_hidden_dim,
+                    vb.pp("heads.ms2_hidden"),
+                )?)
+            } else {
+                None
+            },
             ms2_head: linear(
-                config.model_dim * 2 + 21,
+                if config.ms2_head_hidden_dim > 0 {
+                    config.ms2_head_hidden_dim
+                } else {
+                    config.model_dim * 2 + 21
+                },
                 config.ms2_fragment_channels,
                 vb.pp("heads.ms2"),
             )?,
@@ -460,7 +474,11 @@ impl PeptideFoundationMultiTaskModel {
         let flat = cleavage_features
             .reshape((batch_size * cleavage_count, feature_dim))?
             .contiguous()?;
-        let ms2_logits = self.ms2_head.forward(&flat)?.reshape((
+        let projected = match &self.ms2_hidden {
+            Some(hidden) => hidden.forward(&flat)?.gelu()?,
+            None => flat,
+        };
+        let ms2_logits = self.ms2_head.forward(&projected)?.reshape((
             batch_size,
             cleavage_count,
             self.config.ms2_fragment_channels,

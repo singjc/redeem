@@ -120,6 +120,10 @@ pub struct FoundationConfig {
     pub instrument_vocab_size: usize,
     /// Number of MS2 fragment-intensity channels emitted per cleavage.
     pub ms2_fragment_channels: usize,
+    /// Hidden width of the MS2 intensity head. `0` keeps the historical single
+    /// linear projection (backward compatible); a positive value inserts one
+    /// GELU-activated hidden layer to raise MS2 head capacity (Goal 1).
+    pub ms2_head_hidden_dim: usize,
     /// Non-negative activation applied to raw MS2 head logits.
     pub ms2_output_activation: FoundationMs2OutputActivation,
     /// Scalar precursor context supplied only to the CCS head.
@@ -181,6 +185,7 @@ impl Default for FoundationConfig {
             contrastive_dim: 128,
             instrument_vocab_size: 16,
             ms2_fragment_channels: 8,
+            ms2_head_hidden_dim: 0,
             ms2_output_activation: FoundationMs2OutputActivation::Relu,
             ccs_context_mode: FoundationCcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
