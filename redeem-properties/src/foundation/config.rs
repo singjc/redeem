@@ -163,6 +163,16 @@ pub struct FoundationConfig {
     /// corpus `acquisition_context` vocabulary; omitted from serialized configs when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_context: Option<FoundationInstrumentContextSpec>,
+    /// Pair-state channel width of the pair encoder (`None` = 128, the historical width).
+    ///
+    /// Pair-state work grows with length squared and dominates inference time, so compact
+    /// deployment students shrink it. Training YAML path: `model.peptide.pair_dim`. Omitted from
+    /// serialized configs while unset, so legacy checkpoint metadata stays byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_dim: Option<usize>,
+    /// Hidden width of each pair transition (`None` = 512). YAML: `model.peptide.pair_ff_dim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_ff_dim: Option<usize>,
 }
 
 impl Default for FoundationConfig {
@@ -187,11 +197,28 @@ impl Default for FoundationConfig {
             charge_invariant_rt: false,
             acquisition_invariant_ccs: false,
             instrument_context: None,
+            pair_dim: None,
+            pair_ff_dim: None,
         }
     }
 }
 
+/// Historical pair-state width (checkpoints without `pair_dim`).
+pub const DEFAULT_PAIR_DIM: usize = 128;
+/// Historical pair-transition hidden width (checkpoints without `pair_ff_dim`).
+pub const DEFAULT_PAIR_FF_DIM: usize = 512;
+
 impl FoundationConfig {
+    /// Pair-state channel width.
+    pub fn pair_dim(&self) -> usize {
+        self.pair_dim.unwrap_or(DEFAULT_PAIR_DIM)
+    }
+
+    /// Pair-transition hidden width.
+    pub fn pair_ff_dim(&self) -> usize {
+        self.pair_ff_dim.unwrap_or(DEFAULT_PAIR_FF_DIM)
+    }
+
     /// Whether two configs instantiate the same trainable parameter shapes/names.
     ///
     /// MS2 output activation and RT context isolation change forward/autograd semantics but
@@ -207,6 +234,11 @@ impl FoundationConfig {
         right.charge_invariant_rt = false;
         left.acquisition_invariant_ccs = false;
         right.acquisition_invariant_ccs = false;
+        // An explicit historical width is the same parameter shape as an unset one.
+        for config in [&mut left, &mut right] {
+            config.pair_dim = Some(config.pair_dim());
+            config.pair_ff_dim = Some(config.pair_ff_dim());
+        }
         left == right
     }
 
@@ -231,6 +263,9 @@ impl FoundationConfig {
         }
         if !(0.0..1.0).contains(&self.dropout) {
             return Err("dropout must be in [0, 1)".into());
+        }
+        if self.pair_dim() == 0 || self.pair_ff_dim() == 0 {
+            return Err("pair_dim and pair_ff_dim must be non-zero".into());
         }
         if let Some(spec) = &self.instrument_context {
             spec.validate(self.instrument_vocab_size)?;

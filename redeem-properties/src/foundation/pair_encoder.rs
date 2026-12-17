@@ -33,8 +33,7 @@ const TASK_RT: usize = 0;
 const TASK_CCS: usize = 1;
 const TASK_MS2: usize = 2;
 const TASK_GLOBAL: usize = 3;
-const PAIR_DIM: usize = 128;
-const PAIR_FF_DIM: usize = 512;
+// Pair widths come from `FoundationConfig::pair_dim()` / `pair_ff_dim()` (default 128 / 512).
 const RELATIVE_FEATURE_DIM: usize = 6;
 const CCS_TASK_CONTEXT_DIM: usize = 6;
 const MS2_TASK_INSTRUMENT_DIM: usize = 32;
@@ -85,13 +84,19 @@ struct PairConditionedSelfAttention {
     pair_bias_heads: Vec<Linear>,
     num_heads: usize,
     head_dim: usize,
+    pair_dim: usize,
 }
 
 impl PairConditionedSelfAttention {
-    fn new(model_dim: usize, num_heads: usize, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(
+        model_dim: usize,
+        num_heads: usize,
+        pair_dim: usize,
+        vb: VarBuilder<'_>,
+    ) -> Result<Self> {
         let head_dim = model_dim / num_heads;
         let pair_bias_heads = (0..num_heads)
-            .map(|head| nn::linear_no_bias(PAIR_DIM, 1, vb.pp(format!("pair_bias.{head}"))))
+            .map(|head| nn::linear_no_bias(pair_dim, 1, vb.pp(format!("pair_bias.{head}"))))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             query: nn::linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
@@ -101,6 +106,7 @@ impl PairConditionedSelfAttention {
             pair_bias_heads,
             num_heads,
             head_dim,
+            pair_dim,
         })
     }
 
@@ -113,7 +119,8 @@ impl PairConditionedSelfAttention {
     ) -> Result<Tensor> {
         let (batch, tokens, model_dim) = hidden.dims3()?;
         let (pair_batch, pair_i, pair_j, pair_dim) = pair.dims4()?;
-        if pair_batch != batch || pair_i != tokens || pair_j != tokens || pair_dim != PAIR_DIM {
+        if pair_batch != batch || pair_i != tokens || pair_j != tokens || pair_dim != self.pair_dim
+        {
             candle_core::bail!("foundation pair-conditioned attention shape mismatch");
         }
 
@@ -141,7 +148,7 @@ impl PairConditionedSelfAttention {
             .affine(1.0 / (self.head_dim as f64).sqrt(), 0.0)?;
 
         let pair_flat = pair
-            .reshape((batch * tokens * tokens, PAIR_DIM))?
+            .reshape((batch * tokens * tokens, pair_dim))?
             .contiguous()?;
         let mut per_head = Vec::with_capacity(self.num_heads);
         for projection in &self.pair_bias_heads {
@@ -197,6 +204,7 @@ struct ResiduePairInteractionBlock {
     residue_transition_out: Linear,
     dropout: Dropout,
     model_dim: usize,
+    pair_dim: usize,
 }
 
 impl ResiduePairInteractionBlock {
@@ -208,13 +216,14 @@ impl ResiduePairInteractionBlock {
                 vb.pp("residue_attention_norm"),
             )?,
             pair_attention_norm: FoundationLayerNorm::new(
-                PAIR_DIM,
+                config.pair_dim(),
                 1e-5,
                 vb.pp("pair_attention_norm"),
             )?,
             attention: PairConditionedSelfAttention::new(
                 config.model_dim,
                 config.num_attention_heads,
+                config.pair_dim(),
                 vb.pp("attention"),
             )?,
             residue_to_pair_norm: FoundationLayerNorm::new(
@@ -222,16 +231,36 @@ impl ResiduePairInteractionBlock {
                 1e-5,
                 vb.pp("residue_to_pair_norm"),
             )?,
-            pair_update_left: nn::linear(config.model_dim, PAIR_DIM, vb.pp("pair_update_left"))?,
-            pair_update_right: nn::linear(config.model_dim, PAIR_DIM, vb.pp("pair_update_right"))?,
-            pair_update_out: nn::linear(PAIR_DIM, PAIR_DIM, vb.pp("pair_update_out"))?,
+            pair_update_left: nn::linear(
+                config.model_dim,
+                config.pair_dim(),
+                vb.pp("pair_update_left"),
+            )?,
+            pair_update_right: nn::linear(
+                config.model_dim,
+                config.pair_dim(),
+                vb.pp("pair_update_right"),
+            )?,
+            pair_update_out: nn::linear(
+                config.pair_dim(),
+                config.pair_dim(),
+                vb.pp("pair_update_out"),
+            )?,
             pair_transition_norm: FoundationLayerNorm::new(
-                PAIR_DIM,
+                config.pair_dim(),
                 1e-5,
                 vb.pp("pair_transition_norm"),
             )?,
-            pair_transition_in: nn::linear(PAIR_DIM, PAIR_FF_DIM, vb.pp("pair_transition_in"))?,
-            pair_transition_out: nn::linear(PAIR_FF_DIM, PAIR_DIM, vb.pp("pair_transition_out"))?,
+            pair_transition_in: nn::linear(
+                config.pair_dim(),
+                config.pair_ff_dim(),
+                vb.pp("pair_transition_in"),
+            )?,
+            pair_transition_out: nn::linear(
+                config.pair_ff_dim(),
+                config.pair_dim(),
+                vb.pp("pair_transition_out"),
+            )?,
             residue_transition_norm: FoundationLayerNorm::new(
                 config.model_dim,
                 1e-5,
@@ -249,6 +278,7 @@ impl ResiduePairInteractionBlock {
             )?,
             dropout: Dropout::new(config.dropout),
             model_dim: config.model_dim,
+            pair_dim: config.pair_dim(),
         })
     }
 
@@ -266,7 +296,7 @@ impl ResiduePairInteractionBlock {
             candle_core::bail!("foundation residue-pair block residue width mismatch");
         }
         let (_, pair_i, pair_j, pair_dim) = pair.dims4()?;
-        if pair_i != tokens || pair_j != tokens || pair_dim != PAIR_DIM {
+        if pair_i != tokens || pair_j != tokens || pair_dim != self.pair_dim {
             candle_core::bail!("foundation residue-pair block pair shape mismatch");
         }
 
@@ -286,34 +316,34 @@ impl ResiduePairInteractionBlock {
             .pair_update_left
             .forward(&normalized_hidden)?
             .unsqueeze(2)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, pair_dim))?;
         let right = self
             .pair_update_right
             .forward(&normalized_hidden)?
             .unsqueeze(1)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, pair_dim))?;
         let product = left.broadcast_mul(&right)?;
         let residue_pair = ((&left + &right)? + product)?.relu()?;
         let pair_update = self
             .pair_update_out
             .forward(
                 &residue_pair
-                    .reshape((batch * tokens * tokens, PAIR_DIM))?
+                    .reshape((batch * tokens * tokens, pair_dim))?
                     .contiguous()?,
             )?
-            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+            .reshape((batch, tokens, tokens, pair_dim))?;
         let mut pair = (pair + self.dropout.forward_t(&pair_update, train)?)?;
         pair = mask_pair_state(&pair, pair_mask)?;
 
         let normalized_pair = self.pair_transition_norm.forward(&pair)?;
         let flat = normalized_pair
-            .reshape((batch * tokens * tokens, PAIR_DIM))?
+            .reshape((batch * tokens * tokens, pair_dim))?
             .contiguous()?;
         let pair_transition = self.pair_transition_in.forward(&flat)?.relu()?;
         let pair_transition = self
             .pair_transition_out
             .forward(&pair_transition)?
-            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+            .reshape((batch, tokens, tokens, pair_dim))?;
         pair = (&pair + self.dropout.forward_t(&pair_transition, train)?)?;
         pair = mask_pair_state(&pair, pair_mask)?;
 
@@ -361,21 +391,21 @@ impl ResiduePairInteractionBlock {
             .pair_update_left
             .forward(&normalized_hidden)?
             .unsqueeze(2)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.pair_dim))?;
         let right = self
             .pair_update_right
             .forward(&normalized_hidden)?
             .unsqueeze(1)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.pair_dim))?;
         let residue_pair = ((&left + &right)? + left.broadcast_mul(&right)?)?.relu()?;
         let pair_update = self
             .pair_update_out
             .forward(
                 &residue_pair
-                    .reshape((batch * tokens * tokens, PAIR_DIM))?
+                    .reshape((batch * tokens * tokens, self.pair_dim))?
                     .contiguous()?,
             )?
-            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+            .reshape((batch, tokens, tokens, self.pair_dim))?;
         let pair_after_update = mask_pair_state(&(pair + &pair_update)?, pair_mask)?;
 
         let normalized_pair = self.pair_transition_norm.forward(&pair_after_update)?;
@@ -383,14 +413,14 @@ impl ResiduePairInteractionBlock {
             .pair_transition_in
             .forward(
                 &normalized_pair
-                    .reshape((batch * tokens * tokens, PAIR_DIM))?
+                    .reshape((batch * tokens * tokens, self.pair_dim))?
                     .contiguous()?,
             )?
             .relu()?;
         let pair_transition = self
             .pair_transition_out
             .forward(&pair_transition)?
-            .reshape((batch, tokens, tokens, PAIR_DIM))?;
+            .reshape((batch, tokens, tokens, self.pair_dim))?;
         let pair_after_transition =
             mask_pair_state(&(pair_after_update.clone() + pair_transition)?, pair_mask)?;
 
@@ -503,18 +533,29 @@ impl ProductionPairEncoder {
             config.model_dim,
             vb.pp("task.ms2_context"),
         )?;
-        let pair_left = nn::linear(config.model_dim, PAIR_DIM, vb.pp("pair.init_left"))?;
-        let pair_right = nn::linear(config.model_dim, PAIR_DIM, vb.pp("pair.init_right"))?;
-        let pair_chemistry_left =
-            nn::linear(ATOM_FEATURE_DIM, PAIR_DIM, vb.pp("pair.chemistry_left"))?;
-        let pair_chemistry_right =
-            nn::linear(ATOM_FEATURE_DIM, PAIR_DIM, vb.pp("pair.chemistry_right"))?;
+        let pair_left = nn::linear(config.model_dim, config.pair_dim(), vb.pp("pair.init_left"))?;
+        let pair_right = nn::linear(
+            config.model_dim,
+            config.pair_dim(),
+            vb.pp("pair.init_right"),
+        )?;
+        let pair_chemistry_left = nn::linear(
+            ATOM_FEATURE_DIM,
+            config.pair_dim(),
+            vb.pp("pair.chemistry_left"),
+        )?;
+        let pair_chemistry_right = nn::linear(
+            ATOM_FEATURE_DIM,
+            config.pair_dim(),
+            vb.pp("pair.chemistry_right"),
+        )?;
         let pair_relative_projection = nn::linear(
             RELATIVE_FEATURE_DIM,
-            PAIR_DIM,
+            config.pair_dim(),
             vb.pp("pair.relative_projection"),
         )?;
-        let pair_input_norm = FoundationLayerNorm::new(PAIR_DIM, 1e-5, vb.pp("pair.input_norm"))?;
+        let pair_input_norm =
+            FoundationLayerNorm::new(config.pair_dim(), 1e-5, vb.pp("pair.input_norm"))?;
         let interaction_blocks = (0..config.transformer_layers)
             .map(|block| {
                 ResiduePairInteractionBlock::new(&config, vb.pp(format!("interaction.{block}")))
@@ -772,22 +813,26 @@ impl ProductionPairEncoder {
             .pair_left
             .forward(&hidden)?
             .unsqueeze(2)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
         let right = self
             .pair_right
             .forward(&hidden)?
             .unsqueeze(1)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
 
         let chemistry_left = self.pair_chemistry_left.forward(chemistry_targets)?;
         let chemistry_right = self.pair_chemistry_right.forward(chemistry_targets)?;
-        let task_zeros = Tensor::zeros((batch, TASK_COUNT, PAIR_DIM), DType::F32, hidden.device())?;
+        let task_zeros = Tensor::zeros(
+            (batch, TASK_COUNT, self.config.pair_dim()),
+            DType::F32,
+            hidden.device(),
+        )?;
         let chemistry_left = Tensor::cat(&[&task_zeros, &chemistry_left], 1)?
             .unsqueeze(2)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
         let chemistry_right = Tensor::cat(&[&task_zeros, &chemistry_right], 1)?
             .unsqueeze(1)?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
 
         let relative = relative_pair_features(sequence, hidden.device())?;
         let relative = self
@@ -797,8 +842,8 @@ impl ProductionPairEncoder {
                     .reshape((tokens * tokens, RELATIVE_FEATURE_DIM))?
                     .contiguous()?,
             )?
-            .reshape((1, tokens, tokens, PAIR_DIM))?
-            .broadcast_as((batch, tokens, tokens, PAIR_DIM))?;
+            .reshape((1, tokens, tokens, self.config.pair_dim()))?
+            .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
         let pair = (((left + right)? + chemistry_left)? + chemistry_right)?;
         let pair = self.pair_input_norm.forward(&(pair + relative)?)?;
         mask_pair_state(&pair, pair_mask)
@@ -1205,6 +1250,7 @@ struct PairAwareMobilitySpecialist {
     /// Opt-in zero-initialized length/mass prior into the hidden layer (`mobility_length_mass`).
     length_mass: Option<Linear>,
     model_dim: usize,
+    pair_dim: usize,
 }
 
 /// Number of explicit length/mass features for the opt-in CCS prior.
@@ -1232,19 +1278,27 @@ impl PairAwareMobilitySpecialist {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             physics_projection: nn::linear(6, config.model_dim, vb.pp("physics_projection"))?,
-            physics_pair_gate: nn::linear(6, PAIR_DIM, vb.pp("physics_pair_gate"))?,
+            physics_pair_gate: nn::linear(6, config.pair_dim(), vb.pp("physics_pair_gate"))?,
             mobility_to_residue_projection: nn::linear(
-                PAIR_DIM,
+                config.pair_dim(),
                 config.model_dim,
                 vb.pp("mobility_to_residue"),
             )?,
             residue_to_mobility_projection: nn::linear(
-                PAIR_DIM,
+                config.pair_dim(),
                 config.model_dim,
                 vb.pp("residue_to_mobility"),
             )?,
-            residue_pair_projection: nn::linear(PAIR_DIM, config.model_dim, vb.pp("residue_pair"))?,
-            pair_global_projection: nn::linear(PAIR_DIM, config.model_dim, vb.pp("pair_global"))?,
+            residue_pair_projection: nn::linear(
+                config.pair_dim(),
+                config.model_dim,
+                vb.pp("residue_pair"),
+            )?,
+            pair_global_projection: nn::linear(
+                config.pair_dim(),
+                config.model_dim,
+                vb.pp("pair_global"),
+            )?,
             input_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
             hidden: nn::linear(4 * config.model_dim + 6, hidden, vb.pp("hidden"))?,
@@ -1267,6 +1321,7 @@ impl PairAwareMobilitySpecialist {
                 })
                 .transpose()?,
             model_dim: config.model_dim,
+            pair_dim: config.pair_dim(),
         })
     }
 
@@ -1313,7 +1368,7 @@ impl PairAwareMobilitySpecialist {
         if model_dim != self.model_dim
             || pair_left != expected_tokens
             || pair_right != expected_tokens
-            || pair_dim != PAIR_DIM
+            || pair_dim != self.pair_dim
         {
             candle_core::bail!("foundation pair-aware mobility specialist shape mismatch");
         }
@@ -1342,12 +1397,12 @@ impl PairAwareMobilitySpecialist {
             .broadcast_mul(
                 &mask
                     .unsqueeze(2)?
-                    .broadcast_as((batch, sequence, PAIR_DIM))?,
+                    .broadcast_as((batch, sequence, pair_dim))?,
             )?;
         let physics = specialist_scalar_context(context)?;
         let gate = ops::sigmoid(&self.physics_pair_gate.forward(&physics)?)?
             .unsqueeze(1)?
-            .broadcast_as((batch, sequence, PAIR_DIM))?;
+            .broadcast_as((batch, sequence, pair_dim))?;
         let pair_summary = pair_summary.broadcast_mul(&gate)?;
         let mobility_out = self
             .mobility_to_residue_projection
@@ -1501,8 +1556,8 @@ impl PairTaskPeptideModel {
             model_dim: self.config.model_dim,
             attention_heads: self.config.num_attention_heads,
             graph_hidden_dim: self.config.graph_hidden_dim,
-            pair_dim: PAIR_DIM,
-            pair_ff_dim: PAIR_FF_DIM,
+            pair_dim: self.config.pair_dim(),
+            pair_ff_dim: self.config.pair_ff_dim(),
             residue_ff_dim: self.config.transformer_ff_dim,
             sequence_len: self.config.max_sequence_len,
             graph_layers: self.encoder.graph_layers.len(),
@@ -1581,7 +1636,7 @@ impl PairTaskPeptideModel {
                 vb.pp("heads.contrastive"),
             )?,
             pair_class_head: auxiliary_heads
-                .then(|| nn::linear(PAIR_DIM, 6, vb.pp("heads.pair_classes")))
+                .then(|| nn::linear(config.pair_dim(), 6, vb.pp("heads.pair_classes")))
                 .transpose()?,
             chemistry_summary_head: auxiliary_heads
                 .then(|| nn::linear(config.model_dim, 8, vb.pp("heads.chemistry_summary")))
@@ -1727,7 +1782,7 @@ impl PairTaskPeptideModel {
             .pair_chemistry_right
             .forward(&chemistry_targets)?;
         let task_zeros = Tensor::zeros(
-            (batch_size, TASK_COUNT, PAIR_DIM),
+            (batch_size, TASK_COUNT, self.config.pair_dim()),
             DType::F32,
             hidden.device(),
         )?;
@@ -1743,7 +1798,7 @@ impl PairTaskPeptideModel {
                     .reshape((tokens * tokens, RELATIVE_FEATURE_DIM))?
                     .contiguous()?,
             )?
-            .reshape((1, tokens, tokens, PAIR_DIM))?;
+            .reshape((1, tokens, tokens, self.config.pair_dim()))?;
         let mut pair =
             self.encoder
                 .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
@@ -1987,7 +2042,9 @@ impl PairTaskPeptideModel {
                     .narrow(2, TASK_COUNT, seq_len)?
                     .contiguous()?;
                 let pair_logits = pair_head
-                    .forward(&pair.reshape((batch_size * seq_len * seq_len, PAIR_DIM))?)?
+                    .forward(
+                        &pair.reshape((batch_size * seq_len * seq_len, self.config.pair_dim()))?,
+                    )?
                     .reshape((batch_size, seq_len, seq_len, 6))?;
                 let chemistry_summary =
                     chemistry_head.forward(&representation.foundation.peptide_embedding)?;

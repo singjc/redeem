@@ -87,6 +87,29 @@ fn main() -> Result<()> {
                 f[0]
             );
         }
+        // Native inference resolves the caller's instrument id through the structured context's
+        // inference alias and re-encodes it (an alias of 0 runs as unknown). The ONNX graph does
+        // the same internally, so the saved inputs keep the caller's id while the native paths
+        // below take the resolved context.
+        let resolved_id = context.instrument_id.map(|id| {
+            model
+                .config()
+                .peptide
+                .instrument_context
+                .as_ref()
+                .map_or(id, |spec| spec.inference_id(id))
+        });
+        let resolved = PrecursorContext {
+            instrument_id: resolved_id.filter(|&id| id != 0),
+            ..context.clone()
+        };
+        let mut rb = featurizer.featurize_data(&[PeptidoformInput {
+            sequence: f[1].into(),
+            modifications: split()
+                .map(|e| parse_mod!(FoundationModification, FoundationModificationSite, e))
+                .collect::<Result<Vec<_>>>()?,
+        }])?;
+        rb.set_context(&[resolved.clone()])?;
         let record = FoundationTrainingRecord {
             peptidoform: rf::PeptidoformInput {
                 sequence: f[1].into(),
@@ -102,13 +125,13 @@ fn main() -> Result<()> {
                 charge: context.charge,
                 precursor_mz: context.precursor_mz,
                 nce: context.nce,
-                instrument_id: context.instrument_id,
+                instrument_id: resolved.instrument_id,
                 ..Default::default()
             },
             run_id: None,
         };
         let via_records = model.predict_records(&[record])?;
-        let (rt, ccs, preds) = model.predict_tensor_batch(&b).context(f[0].to_owned())?;
+        let (rt, ccs, preds) = model.predict_tensor_batch(&rb).context(f[0].to_owned())?;
         let dir = PathBuf::from(out).join(f[0]);
         fs::create_dir_all(&dir)?;
         for (name, v) in [

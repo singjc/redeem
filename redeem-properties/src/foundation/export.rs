@@ -84,6 +84,12 @@ pub struct FoundationExportManifest {
     pub backend: String,
     pub sequence_length: usize,
     pub atoms_per_residue: usize,
+    /// Maximum supported residue sequence length for dynamic-length exports.
+    #[serde(default)]
+    pub max_sequence_length: usize,
+    /// Whether the exported graph accepts a symbolic residue sequence dimension.
+    #[serde(default)]
+    pub dynamic_sequence_length: bool,
     pub atom_feature_dim: usize,
     pub instrument_vocabulary_size: usize,
     pub input_names: Vec<String>,
@@ -115,6 +121,8 @@ impl FoundationExportManifest {
             model_family: FOUNDATION_EXPORT_MODEL_FAMILY.to_string(),
             backend: FOUNDATION_EXPORT_BACKEND.to_string(),
             sequence_length: config.peptide.max_sequence_len,
+            max_sequence_length: config.peptide.max_sequence_len,
+            dynamic_sequence_length: true,
             atoms_per_residue: config.peptide.max_atoms_per_residue,
             atom_feature_dim: config.peptide.atom_feature_dim,
             instrument_vocabulary_size: config.peptide.instrument_vocab_size,

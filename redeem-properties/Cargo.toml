@@ -73,6 +73,10 @@ pretrained-download = ["dep:reqwest", "dep:zip"]
 onnx-export = ["dep:candle-onnx-export"]
 
 
+[[example]]
+name = "foundation_export_onnx"
+required-features = ["onnx-export"]
+
 [lib]
 name = "redeem_properties"
 path = "src/lib.rs"
