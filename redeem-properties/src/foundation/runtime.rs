@@ -229,12 +229,18 @@ impl FoundationModelConfig {
     ///
     /// The architectures must match exactly, except for `peptide.charge_invariant_rt`: that
     /// flag only changes the attention mask and the RT specialist context, not any parameter,
-    /// so a historical checkpoint can warm-start a charge-invariant retrain.
+    /// so a historical checkpoint can warm-start a charge-invariant retrain. An unset pair
+    /// width equals its explicit historical default (`pair_dim: 128`, `pair_ff_dim: 512`).
     pub fn warm_start_compatible_with(&self, saved: &Self) -> bool {
         let mut saved = saved.clone();
+        let mut current = self.clone();
         saved.peptide.charge_invariant_rt = self.peptide.charge_invariant_rt;
         saved.peptide.acquisition_invariant_ccs = self.peptide.acquisition_invariant_ccs;
-        saved == *self
+        for peptide in [&mut saved.peptide, &mut current.peptide] {
+            peptide.pair_dim = Some(peptide.pair_dim());
+            peptide.pair_ff_dim = Some(peptide.pair_ff_dim());
+        }
+        saved == current
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1726,6 +1732,13 @@ mod tests {
         let mut explicit = base.config().peptide.clone();
         explicit.pair_dim = Some(128);
         assert!(explicit.parameter_compatible_with(&base.config().peptide));
+        // Strict warm start (load_weights) treats explicit historical widths like unset ones.
+        let mut explicit_model = base.config().clone();
+        explicit_model.peptide.pair_dim = Some(128);
+        explicit_model.peptide.pair_ff_dim = Some(512);
+        assert!(explicit_model.warm_start_compatible_with(base.config()));
+        assert!(base.config().warm_start_compatible_with(&explicit_model));
+        assert!(!config.warm_start_compatible_with(base.config()));
         let model = FoundationModel::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
@@ -2018,6 +2031,19 @@ mod tests {
             interaction_bias_uses % model.config.peptide.transformer_layers,
             0
         );
+        // The token axis is dynamic, so each block crops the max-length bias to the runtime
+        // token count before adding it (a fixed [T,T] bias cannot broadcast to short batches).
+        let cropped_bias_uses = graph
+            .nodes()
+            .iter()
+            .filter(|node| node.name.contains(".masked_attention_logits"))
+            .filter(|node| {
+                node.inputs
+                    .iter()
+                    .any(|input| input.ends_with("context_isolation_bias_runtime"))
+            })
+            .count();
+        assert_eq!(cropped_bias_uses, attention_logits);
         assert!(graph
             .nodes()
             .iter()

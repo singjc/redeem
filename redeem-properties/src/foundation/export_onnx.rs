@@ -1080,7 +1080,7 @@ pub fn build_foundation_ccs_specialist_graph(
             Dim::from("batch"),
             Dim::from("task_and_sequence"),
             Dim::from("task_and_sequence"),
-            Dim::from(128usize),
+            Dim::from(metadata.model.peptide.pair_dim()),
         ]),
     );
     let residue_mask = graph.add_input(
@@ -2975,7 +2975,7 @@ pub fn build_foundation_pair_interaction_chain_graph(
             Dim::from("batch"),
             Dim::from("tokens"),
             Dim::from("tokens"),
-            Dim::from(128usize),
+            Dim::from(metadata.model.peptide.pair_dim()),
         ]),
     ));
     Ok(graph)
@@ -3049,7 +3049,7 @@ pub fn build_foundation_post_encoder_graph(
             Dim::from("batch"),
             Dim::from("tokens"),
             Dim::from("tokens"),
-            Dim::from(128usize),
+            Dim::from(metadata.model.peptide.pair_dim()),
         ]),
     ));
     Ok(graph)
@@ -3792,7 +3792,7 @@ pub fn build_foundation_rt_composed_graph(
             Dim::from("batch"),
             Dim::from("tokens"),
             Dim::from("tokens"),
-            Dim::from(128usize),
+            Dim::from(metadata.model.peptide.pair_dim()),
         ]),
     ));
     Ok(graph)
@@ -5327,6 +5327,34 @@ fn build_foundation_pair_interaction_graph_at(
             )
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
+        // The token axis is dynamic: crop the max-length bias to the runtime [tokens, tokens].
+        // Task tokens come first, so the top-left block is the bias for any shorter batch.
+        for (name, values) in [
+            ("context_isolation_bias.starts", [0i64, 0]),
+            ("context_isolation_bias.axes", [0i64, 1]),
+        ] {
+            graph.add_initializer(
+                TensorData::from_i64(name, &[2], &values)
+                    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            );
+        }
+        add_raw_node(
+            &mut graph,
+            "Concat",
+            "context_isolation_bias.ends",
+            vec!["shape.runtime.token_vec".into(), "shape.runtime.token_vec".into()],
+            vec![Attribute::int("axis", 0)],
+        );
+        add!(
+            "Slice",
+            "context_isolation_bias_runtime",
+            vec![
+                "context_isolation_bias".into(),
+                "context_isolation_bias.starts".into(),
+                "context_isolation_bias.ends".into(),
+                "context_isolation_bias.axes".into(),
+            ],
+        );
         add!(
             "Add",
             "key_masked_attention_logits",
@@ -5337,7 +5365,7 @@ fn build_foundation_pair_interaction_graph_at(
             "masked_attention_logits",
             vec![
                 "key_masked_attention_logits".into(),
-                "context_isolation_bias".into(),
+                "context_isolation_bias_runtime".into(),
             ],
         );
     } else {

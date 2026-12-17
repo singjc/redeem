@@ -732,6 +732,8 @@ fn targets(args: &[String]) -> Result<()> {
         }
     }
     writeln!(out, "#F2_SCORECARD_TARGETS=COMPLETE")?;
+    // BufWriter ignores flush errors on drop; surface a truncated export as a failure.
+    out.flush()?;
     Ok(())
 }
 
