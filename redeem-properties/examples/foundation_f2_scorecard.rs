@@ -14,6 +14,7 @@
 //!   foundation_f2_scorecard select RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV SEED PER_TASK > cohort.tsv
 //!   foundation_f2_scorecard score  RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv LABEL=CKPT...
 //!   foundation_f2_scorecard meta   RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv > meta.tsv
+//!   foundation_f2_scorecard targets RUN.yaml RUN_SHA256 CORPUS_FNV BENCHMARK_FNV COHORT.tsv > targets.tsv
 //!   foundation_f2_scorecard --self-test
 //!
 //! `F2_STRATIFY=family`: `select` samples PER_TASK records per (dataset family, task), where the
@@ -699,6 +700,41 @@ fn timing_enabled() -> bool {
     std::env::var("F2_TIMING").is_ok_and(|v| v == "1")
 }
 
+/// Observed labels of every cohort (task, record), exactly as `score` compares them, so external
+/// predictors can be scored on the same cohort: harmonized RT (minutes), CCS, and the annotated
+/// MS2 fragments of channels 0..4 as `cleavage:channel:intensity` (`;`-separated).
+fn targets(args: &[String]) -> Result<()> {
+    anyhow::ensure!(args.len() == 5, "targets needs RUN SHA CORPUS BENCH COHORT");
+    let l = load(args)?;
+    let tasks = read_cohort(&l, &args[4])?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    use std::io::Write;
+    writeln!(out, "task\tsource\tcorpus_record_index\ttarget\tfragments")?;
+    for (task, records) in &tasks {
+        for &i in records {
+            let r = &l.corpus.records[i];
+            let source = &l.corpus.provenance[i].source_id;
+            let (target, fragments) = match *task {
+                "rt" => (r.retention_time.harmonized.map(f64::from), String::new()),
+                "ccs" => (r.ccs.map(f64::from), String::new()),
+                _ => {
+                    let f: Vec<String> = r
+                        .fragments
+                        .iter()
+                        .filter(|f| f.channel < MS2_CHANNELS && f.intensity.is_finite())
+                        .map(|f| format!("{}:{}:{}", f.cleavage_index, f.channel, f.intensity))
+                        .collect();
+                    (None, f.join(";"))
+                }
+            };
+            let t = target.map_or("NA".to_string(), |v| format!("{v}"));
+            writeln!(out, "{task}\t{source}\t{i}\t{t}\t{fragments}")?;
+        }
+    }
+    writeln!(out, "#F2_SCORECARD_TARGETS=COMPLETE")?;
+    Ok(())
+}
+
 /// Per-record context for every cohort record (one row per record, not per task).
 fn meta(args: &[String]) -> Result<()> {
     anyhow::ensure!(args.len() == 5, "meta needs RUN SHA CORPUS BENCH COHORT");
@@ -923,6 +959,7 @@ fn main() -> Result<()> {
         Some("select") => select(&args[1..]),
         Some("score") => score(&args[1..]),
         Some("meta") => meta(&args[1..]),
-        _ => anyhow::bail!("usage: foundation_f2_scorecard select|score|meta|--self-test ..."),
+        Some("targets") => targets(&args[1..]),
+        _ => anyhow::bail!("usage: foundation_f2_scorecard select|score|meta|targets|--self-test ..."),
     }
 }
