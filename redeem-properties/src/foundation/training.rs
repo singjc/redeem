@@ -31,7 +31,10 @@ use super::normalization::{
     FoundationTargetNormalizationConfig,
 };
 use super::optimizer::{FoundationAdamW, FoundationAdamWConfig};
-use super::runtime::{FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig};
+use super::runtime::{
+    FoundationCheckpointMetadata, FoundationInverseDecodeConfig, FoundationModel,
+    FoundationModelConfig,
+};
 use super::spectrum::FoundationSpectrum;
 use super::telemetry::{
     FoundationTelemetryConfig, FoundationTelemetryWriter, TelemetryEpochContext,
@@ -210,6 +213,10 @@ pub struct FoundationTrainingConfig {
     pub cross_modal_alignment_weight: f64,
     pub contrastive_temperature: f64,
     pub corruption: FoundationCorruptionConfig,
+    /// Inference-time decoding policy applied to the inverse (spectrum -> peptide)
+    /// generation probes during validation and telemetry. Defaults to greedy.
+    #[serde(default)]
+    pub inverse_decode: FoundationInverseDecodeConfig,
 }
 
 impl Default for FoundationTrainingConfig {
@@ -272,6 +279,7 @@ impl Default for FoundationTrainingConfig {
             cross_modal_alignment_weight: 0.10,
             contrastive_temperature: 0.10,
             corruption: FoundationCorruptionConfig::default(),
+            inverse_decode: FoundationInverseDecodeConfig::default(),
         }
     }
 }
@@ -773,6 +781,9 @@ pub fn train_foundation_model(
     if let Some(checkpoint) = initial_checkpoint {
         model.load_weights(checkpoint)?;
     }
+    // The inverse generation probes (validation + telemetry) honor the configured
+    // decoding policy; greedy by default, beam/mass when enabled.
+    model.set_inverse_decode(training.inverse_decode.clone());
     let teacher = if let Some(checkpoint) = training.teacher_checkpoint.as_ref() {
         let mut teacher_model_config = training
             .teacher_model

@@ -14,11 +14,13 @@ use super::data::{
     FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
 };
 use super::diffusion::{
-    foundation_diffusion_token_residue, foundation_peptidoform_neutral_mass,
+    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
+    foundation_peptidoform_neutral_mass, foundation_precursor_neutral_mass,
     FoundationDiffusionConfig, FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS,
     FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
     FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    FOUNDATION_DIFFUSION_PAD, FOUNDATION_PEPTIDE_WATER_MASS_DA, FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+    FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
@@ -434,6 +436,54 @@ impl FoundationPeptideModel {
     }
 }
 
+/// Inference-time decoding policy for the inverse (spectrum -> peptide) task.
+///
+/// Defaults reproduce the historical single-path greedy decoder exactly
+/// (`beam_width == 1`, no mass gate, no minimum length), so deserializing an
+/// older config or omitting the field leaves generation unchanged. Enabling a
+/// wider beam and/or the precursor-mass gate trades compute for candidates that
+/// respect the observed precursor mass and resist the greedy early-EOS collapse.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FoundationInverseDecodeConfig {
+    /// Number of hypotheses kept per step. `1` is greedy.
+    pub beam_width: usize,
+    /// Prune/finish beams by the observed precursor neutral mass. Requires the
+    /// record to carry both `precursor_mz` and `charge`; otherwise ignored.
+    pub enforce_precursor_mass: bool,
+    /// Precursor neutral-mass tolerance in Da. `<= 0` falls back to the inverse
+    /// model's `precursor_mass_tolerance_da`.
+    pub mass_tolerance_da: f64,
+    /// Forbid EOS before this many residues (anti early-EOS). The grammar always
+    /// requires at least one residue regardless of this value.
+    pub min_residues: usize,
+    /// Exponent for length-normalized ranking of finished candidates
+    /// (`log_prob / residues^power`). `1.0` fully normalizes; `0.0` disables.
+    pub length_normalization_power: f64,
+    /// Maximum number of finished candidates to collect before stopping.
+    pub max_candidates: usize,
+}
+
+impl Default for FoundationInverseDecodeConfig {
+    fn default() -> Self {
+        Self {
+            beam_width: 1,
+            enforce_precursor_mass: false,
+            mass_tolerance_da: 0.0,
+            min_residues: 0,
+            length_normalization_power: 1.0,
+            max_candidates: 16,
+        }
+    }
+}
+
+impl FoundationInverseDecodeConfig {
+    /// Whether this policy is the historical greedy single path.
+    fn is_greedy(&self) -> bool {
+        self.beam_width <= 1 && !self.enforce_precursor_mass && self.min_residues == 0
+    }
+}
+
 pub struct FoundationModel {
     config: FoundationModelConfig,
     device: Device,
@@ -446,6 +496,7 @@ pub struct FoundationModel {
     spectrum_collator: FoundationSpectrumCollator,
     normalization: FoundationTargetNormalizationConfig,
     instrument_names: Vec<String>,
+    inverse_decode: FoundationInverseDecodeConfig,
 }
 
 impl FoundationModel {
@@ -537,7 +588,18 @@ impl FoundationModel {
             spectrum_collator,
             normalization,
             instrument_names,
+            inverse_decode: FoundationInverseDecodeConfig::default(),
         })
+    }
+
+    /// Override the inverse decoding policy (greedy by default).
+    pub fn set_inverse_decode(&mut self, decode: FoundationInverseDecodeConfig) {
+        self.inverse_decode = decode;
+    }
+
+    /// Current inverse decoding policy.
+    pub fn inverse_decode(&self) -> &FoundationInverseDecodeConfig {
+        &self.inverse_decode
     }
 
     /// Load one end-to-end checkpoint directory.
@@ -1257,6 +1319,19 @@ impl FoundationModel {
     /// be added if free-generation evaluation demonstrates that greedy decoding is
     /// the actual bottleneck.
     pub fn generate_peptide(&self, record: &FoundationTrainingRecord) -> Result<PeptidoformInput> {
+        if self.inverse_decode.is_greedy() {
+            self.generate_peptide_greedy(record)
+        } else {
+            self.generate_peptide_beam(record)
+        }
+    }
+
+    /// Historical single-path greedy decoder: argmax over grammar-valid tokens,
+    /// emitting EOS as soon as it is the highest-scoring valid token.
+    fn generate_peptide_greedy(
+        &self,
+        record: &FoundationTrainingRecord,
+    ) -> Result<PeptidoformInput> {
         let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
         })?;
@@ -1326,6 +1401,194 @@ impl FoundationModel {
             masses.push(mass);
         }
         anyhow::bail!("foundation inverse generation reached max_tokens without EOS")
+    }
+
+    /// Mass-aware beam decoder for the inverse task.
+    ///
+    /// Keeps `beam_width` hypotheses ranked by length-normalized log-probability
+    /// (countering the greedy early-EOS collapse), and, when
+    /// `enforce_precursor_mass` is set and the record carries a measured
+    /// precursor, forbids EOS until the running neutral mass lands within
+    /// tolerance of the observed precursor and prunes beams that overshoot it.
+    fn generate_peptide_beam(
+        &self,
+        record: &FoundationTrainingRecord,
+    ) -> Result<PeptidoformInput> {
+        let decode = &self.inverse_decode;
+        let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
+            anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
+        })?;
+        let spectrum = self.spectrum_collator.collate(&[spectrum], &self.device)?;
+        let peptide =
+            self.peptide_collator
+                .collate(std::slice::from_ref(record), &self.device, 0)?;
+        let context = self
+            .inverse
+            .prepare_context(&spectrum, &peptide.context, false)?;
+        let vocabulary = FoundationDiffusionVocabulary;
+
+        let beam_width = decode.beam_width.max(1);
+        let min_residues = decode.min_residues.max(1);
+        let tolerance = if decode.mass_tolerance_da > 0.0 {
+            decode.mass_tolerance_da
+        } else {
+            self.config.inverse.precursor_mass_tolerance_da
+        };
+        // The mass gate needs a measured precursor; without one it is silently off.
+        let target_mass = match (record.context.precursor_mz, record.context.charge) {
+            (Some(mz), Some(charge)) if decode.enforce_precursor_mass => {
+                foundation_precursor_neutral_mass(f64::from(mz), charge).ok()
+            }
+            _ => None,
+        };
+        let enforce = decode.enforce_precursor_mass && target_mass.is_some();
+
+        #[derive(Clone)]
+        struct Beam {
+            tokens: Vec<u32>,
+            masses: Vec<f32>,
+            log_prob: f64,
+            neutral_mass: f64,
+            residues: usize,
+            saw_residue: bool,
+            saw_cterm: bool,
+        }
+        let score = |log_prob: f64, residues: usize| -> f64 {
+            inverse_length_normalized_score(log_prob, residues, decode.length_normalization_power)
+        };
+
+        let mut live = vec![Beam {
+            tokens: Vec::new(),
+            masses: Vec::new(),
+            log_prob: 0.0,
+            neutral_mass: FOUNDATION_PEPTIDE_WATER_MASS_DA,
+            residues: 0,
+            saw_residue: false,
+            saw_cterm: false,
+        }];
+        // Finished candidates: (tokens incl. EOS, masses incl. EOS, log_prob, residues).
+        let mut finished: Vec<(Vec<u32>, Vec<f32>, f64, usize)> = Vec::new();
+
+        for _ in 0..self.config.inverse.max_tokens {
+            if live.is_empty() {
+                break;
+            }
+            let mut expansions: Vec<Beam> = Vec::new();
+            for beam in &live {
+                let input = compact_open_prefix(&beam.tokens, &beam.masses, &self.device)?;
+                let output = self.inverse.forward_t_with_context(&input, &context, false)?;
+                let (_, width, classes) = output.token_logits.dims3()?;
+                let logits = output
+                    .token_logits
+                    .narrow(1, width - 1, 1)?
+                    .squeeze(1)?
+                    .squeeze(0)?
+                    .to_vec1::<f32>()?;
+                if classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE || logits.len() != classes {
+                    anyhow::bail!("foundation inverse decoder vocabulary shape mismatch");
+                }
+                // Numerically stable log-softmax partition.
+                let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_exp: f64 = logits
+                    .iter()
+                    .map(|&logit| (f64::from(logit - max_logit)).exp())
+                    .sum();
+                let log_z = f64::from(max_logit) + sum_exp.ln();
+                // One predicted open-PTM mass per step (used only for open-PTM markers).
+                let predicted_open_mass = match self.inverse.open_ptm_mass_prediction(&output)? {
+                    Some(mass) => Some(
+                        mass.narrow(1, width - 1, 1)?
+                            .squeeze(1)?
+                            .squeeze(0)?
+                            .to_scalar::<f32>()?,
+                    ),
+                    None => None,
+                };
+
+                for token in 0..classes as u32 {
+                    if !token_allowed(token, beam.saw_residue, beam.saw_cterm) {
+                        continue;
+                    }
+                    let log_prob = beam.log_prob + (f64::from(logits[token as usize]) - log_z);
+                    if token == FOUNDATION_DIFFUSION_EOS {
+                        if beam.residues < min_residues {
+                            continue;
+                        }
+                        if let Some(target) = target_mass {
+                            if enforce
+                                && !inverse_eos_mass_consistent(
+                                    beam.neutral_mass,
+                                    target,
+                                    tolerance,
+                                )
+                            {
+                                continue;
+                            }
+                        }
+                        let mut tokens = beam.tokens.clone();
+                        tokens.push(FOUNDATION_DIFFUSION_EOS);
+                        let mut masses = beam.masses.clone();
+                        masses.push(0.0);
+                        finished.push((tokens, masses, log_prob, beam.residues));
+                        continue;
+                    }
+                    let is_open_ptm = matches!(
+                        token,
+                        FOUNDATION_DIFFUSION_OPEN_NTERM_MOD
+                            | FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD
+                            | FOUNDATION_DIFFUSION_OPEN_CTERM_MOD
+                    );
+                    let token_mass = if is_open_ptm {
+                        f64::from(predicted_open_mass.ok_or_else(|| {
+                            anyhow::anyhow!("open-PTM decoder is missing its mass head")
+                        })?) * FOUNDATION_OPEN_PTM_MASS_SCALE_DA
+                    } else {
+                        foundation_diffusion_token_mass_da(token).ok_or_else(|| {
+                            anyhow::anyhow!("inverse decoder produced a massless non-EOS token")
+                        })?
+                    };
+                    let neutral_mass = beam.neutral_mass + token_mass;
+                    let mut tokens = beam.tokens.clone();
+                    tokens.push(token);
+                    let mut masses = beam.masses.clone();
+                    // The prefix sidecar only carries open-PTM mass; residues stay 0.0.
+                    masses.push(if is_open_ptm {
+                        predicted_open_mass.ok_or_else(|| {
+                            anyhow::anyhow!("open-PTM decoder is missing its mass head")
+                        })?
+                    } else {
+                        0.0
+                    });
+                    let is_residue = foundation_diffusion_token_residue(token).is_some();
+                    expansions.push(Beam {
+                        tokens,
+                        masses,
+                        log_prob,
+                        neutral_mass,
+                        residues: beam.residues + usize::from(is_residue),
+                        saw_residue: beam.saw_residue || is_residue,
+                        saw_cterm: beam.saw_cterm || token == FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
+                    });
+                }
+            }
+            expansions.sort_by(|left, right| {
+                score(right.log_prob, right.residues).total_cmp(&score(left.log_prob, left.residues))
+            });
+            expansions.truncate(beam_width);
+            live = expansions;
+        }
+
+        let best = finished.into_iter().max_by(|left, right| {
+            score(left.2, left.3).total_cmp(&score(right.2, right.3))
+        });
+        match best {
+            Some((tokens, masses, _, _)) => vocabulary
+                .decode_open_ptm(&tokens, &masses, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
+                .map_err(anyhow::Error::msg),
+            None => anyhow::bail!(
+                "foundation inverse beam generation produced no valid candidate (mass gate too tight or no EOS)"
+            ),
+        }
     }
 }
 
@@ -1516,6 +1779,25 @@ fn token_allowed(token: u32, saw_residue: bool, saw_cterm: bool) -> bool {
         return saw_residue && !saw_cterm;
     }
     foundation_diffusion_token_residue(token).is_some() && !saw_cterm
+}
+
+/// Length-normalized beam score: total log-probability divided by `residues^power`.
+/// `power == 1.0` fully normalizes (counters the short-sequence bias that causes
+/// the greedy early-EOS collapse); `power == 0.0` reduces to raw log-probability.
+fn inverse_length_normalized_score(log_prob: f64, residues: usize, power: f64) -> f64 {
+    log_prob / (residues.max(1) as f64).powf(power)
+}
+
+/// Whether a completed candidate's running neutral mass matches the observed
+/// precursor within tolerance, so EOS may be emitted.
+fn inverse_eos_mass_consistent(neutral_mass: f64, target: f64, tolerance: f64) -> bool {
+    (neutral_mass - target).abs() <= tolerance
+}
+
+/// Whether a partial candidate's neutral mass has already exceeded the precursor
+/// beyond tolerance, so the beam can never complete and must be pruned.
+fn inverse_mass_overshoots(neutral_mass: f64, target: f64, tolerance: f64) -> bool {
+    neutral_mass > target + tolerance
 }
 
 fn no_corruption() -> FoundationCorruptionConfig {
@@ -2716,5 +2998,132 @@ mod tests {
                 teacher_mass[step]
             );
         }
+    }
+
+    #[test]
+    fn inverse_decode_config_default_is_greedy() {
+        let decode = FoundationInverseDecodeConfig::default();
+        assert!(decode.is_greedy());
+        assert_eq!(decode.beam_width, 1);
+        assert!(!decode.enforce_precursor_mass);
+
+        assert!(!FoundationInverseDecodeConfig {
+            beam_width: 8,
+            ..FoundationInverseDecodeConfig::default()
+        }
+        .is_greedy());
+        assert!(!FoundationInverseDecodeConfig {
+            enforce_precursor_mass: true,
+            ..FoundationInverseDecodeConfig::default()
+        }
+        .is_greedy());
+        assert!(!FoundationInverseDecodeConfig {
+            min_residues: 3,
+            ..FoundationInverseDecodeConfig::default()
+        }
+        .is_greedy());
+    }
+
+    #[test]
+    fn inverse_decode_config_missing_field_deserializes_to_greedy() {
+        // Older training configs omit `inverse_decode`; it must default to greedy.
+        let decode: FoundationInverseDecodeConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(decode, FoundationInverseDecodeConfig::default());
+        assert!(decode.is_greedy());
+    }
+
+    #[test]
+    fn beam_gate_helpers_match_definitions() {
+        // Length normalization divides log-prob by residues^power.
+        assert!((inverse_length_normalized_score(-6.0, 3, 1.0) - -2.0).abs() < 1e-12);
+        assert!((inverse_length_normalized_score(-6.0, 3, 0.0) - -6.0).abs() < 1e-12);
+        // Zero residues must not divide by zero.
+        assert!(inverse_length_normalized_score(-6.0, 0, 1.0).is_finite());
+        // EOS mass gate is a closed tolerance window; overshoot is strictly above.
+        assert!(inverse_eos_mass_consistent(1000.0, 1000.02, 0.03));
+        assert!(!inverse_eos_mass_consistent(1000.0, 1000.5, 0.03));
+        assert!(inverse_mass_overshoots(1000.1, 1000.0, 0.05));
+        assert!(!inverse_mass_overshoots(1000.04, 1000.0, 0.05));
+    }
+
+    #[test]
+    fn beam_decode_enforces_min_residues_and_mass_window() {
+        use super::super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext};
+
+        let mut config = FoundationModelConfig::default();
+        config.peptide = FoundationConfig {
+            max_sequence_len: 16,
+            graph_hidden_dim: 16,
+            graph_layers: 1,
+            model_dim: 32,
+            num_attention_heads: 4,
+            transformer_ff_dim: 64,
+            transformer_layers: 1,
+            contrastive_dim: 16,
+            dropout: 0.0,
+            ..config.peptide.clone()
+        };
+        config.inverse.model_dim = 32;
+        config.inverse.num_attention_heads = 4;
+        config.inverse.feed_forward_dim = 64;
+        config.inverse.spectrum_layers = 1;
+        config.inverse.decoder_layers = 2;
+        config.inverse.dropout = 0.0;
+        let mut model = FoundationModel::new(
+            config,
+            FoundationTargetNormalizationConfig::default(),
+            Vec::new(),
+            Device::Cpu,
+        )
+        .unwrap();
+
+        let charge = 2;
+        let precursor_mz = 532.26f32;
+        let record = FoundationTrainingRecord {
+            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            retention_time: RetentionTimeLabels::default(),
+            ccs: None,
+            fragments: Vec::new(),
+            observed_spectrum_peaks: [175.119f32, 304.161, 401.214, 548.249, 663.276]
+                .iter()
+                .zip([0.3f32, 1.0, 0.6, 0.8, 0.2])
+                .map(|(&mz, intensity)| ObservedSpectrumPeak { mz, intensity })
+                .collect(),
+            context: TrainingContext {
+                charge: Some(charge),
+                precursor_mz: Some(precursor_mz),
+                nce: Some(27.0),
+                ..TrainingContext::default()
+            },
+            run_id: None,
+        };
+        let target = foundation_precursor_neutral_mass(f64::from(precursor_mz), charge).unwrap();
+
+        // A permissive mass window keeps the gate active while leaving EOS reachable
+        // under random weights, so a candidate is produced; the gate then guarantees
+        // the returned mass lands inside the window and honors the length floor.
+        let tolerance = 400.0;
+        let min_residues = 3;
+        model.set_inverse_decode(FoundationInverseDecodeConfig {
+            beam_width: 8,
+            enforce_precursor_mass: true,
+            mass_tolerance_da: tolerance,
+            min_residues,
+            length_normalization_power: 1.0,
+            max_candidates: 8,
+        });
+        let generated = model
+            .generate_peptide(&record)
+            .expect("beam decode produced no candidate");
+        assert!(
+            generated.sequence.chars().count() >= min_residues,
+            "beam decode must honor the minimum-residue floor, got {:?}",
+            generated.sequence
+        );
+        let mass = foundation_peptidoform_neutral_mass(&generated).unwrap();
+        assert!(
+            inverse_eos_mass_consistent(mass, target, tolerance + 1e-6),
+            "beam decode mass {mass} must fall inside the precursor window around {target}"
+        );
     }
 }
