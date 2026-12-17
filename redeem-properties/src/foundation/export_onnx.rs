@@ -1001,6 +1001,7 @@ pub fn build_foundation_ccs_specialist_graph(
     let b = metadata.model.specialists.mlp_bottleneck_dim;
     let sequence = metadata.model.peptide.max_sequence_len;
     let tokens = sequence + 4;
+    let p = metadata.model.peptide.pair_dim() as i64;
     let specs = [
         (
             "specialists.mobility_ccs.physics_projection.weight",
@@ -1012,12 +1013,12 @@ pub fn build_foundation_ccs_specialist_graph(
         ),
         (
             "specialists.mobility_ccs.physics_pair_gate.weight",
-            vec![128, 6],
+            vec![p, 6],
         ),
-        ("specialists.mobility_ccs.physics_pair_gate.bias", vec![128]),
+        ("specialists.mobility_ccs.physics_pair_gate.bias", vec![p]),
         (
             "specialists.mobility_ccs.mobility_to_residue.weight",
-            vec![d as i64, 128],
+            vec![d as i64, p],
         ),
         (
             "specialists.mobility_ccs.mobility_to_residue.bias",
@@ -1025,7 +1026,7 @@ pub fn build_foundation_ccs_specialist_graph(
         ),
         (
             "specialists.mobility_ccs.residue_to_mobility.weight",
-            vec![d as i64, 128],
+            vec![d as i64, p],
         ),
         (
             "specialists.mobility_ccs.residue_to_mobility.bias",
@@ -1033,12 +1034,12 @@ pub fn build_foundation_ccs_specialist_graph(
         ),
         (
             "specialists.mobility_ccs.residue_pair.weight",
-            vec![d as i64, 128],
+            vec![d as i64, p],
         ),
         ("specialists.mobility_ccs.residue_pair.bias", vec![d as i64]),
         (
             "specialists.mobility_ccs.pair_global.weight",
-            vec![d as i64, 128],
+            vec![d as i64, p],
         ),
         ("specialists.mobility_ccs.pair_global.bias", vec![d as i64]),
         ("specialists.mobility_ccs.input_norm.weight", vec![d as i64]),
@@ -2441,7 +2442,7 @@ pub fn build_foundation_pair_initialization_graph(
     let tokens = sequence + 4;
     let model_dim = metadata.model.peptide.model_dim;
     let atom_features = metadata.model.peptide.atom_feature_dim;
-    let pair_dim = 128usize;
+    let pair_dim = metadata.model.peptide.pair_dim();
     let names = [
         ("pair.init_left.weight", vec![pair_dim, model_dim]),
         ("pair.init_left.bias", vec![pair_dim]),
@@ -4821,9 +4822,9 @@ fn build_foundation_pair_interaction_graph_at(
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     let heads = metadata.model.peptide.num_attention_heads;
     let head_dim = model_dim / heads;
-    let pair_ff_dim = FOUNDATION_PAIR_FF_DIM;
+    let pair_ff_dim = metadata.model.peptide.pair_ff_dim();
     let residue_ff_dim = metadata.model.peptide.transformer_ff_dim;
-    let pair_dim = 128usize;
+    let pair_dim = metadata.model.peptide.pair_dim();
     let mut names = vec![
         (
             format!("interaction.{index}.residue_attention_norm.weight"),

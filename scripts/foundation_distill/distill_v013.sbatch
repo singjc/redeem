@@ -11,6 +11,8 @@
 # plus frozen-teacher RT/CCS/MS2 outputs.
 #   ARM=l2 : 2 pair-interaction layers, 2 graph layers, 1/1/1 specialist blocks (prior "v3" shape)
 #   ARM=l1 : 1 pair-interaction layer, 2 graph layers, 1/1/1 specialist blocks (fastest)
+#   ARM=l2p<P>/l1p<P> : the same with a slim pair state of width P (pair transition 2P); the pair
+#            stack dominates inference time. Mismatched pair tensors start from random init.
 #   MODE=smoke : 1 epoch x 64 batches; MODE=full : EPOCHS (default 40)
 #   RESUME_RUN=<run dir(s) joined by +> resumes from the newest epoch checkpoint (chained links).
 set -euo pipefail
@@ -20,6 +22,8 @@ D=$W/distill_v013
 COMMIT=${COMMIT:?}; MODE=${MODE:-smoke}; ARM=${ARM:-l2}; SEED=${SEED:-20261006}
 EPOCHS=${EPOCHS:-40}; RESUME_RUN=${RESUME_RUN:-}
 TAR=$D/redeem_src_$COMMIT.tar
+# A `cargo vendor` tarball (redeem_src_<short>_vendored.tar, with .cargo/config.toml) builds offline.
+VENDORED=$D/redeem_src_${COMMIT:0:7}_vendored.tar
 TEACHER=$W/averaged/final92_avg48_50
 SRC_CFG=$T/run_acq_short_54451065/foundation_train.json
 CORPUS=$T/prepared_run_acq_51262141.yaml
@@ -40,15 +44,16 @@ fi
 ROOT=/nfs/research/juan/singj/foundation_model
 SIF=$ROOT/containers/redeem-foundation_f2f-resume-f563ae37faf3.sif
 echo "host=$(hostname) job=$SLURM_JOB_ID mode=$MODE arm=$ARM seed=$SEED commit=$COMMIT start=$(date -Is)"
-test "$(git get-tar-commit-id < "$TAR")" = "$COMMIT"
+[ -s "$VENDORED" ] || test "$(git get-tar-commit-id < "$TAR")" = "$COMMIT"
 test -s "$TEACHER/model.safetensors"; test -s "$CORPUS"
 # PREBUILT=<path> reuses an existing CUDA binary built from a tree identical to COMMIT.
 B=${PREBUILT:-$D/redeem_${COMMIT:0:7}}
 if [ ! -x "$B" ]; then
   S=$D/src_$SLURM_JOB_ID; O=$D/build_$SLURM_JOB_ID; mkdir -p "$S" "$O"
-  tar -xf "$TAR" -C "$S"
+  if [ -s "$VENDORED" ]; then tar -xf "$VENDORED" -C "$S"; else tar -xf "$TAR" -C "$S"; fi
   module load rust/1.92.0 cuda/12.6.3
   export CARGO_HOME=/nfs/research/juan/singj/foundation_train_compat_pst_20261206/cargo_home
+  if [ -s "$VENDORED" ]; then export CARGO_HOME=$D/cargo_home_targets CARGO_NET_OFFLINE=true; fi
   export CARGO_TARGET_DIR="$O/target" CARGO_INCREMENTAL=0 CUDA_COMPUTE_CAP=80
   export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
   (cd "$S" && cargo build --release --locked --bin redeem --features cuda) > "$O/build.log" 2>&1 || { tail -40 "$O/build.log"; exit 3; }
@@ -69,7 +74,11 @@ f.pop("resume_from_epoch", None)
 teacher_model = copy.deepcopy(f["model"])
 m = f["model"]
 p = m["peptide"]
-p["transformer_layers"] = {"l2": 2, "l1": 1}[arm]
+base, _, pair = arm.partition("p")
+p["transformer_layers"] = {"l2": 2, "l1": 1}[base]
+if pair:
+    p["pair_dim"] = int(pair)
+    p["pair_ff_dim"] = 2 * int(pair)
 p["graph_layers"] = 2
 m["specialists"].update(ms2_context_layers=1, ms2_fragment_layers=1, mobility_layers=1)
 m["inverse"].update(spectrum_layers=2, decoder_layers=2)
@@ -87,7 +96,7 @@ if mode == "smoke":
 if resume_ckpt:
     c["checkpoint_file"] = resume_ckpt
     f["resume_from_epoch"] = int(resume_epoch)
-print("DISTILL_CONFIG", json.dumps(dict(peptide={k: p[k] for k in ("transformer_layers", "graph_layers", "model_dim", "graph_hidden_dim")},
+print("DISTILL_CONFIG", json.dumps(dict(peptide={k: p[k] for k in ("transformer_layers", "graph_layers", "model_dim", "graph_hidden_dim", "pair_dim", "pair_ff_dim") if k in p},
       specialists=m["specialists"], inverse=m["inverse"], distillation=f["distillation"], epochs=f["epochs"], seed=f["seed"])))
 json.dump(c, open(dst, "w"), indent=2)
 PY

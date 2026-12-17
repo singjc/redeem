@@ -1711,6 +1711,105 @@ mod tests {
         model
     }
 
+    #[test]
+    fn slim_pair_width_builds_predicts_and_round_trips() {
+        let base = deterministic_pair_model(false);
+        let mut config = base.config().clone();
+        // Unset widths stay out of serialized metadata (legacy checkpoints byte-identical).
+        let yaml = serde_yaml::to_string(&config.peptide).unwrap();
+        assert!(!yaml.contains("pair_dim") && !yaml.contains("pair_ff_dim"));
+        config.peptide.pair_dim = Some(16);
+        config.peptide.pair_ff_dim = Some(24);
+        assert!(!config
+            .peptide
+            .parameter_compatible_with(&base.config().peptide));
+        let mut explicit = base.config().peptide.clone();
+        explicit.pair_dim = Some(128);
+        assert!(explicit.parameter_compatible_with(&base.config().peptide));
+        let model = FoundationModel::new(
+            config.clone(),
+            FoundationTargetNormalizationConfig::default(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        {
+            let data = model.varmap().data().lock().unwrap();
+            let dims = |name: &str| data[name].shape().dims().to_vec();
+            assert_eq!(dims("peptide.encoder.pair.init_left.weight"), vec![16, 64]);
+            assert_eq!(
+                dims("peptide.encoder.interaction.0.pair_transition_in.weight"),
+                vec![24, 16]
+            );
+        }
+        // Slim widths warm-start every non-pair tensor from the full-width model.
+        let root = std::env::temp_dir().join(format!("redeem_slim_pair_{}", std::process::id()));
+        let metadata = |model: &FoundationModel| FoundationCheckpointMetadata {
+            schema: "redeem.foundation.model".into(),
+            model: model.config().clone(),
+            target_normalization: FoundationTargetNormalizationConfig::default(),
+            completed_epochs: 0,
+            best_validation_loss: None,
+            corpus_fingerprint: None,
+            benchmark_fingerprint: None,
+            instrument_names: vec!["unknown".into()],
+        };
+        base.save_checkpoint(root.join("wide"), &metadata(&base))
+            .unwrap();
+        let mut slim = model;
+        let report = slim.load_compatible_weights(root.join("wide")).unwrap();
+        assert!(report.loaded_variables > 0 && report.shape_mismatches > 0);
+        let inputs = charge_variant_inputs();
+        let before = slim.predict_batch(&inputs[1..]).unwrap();
+        slim.save_checkpoint(root.join("slim"), &metadata(&slim))
+            .unwrap();
+        let saved = std::fs::read_to_string(root.join("slim/metadata.yaml")).unwrap();
+        assert!(saved.contains("pair_dim: 16") && saved.contains("pair_ff_dim: 24"));
+        let loaded = FoundationModel::load(root.join("slim"), Device::Cpu).unwrap();
+        let after = loaded.predict_batch(&inputs[1..]).unwrap();
+        for (a, b) in before.iter().zip(&after) {
+            assert!(a.rt.unwrap().is_finite());
+            assert_eq!(a.rt, b.rt);
+            assert_eq!(a.ccs, b.ccs);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Writes a slim-pair checkpoint warm-started from `SLIM_PAIR_FROM` (pair tensors random) to
+    /// `SLIM_PAIR_OUT` with widths `SLIM_PAIR_DIM` / `SLIM_PAIR_FF_DIM`, for ONNX export parity
+    /// checks of the slim architecture before training one.
+    #[test]
+    #[ignore]
+    fn write_slim_pair_checkpoint() {
+        let (Some(from), Some(out)) = (
+            std::env::var_os("SLIM_PAIR_FROM"),
+            std::env::var_os("SLIM_PAIR_OUT"),
+        ) else {
+            eprintln!("skipped: set SLIM_PAIR_FROM and SLIM_PAIR_OUT");
+            return;
+        };
+        let width = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+        let mut metadata = read_metadata(Path::new(&from)).unwrap();
+        metadata.model.peptide.pair_dim = Some(width("SLIM_PAIR_DIM", 64));
+        metadata.model.peptide.pair_ff_dim = Some(width("SLIM_PAIR_FF_DIM", 128));
+        let mut model = FoundationModel::new(
+            metadata.model.clone(),
+            metadata.target_normalization.clone(),
+            metadata.instrument_names.clone(),
+            Device::Cpu,
+        )
+        .unwrap();
+        let report = model.load_compatible_weights(&from).unwrap();
+        eprintln!("slim warm start {report:?}");
+        model.save_checkpoint(&out, &metadata).unwrap();
+        for extra in ["context_fallback.tsv"] {
+            let src = Path::new(&from).join(extra);
+            if src.exists() {
+                std::fs::copy(src, Path::new(&out).join(extra)).unwrap();
+            }
+        }
+    }
+
     /// One peptide under several precursor contexts, including an absent charge.
     fn charge_variant_inputs() -> Vec<PredictionInput> {
         let mut inputs = Vec::new();
