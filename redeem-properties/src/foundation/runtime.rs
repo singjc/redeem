@@ -1541,23 +1541,24 @@ impl FoundationModel {
                     let token_mass = if is_open_ptm {
                         f64::from(predicted_open_mass.ok_or_else(|| {
                             anyhow::anyhow!("open-PTM decoder is missing its mass head")
-                        })?)
+                        })?) * FOUNDATION_OPEN_PTM_MASS_SCALE_DA
                     } else {
                         foundation_diffusion_token_mass_da(token).ok_or_else(|| {
                             anyhow::anyhow!("inverse decoder produced a massless non-EOS token")
                         })?
                     };
                     let neutral_mass = beam.neutral_mass + token_mass;
-                    if let Some(target) = target_mass {
-                        if enforce && inverse_mass_overshoots(neutral_mass, target, tolerance) {
-                            continue;
-                        }
-                    }
                     let mut tokens = beam.tokens.clone();
                     tokens.push(token);
                     let mut masses = beam.masses.clone();
                     // The prefix sidecar only carries open-PTM mass; residues stay 0.0.
-                    masses.push(if is_open_ptm { token_mass as f32 } else { 0.0 });
+                    masses.push(if is_open_ptm {
+                        predicted_open_mass.ok_or_else(|| {
+                            anyhow::anyhow!("open-PTM decoder is missing its mass head")
+                        })?
+                    } else {
+                        0.0
+                    });
                     let is_residue = foundation_diffusion_token_residue(token).is_some();
                     expansions.push(Beam {
                         tokens,
@@ -1575,9 +1576,6 @@ impl FoundationModel {
             });
             expansions.truncate(beam_width);
             live = expansions;
-            if finished.len() >= decode.max_candidates.max(beam_width) {
-                break;
-            }
         }
 
         let best = finished.into_iter().max_by(|left, right| {
