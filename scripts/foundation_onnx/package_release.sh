@@ -33,6 +33,11 @@ mkdir -p "$dest"
 "$examples/foundation_export_onnx" "$ckpt" "$dest"
 "$examples/foundation_fixture_expected" "$ckpt" \
   "$repo/redeem-foundation-featurizer/fixtures/cases.tsv" "$dest/expected" >/dev/null
+# Stress cases (160 random peptides, lengths 2..max) stay outside the asset.
+stress=$(mktemp -d)
+trap 'rm -rf "$stress"' EXIT
+"$py" "$repo/scripts/foundation_onnx/foundation_stress_cases.py" "$stress/cases.tsv"
+"$examples/foundation_fixture_expected" "$ckpt" "$stress/cases.tsv" "$stress/expected" >/dev/null
 
 {
   echo "# ORT parity vs candle (seq 64 fixtures)"
@@ -41,7 +46,11 @@ mkdir -p "$dest"
   echo "# Dynamic-length invariance"
   "$py" "$repo/scripts/foundation_onnx/foundation_length_invariance.py" "$dest/model.onnx" \
     "$dest/expected" 2>/dev/null
+  echo "# Stress parity: random peptides, length-bucketed batches padded to batch max"
+  (cd "$repo/scripts/foundation_onnx" && "$py" foundation_stress_parity.py "$dest/model.onnx" \
+    "$stress/expected" 2>/dev/null) || echo "STRESS_FAIL"
 } | tee "$dest/PARITY.txt"
+! grep -q STRESS_FAIL "$dest/PARITY.txt" || { echo "stress parity failed" >&2; exit 1; }
 
 # Gate: every parity value below 1e-4.
 "$py" - "$dest/PARITY.txt" <<'PY'
