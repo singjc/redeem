@@ -59,7 +59,7 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
     preds["alphapeptdeep"] = apd
     # Which outputs each model provides.
     provides = {"andes_rt": {"rt"}, "andes_ms2": {"ms2"}, "alphapeptdeep": {"rt", "ccs", "ms2"}}
-    harmonized = {"l1", "l2", "teacher"}
+    harmonized = {"l1", "l2", "teacher", "l2_int8", "l1_int8"}
     for m in preds:
         provides.setdefault(m, {"rt", "ccs", "ms2"})
 
@@ -67,7 +67,7 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
     for t in targets:
         by_task[t["task"]].append(t)
     order = ["teacher", "l2", "l1", "alphapeptdeep", "andes_rt", "andes_ms2"]
-    models = [m for m in order if m in preds]
+    models = [m for m in order if m in preds] + sorted(m for m in preds if m not in order)
     results = []
 
     def split_of(t):
