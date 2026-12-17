@@ -27,7 +27,9 @@ def acc(source):
 
 def rows(path):
     with open(path) as f:
-        return [r for r in csv.DictReader((l for l in f if not l.startswith("#")), delimiter="\t")]
+        # Plain TSV (the scorecard writes fields verbatim): a leading quote is data, not quoting.
+        return [r for r in csv.DictReader((l for l in f if not l.startswith("#")), delimiter="\t",
+                                          quoting=csv.QUOTE_NONE)]
 
 
 def fnum(x):
@@ -59,7 +61,10 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
     preds["alphapeptdeep"] = apd
     # Which outputs each model provides.
     provides = {"andes_rt": {"rt"}, "andes_ms2": {"ms2"}, "alphapeptdeep": {"rt", "ccs", "ms2"}}
-    harmonized = {"l1", "l2", "teacher", "l2_int8", "l1_int8"}
+    # Foundation teacher and distilled students (incl. slim l2p64, l2p32s, int8 builds) predict
+    # the harmonized RT frame; external models do not.
+    foundation = re.compile(r"(teacher|l[12](p\d+s?)?)(_int8)?")
+    harmonized = {m for m in preds if foundation.fullmatch(m)}
     for m in preds:
         provides.setdefault(m, {"rt", "ccs", "ms2"})
 
@@ -170,18 +175,26 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
                 continue
             sc[(r["label"], r["task"])][r["corpus_record_index"]] = (float(r["target"]), float(r["prediction"]))
         for (label, task), d in sorted(sc.items()):
-            mine = {"final92_avg48_50": "teacher", "student_l1": "l1", "student_l2": "l2"}.get(label)
+            # distill_post.sbatch labels students `student_<arm>` (l1, l2, l2p64, ...).
+            mine = "teacher" if label in ("final92_avg48_50", "teacher") else (
+                label[len("student_"):] if label.startswith("student_") else None)
             if mine not in preds:
                 continue
             if task == "ms2":
                 ids = [t["corpus_record_index"] for t, _ in ms2_recs]
                 a = [d[i][1] for i in ids if i in d]
                 b = [cs[mine] for t, cs in ms2_recs if t["corpus_record_index"] in d]
+                if not a:
+                    print(f"xcheck {label} ms2 n=0 (no shared records)")
+                    continue
                 print(f"xcheck {label} ms2 n={len(a)} scorecard={np.mean(a):.4f} andes_onnx={np.mean(b):.4f}")
             elif task in ("rt", "ccs"):
                 k = 0 if task == "rt" else 1
                 ids = [i for i in d if preds[mine].get(i) and preds[mine][i][k] is not None]
                 diff = [abs(d[i][1] - preds[mine][i][k]) for i in ids]
+                if not diff:
+                    print(f"xcheck {label} {task} n=0 (no shared records)")
+                    continue
                 print(f"xcheck {label} {task} n={len(ids)} max|scorecard-onnx|={max(diff):.4g} "
                       f"mean={np.mean(diff):.4g}")
 

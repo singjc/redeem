@@ -22,6 +22,8 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--vocab", type=int, default=2000)
     a = ap.parse_args()
+    if a.n < 5:
+        ap.error("--n must be at least 5 (the fixed boundary lengths 2, 7, 30, 63, 64)")
     if a.vocab < 3:
         ap.error("--vocab must be at least 3 (unknown, untrained alias and one trained id)")
     r = random.Random(a.seed)

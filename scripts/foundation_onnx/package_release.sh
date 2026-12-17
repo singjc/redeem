@@ -43,27 +43,21 @@ vocab=$("$py" -c 'import json, sys; print(json.load(open(sys.argv[1]))["instrume
 
 {
   echo "# ORT parity vs candle (seq 64 fixtures)"
-  "$py" "$repo/scripts/foundation_onnx/ort_bench.py" "$dest/model.onnx" "$dest/expected" \
-    --batches 1 --reps 1 2>/dev/null | grep parity
+  { "$py" "$repo/scripts/foundation_onnx/ort_bench.py" "$dest/model.onnx" "$dest/expected" \
+      --batches 1 --reps 1 --tol 1e-4 2>/dev/null || echo "PARITY_FAIL"; } | grep -E "parity|PARITY_FAIL"
   echo "# Dynamic-length invariance"
   "$py" "$repo/scripts/foundation_onnx/foundation_length_invariance.py" "$dest/model.onnx" \
-    "$dest/expected" 2>/dev/null
+    "$dest/expected" 2>/dev/null || echo "PARITY_FAIL"
   echo "# Stress parity: random peptides, length-bucketed batches padded to batch max"
   "$py" "$repo/scripts/foundation_onnx/foundation_stress_parity.py" "$dest/model.onnx" \
     "$stress/expected" 2>/dev/null || echo "STRESS_FAIL"
 } | tee "$dest/PARITY.txt"
+# Gate: each validator enforces 1e-4 on full-precision values through its exit status; the
+# rounded numbers in PARITY.txt are only the report.
 ! grep -q STRESS_FAIL "$dest/PARITY.txt" || { echo "stress parity failed" >&2; exit 1; }
-
-# Gate: every parity value below 1e-4.
-"$py" - "$dest/PARITY.txt" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-vals = [float(v) for v in re.findall(r"=([0-9.]+e[-+][0-9]+)", text)]
-bad = [v for v in vals if v >= 1e-4]
-if not vals or bad:
-    sys.exit(f"parity gate failed: {len(vals)} values, worst {max(vals or [float('nan')])}")
-print(f"parity gate ok: {len(vals)} values, worst {max(vals):.2e}")
-PY
+! grep -q PARITY_FAIL "$dest/PARITY.txt" || { echo "parity gate failed" >&2; exit 1; }
+grep -q "parity ok" "$dest/PARITY.txt" || { echo "parity gate: no ORT parity result" >&2; exit 1; }
+echo "parity gate ok"
 
 size=$(du -m "$dest/model.onnx" | cut -f1)
 {

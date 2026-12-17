@@ -947,6 +947,8 @@ impl FoundationModel {
         Ok(report)
     }
 
+    /// Writes go to temporary names and are renamed into place, `metadata.yaml` last (any stale
+    /// one is removed first), so a nonempty `metadata.yaml` marks a fully published checkpoint.
     pub(crate) fn save_checkpoint(
         &self,
         checkpoint: impl AsRef<Path>,
@@ -955,14 +957,26 @@ impl FoundationModel {
         let checkpoint = checkpoint.as_ref();
         fs::create_dir_all(checkpoint)
             .with_context(|| format!("create foundation checkpoint {}", checkpoint.display()))?;
+        let metadata_path = checkpoint.join("metadata.yaml");
+        match fs::remove_file(&metadata_path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| {
+                    format!("unpublish foundation checkpoint {}", checkpoint.display())
+                });
+            }
+            _ => {}
+        }
+        let weights_tmp = checkpoint.join("model.safetensors.partial");
         self.variables
-            .save(checkpoint.join("model.safetensors"))
+            .save(&weights_tmp)
             .with_context(|| format!("save foundation weights to {}", checkpoint.display()))?;
-        fs::write(
-            checkpoint.join("metadata.yaml"),
-            serde_yaml::to_string(metadata)?,
-        )
-        .with_context(|| format!("save foundation metadata to {}", checkpoint.display()))?;
+        fs::rename(&weights_tmp, checkpoint.join("model.safetensors"))
+            .with_context(|| format!("publish foundation weights in {}", checkpoint.display()))?;
+        let metadata_tmp = checkpoint.join("metadata.yaml.partial");
+        fs::write(&metadata_tmp, serde_yaml::to_string(metadata)?)
+            .with_context(|| format!("save foundation metadata to {}", checkpoint.display()))?;
+        fs::rename(&metadata_tmp, &metadata_path)
+            .with_context(|| format!("publish foundation metadata in {}", checkpoint.display()))?;
         Ok(())
     }
 

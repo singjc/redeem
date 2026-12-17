@@ -42,7 +42,11 @@ SPECS=()
 if [ "${INCLUDE_TEACHER:-0}" = 1 ]; then SPECS+=("teacher=$TEACHER"); fi
 for spec in $RUNS; do
   arm=${spec%%=*}; run=${spec#*=}
-  dirs=(); for e in $AVG_EPOCHS; do dirs+=("$run/model/epoch_$(printf %03d "$e")"); done
+  dirs=()
+  for e in $AVG_EPOCHS; do
+    [[ $e =~ ^[0-9]+$ ]] || { echo "BLOCKED: AVG_EPOCHS entry '$e' is not a number"; exit 2; }
+    dirs+=("$run/model/epoch_$(printf %03d "$((10#$e))")")  # 10#: 038 is decimal, not octal
+  done
   avg=$O/avg_${arm}
   if [ ${#dirs[@]} -eq 1 ]; then avg=${dirs[0]}; else "$AVG" "$avg" "${dirs[@]}"; fi
   fb=$O/student_${arm}; "$FALLBACK" "$avg" "$fb"

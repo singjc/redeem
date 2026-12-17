@@ -36,6 +36,9 @@ if [ -n "$RESUME_RUN" ]; then
   for r in "${RUNS[@]}"; do
     for c in "$r"/model/epoch_[0-9]*; do
       [[ ${c##*_} =~ ^[0-9]+$ ]] || continue
+      # save_checkpoint renames metadata.yaml into place last (after the weights), so a
+      # nonempty metadata.yaml marks a fully published checkpoint; `*.partial` is unfinished.
+      [ ! -e "$c/model.safetensors.partial" ] && [ ! -e "$c/metadata.yaml.partial" ] || continue
       [ -s "$c/model.safetensors" ] && [ -s "$c/metadata.yaml" ] || continue
       if [ -z "$RESUME_CKPT" ] || [ "$((10#${c##*_}))" -gt "$((10#${RESUME_CKPT##*_}))" ]; then RESUME_CKPT=$c; fi
     done

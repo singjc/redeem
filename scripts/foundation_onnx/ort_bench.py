@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Benchmark and parity-check a Foundation forward ONNX artifact with ONNX Runtime.
 
-Usage: ort_bench.py model.onnx expected_dir [--threads N] [--batches 1,32,256]
+Usage: ort_bench.py model.onnx expected_dir [--threads N] [--batches 1,32,256] [--tol 1e-4]
 
 expected_dir holds per-case folders written by `foundation_fixture_expected` (raw
 little-endian tensors plus rt_norm/ccs_norm/ms2). Parity is checked when the case
-outputs exist; timing replicates the cases to fill each batch size.
+outputs exist; timing replicates the cases to fill each batch size. With --tol, exits
+nonzero if any full-precision parity difference exceeds it or is nonfinite.
 """
 import argparse, pathlib, time
 import numpy as np
@@ -40,6 +41,7 @@ def main():
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--batches", default="1,32,256")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--tol", type=float, default=None)
     a = ap.parse_args()
 
     so = ort.SessionOptions()
@@ -53,6 +55,7 @@ def main():
     feeds_all = [load_case(c, inputs) for c in cases]
 
     print(f"model={a.model} threads={a.threads}")
+    worst, checked = 0.0, 0
     for c, f in zip(cases, feeds_all):
         rt, ccs, ms2 = s.run(outs, f)
         ref = {k: c / k for k in ("rt_norm", "ccs_norm", "ms2")}
@@ -60,8 +63,16 @@ def main():
             ert = np.fromfile(ref["rt_norm"], np.float32)
             eccs = np.fromfile(ref["ccs_norm"], np.float32)
             ems2 = np.fromfile(ref["ms2"], np.float32).reshape(ms2.shape)
-            print(f"  parity {c.name:34s} |drt|={abs(rt.ravel()[0]-ert[0]):.2e} "
-                  f"|dccs|={abs(ccs.ravel()[0]-eccs[0]):.2e} max|dms2|={np.abs(ms2-ems2).max():.2e}")
+            d = (abs(float(rt.ravel()[0]) - float(ert[0])), abs(float(ccs.ravel()[0]) - float(eccs[0])),
+                 float(np.abs(ms2 - ems2).max()))
+            worst = max(worst, *d) if all(np.isfinite(d)) else float("nan")
+            checked += 1
+            print(f"  parity {c.name:34s} |drt|={d[0]:.2e} |dccs|={d[1]:.2e} max|dms2|={d[2]:.2e}")
+    if a.tol is not None:
+        # Gate on full precision, not the rounded report above.
+        if not checked or not worst <= a.tol:
+            raise SystemExit(f"parity FAIL: {checked} cases, worst {worst!r} (tol {a.tol})")
+        print(f"  parity ok: {checked} cases, worst {worst!r} <= {a.tol}")
 
     for b in [int(x) for x in a.batches.split(",")]:
         feeds = {k: np.concatenate([feeds_all[i % len(feeds_all)][k] for i in range(b)])
