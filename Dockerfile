@@ -59,6 +59,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY redeem-openms-ffi ./redeem-openms-ffi
 COPY redeem-classifiers ./redeem-classifiers
+COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
 COPY redeem-cli ./redeem-cli
 COPY redeem-properties ./redeem-properties
 COPY redeem-properties-py ./redeem-properties-py
