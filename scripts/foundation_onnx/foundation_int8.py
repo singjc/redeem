@@ -27,6 +27,17 @@ from foundation_length_invariance import crop, load_case
 from foundation_stress_parity import pad_to
 
 
+# Layers reading raw featurizer values (atom features, relative positions). Quantizing their
+# inputs lets a 1-ulp featurizer difference (C++ vs Rust float math) flip an int8 step.
+RAW_INPUT_LAYERS = {
+    "public_residue.atom_residue.atom_input.gemm_1",
+    "public_residue.atom_residue.graph_to_residue.gemm_11",
+    "encoder_backbone.post_encoder.pair_chain.init.gemm_18",
+    "encoder_backbone.post_encoder.pair_chain.init.gemm_20",
+    "encoder_backbone.post_encoder.pair_chain.init.gemm_52",
+}
+
+
 def session(path, threads=1):
     so = ort.SessionOptions()
     so.log_severity_level = 3
@@ -66,7 +77,8 @@ def quantize(a):
         # the RT/CCS/MS2 heads stay fp32.
         import onnx
         nodes = [n.name for n in onnx.load(str(pre)).graph.node if n.op_type in ("MatMul", "Gemm")
-                 and (a.scope == "all" or n.name.startswith(("encoder_backbone", "public_residue")))]
+                 and (a.scope == "all" or n.name.startswith(("encoder_backbone", "public_residue")))
+                 and not (a.fp32_inputs and n.name in RAW_INPUT_LAYERS)]
         if a.mode == "dynamic":
             quantize_dynamic(str(pre), a.output, weight_type=QuantType.QInt8,
                              op_types_to_quantize=["MatMul", "Gemm"], nodes_to_quantize=nodes)
@@ -193,6 +205,8 @@ def main():
     q.add_argument("--mode", choices=["dynamic", "static"], default="dynamic")
     q.add_argument("--calib", help="expected_dir with calibration cases (static mode)")
     q.add_argument("--scope", choices=["backbone", "all"], default="backbone")
+    q.add_argument("--fp32-inputs", action="store_true",
+                   help="keep the layers reading raw featurizer values in fp32")
     c = sub.add_parser("check")
     c.add_argument("model")
     c.add_argument("expected")

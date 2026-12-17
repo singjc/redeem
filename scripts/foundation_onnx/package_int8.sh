@@ -37,7 +37,7 @@ trap 'rm -rf "$work"' EXIT
 
 cd "$tools"
 "$py" foundation_int8.py quantize "$fp32/model.onnx" "$dest/model.onnx" --mode static \
-  --calib "$work/calib" --scope "$scope" 2>/dev/null
+  --calib "$work/calib" --scope "$scope" --fp32-inputs 2>/dev/null
 "$py" foundation_int8.py rebase "$dest/model.onnx" "$fp32/expected" "$dest/expected" 2>/dev/null
 {
   echo "# Int8 (static QDQ, scope=$scope) vs candle fp32 on 160 random peptides (seed 7)."
@@ -60,7 +60,8 @@ size=$(du -m "$dest/model.onnx" | cut -f1)
 
 \`model.onnx\` here is a static int8 quantization (${size} MB) of the fp32 release
 \`$(basename "$fp32")\`: int8 per-channel weights and calibrated int8 activations on the
-MatMul/Gemm layers (scope \`$scope\`), everything else fp32. Inputs, outputs and the manifest are
+MatMul/Gemm layers (scope \`$scope\`) except the few that read raw featurizer values, everything
+else fp32. Inputs, outputs and the manifest are
 identical to the fp32 release; it is a drop-in replacement. Activation scales are fixed, so a
 peptide's prediction does not depend on its batch mates (padding to a longer batch can, rarely,
 shift it by one int8 step; see below).
