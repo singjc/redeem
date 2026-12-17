@@ -89,16 +89,21 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
             for fold in (0, 1):
                 fit = ii[(idx[ii] % 2) != fold]
                 app = ii[(idx[ii] % 2) == fold]
+                if len(fit) == 0:
+                    continue  # no opposite-parity record: calibration unavailable (NaN)
                 if len(fit) < 3 or np.var(x[fit]) < 1e-12:
-                    fit = ii  # tiny source: fit on all its records
+                    cal[app] = y[fit].mean()  # tiny source: constant from the other fold only
+                    continue
                 b = np.cov(x[fit], y[fit], ddof=0)[0, 1] / max(np.var(x[fit]), 1e-12)
                 a = y[fit].mean() - b * x[fit].mean()
                 cal[app] = a + b * x[app]
         for g, mask in [("all", np.ones(len(y), bool)), ("held-out", split == "held-out")]:
+            cm = mask & np.isfinite(cal)
             row = {"task": "rt", "model": m, "group": g, "n": int(mask.sum()),
+                   "n_cal": int(cm.sum()),
                    "mae_raw": float(np.mean(np.abs(x[mask] - y[mask]))) if m in harmonized else None,
-                   "mae_cal": float(np.nanmean(np.abs(cal[mask] - y[mask]))),
-                   "pearson_cal": float(np.corrcoef(cal[mask], y[mask])[0, 1])}
+                   "mae_cal": float(np.mean(np.abs(cal[cm] - y[cm]))) if cm.any() else None,
+                   "pearson_cal": float(np.corrcoef(cal[cm], y[cm])[0, 1]) if cm.sum() > 1 else None}
             results.append(row)
 
     # ---------- CCS ----------
@@ -151,7 +156,7 @@ def main(targets_path, meta_path, andes_dir, apd_path, *score_paths):
 
     print(f"common records: rt={len(rt_recs)}/{len(by_task['rt'])} ccs={len(ccs_recs)}/{len(by_task['ccs'])} "
           f"ms2={len(ms2_recs)}/{len(by_task['ms2'])}")
-    cols = ["task", "model", "group", "n", "mae_raw", "mae_cal", "pearson_cal", "mae", "median_rel_pct",
+    cols = ["task", "model", "group", "n", "n_cal", "mae_raw", "mae_cal", "pearson_cal", "mae", "median_rel_pct",
             "bias", "mean_cosine", "median_cosine"]
     print("\t".join(cols))
     for r in results:

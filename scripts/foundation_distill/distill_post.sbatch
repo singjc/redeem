@@ -17,12 +17,28 @@ D=$W/distill_v013
 RUNS=${RUNS:?}; AVG_EPOCHS=${AVG_EPOCHS:-38 39 40}
 AVG=$T/foundation_average_e0f962d
 FALLBACK=$T/foundation_context_fallback_a1dacfa
-SCORE=$T/foundation_f2_scorecard_a1dacfa
+# Slim students (pair_dim/pair_ff_dim) need a scorecard from a revision that reads those fields
+# (>= 058855b); a1dacfa and older fix the pair width at 128. SCORE overrides; otherwise the
+# scorecard is built once from the vendored SCORE_COMMIT source and reused.
+SCORE_COMMIT=${SCORE_COMMIT:-058855b}
+SCORE=${SCORE:-$D/foundation_f2_scorecard_$SCORE_COMMIT}
 TEACHER=$W/fallback/final92_avg48_50
 O=$D/post_$SLURM_JOB_ID; mkdir -p "$O"
-echo "host=$(hostname) job=$SLURM_JOB_ID runs=$RUNS epochs=$AVG_EPOCHS start=$(date -Is)"
+echo "host=$(hostname) job=$SLURM_JOB_ID runs=$RUNS epochs=$AVG_EPOCHS score=$SCORE start=$(date -Is)"
+if [ ! -x "$SCORE" ]; then
+  VENDORED=$D/redeem_src_${SCORE_COMMIT}_vendored.tar
+  test -s "$VENDORED" || { echo "BLOCKED: no $SCORE and no $VENDORED"; exit 2; }
+  S=$D/src_post_$SLURM_JOB_ID; mkdir -p "$S"; tar -xf "$VENDORED" -C "$S"
+  module load rust/1.92.0
+  export CARGO_HOME=$D/cargo_home_targets CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=$S/target CARGO_INCREMENTAL=0
+  (cd "$S" && cargo build --release --locked -p redeem-properties --example foundation_f2_scorecard) \
+    > "$O/score_build.log" 2>&1 || { tail -40 "$O/score_build.log"; exit 3; }
+  cp "$CARGO_TARGET_DIR/release/examples/foundation_f2_scorecard" "$SCORE.$SLURM_JOB_ID"
+  chmod 0755 "$SCORE.$SLURM_JOB_ID"; mv -f "$SCORE.$SLURM_JOB_ID" "$SCORE"
+fi
 SPECS=()
-# Teacher rows already exist in train/score_54512438 (same binary, cohort and modes).
+# Teacher rows exist in train/score_54512438 from the a1dacfa scorer; with a different scorer set
+# INCLUDE_TEACHER=1 so teacher and students are scored by the same binary.
 if [ "${INCLUDE_TEACHER:-0}" = 1 ]; then SPECS+=("teacher=$TEACHER"); fi
 for spec in $RUNS; do
   arm=${spec%%=*}; run=${spec#*=}

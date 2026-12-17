@@ -44,6 +44,10 @@ def main():
     fails = []
 
     def check(name, n, got_rt, got_ccs, got_ms2, rt, ccs, ms2, mode):
+        vals = (got_rt, got_ccs, got_ms2[:n - 1], rt, ccs, ms2[:n - 1])
+        if not all(np.all(np.isfinite(v)) for v in vals):
+            fails.append(f"{mode} {name} len={n} nonfinite prediction or reference")
+            return
         d = {"rt": abs(float(got_rt) - rt), "ccs": abs(float(got_ccs) - ccs),
              "ms2": float(np.max(np.abs(got_ms2[:n - 1] - ms2[:n - 1])))}
         for k, v in d.items():

@@ -56,10 +56,16 @@ def main():
         full = load_case(case, inputs)
         baseline = session.run(outputs, full)
         max_len = full["residue_mask"].shape[1]
+        residues = int(full["residue_mask"].sum())
         for length in map(int, args.lengths.split(",")):
-            if length < 2 or length > max_len: continue
+            # Crop padding only: a shorter crop drops real residues and changes the peptide.
+            if length < max(2, residues) or length > max_len: continue
             short = crop(full, length)
             got = session.run(outputs, short)
+            pairs = ((got[0], baseline[0]), (got[1], baseline[1]),
+                     (got[2][:, :length-1], baseline[2][:, :length-1]))
+            if not all(np.all(np.isfinite(g)) and np.all(np.isfinite(b)) for g, b in pairs):
+                raise SystemExit(f"{case.name} length={length}: nonfinite prediction")
             drt = float(np.max(np.abs(got[0] - baseline[0])))
             dccs = float(np.max(np.abs(got[1] - baseline[1])))
             dms2 = float(np.max(np.abs(got[2][:, :length-1] - baseline[2][:, :length-1])))

@@ -22,6 +22,8 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--vocab", type=int, default=2000)
     a = ap.parse_args()
+    if a.vocab < 3:
+        ap.error("--vocab must be at least 3 (unknown, untrained alias and one trained id)")
     r = random.Random(a.seed)
     lengths = [2, 7, 30, 63, 64] + [r.randint(2, 64) for _ in range(a.n - 5)]
     rows = ["case_id\tsequence\tmodifications\tcharge\tcharge_present\tprecursor_mz\t"
@@ -43,7 +45,7 @@ def main():
         mzp = 0.0 if r.random() < 0.1 else 1.0
         nce = r.uniform(20, 40)
         ncep = 0.0 if r.random() < 0.15 else 1.0
-        inst = r.choice([0, 1, a.vocab - 1, r.randint(2, a.vocab - 1), r.randint(2, 60)])
+        inst = r.choice([0, 1, a.vocab - 1, r.randint(2, a.vocab - 1), r.randint(2, min(60, a.vocab - 1))])
         # id 0 is the unknown context: set_context encodes it as absent.
         instp = 0.0 if inst == 0 or r.random() < 0.15 else 1.0
         inst = inst if instp else 0

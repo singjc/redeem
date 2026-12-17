@@ -36,7 +36,9 @@ mkdir -p "$dest"
 # Stress cases (160 random peptides, lengths 2..max) stay outside the asset.
 stress=$(mktemp -d)
 trap 'rm -rf "$stress"' EXIT
-"$py" "$repo/scripts/foundation_onnx/foundation_stress_cases.py" "$stress/cases.tsv"
+vocab=$("$py" -c 'import json, sys; print(json.load(open(sys.argv[1]))["instrument_vocabulary_size"])' \
+  "$dest/manifest.json")
+"$py" "$repo/scripts/foundation_onnx/foundation_stress_cases.py" "$stress/cases.tsv" --vocab "$vocab"
 "$examples/foundation_fixture_expected" "$ckpt" "$stress/cases.tsv" "$stress/expected" >/dev/null
 
 {
@@ -47,8 +49,8 @@ trap 'rm -rf "$stress"' EXIT
   "$py" "$repo/scripts/foundation_onnx/foundation_length_invariance.py" "$dest/model.onnx" \
     "$dest/expected" 2>/dev/null
   echo "# Stress parity: random peptides, length-bucketed batches padded to batch max"
-  (cd "$repo/scripts/foundation_onnx" && "$py" foundation_stress_parity.py "$dest/model.onnx" \
-    "$stress/expected" 2>/dev/null) || echo "STRESS_FAIL"
+  "$py" "$repo/scripts/foundation_onnx/foundation_stress_parity.py" "$dest/model.onnx" \
+    "$stress/expected" 2>/dev/null || echo "STRESS_FAIL"
 } | tee "$dest/PARITY.txt"
 ! grep -q STRESS_FAIL "$dest/PARITY.txt" || { echo "stress parity failed" >&2; exit 1; }
 

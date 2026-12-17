@@ -58,6 +58,10 @@ def cases(expected, inputs):
     return out
 
 
+def finite(*xs):
+    return all(np.all(np.isfinite(np.asarray(x, dtype=np.float64))) for x in xs)
+
+
 def batched(s, chunk):
     """Run `chunk` of (name, n, full, ref) as one batch padded to its longest member."""
     L = max(c[1] for c in chunk)
@@ -112,8 +116,12 @@ def check(a):
         rt_sd, ccs_sd = tn["rt"]["standard_deviation"], tn["ccs"]["standard_deviation"]
     alone = {c[0]: batched(s, [c])[0] for c in cs}
     fid = {"rt": [], "ccs": [], "ms2": []}
+    nonfinite = set()
     for name, n, _, (rt, ccs, ms2) in cs:
         g = alone[name]
+        if not finite(*g, rt, ccs, ms2[: n - 1]):
+            nonfinite.add(name)
+            continue
         fid["rt"].append(abs(g[0] - rt) * rt_sd)
         fid["ccs"].append(abs(g[1] - ccs) * ccs_sd)
         fid["ms2"].append(float(np.max(np.abs(g[2] - ms2[: n - 1]))))
@@ -132,22 +140,29 @@ def check(a):
         results += list(zip(chunk, batched(s, chunk)))
     for c, g in results:
         ref = alone[c[0]]
+        runs += 1
+        if not finite(*g, *ref):
+            nonfinite.add(c[0])
+            moved.add(c[0])
+            continue
         d = (abs(g[0] - ref[0]), abs(g[1] - ref[1]), float(np.max(np.abs(g[2] - ref[2]))))
         inv["rt"] = max(inv["rt"], d[0] * rt_sd)
         inv["ccs"] = max(inv["ccs"], d[1] * ccs_sd)
         inv["ms2"] = max(inv["ms2"], d[2])
-        runs += 1
         if max(d) > 1e-4:
             moved.add(c[0])
     unit = {"rt": "min", "ccs": "A2", "ms2": ""} if man.exists() else {"rt": "", "ccs": "", "ms2": ""}
     print(f"cases={len(cs)}")
     for k in ("rt", "ccs", "ms2"):
-        v = np.array(fid[k])
+        v = np.array(fid[k] or [np.nan])
         print(f"fidelity_vs_candle {k}: mean={v.mean():.3g} p95={np.percentile(v, 95):.3g} "
               f"max={v.max():.3g} {unit[k]}")
     frac = len(moved) / len(cs)
     print(f"padding_sensitivity peptides_moved={len(moved)}/{len(cs)} ({frac:.1%}) over {runs} runs, "
           "worst " + " ".join(f"{k}={inv[k]:.3g}{unit[k]}" for k in inv))
+    if nonfinite:
+        raise SystemExit(f"FAIL: nonfinite outputs for {len(nonfinite)} peptides: "
+                         + ", ".join(sorted(nonfinite)[:10]))
     if a.max_moved is not None and frac > a.max_moved:
         raise SystemExit(f"FAIL: {frac:.1%} of peptides move with padding (limit {a.max_moved:.1%})")
 

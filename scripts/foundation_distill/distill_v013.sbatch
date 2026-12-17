@@ -29,17 +29,20 @@ TEACHER=$W/averaged/final92_avg48_50
 SRC_CFG=$T/run_acq_short_54451065/foundation_train.json
 CORPUS=$T/prepared_run_acq_51262141.yaml
 RESUME_CKPT=; RESUME_EPOCH=
+# Effective epoch limit (smoke runs train one epoch) for the resume gate below.
+EPOCH_LIMIT=$EPOCHS; [ "$MODE" = smoke ] && EPOCH_LIMIT=1
 if [ -n "$RESUME_RUN" ]; then
   IFS=+ read -r -a RUNS <<< "$RESUME_RUN"
   for r in "${RUNS[@]}"; do
-    for c in "$r"/model/epoch_[0-9][0-9][0-9]; do
+    for c in "$r"/model/epoch_[0-9]*; do
+      [[ ${c##*_} =~ ^[0-9]+$ ]] || continue
       [ -s "$c/model.safetensors" ] && [ -s "$c/metadata.yaml" ] || continue
-      if [ -z "$RESUME_CKPT" ] || [ "${c##*_}" \> "${RESUME_CKPT##*_}" ]; then RESUME_CKPT=$c; fi
+      if [ -z "$RESUME_CKPT" ] || [ "$((10#${c##*_}))" -gt "$((10#${RESUME_CKPT##*_}))" ]; then RESUME_CKPT=$c; fi
     done
   done
   test -n "$RESUME_CKPT" || { echo "BLOCKED: no epoch checkpoint in $RESUME_RUN"; exit 2; }
   RESUME_EPOCH=$((10#${RESUME_CKPT##*_}))
-  if [ "$RESUME_EPOCH" -ge "$EPOCHS" ]; then echo "CHAIN_DONE epoch=$RESUME_EPOCH"; set +e; exit 0; fi
+  if [ "$RESUME_EPOCH" -ge "$EPOCH_LIMIT" ]; then echo "CHAIN_DONE epoch=$RESUME_EPOCH"; set +e; exit 0; fi
   echo "RESUME from=$RESUME_CKPT epoch=$RESUME_EPOCH"
 fi
 ROOT=/nfs/research/juan/singj/foundation_model

@@ -30,23 +30,24 @@ cp "$fp32/manifest.json" "$fp32/instrument_contexts.tsv" "$dest/"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-"$py" "$tools/foundation_stress_cases.py" "$work/calib.tsv" --n 256 --seed 11
+vocab=$("$py" -c 'import json, sys; print(json.load(open(sys.argv[1]))["instrument_vocabulary_size"])' \
+  "$dest/manifest.json")
+"$py" "$tools/foundation_stress_cases.py" "$work/calib.tsv" --n 256 --seed 11 --vocab "$vocab"
 "$fixture" "$ckpt" "$work/calib.tsv" "$work/calib" >/dev/null
-"$py" "$tools/foundation_stress_cases.py" "$work/stress.tsv"
+"$py" "$tools/foundation_stress_cases.py" "$work/stress.tsv" --vocab "$vocab"
 "$fixture" "$ckpt" "$work/stress.tsv" "$work/stress_candle" >/dev/null
 
-cd "$tools"
-"$py" foundation_int8.py quantize "$fp32/model.onnx" "$dest/model.onnx" --mode static \
+"$py" "$tools/foundation_int8.py" quantize "$fp32/model.onnx" "$dest/model.onnx" --mode static \
   --calib "$work/calib" --scope "$scope" --fp32-inputs 2>/dev/null
-"$py" foundation_int8.py rebase "$dest/model.onnx" "$fp32/expected" "$dest/expected" 2>/dev/null
+"$py" "$tools/foundation_int8.py" rebase "$dest/model.onnx" "$fp32/expected" "$dest/expected" 2>/dev/null
 {
   echo "# Int8 (static QDQ, scope=$scope) vs candle fp32 on 160 random peptides (seed 7)."
   echo "# fidelity: each peptide alone at its own length. padding_sensitivity: same peptides"
   echo "# alone at full length, length-bucketed and mixed-length, vs alone at own length."
-  "$py" foundation_int8.py check "$dest/model.onnx" "$work/stress_candle" --max-moved 0.02 \
+  "$py" "$tools/foundation_int8.py" check "$dest/model.onnx" "$work/stress_candle" --max-moved 0.02 \
     2>/dev/null || echo "INT8_FAIL"
   echo "# Fixture length invariance (expected/)"
-  "$py" foundation_length_invariance.py "$dest/model.onnx" "$dest/expected" 2>/dev/null \
+  "$py" "$tools/foundation_length_invariance.py" "$dest/model.onnx" "$dest/expected" 2>/dev/null \
     || echo "INT8_FAIL"
 } | tee "$dest/PARITY.txt"
 ! grep -q INT8_FAIL "$dest/PARITY.txt" || { echo "int8 gate failed" >&2; exit 1; }
