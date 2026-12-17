@@ -105,27 +105,46 @@ def check(a):
         fid["rt"].append(abs(g[0] - rt) * rt_sd)
         fid["ccs"].append(abs(g[1] - ccs) * ccs_sd)
         fid["ms2"].append(float(np.max(np.abs(g[2] - ms2[: n - 1]))))
+    # Padding sensitivity: each peptide alone at its own length is the reference; rerun it
+    # alone at full length, in length-bucketed batches and in one mixed-length batch. Static
+    # scales make batch mates irrelevant, but padding can move an fp32 value by ~1e-7 across a
+    # quantization boundary, flipping one int8 step for an occasional peptide.
     inv = {"rt": 0.0, "ccs": 0.0, "ms2": 0.0}
+    moved, runs = set(), 0
     order = sorted(cs, key=lambda c: c[1])
     groups = [order[i:i + a.batch] for i in range(0, len(order), a.batch)]
     groups.append(cs[:: max(1, len(cs) // a.batch)][: a.batch])  # one mixed-length batch
+    full = [(c, s.run(["rt", "ccs", "ms2"], c[2])) for c in cs]
+    results = [(c, (o[0][0, 0], o[1][0, 0], o[2][0, : c[1] - 1])) for c, o in full]
     for chunk in groups:
-        for c, g in zip(chunk, batched(s, chunk)):
-            ref = alone[c[0]]
-            inv["rt"] = max(inv["rt"], abs(g[0] - ref[0]) * rt_sd)
-            inv["ccs"] = max(inv["ccs"], abs(g[1] - ref[1]) * ccs_sd)
-            inv["ms2"] = max(inv["ms2"], float(np.max(np.abs(g[2] - ref[2]))))
+        results += list(zip(chunk, batched(s, chunk)))
+    for c, g in results:
+        ref = alone[c[0]]
+        d = (abs(g[0] - ref[0]), abs(g[1] - ref[1]), float(np.max(np.abs(g[2] - ref[2]))))
+        inv["rt"] = max(inv["rt"], d[0] * rt_sd)
+        inv["ccs"] = max(inv["ccs"], d[1] * ccs_sd)
+        inv["ms2"] = max(inv["ms2"], d[2])
+        runs += 1
+        if max(d) > 1e-4:
+            moved.add(c[0])
     unit = {"rt": "min", "ccs": "A2", "ms2": ""} if man.exists() else {"rt": "", "ccs": "", "ms2": ""}
     print(f"cases={len(cs)}")
     for k in ("rt", "ccs", "ms2"):
         v = np.array(fid[k])
         print(f"fidelity_vs_candle {k}: mean={v.mean():.3g} p95={np.percentile(v, 95):.3g} "
               f"max={v.max():.3g} {unit[k]}")
-    print("batch_invariance " + " ".join(f"{k}={inv[k]:.3g}{unit[k]}" for k in inv))
+    frac = len(moved) / len(cs)
+    print(f"padding_sensitivity peptides_moved={len(moved)}/{len(cs)} ({frac:.1%}) over {runs} runs, "
+          "worst " + " ".join(f"{k}={inv[k]:.3g}{unit[k]}" for k in inv))
+    if a.max_moved is not None and frac > a.max_moved:
+        raise SystemExit(f"FAIL: {frac:.1%} of peptides move with padding (limit {a.max_moved:.1%})")
 
 
 def rebase(a):
-    """Copy a candle fixture dir, replacing its outputs with this model's own (full-length) outputs.
+    """Copy a candle fixture dir, replacing its outputs with this model's own outputs.
+
+    RT, CCS and the valid MS2 cleavages come from each peptide alone at its own length (how
+    length-bucketing consumers run it); padded MS2 rows keep the full-length run's values.
 
     Downstream parity tests (OpenMS, Andes) then check that their featurization + ORT reproduce
     the int8 artifact exactly; fidelity to candle is reported separately by `check`.
@@ -138,7 +157,9 @@ def rebase(a):
     man = json.loads((Path(a.model).parent / "manifest.json").read_text())["target_normalization"]
     rows = {}
     for name, n, full, _ in cases(src, s.get_inputs()):
-        rt, ccs, ms2 = s.run(["rt", "ccs", "ms2"], full)
+        ms2 = s.run(["ms2"], full)[0]
+        rt, ccs, own = s.run(["rt", "ccs", "ms2"], crop(full, n))
+        ms2[0, : n - 1] = own[0]
         d = dst / name
         np.float32(rt[0, 0]).tofile(d / "rt_norm")
         np.float32(ccs[0, 0]).tofile(d / "ccs_norm")
@@ -176,6 +197,7 @@ def main():
     c.add_argument("model")
     c.add_argument("expected")
     c.add_argument("--batch", type=int, default=16)
+    c.add_argument("--max-moved", type=float, help="fail if more peptides move with padding")
     r = sub.add_parser("rebase")
     r.add_argument("model")
     r.add_argument("expected")
