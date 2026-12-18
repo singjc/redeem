@@ -19,8 +19,8 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 for arm in baseline ctx0 frag0 both0; do
   test ! -e "$RUN/$arm/model"
   echo "SMOKE_START arm=$arm $(date -Is)"
-  # Every arm has only two train batches and one validation batch. The input
-  # table itself contains 4093 transitions, not the original full corpus.
+  # Two curriculum cycles (ten stage updates) and one validation batch per arm.
+  # The table itself has 4093 transitions, not the original full corpus.
   timeout 100 singularity exec --nv \
     --bind "$ROOT:$ROOT,/gpfs/research/juan/singj/foundation_model:/gpfs/research/juan/singj/foundation_model,/nfs/research/juan/singj/foundation_acquisition_metadata_20261210:/nfs/research/juan/singj/foundation_acquisition_metadata_20261210,/gpfs/research/juan/singj/foundation_acquisition_metadata_20261210:/gpfs/research/juan/singj/foundation_acquisition_metadata_20261210,$B:/opt/redeem/bin/redeem:ro" \
     "$SIF" /opt/redeem/bin/redeem properties train "$RUN/$arm/foundation_train.json" \

@@ -29,6 +29,7 @@ class SmokePreparationTests(unittest.TestCase):
             "peptide": {"graph_hidden_dim": 128, "transformer_ff_dim": 1280},
             "specialists": {}, "inverse": {"model_dim": 320}},
             "inverse_weight": 0.5, "resume_from_epoch": 20,
+            "mobility_consensus_supervision": True,
             "holdout_accessions": ["PXD010012"]}}))
         return table, prepared, training
 
@@ -65,6 +66,7 @@ class SmokePreparationTests(unittest.TestCase):
                 self.assertEqual(f["model"]["peptide"]["transformer_ff_dim"], 640)
                 self.assertEqual(f["inverse_weight"], 0.5)
                 self.assertEqual(f["holdout_accessions"], [])
+                self.assertFalse(f["mobility_consensus_supervision"])
                 self.assertNotIn("resume_from_epoch", f)
                 self.assertEqual(f["max_train_batches_per_epoch"], 2)
                 self.assertEqual(f["max_validation_batches"], 1)

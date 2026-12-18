@@ -79,6 +79,10 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         if any(accession.lower() in identity for accession in f.get("holdout_accessions", [])):
             raise ValueError("refusing to smoke-train a protected holdout source")
         f["holdout_accessions"] = []
+        # The bounded source has MS2 labels, not measured mobility targets.
+        # Keep the curriculum and inverse stage, but do not request a fitted
+        # mobility-consensus stage from an empty eligible label set.
+        f["mobility_consensus_supervision"] = False
         f.pop("resume_from_epoch", None)
         teacher_model = copy.deepcopy(f["model"])
         p = f["model"]["peptide"]
@@ -103,7 +107,9 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         arm.mkdir()
         (arm / "foundation_train.json").write_text(json.dumps(cfg, indent=2) + "\n")
     stats.update(variants=VARIANTS, max_train_batches=train_batches,
-                 output_dir=str(output), purpose="pipeline smoke only, not an accuracy benchmark")
+                 output_dir=str(output),
+                 train_limit_unit="curriculum cycles (five stage updates each) for research_curriculum, batches otherwise",
+                 purpose="pipeline smoke only, not an accuracy benchmark")
     (output / "preparation.json").write_text(json.dumps(stats, indent=2) + "\n")
     return stats
 
