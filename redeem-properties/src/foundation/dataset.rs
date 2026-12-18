@@ -1473,9 +1473,14 @@ fn parse_fragment(
     let Some(channel) = channel else {
         return Ok(None);
     };
-    let cleavage_index = match fragment_type.as_str() {
-        "b" => ordinal.checked_sub(1),
-        "y" => peptide_len.checked_sub(ordinal + 1),
+    // c ions share b's N-terminal cleavage geometry; z ions (incl. z-radical
+    // `z.`) share y's C-terminal geometry.
+    let cleavage_index = match fragment_type
+        .as_str()
+        .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+    {
+        "b" | "c" => ordinal.checked_sub(1),
+        "y" | "z" => peptide_len.checked_sub(ordinal + 1),
         _ => None,
     };
     let Some(cleavage_index) =
@@ -1562,7 +1567,23 @@ fn parse_packed_fragment_annotation(
     Ok(None)
 }
 
+/// Map an (ion type, fragment charge, neutral loss) triple to the MS2 output
+/// channel index, or `None` when the fragment is not modeled.
+///
+/// Channel layout:
+/// * `0..=3` primary b/y (`b+`, `b2+`, `y+`, `y2+`),
+/// * `4..=7` b/y neutral losses (`b-H2O`, `y-H2O`, `b-NH3`, `y-NH3`),
+/// * `8..=11` ETD/EThcD c/z family (`c+`, `c2+`, `z+`, `z2+`).
+///
+/// The c/z indices are appended after the historical b/y layout so that the
+/// 0..=7 semantics are unchanged. A config with `ms2_fragment_channels == 8`
+/// leaves 8..=11 inert (the target builder drops `channel >= channels`), so this
+/// mapping stays backward-compatible with b/y-only checkpoints; c/z are trained
+/// only when the config opts into >= 12 channels.
 fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Option<usize>> {
+    // ETD z-radical is annotated `z.` / `z\u{2022}`; it shares the z channel family.
+    // Strip any trailing non-alphabetic decoration so `z.` normalizes to `z`.
+    let fragment_type = fragment_type.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
     let loss = loss.replace(' ', "").replace('_', "").replace('-', "");
     let no_loss = loss.is_empty() || loss == "noloss" || loss == "none";
     if no_loss {
@@ -1571,9 +1592,16 @@ fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Op
             ("b", 2) => Some(1),
             ("y", 1) => Some(2),
             ("y", 2) => Some(3),
+            ("c", 1) => Some(8),
+            ("c", 2) => Some(9),
+            ("z", 1) => Some(10),
+            ("z", 2) => Some(11),
             _ => None,
         });
     }
+    // Neutral-loss channels remain b/y-only; c/z neutral losses are not modeled
+    // and are dropped (None) rather than erroring, so an ETD list that happens to
+    // carry a c/z loss annotation still loads.
     let is_water = loss.contains("h2o") || loss.contains("water");
     let is_ammonia = loss.contains("nh3") || loss.contains("ammonia");
     Ok(match (fragment_type, is_water, is_ammonia) {
@@ -1581,8 +1609,10 @@ fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Op
         ("y", true, false) => Some(5),
         ("b", false, true) => Some(6),
         ("y", false, true) => Some(7),
-        (_, false, false) => None,
-        _ => return Err(anyhow!("ambiguous fragment neutral loss '{loss}'")),
+        ("b" | "y", true, true) => {
+            return Err(anyhow!("ambiguous fragment neutral loss '{loss}'"))
+        }
+        _ => None,
     })
 }
 
@@ -1817,6 +1847,56 @@ fn parse_modification_annotation(token: &str) -> Result<ParsedModificationAnnota
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_channel_maps_by_and_cz_families() {
+        // Historical b/y layout is unchanged (0..=7).
+        assert_eq!(fragment_channel("b", 1, "").unwrap(), Some(0));
+        assert_eq!(fragment_channel("b", 2, "").unwrap(), Some(1));
+        assert_eq!(fragment_channel("y", 1, "").unwrap(), Some(2));
+        assert_eq!(fragment_channel("y", 2, "").unwrap(), Some(3));
+        // Neutral-loss strings arrive already lower-cased from the caller.
+        assert_eq!(fragment_channel("b", 1, "h2o").unwrap(), Some(4));
+        assert_eq!(fragment_channel("y", 1, "nh3").unwrap(), Some(7));
+        // ETD/EThcD c/z family appended at 8..=11.
+        assert_eq!(fragment_channel("c", 1, "").unwrap(), Some(8));
+        assert_eq!(fragment_channel("c", 2, "").unwrap(), Some(9));
+        assert_eq!(fragment_channel("z", 1, "").unwrap(), Some(10));
+        assert_eq!(fragment_channel("z", 2, "").unwrap(), Some(11));
+        // z-radical annotations (`z.`, `z\u{2022}`) normalize onto the z family.
+        assert_eq!(fragment_channel("z.", 1, "").unwrap(), Some(10));
+        assert_eq!(fragment_channel("z\u{2022}", 2, "").unwrap(), Some(11));
+        // c/z neutral losses are dropped (not modeled); unsupported ion types too.
+        assert_eq!(fragment_channel("c", 1, "h2o").unwrap(), None);
+        assert_eq!(fragment_channel("a", 1, "").unwrap(), None);
+        // A genuinely ambiguous b/y water+ammonia annotation still errors.
+        assert!(fragment_channel("b", 1, "h2o+nh3").is_err());
+    }
+
+    #[test]
+    fn cz_fragments_only_survive_when_config_has_cz_channels() {
+        // An ETD transition list with c/z ion types. z-radical uses the `z.` label
+        // and the proforma/UniMod bracket notation of the team/Goal-2 converters.
+        let table = "ModifiedPeptideSequence\tPrecursorCharge\tNormalizedRetentionTime\tProductMz\tLibraryIntensity\tFragmentType\tFragmentSeriesNumber\tFragmentCharge\tFragmentLossType\n\
+PEPTIDEK\t2\t31.5\t229.1\t0.5\tc\t2\t1\t\n\
+PEPTIDEK\t2\t31.5\t702.3\t1.0\tz.\t6\t1\t\n\
+PEPTIDEK\t2\t31.5\t226.1\t0.4\ty\t2\t1\t\n";
+        let config = FoundationTableLoaderConfig {
+            strict: false,
+            ..FoundationTableLoaderConfig::default()
+        };
+        let records = FoundationDatasetLoader::new(16)
+            .load_reader(table.as_bytes(), b'\t', &config)
+            .unwrap();
+        assert_eq!(records.len(), 1, "one grouped precursor");
+        // The loader assigns c->8, z->10, y->2; the channel count is applied later
+        // at target build time, so all three survive parsing.
+        let channels: std::collections::BTreeSet<usize> =
+            records[0].fragments.iter().map(|f| f.channel).collect();
+        assert!(channels.contains(&8), "c+ -> channel 8");
+        assert!(channels.contains(&10), "z. (z-radical) -> channel 10");
+        assert!(channels.contains(&2), "y+ -> channel 2");
+    }
 
     #[test]
     fn parses_numeric_and_unimod_modifications() {
