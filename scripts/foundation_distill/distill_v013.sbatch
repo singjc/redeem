@@ -90,9 +90,9 @@ if slim:
     p["graph_hidden_dim"] = p["graph_hidden_dim"] // 2
     p["transformer_ff_dim"] = p["transformer_ff_dim"] // 2
 p["graph_layers"] = 2
-# MS2-head ablation knobs: dropping either transformer stack is a measured ~10% forward
-# speedup each (~20% for both) on l2p32s; keep only variants that hold MS2 cosine parity.
-# Defaults reproduce the released 1/1 shape, so unset env == prior behavior.
+# MS2-head ablation knobs. Removing these blocks accounts for ~10% of profiled
+# kernel time each on l2p32s. Actual wall-clock gain and trained fidelity must be
+# measured separately. Defaults reproduce the released 1/1 shape.
 ms2_ctx_layers = int(os.environ.get("MS2_CTX_LAYERS", "1"))
 ms2_frag_layers = int(os.environ.get("MS2_FRAG_LAYERS", "1"))
 m["specialists"].update(

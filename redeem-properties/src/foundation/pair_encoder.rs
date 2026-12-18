@@ -2321,6 +2321,62 @@ mod tests {
     }
 
     #[test]
+    fn ms2_layer_ablations_support_joint_forward_and_backward() -> Result<()> {
+        let device = Device::Cpu;
+        let config = smoke_config();
+        let batch = PeptideGraphFeaturizer::new(config.clone())?.featurize(
+            &[
+                PeptidoformInput::unmodified("PEPTIDEK"),
+                PeptidoformInput::unmodified("ACDK"),
+            ],
+            &device,
+        )?;
+        let context = PrecursorContextBatch::unknown(2, &device)?;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        // Disable the initially-zero residual gate so this test exercises the
+        // specialist itself, rather than passing by returning the base MS2 head.
+        let specialists = FoundationSpecialistConfig {
+            ms2_residual_blend: false,
+            ms2_context_layers: 1,
+            ms2_fragment_layers: 1,
+            ..FoundationSpecialistConfig::default()
+        };
+        let baseline = PairTaskPeptideModel::new(
+            config.clone(), specialists.clone(), false, vb.clone(),
+        )?.forward_t(&batch, &context, false)?;
+        for (context_layers, fragment_layers) in [(0, 1), (1, 0), (0, 0)] {
+            let model = PairTaskPeptideModel::new(
+                config.clone(),
+                FoundationSpecialistConfig {
+                    ms2_context_layers: context_layers,
+                    ms2_fragment_layers: fragment_layers,
+                    ..specialists.clone()
+                },
+                false,
+                vb.clone(),
+            )?;
+            let output = model.forward_t(&batch, &context, false)?;
+            assert_eq!(output.ms2.dims(), baseline.ms2.dims());
+            for (actual, expected) in [(&output.rt, &baseline.rt), (&output.ccs, &baseline.ccs)] {
+                assert!((actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()? < 1e-6);
+            }
+            let intensities = output.ms2.to_vec3::<f32>()?;
+            assert!(intensities.iter().flatten().flatten().all(|x| x.is_finite() && *x >= 0.0));
+            // The second peptide has four residues, so only three cleavages
+            // may be nonzero even when neither transformer applies its mask.
+            assert!(intensities[1][3..].iter().flatten().all(|x| *x == 0.0));
+            let gradients = output.ms2.sum_all()?.backward()?;
+            let variables = varmap.data().lock().unwrap();
+            let projection = variables.get("specialists.ms2.fragment_projection.weight")
+                .expect("fragment projection remains in every ablation");
+            let gradient = gradients.get(projection).expect("MS2 projection receives gradients");
+            assert!(gradient.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fragment_token_specialist_matches_pair_ms2_head_at_initialization() -> Result<()> {
         let device = Device::Cpu;
         let mut config = smoke_config();
