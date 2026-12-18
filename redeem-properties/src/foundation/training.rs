@@ -196,6 +196,10 @@ pub struct FoundationTrainingConfig {
     pub generation_evaluation_records: usize,
     pub forward_loss_weights: FoundationLossWeights,
     pub ms2_loss: FoundationMs2LossConfig,
+    /// Optional checkpoint directory whose validated target-normalization statistics are frozen for this run.
+    /// `None` preserves historical TRAIN-only fitting.
+    #[serde(default)]
+    pub normalization_checkpoint: Option<PathBuf>,
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
@@ -280,6 +284,7 @@ impl Default for FoundationTrainingConfig {
                 pearson_weight: 0.25,
                 cosine_epsilon: 1.0e-8,
             },
+            normalization_checkpoint: None,
             teacher_checkpoint: None,
             teacher_initialization_checkpoint: None,
             teacher_model: None,
@@ -652,6 +657,49 @@ pub struct FoundationEvaluationMetrics {
     pub generation_mean_length: Option<f64>,
 }
 
+fn resolve_target_normalization(
+    checkpoint: Option<&Path>,
+    records: &[FoundationTrainingRecord],
+    train_indices: &[usize],
+    rt_objective: RetentionTimeObjective,
+) -> Result<FoundationTargetNormalizationConfig> {
+    if let Some(checkpoint) = checkpoint {
+        let metadata_path = checkpoint.join("metadata.yaml");
+        let metadata: FoundationCheckpointMetadata = serde_yaml::from_str(
+            &fs::read_to_string(&metadata_path)
+                .with_context(|| format!("read normalization checkpoint metadata {}", metadata_path.display()))?,
+        )
+        .with_context(|| format!("parse normalization checkpoint metadata {}", metadata_path.display()))?;
+        metadata.target_normalization.validate().map_err(anyhow::Error::msg)?;
+        if metadata.model.rt_objective != rt_objective {
+            anyhow::bail!(
+                "normalization checkpoint RT objective {:?} does not match training objective {:?}",
+                metadata.model.rt_objective,
+                rt_objective
+            );
+        }
+        eprintln!(
+            "foundation_target_normalization source=checkpoint:{} rt_objective={:?}",
+            metadata_path.display(), rt_objective
+        );
+        return Ok(metadata.target_normalization);
+    }
+
+    let mut normalization = FoundationTargetNormalizationConfig {
+        rt: FoundationRegressionNormalization {
+            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+            ..FoundationRegressionNormalization::default()
+        },
+        ccs: FoundationRegressionNormalization {
+            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+            ..FoundationRegressionNormalization::default()
+        },
+    };
+    normalization.resolve_from_training_partition(records, train_indices, rt_objective)?;
+    eprintln!("foundation_target_normalization source=train_partition rt_objective={rt_objective:?}");
+    Ok(normalization)
+}
+
 struct BatchLoss {
     total: Tensor,
     scalars: BatchLossScalars,
@@ -834,18 +882,13 @@ pub fn train_foundation_model(
         }
     }
 
-    let mut normalization = FoundationTargetNormalizationConfig {
-        rt: FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
-        },
-        ccs: FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
-        },
-    };
     let rt_objective = training.model.rt_objective;
-    normalization.resolve_from_training_partition(&corpus.records, &train_indices, rt_objective)?;
+    let normalization = resolve_target_normalization(
+        training.normalization_checkpoint.as_deref(),
+        &corpus.records,
+        &train_indices,
+        rt_objective,
+    )?;
 
     let mut model_config = training.model.clone();
     apply_corpus_instrument_vocabulary(&mut model_config.peptide, &source.corpus, &corpus);
