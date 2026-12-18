@@ -90,9 +90,11 @@ def main():
     ap.add_argument("model", type=pathlib.Path); ap.add_argument("expected", type=pathlib.Path); ap.add_argument("--out-dir", type=pathlib.Path, required=True)
     ap.add_argument("--threads", default="1,4"); ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--case", default=None, help="one fixture directory name; avoids mixed-shape session reuse")
-    a = ap.parse_args(); a.out_dir.mkdir(parents=True, exist_ok=True)
+    a = ap.parse_args()
+    if a.reps < 1 or any(int(x) < 1 for x in a.threads.split(",")):
+        ap.error("reps and thread counts must be positive")
+    a.out_dir.mkdir(parents=True, exist_ok=False)
     source = onnx.load(str(a.model), load_external_data=True)
-    specs = {"ctx0": "specialist_context.transformer_", "frag0": "fragment_transformer_", "both0": None}
     # Resolve actual prefixes fail-closed from graph names.
     toks = {"ctx0": "ms2_context_transformer_0", "frag0": "fragment_transformer_0"}
     artifacts = {"baseline": a.model}
@@ -101,7 +103,7 @@ def main():
         m, info = bypass(source, tok); p=a.out_dir/(name+".onnx"); onnx.save(m,str(p)); report["artifacts"][name]=info; artifacts[name]=p
     m, i1 = bypass(source, toks["ctx0"]); m, i2 = bypass(m, toks["frag0"]); p=a.out_dir/"both0.onnx"; onnx.save(m,str(p)); report["artifacts"]["both0"]={"ctx":i1,"frag":i2}; artifacts["both0"]=p
     # largest named MS2 Gemm initializer shape report
-    gs=[n for n in source.graph.node if n.name=="ms2_composed.gemm_64"]
+    gs=[n for n in source.graph.node if "heads.ms2.hidden.weight" in n.input]
     report["ms2_composed.gemm_64"] = {"found":bool(gs), "inputs":list(gs[0].input) if gs else []}
     init={x.name:numpy_helper.to_array(x).shape for x in source.graph.initializer}
     if gs: report["ms2_composed.gemm_64"]["initializer_shapes"]={x:init.get(x) for x in gs[0].input[1:]}
@@ -109,23 +111,24 @@ def main():
     if a.case:
         cases=[x for x in cases if x.name == a.case]
         if not cases: raise SystemExit(f"unknown fixture case: {a.case}")
+    else:
+        # A fixture benchmark is deliberately a single repeated input, not a
+        # silently filtered mixed-shape cohort. Any inference error must surface.
+        cases=cases[:1]
+    if not cases: raise SystemExit("no fixture cases found")
+    report["fixture_cases"]=[c.name for c in cases]
+    report["runtime"]={"onnxruntime":ort.__version__, "optimization":"ORT_ENABLE_ALL"}
     for th in [int(x) for x in a.threads.split(",")]:
-        ss={}; feeds={}; base={}; report["threads"][str(th)]={}
+        base={}; report["threads"][str(th)]={}
         order=["baseline"]+[x for x in artifacts if x!="baseline"]
         for name in order:
             p=artifacts[name]; so=ort.SessionOptions(); so.intra_op_num_threads=th; so.inter_op_num_threads=1; so.log_severity_level=3
+            so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             s=ort.InferenceSession(str(p),so,providers=["CPUExecutionProvider"]); feed=[load_case(c,s.get_inputs()) for c in cases]
-            if name=="baseline" and not a.case:
-                valid=[]
-                for c,f in zip(cases,feed):
-                    try: s.run(None,f); valid.append((c,f))
-                    except Exception: pass
-                cases=[c for c,_ in valid][:1]
-                if not cases: raise RuntimeError("no fixture case executes successfully on baseline")
-                report["fixture_cases"]=[c.name for c in cases]; feed=[load_case(c,s.get_inputs()) for c in cases]
-            elif name=="baseline":
-                report["fixture_cases"]=[c.name for c in cases]
-            outs=[o.name for o in s.get_outputs()]; vals=[s.run(outs,f) for f in feed]; base[name]=vals
+            outs=["rt","ccs","ms2"]
+            if not set(outs).issubset({o.name for o in s.get_outputs()}):
+                raise ValueError("model must provide RT, CCS, and MS2 together")
+            vals=[s.run(outs,f) for f in feed]; base[name]=vals
             s.run(outs,feed[0]); t=[]
             for _ in range(a.reps):
                 t0=time.perf_counter(); [s.run(outs,f) for f in feed]; t.append(time.perf_counter()-t0)
@@ -135,8 +138,6 @@ def main():
             ds=[]
             for bv,av in zip(base["baseline"],base[name]): ds.append({k:metrics(bv[j],av[j]) for j,k in enumerate(["rt","ccs","ms2"])})
             report["threads"][str(th)][name]["fixture_vs_baseline"]={k:{q:float(np.mean([d[k][q] for d in ds])) for q in ["cosine","mae","max_abs"]} for k in ["rt","ccs","ms2"]}
-        continue
-        # legacy concurrent-session benchmark retained below for reference
     (a.out_dir/"report.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps(report,indent=2))
 if __name__ == "__main__": main()

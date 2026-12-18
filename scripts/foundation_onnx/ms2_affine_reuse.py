@@ -34,12 +34,18 @@ def _validate(m):
     gemm = gs[0]; at = _attrs(gemm)
     if gemm.op_type != "Gemm" or at.get("transB") != 1 or len(gemm.input) != 3:
         raise ValueError("target is not the expected 3-input transB=1 Gemm")
+    if at.get("transA", 0) != 0 or at.get("alpha", 1.0) != 1.0 or at.get("beta", 1.0) != 1.0:
+        raise ValueError("target Gemm has unsupported transpose or scaling attributes")
     if gemm.input[1] != WEIGHT or gemm.input[2] != BIAS:
         raise ValueError(f"unexpected Gemm initializers: {list(gemm.input)}")
     if init.get(WEIGHT, np.empty(0)).shape != (640, 960) or init.get(BIAS, np.empty(0)).shape != (640,):
         raise ValueError("unexpected MS2 hidden initializer shapes")
+    if any(init[x].dtype != np.float32 for x in (WEIGHT, BIAS)):
+        raise ValueError("MS2 projection must use float32 weights and bias")
     reshape = prod.get(gemm.input[0]);
     if not reshape or reshape.op_type != "Reshape": raise ValueError("Gemm input is not Reshape")
+    if len(reshape.input) != 2 or not np.array_equal(init.get(reshape.input[1]), [-1, 960]):
+        raise ValueError("Gemm input must flatten complete 960-wide feature rows")
     concat = prod.get(reshape.input[0]);
     if not concat or concat.op_type != "Concat" or len(concat.input) != 3 or _attrs(concat).get("axis") != 2:
         raise ValueError("Gemm input is not the expected 3-way axis-2 Concat")
@@ -49,8 +55,26 @@ def _validate(m):
     task_node = prod.get(task)
     if not task_node or task_node.op_type not in {"Unsqueeze", "Squeeze", "Identity"}:
         raise ValueError("task Expand source is not a recognizable unexpanded task tensor")
-    if len(concat.input) != 3: raise ValueError("Concat must have exactly 3 inputs")
     left, right = concat.input[:2]
+    inferred = onnx.shape_inference.infer_shapes(m, strict_mode=True, data_prop=True)
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+              for v in list(inferred.graph.input) + list(inferred.graph.value_info)}
+    def hidden_shape(name):
+        shape = shapes.get(name, [])
+        if len(shape) == 3 and shape[-1] == 320:
+            return shape
+        # Dynamic Slice ends can obscure all inferred dimensions. A slice
+        # exclusively along the sequence axis still preserves hidden width.
+        node = prod.get(name)
+        if node and node.op_type == "Slice" and len(node.input) >= 4:
+            if np.array_equal(init.get(node.input[3]), [1]):
+                return hidden_shape(node.input[0])
+        raise ValueError(f"cannot prove a rank-3, 320-wide feature tensor: {name}")
+    hidden_shape(left)
+    hidden_shape(right)
+    task_shape = hidden_shape(task)
+    if task_shape[1] != 1:
+        raise ValueError("unexpanded task must have a singleton cleavage axis")
     return gemm, reshape, concat, task_broadcast, task, left, right
 
 def transform(source):
@@ -60,7 +84,11 @@ def transform(source):
     weight = _init_map(m.graph)[WEIGHT]; bias = _init_map(m.graph)[BIAS]
     prefix = "ms2_affine_reuse"
     wlr, wt = weight[:, :640], weight[:, 640:]
-    names = {x.name for x in m.graph.initializer}
+    names = ({x.name for x in m.graph.initializer}
+             | {x.name for x in m.graph.input}
+             | {x for n in nodes for x in n.output})
+    if any(x.startswith(prefix) for x in names):
+        raise ValueError("affine reuse tensor names already exist")
     def unique(x):
         y=x
         while y in names: y += "_1"
@@ -78,26 +106,24 @@ def transform(source):
         helper.make_node("Add", [summed, bias_n], [flat], name=prefix+".add_bias"),
         helper.make_node("Reshape", [flat, flat_shape], [gemm.output[0]], name=prefix+".reshape"),
     ]
-    remove={gemm.name, reshape.name, concat.name}
-    kept=[n for n in nodes if n.name not in remove]
-    idx=min(i for i,n in enumerate(kept) if n.name==expand.name) if expand.name in {n.name for n in kept} else len(kept)
-    kept[idx:idx]=new
+    idx = nodes.index(gemm)
+    rewritten = nodes[:idx] + new + nodes[idx+1:]
+    # Preserve concat/reshape if another branch still consumes them, otherwise
+    # remove them and all other dead nodes by graph-output reachability.
+    needed = {x.name for x in m.graph.output}
+    kept = []
+    for node in reversed(rewritten):
+        if any(x in needed for x in node.output):
+            kept.append(node)
+            needed.update(x for x in node.input if x)
+    kept.reverse()
     m.graph.ClearField("node"); m.graph.node.extend(kept)
     m.graph.ClearField("value_info")
-    # Prune dead initializers while retaining all graph-reachable constants.
-    needed={x.name for x in m.graph.output}
-    changed=True
-    while changed:
-        changed=False
-        for n in reversed(m.graph.node):
-            if any(o in needed for o in n.output):
-                for x in n.input:
-                    if x and x not in needed: needed.add(x); changed=True
     used={x for n in m.graph.node for x in n.input} | {x.name for x in m.graph.input}
     all_init={x.name:x for x in list(source.graph.initializer)+list(m.graph.initializer)}
-    m.graph.ClearField("initializer"); m.graph.initializer.extend([x for x in all_init.values() if x.name in used or x.name in {wlr_n,wt_n,bias_n,flat_shape}])
+    m.graph.ClearField("initializer"); m.graph.initializer.extend([x for x in all_init.values() if x.name in used])
     onnx.checker.check_model(m)
-    return m, {"target":TARGET,"variant":"base_only","left":left,"right":right,"task_unexpanded":task,"weight_shape":list(weight.shape),"split_shapes":{"wlr":list(wlr.shape),"wt":list(wt.shape)},"removed_nodes":3}
+    return m, {"target":TARGET,"variant":"base_only","left":left,"right":right,"task_unexpanded":task,"weight_shape":list(weight.shape),"split_shapes":{"wlr":list(wlr.shape),"wt":list(wt.shape)},"original_nodes":len(nodes),"rewritten_nodes":len(kept)}
 
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("model",type=pathlib.Path); ap.add_argument("--out-dir",type=pathlib.Path,required=True)

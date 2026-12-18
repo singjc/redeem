@@ -1,32 +1,57 @@
 # MS2 structural ablation experiment
 
-Date: 2026-12-18. This is an **untrained structural ablation**, not a trained reduced model.
+Date: 2026-12-18. These are **untrained structural ablations**, not accuracy-preserving optimized models.
 
-Harness: `scripts/foundation_onnx/ms2_ablation.py`
+## Scope and implementation
 
-It loads the source ONNX read-only, bypasses the complete `ms2_context_transformer_0` and `fragment_transformer_0` blocks, prunes nodes no longer reachable from the original graph outputs, and preserves all original graph input/output names. It fails closed when a block does not have one unambiguous primary hidden input and one externally consumed output. It emits `ctx0.onnx`, `frag0.onnx`, `both0.onnx`, and `report.json` under the requested output directory.
+`scripts/foundation_onnx/ms2_ablation.py` reads the source ONNX without modifying it, bypasses a complete context transformer (`ctx0`), fragment transformer (`frag0`), or both (`both0`), then prunes unreachable work. All original graph inputs and the joint `rt`, `ccs`, `ms2` outputs remain. The native inverse architecture is untouched. Bypass discovery fails closed on ambiguous primary inputs or externally consumed outputs. Intermediate `value_info` is removed to prevent stale symbolic dimensions from breaking ORT buffer planning. Missing fixtures and inference failures are errors, not silently excluded cases.
 
-## Local run
+Source: `redeem-foundation-v0.1.3-distill-l2p32s-onnx/model.onnx`, ONNX 1.23.2, ORT 1.32.0 CPU, `ORT_ENABLE_ALL`. This checkpoint has two shared trunk layers, pair dimension 32, model width 320, one context transformer and one fragment transformer.
 
-Source: `/home/singjc/.jcode/scratch/slim_release/redeem-foundation-v0.1.3-distill-l2p32s-onnx/model.onnx`
+## Actual precursor cohort
 
-Fixtures: source `expected/` directory. ORT 1.32.0, ONNX 1.23.2, CPU.
+The Andes integration runner consumed **11,647 precursor records**, batch size 32 with length buckets, one worker and one intra-op thread. RT, CCS and MS2 were requested together in each forward call. The input TSV also has a completion footer, which is not a precursor. The runner exports the first four MS2 channels, so the following cohort metrics are explicitly limited to those channels.
 
-The harness successfully emitted all three reduced artifacts and ONNX checker accepted them. The timing run was blocked by the source model's fixed-shape metadata when the fixture cohort contains both 63- and 64-residue cases. ORT reports a buffer shape mismatch in the existing CCS transformer (`{1,63,320} != {1,64,320}`), including on the baseline session. Therefore no runtime or fidelity number is claimed. This is a fixture/runtime compatibility limitation, not evidence that the bypass is bit-identical or that it speeds up inference.
+| Model | Mean MS2 cosine vs original | 5th percentile cosine | Mean cosine vs observed labels, n=4,552 | Max RT / CCS change |
+|---|---:|---:|---:|---:|
+| Original | 1.000000 | 1.000000 | 0.897674 | 0 / 0 |
+| ctx0 | 0.641374 | 0.442504 | 0.657685 | 0 / 0 |
+| frag0 | 0.655079 | 0.408493 | 0.585834 | 0 / 0 |
+| both0 | 0.438362 | 0.179167 | 0.416185 | 0 / 0 |
 
-The corrected run completed on the compatible `canonical_residue_mods` fixture using separate sequential ORT sessions per artifact. Warmed repeated median wall-clock, excluding session load:
+These observed-label scores are not the teacher-vector agreement metric reported in earlier student comparisons. Both comparisons above reject every untrained layer-removal candidate. Retraining or distillation is required before any accuracy claim.
 
-| threads | baseline | ctx0 | frag0 | both0 |
+### Wall-clock timings, seconds for the complete cohort
+
+| Run / order | Original | ctx0 | frag0 | both0 |
+|---|---:|---:|---:|---:|
+| Initial baseline, before metadata correction | 26.174 | failed | not run | not run |
+| Corrected, ctx0 then frag0 then both0 | not run | 23.355 | 24.461 | 28.766 |
+| Repeat, both0 then frag0 then ctx0 then original | 38.727 | 35.349 | 39.759 | 25.040 |
+
+Host/runtime drift is substantial. The first baseline and corrected variants were separate invocations. **Do not infer a reliable speedup from these comparisons**, or convert percentages of profiled node time into guaranteed end-to-end gains. In particular, neither a 20% overall gain nor a deployable faster checkpoint has been established.
+
+Artifacts and raw predictions: `/home/singjc/.jcode/scratch/cmp/ms2_head_cohort_20261218/`. `fidelity.json` contains row-aligned calculations. Input: `/home/singjc/.jcode/scratch/cmp/post_56894730_meta.tsv`. Label reference: `/home/singjc/.jcode/scratch/cmp/targets.tsv`. The integration test binary is `andes-foundation-dynlen/target/release/deps/cohort_compare-7fda0466345e4370`, test `cohort_predict_and_time`, `COHORT_SINGLE=1 COHORT_BATCH=32`.
+
+## Single-fixture timing, not a cohort estimate
+
+On `expected/canonical_residue_mods`, sequential artifact sessions produced these warmed medians:
+
+| Threads | Original | ctx0 | frag0 | both0 |
 |---:|---:|---:|---:|---:|
 | 1 | 12.736 ms | 11.599 ms | 11.505 ms | 10.367 ms |
 | 4 | 5.923 ms | 5.757 ms | 5.883 ms | 6.588 ms |
 
-These are fixture-only measurements, not full-cohort claims. Relative to baseline, RT and CCS were exactly unchanged on this fixture. MS2 flattened fidelity was:
+MS2 flattened cosines on this one fixture were 0.882388, 0.730056, and 0.433395. RT and CCS were unchanged. This fixture is not representative of the complete cohort's fidelity loss. The earlier mixed-shape error was resolved by removing stale intermediate shape annotations, not by discarding failing records.
 
-- `ctx0`: cosine 0.882388, MAE 0.002805, max absolute error 0.393090
-- `frag0`: cosine 0.730056, MAE 0.004614, max absolute error 0.419848
-- `both0`: cosine 0.433395, MAE 0.006178, max absolute error 0.658339
+## Projection identity and next experiment
 
-The source node named `ms2_composed.gemm_64` was not present. The largest matching MS2 hidden projection is represented by inputs `ms2_composed.base_features_flat`, `heads.ms2.hidden.weight`, and `heads.ms2.hidden.bias`, with initializer shapes `[640, 960]` and `[640]`.
+`ms2_composed.gemm_64` **is present**. It is the base head's `Gemm(base_features_flat, heads.ms2.hidden.weight, heads.ms2.hidden.bias)`, with weight shape `[640, 960]`, bias `[640]`, `transB=1`. It is not a transformer layer. Its features concatenate left residue, right residue and the repeated task embedding. Profiled cost was approximately 6.4% of forward node time. Reusing the task projection could remove approximately one third of this projection's multiplication work, not one third of the complete model. See `MS2_AFFINE_REUSE_RESULTS.md` for the algebraic experiment.
 
-The mixed-shape full fixture cohort must still be measured by separate compatible-shape sessions. The prior shape failure was caused by stale intermediate `value_info`, now cleared by the harness.
+## Training validation
+
+The native test `ms2_layer_ablations_support_joint_forward_and_backward` passes all three variants through joint forward and MS2 backpropagation, including nonnegative finite MS2, masked padding, unchanged RT/CCS, and nonzero fragment-projection gradients. This validates implementation plumbing, not trained accuracy.
+
+The bounded smoke preparer reads at most 4,097 transition rows, retains 4,093 complete rows / 684 precursor keys from the actual source, builds a manifest from loaded records, and caps each arm at two training batches and one validation batch. The protected holdout is never selected. Missing holdout accession entries are cleared only in the generated smoke configuration. Full production holdout guards are unchanged.
+
+Codon CPU build job 59108808 passed. GPU smoke 59109731 stopped immediately on absent holdout-source validation. After the smoke-only correction, 59110117 reached the actual small corpus but stopped on checkpoint target-normalization mismatch. Neither failed job performed training. An opt-in `normalization_checkpoint` now freezes validated checkpoint target statistics for fine-tuning, while default runs still fit TRAIN only and checkpoint compatibility checks remain unchanged. A fresh bounded retry is required before claiming the training path works. No full retraining campaign has been started.
