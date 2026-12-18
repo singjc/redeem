@@ -72,6 +72,13 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         cfg["train_data"] = str(prepared)
         cfg["checkpoint_file"] = None
         f = cfg["foundation"]
+        # The production validator deliberately rejects holdout accessions that
+        # have no matching source. This smoke selects one non-holdout source.
+        # Never use this relaxation for full training or promoted checkpoints.
+        identity = (source["id"] + " " + str(sources[0]["path"])).lower()
+        if any(accession.lower() in identity for accession in f.get("holdout_accessions", [])):
+            raise ValueError("refusing to smoke-train a protected holdout source")
+        f["holdout_accessions"] = []
         f.pop("resume_from_epoch", None)
         teacher_model = copy.deepcopy(f["model"])
         p = f["model"]["peptide"]
@@ -83,6 +90,7 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         f["model"]["inverse"].update(spectrum_layers=2, decoder_layers=2)
         f.update(teacher_checkpoint=str(teacher_checkpoint),
                  teacher_initialization_checkpoint=str(student_checkpoint),
+                 normalization_checkpoint=str(student_checkpoint),
                  teacher_model=teacher_model, epochs=1, seed=20261218,
                  save_epoch_checkpoints=True, max_train_batches_per_epoch=train_batches,
                  max_validation_batches=1, inverse_evaluation_records=0,

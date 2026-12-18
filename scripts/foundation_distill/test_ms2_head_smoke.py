@@ -28,7 +28,8 @@ class SmokePreparationTests(unittest.TestCase):
         training.write_text(json.dumps({"foundation": {"model": {
             "peptide": {"graph_hidden_dim": 128, "transformer_ff_dim": 1280},
             "specialists": {}, "inverse": {"model_dim": 320}},
-            "inverse_weight": 0.5, "resume_from_epoch": 20}}))
+            "inverse_weight": 0.5, "resume_from_epoch": 20,
+            "holdout_accessions": ["PXD010012"]}}))
         return table, prepared, training
 
     def test_bounded_prefix_discards_incomplete_group(self):
@@ -58,15 +59,28 @@ class SmokePreparationTests(unittest.TestCase):
                 specialist = f["model"]["specialists"]
                 self.assertEqual((specialist["ms2_context_layers"], specialist["ms2_fragment_layers"]), (ctx, frag))
                 self.assertEqual(f["teacher_initialization_checkpoint"], "/student")
+                self.assertEqual(f["normalization_checkpoint"], "/student")
                 self.assertEqual(f["teacher_checkpoint"], "/teacher")
                 self.assertEqual(f["teacher_model"]["peptide"]["transformer_ff_dim"], 1280)
                 self.assertEqual(f["model"]["peptide"]["transformer_ff_dim"], 640)
                 self.assertEqual(f["inverse_weight"], 0.5)
+                self.assertEqual(f["holdout_accessions"], [])
                 self.assertNotIn("resume_from_epoch", f)
                 self.assertEqual(f["max_train_batches_per_epoch"], 2)
                 self.assertEqual(f["max_validation_batches"], 1)
             with self.assertRaises(FileExistsError):
                 prepare(source, config, output, "/student", "/teacher")
+
+    def test_protected_source_is_not_smoke_trained(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            _, source, config = self.fixture(directory)
+            run = yaml.safe_load(source.read_text())
+            run["corpus"]["sources"][0]["id"] = "PXD010012"
+            source.write_text(yaml.safe_dump(run))
+            with self.assertRaisesRegex(ValueError, "protected holdout"):
+                prepare(source, config, directory / "experiment", "/student", "/teacher",
+                        source_id="PXD010012", max_rows=65)
 
 
 if __name__ == "__main__":
