@@ -3130,6 +3130,120 @@ fn append_history(
 mod tests {
     use super::*;
 
+    fn normalization_checkpoint_fixture(label: &str) -> (PathBuf, FoundationCheckpointMetadata) {
+        let path = std::env::temp_dir().join(format!(
+            "redeem_normalization_{label}_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let mut config = FoundationModelConfig::default();
+        config.rt_objective = RetentionTimeObjective::Normalized;
+        let fitted = |mean, standard_deviation| FoundationRegressionNormalization {
+            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+            mean: Some(mean),
+            standard_deviation: Some(standard_deviation),
+            label_count: 1_000,
+            ..Default::default()
+        };
+        let metadata = FoundationCheckpointMetadata::new(
+            config,
+            FoundationTargetNormalizationConfig {
+                rt: fitted(30.0, 10.0),
+                ccs: fitted(400.0, 50.0),
+            },
+            Vec::new(),
+        );
+        fs::write(path.join("metadata.yaml"), serde_yaml::to_string(&metadata).unwrap()).unwrap();
+        (path, metadata)
+    }
+
+    #[test]
+    fn normalization_checkpoint_default_fits_only_training_partition() {
+        let mut records = spectrum_records();
+        records[0].ccs = Some(350.0);
+        records[1].retention_time.normalized = Some(10_000.0);
+        records[1].ccs = Some(10_000.0);
+        let fitted = resolve_target_normalization(
+            None, &records, &[0], RetentionTimeObjective::Normalized,
+        ).unwrap();
+        assert_eq!(fitted.rt.mean, Some(25.0));
+        assert_eq!(fitted.ccs.mean, Some(350.0));
+        assert_eq!(fitted.rt.label_count, 1);
+        assert_eq!(fitted.ccs.label_count, 1);
+    }
+
+    #[test]
+    fn normalization_checkpoint_preserves_fitted_stats_on_ms2_only_records() {
+        let (path, metadata) = normalization_checkpoint_fixture("frozen");
+        let mut records = spectrum_records();
+        for record in &mut records {
+            record.retention_time = Default::default();
+            record.ccs = None;
+        }
+        let before = fs::read(path.join("metadata.yaml")).unwrap();
+        let frozen = resolve_target_normalization(
+            Some(&path), &records, &[0, 1], RetentionTimeObjective::Normalized,
+        ).unwrap();
+        assert_eq!(frozen, metadata.target_normalization);
+        assert_eq!(before, fs::read(path.join("metadata.yaml")).unwrap());
+        let refitted = resolve_target_normalization(
+            None, &records, &[0, 1], RetentionTimeObjective::Normalized,
+        ).unwrap();
+        assert!(!refitted.rt.is_active() && !refitted.ccs.is_active());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_invalid_statistics() {
+        let (path, mut metadata) = normalization_checkpoint_fixture("invalid");
+        for (scale, expected) in [(Some(-1.0), "positive scale"), (None, "resolved together")] {
+            metadata.target_normalization.rt.standard_deviation = scale;
+            fs::write(path.join("metadata.yaml"), serde_yaml::to_string(&metadata).unwrap()).unwrap();
+            let error = resolve_target_normalization(
+                Some(&path), &[], &[], RetentionTimeObjective::Normalized,
+            ).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_rt_objective_mismatch() {
+        let (path, _) = normalization_checkpoint_fixture("objective");
+        let error = resolve_target_normalization(
+            Some(&path), &[], &[], RetentionTimeObjective::Harmonized,
+        ).unwrap_err().to_string();
+        assert!(error.contains("does not match training objective"), "{error}");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_missing_and_malformed_metadata() {
+        let (path, _) = normalization_checkpoint_fixture("missing");
+        fs::remove_file(path.join("metadata.yaml")).unwrap();
+        let resolve = || resolve_target_normalization(
+            Some(&path), &[], &[], RetentionTimeObjective::Normalized,
+        ).unwrap_err().to_string();
+        assert!(resolve().contains("read normalization checkpoint metadata"));
+        fs::write(path.join("metadata.yaml"), "model: [not-valid-yaml").unwrap();
+        assert!(resolve().contains("parse normalization checkpoint metadata"));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_config_is_opt_in_and_round_trips() {
+        let mut config = FoundationTrainingConfig::default();
+        let mut serialized = serde_json::to_value(&config).unwrap();
+        serialized.as_object_mut().unwrap().remove("normalization_checkpoint");
+        let historical: FoundationTrainingConfig = serde_json::from_value(serialized).unwrap();
+        assert!(historical.normalization_checkpoint.is_none());
+        config.normalization_checkpoint = Some(PathBuf::from("reference/epoch_040"));
+        let restored: FoundationTrainingConfig = serde_json::from_str(
+            &serde_json::to_string(&config).unwrap(),
+        ).unwrap();
+        assert_eq!(restored.normalization_checkpoint, config.normalization_checkpoint);
+    }
+
     #[test]
     fn holdout_accessions_remove_whole_sources_and_reject_typos() {
         use crate::foundation::corpus::FoundationCorpusSourceSpec;
@@ -4291,112 +4405,4 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn normalization_test_checkpoint(
-        dir: &Path,
-        objective: RetentionTimeObjective,
-        normalization: FoundationTargetNormalizationConfig,
-    ) {
-        let mut metadata = FoundationCheckpointMetadata::new(
-            FoundationModelConfig::default(),
-            normalization,
-            Vec::new(),
-        );
-        metadata.model.rt_objective = objective;
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("metadata.yaml"), serde_yaml::to_string(&metadata).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn normalization_checkpoint_default_fits_train_only_and_excludes_validation() {
-        let mut records = spectrum_records();
-        records[0].retention_time.normalized = Some(10.0);
-        records[1].retention_time.normalized = Some(30.0);
-        let resolved = resolve_target_normalization(
-            None,
-            &records,
-            &[0],
-            RetentionTimeObjective::Normalized,
-        )
-        .unwrap();
-        assert_eq!(resolved.rt.label_count, 1);
-        assert_eq!(resolved.rt.mean, Some(10.0));
-        assert_ne!(resolved.rt.mean, Some(20.0));
-    }
-
-    #[test]
-    fn normalization_checkpoint_explicit_preserves_fitted_stats_for_ms2_only_records() {
-        let dir = std::env::temp_dir().join(format!("redeem_norm_checkpoint_{}", std::process::id()));
-        let frozen = FoundationTargetNormalizationConfig {
-            rt: FoundationRegressionNormalization {
-                strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-                mean: Some(42.5),
-                standard_deviation: Some(7.25),
-                label_count: 99,
-                ..FoundationRegressionNormalization::default()
-            },
-            ccs: FoundationRegressionNormalization::default(),
-        };
-        normalization_test_checkpoint(&dir, RetentionTimeObjective::Normalized, frozen);
-        let records = spectrum_records();
-        let resolved = resolve_target_normalization(
-            Some(&dir),
-            &records,
-            &[0, 1],
-            RetentionTimeObjective::Normalized,
-        )
-        .unwrap();
-        assert_eq!(resolved, frozen);
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn normalization_checkpoint_invalid_stats_are_rejected() {
-        let dir = std::env::temp_dir().join(format!("redeem_bad_norm_checkpoint_{}", std::process::id()));
-        let mut frozen = FoundationTargetNormalizationConfig::default();
-        frozen.rt.mean = Some(1.0);
-        normalization_test_checkpoint(&dir, RetentionTimeObjective::Normalized, frozen);
-        let error = resolve_target_normalization(
-            Some(&dir),
-            &spectrum_records(),
-            &[0],
-            RetentionTimeObjective::Normalized,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("mean and standard deviation"));
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn normalization_checkpoint_rt_objective_mismatch_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("redeem_mismatch_norm_checkpoint_{}", std::process::id()));
-        normalization_test_checkpoint(
-            &dir,
-            RetentionTimeObjective::Observed,
-            FoundationTargetNormalizationConfig::default(),
-        );
-        let error = resolve_target_normalization(
-            Some(&dir),
-            &spectrum_records(),
-            &[0],
-            RetentionTimeObjective::Normalized,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("does not match training objective"));
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn normalization_checkpoint_missing_metadata_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("redeem_missing_norm_checkpoint_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let error = resolve_target_normalization(
-            Some(&dir),
-            &spectrum_records(),
-            &[0],
-            RetentionTimeObjective::Normalized,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("read normalization checkpoint metadata"));
-        fs::remove_dir_all(dir).ok();
-    }
 }

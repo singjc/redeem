@@ -67,4 +67,12 @@ Codon CPU builds 59108808 and 59111150 passed. GPU smoke 59109731 stopped immedi
 
 These times are **GPU pipeline-smoke durations, not inference benchmarks**. Validation had only eight MS2 spectra and no measured RT/CCS labels, so its scores cannot establish generalization or choose a production architecture. Inverse evaluation was disabled for bounded runtime, and equal inverse architecture is not an inverse-accuracy claim. None of the two-cycle checkpoints is promoted. No full retraining campaign has been started. Raw verification: `/home/singjc/.jcode/scratch/cmp/ms2_head_cohort_20261218/training_smoke_result.json`. Remote run: `distill_v013/ms2_head_smoke_20261218_r4/`.
 
+## Regression checks
+
+- `cargo test -p redeem-properties --lib --no-default-features foundation::training::tests::`: **35 passed**, including six normalization-checkpoint tests, all three small-corpus manifest tests, historical defaults, teacher-frozen distillation, and forward/inverse loss checks.
+- `test_ms2_affine_reuse.py`: **6 passed**, synthetic numeric parity and fail-closed graph contracts.
+- `test_ms2_ablation.py`: **3 passed**, portable structural bypass checks without private checkpoints.
+- `test_ms2_head_smoke.py`: **3 passed**, actual bounded generator, no overwrite, protected-source rejection, frozen normalization and missing-mobility adaptation.
+- `bash -n scripts/foundation_distill/ms2_head_smoke.sbatch`: passed.
+
 The normalization-fix binary SHA-256 is `ec142b87a55e253317df9e13ed384c540a0241eee28ebc254c9b4929cbcd3145`, built from the isolated `d29dc59` source with `training.rs` from `45b27a5`. Reproduce using `prepare_ms2_head_smoke.py` followed by `PREBUILT=... MS2_SMOKE_RUN=... sbatch scripts/foundation_distill/ms2_head_smoke.sbatch`. Each arm has a strict 100-second timeout and must publish both weights and checkpoint metadata to pass.
