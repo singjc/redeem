@@ -36,7 +36,7 @@ def _validation(path):
         for n in names:
             if n in rows[0]: return n
         raise ValueError("missing validation metric: " + "/".join(names))
-    cosine = col(("ms2_spectrum_cosine", "ms2_cosine", "spectrum_cosine", "ms2_observed_cosine"))
+    cosine = col(("ms2_cosine_similarity", "ms2_spectrum_cosine", "ms2_cosine", "spectrum_cosine", "ms2_observed_cosine"))
     samples = col(("ms2_spectrum_count", "ms2_samples", "ms2_records"))
     values = [float(r[cosine]) for r in rows]
     counts = [int(r[samples]) for r in rows]
@@ -68,21 +68,37 @@ def summarize(pilot_run_dir, output_json):
         if layers != ((1, 1) if arm == "baseline" else (0, 1)):
             raise ValueError("unexpected MS2 layer counts for " + arm)
         f = cfg.get("foundation", {})
-        report["arms"][arm] = {"config_limits": {k: f.get(k) for k in ("batch_size", "property_batch_size", "epochs", "max_train_batches_per_epoch", "max_validation_batches", "seed", "init_seed")},
+        if not isinstance(f, dict):
+            raise ValueError("missing foundation config for " + arm)
+        inverse = f.get("model", {}).get("inverse") if isinstance(f.get("model"), dict) else None
+        if not isinstance(inverse, dict):
+            raise ValueError("missing inverse model config for " + arm)
+        normalization = _find(meta, {"target_normalization", "normalization", "normalization_stats"})
+        if not isinstance(normalization, dict):
+            raise ValueError("missing target normalization for " + arm)
+        inverse_objective = {k: v for k, v in f.items() if "inverse" in k and "evaluation" not in k}
+        report["arms"][arm] = {"config_limits": {k: f.get(k) for k in ("batch_size", "property_batch_size", "epochs", "max_train_batches_per_epoch", "max_validation_batches")},
+                               "train_data": f.get("train_data", cfg.get("train_data")),
+                               "seeds": {k: f.get(k) for k in ("seed", "init_seed")},
+                               "inverse_model": inverse,
+                               "inverse_training_objective": inverse_objective,
                                "model_bytes": model_path.stat().st_size, "validation": val,
                                "ms2_layers": layers,
-                               "target_normalization": _find(meta, {"target_normalization", "normalization", "normalization_stats"})}
+                               "target_normalization": normalization}
     if vals["baseline"]["records"] != vals["ctx0"]["records"] or vals["baseline"]["cosine_column"] != vals["ctx0"]["cosine_column"]:
         raise ValueError("mismatched validation samples")
     reports = report["arms"]
     if json.dumps(reports["baseline"]["target_normalization"], sort_keys=True) != json.dumps(reports["ctx0"]["target_normalization"], sort_keys=True):
         raise ValueError("target normalization mismatch")
+    for key, label in (("train_data", "train_data"), ("seeds", "seeds"), ("inverse_model", "inverse model"), ("inverse_training_objective", "inverse training objective")):
+        if json.dumps(reports["baseline"][key], sort_keys=True) != json.dumps(reports["ctx0"][key], sort_keys=True):
+            raise ValueError(label + " mismatch")
     if json.dumps(reports["baseline"]["config_limits"], sort_keys=True) != json.dumps(reports["ctx0"]["config_limits"], sort_keys=True):
         raise ValueError("arm config limits mismatch")
     drop = vals["baseline"]["cosine"] - vals["ctx0"]["cosine"]
     report["ctx0_vs_baseline_cosine_drop"] = drop
     report["gate"]["pass"] = _finite(drop) and drop <= 0.002
-    report["interpretation"] = {"validation": "historical TRAIN-only fine-tuning holdout, unseen in fine-tuning but not pretraining", "no_claims": ["CPU gain", "inverse accuracy"]}
+    report["interpretation"] = {"validation": "historical TRAIN-only fine-tuning holdout, unseen in fine-tuning but not pretraining", "sample_identity_note": "Sample identities were not independently verified; this comparison checks deterministic config and count only.", "no_claims": ["CPU gain", "inverse accuracy"]}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
     return report
