@@ -81,6 +81,15 @@ pub struct FoundationTableLoaderConfig {
     pub ccs_derivation: FoundationCcsDerivationMode,
     /// Per-precursor fragment-intensity normalization.
     pub fragment_normalization: FragmentIntensityNormalization,
+    /// Number of MS2 fragment channels the model will consume. Fragments whose
+    /// channel index is `>= fragment_channels` are excluded from the per-record
+    /// intensity-normalization denominator, so channels the model does not model
+    /// (for example c/z when training a b/y-only 8-channel head) cannot rescale
+    /// the retained b/y targets. The collator drops the same channels when it
+    /// builds targets, so load-time normalization and collation stay consistent.
+    /// Defaults to 8 (historical b/y-only layout); production training overrides
+    /// it from `model.peptide.ms2_fragment_channels`.
+    pub fragment_channels: usize,
     /// When true, malformed peptide/modification annotations return an error;
     /// otherwise those rows are skipped.
     pub strict: bool,
@@ -96,6 +105,7 @@ impl Default for FoundationTableLoaderConfig {
             default_gradient_seconds: None,
             ccs_derivation: FoundationCcsDerivationMode::Disabled,
             fragment_normalization: FragmentIntensityNormalization::Max,
+            fragment_channels: 8,
             strict: true,
         }
     }
@@ -522,7 +532,11 @@ impl FoundationDatasetLoader {
 
         for record in &mut records {
             aggregate_duplicate_fragments(record);
-            normalize_fragment_intensities(record, config.fragment_normalization);
+            normalize_fragment_intensities(
+                record,
+                config.fragment_normalization,
+                config.fragment_channels,
+            );
         }
         finalize_load_stats(&mut stats, &records);
         stats.explicit_ccs_records = explicit_ccs_groups.len();
@@ -1576,10 +1590,13 @@ fn parse_packed_fragment_annotation(
 /// * `8..=11` ETD/EThcD c/z family (`c+`, `c2+`, `z+`, `z2+`).
 ///
 /// The c/z indices are appended after the historical b/y layout so that the
-/// 0..=7 semantics are unchanged. A config with `ms2_fragment_channels == 8`
-/// leaves 8..=11 inert (the target builder drops `channel >= channels`), so this
-/// mapping stays backward-compatible with b/y-only checkpoints; c/z are trained
-/// only when the config opts into >= 12 channels.
+/// 0..=7 semantics are unchanged. Both the loader (normalization) and the target
+/// builder model only channels `< ms2_fragment_channels`, so activation is
+/// incremental rather than all-or-nothing: the default of 8 leaves 8..=11 inert
+/// (backward-compatible with b/y-only checkpoints), and raising the count turns
+/// on c/z one channel at a time (9 adds `c+`, 10 adds `c2+`, 11 adds `z+`, 12
+/// adds `z2+` for the full ETD/EThcD family). `FoundationConfig::validate`
+/// accepts the intermediate counts 9..=11 for partial c/z supervision.
 fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Option<usize>> {
     // ETD z-radical is annotated `z.` / `z\u{2022}`; it shares the z channel family.
     // Strip any trailing non-alphabetic decoration so `z.` normalizes to `z`.
@@ -1644,20 +1661,31 @@ fn aggregate_duplicate_fragments(record: &mut FoundationTrainingRecord) {
     record.fragments = fragments;
 }
 
+/// Normalize per-precursor fragment intensities.
+///
+/// Only fragments the model will consume (`channel < channels`) contribute to
+/// the Max/Sum denominator, so channels the current config does not model (for
+/// example c/z when `channels == 8`) cannot rescale the retained b/y targets.
+/// Every fragment is still divided by that denominator; unmodeled fragments are
+/// dropped later by the collator, which applies the same `channel < channels`
+/// cutoff.
 fn normalize_fragment_intensities(
     record: &mut FoundationTrainingRecord,
     normalization: FragmentIntensityNormalization,
+    channels: usize,
 ) {
     let denominator = match normalization {
         FragmentIntensityNormalization::None => return,
         FragmentIntensityNormalization::Max => record
             .fragments
             .iter()
+            .filter(|fragment| fragment.channel < channels)
             .map(|fragment| fragment.intensity)
             .fold(0.0f32, f32::max),
         FragmentIntensityNormalization::Sum => record
             .fragments
             .iter()
+            .filter(|fragment| fragment.channel < channels)
             .map(|fragment| fragment.intensity)
             .sum::<f32>(),
     };
@@ -1896,6 +1924,68 @@ PEPTIDEK\t2\t31.5\t226.1\t0.4\ty\t2\t1\t\n";
         assert!(channels.contains(&8), "c+ -> channel 8");
         assert!(channels.contains(&10), "z. (z-radical) -> channel 10");
         assert!(channels.contains(&2), "y+ -> channel 2");
+    }
+
+    #[test]
+    fn disabled_cz_channels_do_not_rescale_by_targets() {
+        // y+ intensity 40 and c+ intensity 100 in the same precursor. With Max
+        // normalization and an 8-channel (b/y-only) head, the c+ fragment must not
+        // enter the denominator, so the y+ target stays 1.0 (its own max), exactly
+        // as before c/z channels existed. With a 12-channel head the c+ fragment is
+        // modeled and participates, so y+ normalizes to 40/100 = 0.4.
+        let table = "ModifiedPeptideSequence\tPrecursorCharge\tNormalizedRetentionTime\tProductMz\tLibraryIntensity\tFragmentType\tFragmentSeriesNumber\tFragmentCharge\tFragmentLossType\n\
+PEPTIDEK\t2\t31.5\t226.1\t40\ty\t2\t1\t\n\
+PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
+        let y_channel = 2usize;
+        let c_channel = 8usize;
+
+        let by_only = FoundationTableLoaderConfig {
+            strict: false,
+            fragment_channels: 8,
+            ..FoundationTableLoaderConfig::default()
+        };
+        let records = FoundationDatasetLoader::new(16)
+            .load_reader(table.as_bytes(), b'\t', &by_only)
+            .unwrap();
+        let y = records[0]
+            .fragments
+            .iter()
+            .find(|f| f.channel == y_channel)
+            .expect("y+ fragment present");
+        assert!(
+            (y.intensity - 1.0).abs() < 1e-6,
+            "b/y normalization must ignore the unmodeled c+ fragment, got {}",
+            y.intensity
+        );
+
+        let with_cz = FoundationTableLoaderConfig {
+            strict: false,
+            fragment_channels: 12,
+            ..FoundationTableLoaderConfig::default()
+        };
+        let records = FoundationDatasetLoader::new(16)
+            .load_reader(table.as_bytes(), b'\t', &with_cz)
+            .unwrap();
+        let y = records[0]
+            .fragments
+            .iter()
+            .find(|f| f.channel == y_channel)
+            .expect("y+ fragment present");
+        let c = records[0]
+            .fragments
+            .iter()
+            .find(|f| f.channel == c_channel)
+            .expect("c+ fragment present");
+        assert!(
+            (y.intensity - 0.4).abs() < 1e-6,
+            "with c/z modeled the shared max applies, got {}",
+            y.intensity
+        );
+        assert!(
+            (c.intensity - 1.0).abs() < 1e-6,
+            "c+ is the max and normalizes to 1.0, got {}",
+            c.intensity
+        );
     }
 
     #[test]

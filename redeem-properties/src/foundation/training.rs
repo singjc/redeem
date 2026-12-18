@@ -632,11 +632,15 @@ pub fn train_foundation_model(
         );
     }
 
-    let source: FoundationTrainingSource = serde_yaml::from_str(
+    let mut source: FoundationTrainingSource = serde_yaml::from_str(
         &fs::read_to_string(run_yaml)
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
+    // Normalize fragment intensities over exactly the channels the model will
+    // consume, so a b/y-only (8-channel) head is not rescaled by c/z fragments
+    // present in the corpus. Mirrors the collator's `channel < channels` cutoff.
+    source.corpus.loader.fragment_channels = training.model.peptide.ms2_fragment_channels;
     let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
