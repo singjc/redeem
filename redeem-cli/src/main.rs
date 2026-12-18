@@ -9,10 +9,12 @@ use redeem_classifiers::data_handling::RankGrouping;
 use redeem_cli::classifiers::score::score::{
     ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
 };
+use redeem_cli::properties::foundation::{self, PrepareOptions};
 use redeem_cli::properties::inference::inference;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
+use redeem_properties::foundation::FoundationSplitMode;
 
 fn main() -> Result<()> {
     env_logger::Builder::default()
@@ -158,6 +160,67 @@ fn main() -> Result<()> {
                             .help("Foundation benchmark partition to infer: train or validation. Test stays closed.")
                             .value_parser(["train", "validation"]),
                     )
+                )
+                .subcommand(
+                    Command::new("prepare")
+                        .about("Build a benchmark manifest (train/validation/test split) from a prepared-run YAML")
+                        .arg(
+                            Arg::new("run_yaml")
+                                .help("Path to the prepared-run YAML (its `corpus:` block is materialized)")
+                                .required(true)
+                                .value_parser(clap::value_parser!(PathBuf))
+                                .value_hint(ValueHint::FilePath),
+                        )
+                        .arg(
+                            Arg::new("output")
+                                .short('o')
+                                .long("output")
+                                .help("Path to write the benchmark manifest TSV")
+                                .required(true)
+                                .value_parser(clap::value_parser!(PathBuf))
+                                .value_hint(ValueHint::FilePath),
+                        )
+                        .arg(
+                            Arg::new("split_mode")
+                                .long("split-mode")
+                                .help("Identity boundary kept disjoint across partitions")
+                                .value_parser([
+                                    "sequence",
+                                    "peptidoform",
+                                    "run",
+                                    "instrument",
+                                    "modification-signature",
+                                    "modification-family",
+                                ])
+                                .default_value("sequence"),
+                        )
+                        .arg(
+                            Arg::new("validation_fraction")
+                                .long("validation-fraction")
+                                .help("Target fraction of records for validation")
+                                .value_parser(clap::value_parser!(f64))
+                                .default_value("0.1"),
+                        )
+                        .arg(
+                            Arg::new("test_fraction")
+                                .long("test-fraction")
+                                .help("Target fraction of records for the closed test partition")
+                                .value_parser(clap::value_parser!(f64))
+                                .default_value("0.1"),
+                        )
+                        .arg(
+                            Arg::new("seed")
+                                .long("seed")
+                                .help("Stable seed mixed into group hashing")
+                                .value_parser(clap::value_parser!(u64))
+                                .default_value("20260831"),
+                        )
+                        .arg(
+                            Arg::new("modified_only")
+                                .long("modified-only")
+                                .help("Restrict the benchmark selection to modified peptidoforms")
+                                .action(ArgAction::SetTrue),
+                        ),
                 ),
         )
         .subcommand(
@@ -390,6 +453,49 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 Ok(_) => Ok(()),
                 Err(e) => {
                     log::error!("Inference failed: {:#}", e);
+                    std::process::exit(1)
+                }
+            }
+        }
+        Some(("prepare", prepare_matches)) => {
+            let run_yaml: &PathBuf = prepare_matches
+                .get_one("run_yaml")
+                .expect("run_yaml is required");
+            let output: &PathBuf = prepare_matches
+                .get_one("output")
+                .expect("output is required");
+            let split_mode = match prepare_matches
+                .get_one::<String>("split_mode")
+                .map(String::as_str)
+                .unwrap_or("sequence")
+            {
+                "sequence" => FoundationSplitMode::Sequence,
+                "peptidoform" => FoundationSplitMode::Peptidoform,
+                "run" => FoundationSplitMode::Run,
+                "instrument" => FoundationSplitMode::Instrument,
+                "modification-signature" => FoundationSplitMode::ModificationSignature,
+                "modification-family" => FoundationSplitMode::ModificationFamily,
+                other => unreachable!("clap restricts split-mode values: {other}"),
+            };
+            let options = PrepareOptions {
+                run_yaml: run_yaml.to_str().context("run_yaml path is not valid UTF-8")?,
+                output: output.to_str().context("output path is not valid UTF-8")?,
+                split_mode,
+                validation_fraction: *prepare_matches
+                    .get_one::<f64>("validation_fraction")
+                    .expect("validation_fraction has a default"),
+                test_fraction: *prepare_matches
+                    .get_one::<f64>("test_fraction")
+                    .expect("test_fraction has a default"),
+                seed: *prepare_matches
+                    .get_one::<u64>("seed")
+                    .expect("seed has a default"),
+                modified_only: prepare_matches.get_flag("modified_only"),
+            };
+            match foundation::run_prepare(&options) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    log::error!("Prepare failed: {:#}", e);
                     std::process::exit(1)
                 }
             }
