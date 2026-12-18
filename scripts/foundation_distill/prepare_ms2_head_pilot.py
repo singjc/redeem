@@ -105,12 +105,14 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         if filtering["historical_train_precursors"] < 256:
             raise ValueError("historical TRAIN subset has fewer than 256 precursor keys")
         if filtering["excluded_unknown_precursors"] > filtering["source_precursors_before_filter"] * 0.05:
-            raise ValueError("unknown precursor fraction exceeds 5%")
+            raise ValueError("unknown precursor fraction exceeds 5%: "
+                             + json.dumps(filtering, sort_keys=True)
+                             + "; no pilot output written or training scheduled")
         run["corpus"]["sources"] = [dict(sources[0], path=str(filtered))]
         filtered_run = Path(temporary) / "prepared.yaml"
         filtered_run.write_text(yaml.safe_dump(run, sort_keys=False))
         stats = prepare_smoke(filtered_run, training_config, output, student_checkpoint, teacher_checkpoint,
-                              source_id=source_id, max_rows=max_rows, train_batches=cycles)
+                              source_id=source_id, max_rows=max_rows, train_batches=cycles, variants=PILOT_ARMS)
 
     for name in PILOT_ARMS:
         config_path = output / name / "foundation_train.json"
@@ -124,7 +126,7 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         config_path.write_text(json.dumps(config, indent=2) + "\n")
 
     plan = {"arms": list(PILOT_ARMS), "source_counts": {"transition_rows": stats["transition_rows"], "precursors": stats["precursors"]},
-            "claim": "source-bounded, not representative of the full corpus", "gate": "MS2 observed cosine drop <= 0.002 versus baseline on 256 fixed validation records",
+            "claim": "source-bounded, not representative of the full corpus", "gate": f"MS2 observed cosine drop <= 0.002 versus baseline on up to {validation_batches * 8} fixed validation records",
             "wall_clock": "strict 180 seconds per arm", "full_training": "not automatic", "max_rows": max_rows,
             "cycles": cycles, "stage_updates": cycles * 5, "validation_batches": validation_batches,
             "historical_manifest": str(Path(historical_manifest).resolve()), "historical_manifest_entries_read": manifest_entries,

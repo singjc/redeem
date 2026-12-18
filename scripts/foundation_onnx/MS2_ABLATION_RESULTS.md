@@ -67,6 +67,8 @@ Codon CPU builds 59108808 and 59111150 passed. GPU smoke 59109731 stopped immedi
 
 These times are **GPU pipeline-smoke durations, not inference benchmarks**. Validation had only eight MS2 spectra and no measured RT/CCS labels, so its scores cannot establish generalization or choose a production architecture. Inverse evaluation was disabled for bounded runtime, and equal inverse architecture is not an inverse-accuracy claim. None of the two-cycle checkpoints is promoted. No full retraining campaign has been started. Raw verification: `/home/singjc/.jcode/scratch/cmp/ms2_head_cohort_20261218/training_smoke_result.json`. Remote run: `distill_v013/ms2_head_smoke_20261218_r4/`.
 
+Follow-on evidence is in `MS2_HEAD_PILOT_RESULTS.md`: the trained ctx0 smoke exports one operational joint model after intermediate-shape metadata cleanup, but its actual 11,647-row cohort scores fail all three property gates. The larger bounded recovery pilot stopped before GPU submission because 19.44% of precursor keys lacked historical-manifest coverage, exceeding its 5% guard. No recovered or deployable architecture is claimed.
+
 ## Regression checks
 
 - `cargo test -p redeem-properties --lib --no-default-features foundation::training::tests::`: **35 passed**, including six normalization-checkpoint tests, all three small-corpus manifest tests, historical defaults, teacher-frozen distillation, and forward/inverse loss checks.

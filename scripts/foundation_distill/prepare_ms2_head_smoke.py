@@ -43,7 +43,7 @@ def bounded_table(source, destination, max_rows):
 
 
 def prepare(prepared_run, training_config, output_dir, student_checkpoint, teacher_checkpoint,
-            source_id="openswath_finetuning", max_rows=4096, train_batches=2):
+            source_id="openswath_finetuning", max_rows=4096, train_batches=2, variants=None):
     if train_batches < 1 or train_batches > 64:
         raise ValueError("train_batches must be between 1 and 64 for a smoke")
     output = Path(output_dir).resolve()
@@ -66,7 +66,8 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
     prepared = output / "prepared_run.yaml"
     prepared.write_text(yaml.safe_dump(run, sort_keys=False))
     original = json.loads(Path(training_config).read_text())
-    for name, (ctx, frag) in VARIANTS.items():
+    variants = VARIANTS if variants is None else variants
+    for name, (ctx, frag) in variants.items():
         cfg = copy.deepcopy(original)
         cfg["output_file"] = str(output / name / "model")
         cfg["train_data"] = str(prepared)
@@ -106,7 +107,7 @@ def prepare(prepared_run, training_config, output_dir, student_checkpoint, teach
         arm = output / name
         arm.mkdir()
         (arm / "foundation_train.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    stats.update(variants=VARIANTS, max_train_batches=train_batches,
+    stats.update(variants=variants, max_train_batches=train_batches,
                  output_dir=str(output),
                  train_limit_unit="curriculum cycles (five stage updates each) for research_curriculum, batches otherwise",
                  purpose="pipeline smoke only, not an accuracy benchmark")

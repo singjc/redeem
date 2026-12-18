@@ -70,7 +70,8 @@ class PilotPreparationTests(unittest.TestCase):
                 self.assertIsNone(foundation["telemetry"])
                 self.assertFalse(foundation["blind_validation"])
                 self.assertFalse(foundation["mobility_consensus_supervision"])
-            self.assertTrue((output / "frag0" / "foundation_train.json").exists())
+            self.assertFalse((output / "frag0").exists())
+            self.assertFalse((output / "both0").exists())
             with (output / "transitions.tsv").open() as handle:
                 self.assertNotIn("VALSEQ", handle.read())
             plan = json.loads((output / "pilot_plan.json").read_text())

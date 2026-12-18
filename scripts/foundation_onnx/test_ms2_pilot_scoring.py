@@ -59,6 +59,9 @@ class PilotScoringTests(unittest.TestCase):
             original.write_text(text.replace("1,0,0,0", "nan,0,0,0"))
             with self.assertRaisesRegex(ValueError, "invalid four-channel"):
                 load_predictions(original)
+            original.write_text(text.replace("1,0,0,0", "1,0,0,0,invalid"))
+            with self.assertRaises(ValueError):
+                load_predictions(original)
 
 
 if __name__ == "__main__":
