@@ -74,6 +74,9 @@ def bypass(model, token):
     # Remove unused initializers and value-info is intentionally retained.
     used = {x for n in kept for x in n.input}
     m.graph.ClearField("initializer"); m.graph.initializer.extend([x for x in model.graph.initializer if x.name in used])
+    # Intermediate value_info can retain stale symbolic aliases after bypass.
+    # Preserve only graph I/O metadata and let ORT infer internal shapes.
+    m.graph.ClearField("value_info")
     onnx.checker.check_model(m)
     return m, {"token": token, "input": src, "output": dst, "removed_nodes": len(nodes)-len(kept)}
 
@@ -86,6 +89,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model", type=pathlib.Path); ap.add_argument("expected", type=pathlib.Path); ap.add_argument("--out-dir", type=pathlib.Path, required=True)
     ap.add_argument("--threads", default="1,4"); ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--case", default=None, help="one fixture directory name; avoids mixed-shape session reuse")
     a = ap.parse_args(); a.out_dir.mkdir(parents=True, exist_ok=True)
     source = onnx.load(str(a.model), load_external_data=True)
     specs = {"ctx0": "specialist_context.transformer_", "frag0": "fragment_transformer_", "both0": None}
@@ -102,33 +106,37 @@ def main():
     init={x.name:numpy_helper.to_array(x).shape for x in source.graph.initializer}
     if gs: report["ms2_composed.gemm_64"]["initializer_shapes"]={x:init.get(x) for x in gs[0].input[1:]}
     cases=sorted(x for x in a.expected.iterdir() if x.is_dir())
+    if a.case:
+        cases=[x for x in cases if x.name == a.case]
+        if not cases: raise SystemExit(f"unknown fixture case: {a.case}")
     for th in [int(x) for x in a.threads.split(",")]:
-        ss={}; feeds={}; base={}
-        for name,p in artifacts.items():
-            so=ort.SessionOptions(); so.intra_op_num_threads=th; so.inter_op_num_threads=1; so.log_severity_level=3; so.enable_mem_pattern=False; so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-            ss[name]=ort.InferenceSession(str(p),so,providers=["CPUExecutionProvider"]); feeds[name]=[load_case(c,ss[name].get_inputs()) for c in cases]
-        valid=[]
-        for c,f in zip(cases,feeds["baseline"]):
-            try: ss["baseline"].run(None,f); valid.append((c,f))
-            except Exception: pass
-        cases=[c for c,_ in valid][-1:]  # choose final stable-shape fixture; ORT model metadata is fixed-shape
-        for name in feeds: feeds[name]=[load_case(c,ss[name].get_inputs()) for c in cases]
-        if not cases: raise RuntimeError("no fixture case executes successfully on baseline")
-        report["fixture_cases"]=[c.name for c in cases]
-        outs=ss["baseline"].get_outputs(); report["threads"][str(th)]={}
-        for name,s in ss.items():
-            vals=[s.run(None,f) for f in feeds[name]]; base[name]=vals
-            for _ in range(1): s.run(None,feeds[name][0])
-            t=[]
+        ss={}; feeds={}; base={}; report["threads"][str(th)]={}
+        order=["baseline"]+[x for x in artifacts if x!="baseline"]
+        for name in order:
+            p=artifacts[name]; so=ort.SessionOptions(); so.intra_op_num_threads=th; so.inter_op_num_threads=1; so.log_severity_level=3
+            s=ort.InferenceSession(str(p),so,providers=["CPUExecutionProvider"]); feed=[load_case(c,s.get_inputs()) for c in cases]
+            if name=="baseline" and not a.case:
+                valid=[]
+                for c,f in zip(cases,feed):
+                    try: s.run(None,f); valid.append((c,f))
+                    except Exception: pass
+                cases=[c for c,_ in valid][:1]
+                if not cases: raise RuntimeError("no fixture case executes successfully on baseline")
+                report["fixture_cases"]=[c.name for c in cases]; feed=[load_case(c,s.get_inputs()) for c in cases]
+            elif name=="baseline":
+                report["fixture_cases"]=[c.name for c in cases]
+            outs=[o.name for o in s.get_outputs()]; vals=[s.run(outs,f) for f in feed]; base[name]=vals
+            s.run(outs,feed[0]); t=[]
             for _ in range(a.reps):
-                t0=time.perf_counter(); [s.run(None,f) for f in feeds[name]]; t.append(time.perf_counter()-t0)
+                t0=time.perf_counter(); [s.run(outs,f) for f in feed]; t.append(time.perf_counter()-t0)
             report["threads"][str(th)][name]={"median_ms":float(np.median(t)*1000),"cases":len(cases)}
         for name in artifacts:
             if name=="baseline": continue
             ds=[]
-            for bv,av in zip(base["baseline"],base[name]):
-                ds.append({k:metrics(bv[j],av[j]) for j,k in enumerate(["rt","ccs","ms2"])})
+            for bv,av in zip(base["baseline"],base[name]): ds.append({k:metrics(bv[j],av[j]) for j,k in enumerate(["rt","ccs","ms2"])})
             report["threads"][str(th)][name]["fixture_vs_baseline"]={k:{q:float(np.mean([d[k][q] for d in ds])) for q in ["cosine","mae","max_abs"]} for k in ["rt","ccs","ms2"]}
+        continue
+        # legacy concurrent-session benchmark retained below for reference
     (a.out_dir/"report.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps(report,indent=2))
 if __name__ == "__main__": main()
