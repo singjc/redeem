@@ -17,6 +17,7 @@ class AblationTests(unittest.TestCase):
             reduced, info = ms2_ablation.bypass(self.model, token)
             onnx.checker.check_model(reduced)
             self.assertEqual(self.io, ([x.name for x in reduced.graph.input], [x.name for x in reduced.graph.output]))
+            self.assertEqual(len(reduced.graph.value_info), 0)
             self.assertGreater(info['removed_nodes'], 0)
 
     def test_ambiguous_token_fails_closed(self):
