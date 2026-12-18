@@ -3798,6 +3798,76 @@ mod tests {
         assert!((populated.split.test_fraction - 0.2).abs() < 1e-6);
     }
 
+    // Reproduces the prior small-corpus blocker end to end: the real corpus loader
+    // materializes records, the benchmark is built from them, and it must validate
+    // against those same records (matching source_records count and fingerprints).
+    #[test]
+    fn benchmark_build_resolves_through_real_corpus_loader() {
+        use super::super::corpus::{
+            load_foundation_corpus, FoundationCorpusConfig, FoundationCorpusSourceSpec,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "redeem_smoke_resolve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("PXD000002_lib.tsv");
+        let mut tsv =
+            String::from("ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\tInstrument\tRun\n");
+        let residues = [
+            "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N",
+        ];
+        for (i, r) in residues.iter().enumerate() {
+            tsv.push_str(&format!(
+                "{r}EPTIDEK{r}\t2\t{:.1}\tq exactive hf\tRun_{i}.raw\n",
+                10.0 + i as f32
+            ));
+        }
+        std::fs::write(&source_path, tsv).unwrap();
+
+        let config = FoundationCorpusConfig {
+            sources: vec![FoundationCorpusSourceSpec {
+                id: "lib".into(),
+                path: source_path,
+                ..FoundationCorpusSourceSpec::default()
+            }],
+            ..FoundationCorpusConfig::default()
+        };
+        let corpus = load_foundation_corpus(&config).expect("load tiny corpus");
+        assert_eq!(corpus.records.len(), residues.len());
+
+        let source = FoundationTrainingSource {
+            corpus: config,
+            benchmark_manifest: None,
+            benchmark_build: Some(FoundationBenchmarkBuildSpec {
+                split: FoundationSplitConfig {
+                    validation_fraction: 0.2,
+                    test_fraction: 0.2,
+                    ..FoundationSplitConfig::default()
+                },
+                modified_only: false,
+                write_to: None,
+            }),
+        };
+        // The real blocker: build from loader records, then validate against them.
+        let benchmark = resolve_foundation_benchmark(&source, &corpus.records)
+            .expect("benchmark built from real loader records validates");
+        assert_eq!(benchmark.source_records, corpus.records.len());
+        assert_eq!(benchmark.selected_records, corpus.records.len());
+        // Mirror the training entrypoint's gate: both partitions must be populated.
+        assert!(!benchmark.partition_indices(FoundationPartition::Train).is_empty());
+        assert!(!benchmark
+            .partition_indices(FoundationPartition::Validation)
+            .is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Inverse distillation must run when only its own weight is positive, and must
     /// not add the native inverse loss in that case.
     #[test]
