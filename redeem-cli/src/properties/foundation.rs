@@ -2,10 +2,13 @@ use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_properties::foundation::{
-    load_foundation_records_from_run_partition, train_foundation_model, FoundationModel,
-    FoundationPartition, FoundationSpectrum, FoundationTrainingConfig,
+    load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
+    FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel, FoundationPartition,
+    FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
 };
 use redeem_properties::utils::utils::get_device;
+use serde::Deserialize;
+use std::fs;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -166,4 +169,89 @@ fn optional_float(value: Option<f32>) -> String {
 
 fn optional_display<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+/// Minimal view of the prepared-run YAML: only the corpus assembly block is
+/// needed to materialize records and build a benchmark manifest. Any sibling
+/// keys (for example `benchmark_manifest`) are ignored.
+#[derive(Debug, Deserialize)]
+struct PrepareSource {
+    corpus: FoundationCorpusConfig,
+}
+
+/// Options for [`run_prepare`], mirrored from the CLI arguments.
+pub struct PrepareOptions<'a> {
+    pub run_yaml: &'a str,
+    pub output: &'a str,
+    pub split_mode: FoundationSplitMode,
+    pub validation_fraction: f64,
+    pub test_fraction: f64,
+    pub seed: u64,
+    pub modified_only: bool,
+}
+
+/// Build a foundation benchmark manifest from a prepared-run YAML.
+///
+/// This loads the corpus exactly as training does (honoring the persisted
+/// `loader.fragment_channels`, so the fingerprinted intensities match what
+/// training will later validate), assigns a deterministic, group-disjoint
+/// train/validation/test split, and writes the manifest TSV. It is the in-repo
+/// replacement for the external prep harness and keeps preparation and training
+/// on the same code path.
+pub fn run_prepare(options: &PrepareOptions<'_>) -> Result<()> {
+    if options.run_yaml.trim().is_empty() {
+        anyhow::bail!("foundation prepare requires a prepared-run YAML path");
+    }
+    if options.output.trim().is_empty() {
+        anyhow::bail!("foundation prepare requires an --output manifest path");
+    }
+    let split_config = FoundationSplitConfig {
+        mode: options.split_mode,
+        validation_fraction: options.validation_fraction,
+        test_fraction: options.test_fraction,
+        seed: options.seed,
+    };
+    split_config
+        .validate()
+        .context("invalid split configuration")?;
+
+    let yaml = fs::read_to_string(options.run_yaml)
+        .with_context(|| format!("read prepared-run YAML {}", options.run_yaml))?;
+    let source: PrepareSource = serde_yaml::from_str(&yaml)
+        .with_context(|| format!("parse prepared-run YAML {}", options.run_yaml))?;
+
+    log::info!(
+        "[ReDeeM::Properties] Preparing benchmark from {} ({} sources, fragment_channels={})",
+        options.run_yaml,
+        source.corpus.sources.len(),
+        source.corpus.loader.fragment_channels
+    );
+
+    let corpus = load_foundation_corpus(&source.corpus).context("load foundation corpus")?;
+    let manifest = corpus
+        .build_benchmark_manifest(split_config, options.modified_only)
+        .context("build benchmark manifest")?;
+    manifest
+        .write_tsv(options.output)
+        .with_context(|| format!("write benchmark manifest {}", options.output))?;
+
+    // Validate the manifest as training will actually see it: re-read the file
+    // from disk (so any serialization round-trip issue, e.g. a fraction rounded
+    // across the validity boundary, is caught here) and re-validate it against
+    // the records it was built from. A prepared run can then never ship a
+    // manifest that training would reject.
+    let reloaded = FoundationBenchmarkManifest::read_tsv(options.output)
+        .with_context(|| format!("re-read benchmark manifest {}", options.output))?;
+    reloaded
+        .validate_against_records(&corpus.records)
+        .context("validate the written manifest against its own corpus")?;
+
+    println!("foundation_prepare=PASS");
+    println!("source_records={}", manifest.source_records);
+    println!("selected_records={}", manifest.selected_records);
+    println!("fragment_channels={}", source.corpus.loader.fragment_channels);
+    println!("split_mode={:?}", options.split_mode);
+    println!("seed={}", options.seed);
+    println!("manifest={}", options.output);
+    Ok(())
 }

@@ -172,13 +172,13 @@ impl FoundationBenchmarkManifest {
         )?;
         writeln!(
             writer,
-            "# validation_fraction={:.12}",
-            self.split_config.validation_fraction
+            "# validation_fraction={}",
+            round_trip_f64(self.split_config.validation_fraction)
         )?;
         writeln!(
             writer,
-            "# test_fraction={:.12}",
-            self.split_config.test_fraction
+            "# test_fraction={}",
+            round_trip_f64(self.split_config.test_fraction)
         )?;
         writeln!(writer, "# seed={}", self.split_config.seed)?;
         writeln!(writer, "# total_groups={}", self.summary.total_groups)?;
@@ -396,6 +396,23 @@ impl FoundationBenchmarkManifest {
             summary: self.summary.clone(),
         })
     }
+}
+
+/// Format an `f64` so the written text parses back to the identical value.
+///
+/// Rust's default `Display` for `f64` already emits the shortest decimal string
+/// that round-trips, so fraction metadata written here is read back unchanged by
+/// [`FoundationBenchmarkManifest::read_tsv`]. The assertion documents and guards
+/// that contract (a fixed-precision `{:.12}` could round a just-valid fraction
+/// up to an invalid one, e.g. `0.4999999999999` -> `0.500000000000`).
+fn round_trip_f64(value: f64) -> String {
+    let text = format!("{value}");
+    debug_assert_eq!(
+        text.parse::<f64>().ok(),
+        Some(value),
+        "f64 {value} did not round-trip through its Display form"
+    );
+    text
 }
 
 /// Build a reusable benchmark manifest from loaded records.
@@ -771,5 +788,34 @@ impl StableFnv64 {
 
     fn finish(self) -> u64 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_trip_f64;
+
+    #[test]
+    fn fractions_round_trip_without_crossing_validity_boundary() {
+        // The historical `{:.12}` serialization rounded `0.4999999999999` up to
+        // `0.500000000000`, which pushed validation+test to exactly 1.0 and made
+        // `read_tsv` reject a manifest that passed in-memory validation. The
+        // round-trip formatter must preserve the exact value.
+        for v in [
+            0.5_f64,
+            0.4999999999999,
+            0.049734440366,
+            0.050606232894,
+            0.1,
+            0.0,
+        ] {
+            let text = round_trip_f64(v);
+            assert_eq!(text.parse::<f64>().unwrap(), v, "round-trip failed for {v}");
+        }
+        // The specific regressing pair must stay strictly below 1.0 once written,
+        // so the reloaded split config still validates.
+        let a: f64 = round_trip_f64(0.5).parse().unwrap();
+        let b: f64 = round_trip_f64(0.4999999999999).parse().unwrap();
+        assert!(a + b < 1.0, "serialized fractions must remain < 1.0");
     }
 }

@@ -637,6 +637,23 @@ pub fn train_foundation_model(
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
+    // `fragment_channels` is persisted in the prepared corpus's loader config so
+    // that benchmark preparation and every prepared-run load normalize fragment
+    // intensities over the same channel set. Because `foundation_record_fingerprint`
+    // hashes per-channel intensities, loading with a different count here would
+    // change the fingerprints and make the prepared benchmark manifest reject the
+    // corpus before training. Require the model's channel count to match the
+    // persisted one instead of silently overriding it, so a stale manifest fails
+    // loudly with an actionable message rather than mis-normalizing targets.
+    let loader_channels = source.corpus.loader.fragment_channels;
+    let model_channels = training.model.peptide.ms2_fragment_channels;
+    if loader_channels != model_channels {
+        anyhow::bail!(
+            "fragment channel mismatch: prepared corpus normalized for {loader_channels} MS2 \
+             channel(s) but the model expects {model_channels}; regenerate the prepared run and \
+             its benchmark manifest with loader.fragment_channels = {model_channels}"
+        );
+    }
     let mut corpus = load_foundation_corpus(&source.corpus)?;
     let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
