@@ -3,8 +3,8 @@ use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_properties::foundation::{
     load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
-    FoundationCorpusConfig, FoundationModel, FoundationPartition, FoundationSpectrum,
-    FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
+    FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel, FoundationPartition,
+    FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
 };
 use redeem_properties::utils::utils::get_device;
 use serde::Deserialize;
@@ -235,11 +235,16 @@ pub fn run_prepare(options: &PrepareOptions<'_>) -> Result<()> {
         .write_tsv(options.output)
         .with_context(|| format!("write benchmark manifest {}", options.output))?;
 
-    // Re-validate the freshly written manifest against the records it was built
-    // from, so a prepared run can never ship a manifest training would reject.
-    manifest
+    // Validate the manifest as training will actually see it: re-read the file
+    // from disk (so any serialization round-trip issue, e.g. a fraction rounded
+    // across the validity boundary, is caught here) and re-validate it against
+    // the records it was built from. A prepared run can then never ship a
+    // manifest that training would reject.
+    let reloaded = FoundationBenchmarkManifest::read_tsv(options.output)
+        .with_context(|| format!("re-read benchmark manifest {}", options.output))?;
+    reloaded
         .validate_against_records(&corpus.records)
-        .context("validate manifest against its own corpus")?;
+        .context("validate the written manifest against its own corpus")?;
 
     println!("foundation_prepare=PASS");
     println!("source_records={}", manifest.source_records);
