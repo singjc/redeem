@@ -16,7 +16,10 @@ use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusCo
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
 use super::epoch_sampling::{FoundationEpochSampler, FoundationEpochSamplingConfig};
-use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
+use super::experiment::{
+    build_foundation_benchmark_manifest, FoundationBenchmarkManifest, FoundationPartition,
+};
+use super::split::FoundationSplitConfig;
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
     FoundationDistillationConfig, FoundationLossWeights, FoundationMs2LossConfig,
@@ -449,7 +452,31 @@ impl FoundationTrainingConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct FoundationTrainingSource {
     corpus: FoundationCorpusConfig,
-    benchmark_manifest: PathBuf,
+    /// Prebuilt benchmark manifest. Optional when `benchmark_build` is set so that
+    /// small-corpus smoke runs do not need a full-corpus manifest.
+    #[serde(default)]
+    benchmark_manifest: Option<PathBuf>,
+    /// Opt-in: build the benchmark split from the loaded corpus instead of reading a
+    /// prebuilt manifest. Because the manifest is derived from exactly the records the
+    /// loader produced, source-record counts and fingerprints match by construction,
+    /// which unblocks small-corpus smoke runs (QAT, pruning, distillation experiments).
+    #[serde(default)]
+    benchmark_build: Option<FoundationBenchmarkBuildSpec>,
+}
+
+/// Opt-in specification to derive a benchmark manifest from the loaded corpus.
+#[derive(Debug, Clone, Deserialize)]
+struct FoundationBenchmarkBuildSpec {
+    /// Deterministic split configuration (defaults to the standard sequence split).
+    #[serde(default)]
+    split: FoundationSplitConfig,
+    /// Restrict the benchmark selection to modified records.
+    #[serde(default)]
+    modified_only: bool,
+    /// Optional path to persist the generated manifest for provenance. Defaults to
+    /// `benchmark_manifest` when that field is also set.
+    #[serde(default)]
+    write_to: Option<PathBuf>,
 }
 
 /// Load materialized foundation records from the same prepared-run YAML used by training.
@@ -493,12 +520,49 @@ fn load_foundation_run(
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
-        .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
-    benchmark.validate_against_records(&corpus.records)?;
-    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    // Manifests fingerprint records as loaded; structured acquisition context is applied
+    // only after the benchmark is read or built, so both paths agree on fingerprints.
+    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
     corpus.apply_acquisition_context();
     Ok((benchmark, corpus.records))
+}
+
+/// Read a prebuilt benchmark manifest, or build one from the loaded corpus when the
+/// run opts in via `benchmark_build`. Building from the corpus keeps source-record
+/// counts and fingerprints consistent by construction, which is what lets small-corpus
+/// smoke runs proceed without a full-corpus manifest.
+fn resolve_foundation_benchmark(
+    source: &FoundationTrainingSource,
+    records: &[FoundationTrainingRecord],
+) -> Result<FoundationBenchmarkManifest> {
+    match &source.benchmark_build {
+        Some(spec) => {
+            let benchmark = build_foundation_benchmark_manifest(
+                records,
+                spec.split.clone(),
+                spec.modified_only,
+            )
+            .context("build foundation benchmark manifest from corpus")?;
+            if let Some(path) = spec.write_to.as_ref().or(source.benchmark_manifest.as_ref()) {
+                benchmark
+                    .write_tsv(path)
+                    .with_context(|| format!("write generated benchmark {}", path.display()))?;
+            }
+            // Derived from these exact records, so this always holds; kept as a guard
+            // against future divergence between build and validate.
+            benchmark.validate_against_records(records)?;
+            Ok(benchmark)
+        }
+        None => {
+            let path = source.benchmark_manifest.as_ref().context(
+                "foundation run requires either `benchmark_manifest` or `benchmark_build`",
+            )?;
+            let benchmark = FoundationBenchmarkManifest::read_tsv(path)
+                .with_context(|| format!("read benchmark {}", path.display()))?;
+            benchmark.validate_against_records(records)?;
+            Ok(benchmark)
+        }
+    }
 }
 
 /// One epoch's aggregate optimization/evaluation losses.
@@ -655,9 +719,7 @@ pub fn train_foundation_model(
         );
     }
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
-        .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
-    benchmark.validate_against_records(&corpus.records)?;
+    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
     corpus.apply_acquisition_context();
 
@@ -3659,6 +3721,59 @@ mod tests {
             run_id: None,
         };
         vec![record("PEPTIDEK", 25.0, 0.0), record("ACDEFGHK", 41.0, 3.0)]
+    }
+
+    /// Small-corpus smoke gate: a benchmark built from the loaded corpus must round-trip
+    /// through write/read and validate against those exact records, with no prebuilt
+    /// full-corpus manifest. This is what unblocks QAT / pruning / distillation smokes.
+    #[test]
+    fn benchmark_built_from_small_corpus_round_trips_and_validates() {
+        use super::super::data::RetentionTimeLabels;
+        use super::super::featurize::PeptidoformInput;
+
+        let residues = [
+            "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
+        ];
+        let records: Vec<FoundationTrainingRecord> = residues
+            .iter()
+            .enumerate()
+            .map(|(i, r)| FoundationTrainingRecord {
+                peptidoform: PeptidoformInput::unmodified(format!("{r}EPTIDEK{r}")),
+                retention_time: RetentionTimeLabels {
+                    normalized: Some(10.0 + i as f32),
+                    harmonized: None,
+                    observed_seconds: None,
+                },
+                ccs: None,
+                fragments: Vec::new(),
+                observed_spectrum_peaks: Vec::new(),
+                context: Default::default(),
+                run_id: None,
+            })
+            .collect();
+
+        let split = FoundationSplitConfig {
+            validation_fraction: 0.2,
+            test_fraction: 0.2,
+            ..FoundationSplitConfig::default()
+        };
+        let manifest = build_foundation_benchmark_manifest(&records, split, false)
+            .expect("build benchmark from small corpus");
+        assert_eq!(manifest.source_records, records.len());
+        // No modified_only filter, so every record is selected.
+        assert_eq!(manifest.selected_records, records.len());
+
+        let path = std::env::temp_dir().join(format!(
+            "redeem_smoke_benchmark_{}_{}.tsv",
+            std::process::id(),
+            records.len()
+        ));
+        manifest.write_tsv(&path).expect("write generated benchmark");
+        let reloaded = FoundationBenchmarkManifest::read_tsv(&path).expect("read generated benchmark");
+        reloaded
+            .validate_against_records(&records)
+            .expect("generated benchmark validates against its own corpus");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Inverse distillation must run when only its own weight is positive, and must
