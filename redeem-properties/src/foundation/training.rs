@@ -3776,6 +3776,28 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn benchmark_build_spec_deserializes_defaults_and_overrides() {
+        // Empty mapping: every field must default, so a run can opt in with just
+        // `benchmark_build: {}` and get the standard sequence split.
+        let defaults: FoundationBenchmarkBuildSpec =
+            serde_yaml::from_str("{}").expect("empty benchmark_build spec deserializes");
+        assert!(!defaults.modified_only);
+        assert!(defaults.write_to.is_none());
+
+        let populated: FoundationBenchmarkBuildSpec = serde_yaml::from_str(
+            "modified_only: true\nwrite_to: /tmp/derived_benchmark.tsv\nsplit:\n  validation_fraction: 0.2\n  test_fraction: 0.2\n",
+        )
+        .expect("populated benchmark_build spec deserializes");
+        assert!(populated.modified_only);
+        assert_eq!(
+            populated.write_to.as_deref(),
+            Some(std::path::Path::new("/tmp/derived_benchmark.tsv"))
+        );
+        assert!((populated.split.validation_fraction - 0.2).abs() < 1e-6);
+        assert!((populated.split.test_fraction - 0.2).abs() < 1e-6);
+    }
+
     /// Inverse distillation must run when only its own weight is positive, and must
     /// not add the native inverse loss in that case.
     #[test]
