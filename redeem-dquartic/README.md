@@ -264,11 +264,12 @@ same model on Sage's q <= 0.1 candidates (`runs/discovery_pxd046285_w8_nolibneg`
 model) gives 25,683 peptides at 1.8%: feature queries are both more complete and cleaner than
 re-scoring a search's own candidates.
 
-Running in Dec 16-18: a longer no-library + negatives run on all 54 stores (`runs/train_56576931`,
-4 epochs; epoch 1 flat at 0.549 narrow validation cosine, so the 2.2M-parameter model may be at
-its capacity without the library) and a larger model from scratch (`runs/train_57510884`: dim 256,
-6 layers, 8 heads, 11.9M parameters, batch 16 since batch 32 does not fit an 80 GB A100). Both are
-scored on the held-out cosine and the MS1-feature discovery benchmark when they finish.
+Longer training helps the no-library model (`runs/train_56576931`, 4 more epochs on all 54 stores
+with negatives): narrow validation 0.550 -> 0.573, held-out cosine 0.657 -> **0.684**, presence
+0.029 / 0.007 for real / absent queries. MS1-feature discovery on the 8 Th run: **40,390**
+peptides at 1.0% entrapment (13,033 not in direct Sage, 2.7%), the best so far. A larger model
+from scratch (`runs/train_57510884`: dim 256, 6 layers, 11.9M parameters, batch 16) reached 0.522
+narrow validation after its first epoch and is still training.
 
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
