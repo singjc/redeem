@@ -87,10 +87,49 @@ pub fn pair(run: &Run, q: &Query, p: &Params, merge: usize) -> Option<Sample> {
 /// [`crate::library::peptide_target`] then narrows "own" to the peptide.
 pub fn overlay(run: &Run, q: &Query, p: &Params, shift: f64) -> Option<Sample> {
     let block: Vec<&Window> = run.windows.iter().filter(|w| covers(w, q.mz)).collect();
-    let mut s = assemble_shifted(run, q, p, &block, Some(shift))?;
+    let donor = Source { block: block.clone(), shift, scale: 1.0, mz_offset: 0.0 };
+    let mut s = assemble_mixed(run, q, p, &block, &[donor])?;
     // Every window covers the precursor: own range = the block, as in `extract`.
     (s.own_lo, s.own_hi) = (s.lo, s.hi);
     Some(s)
+}
+
+/// Interference added by [`mix`]: the windows covering `mz`, taken `shift` seconds away and
+/// scaled by `scale`.
+#[derive(Debug, Clone, Copy)]
+pub struct Donor {
+    pub mz: f64,
+    pub shift: f64,
+    pub scale: f32,
+}
+
+/// Synthetic interference for any DIA run: the precursor's windows as acquired (target 1) plus
+/// each donor's windows (target 0). Ion counts add, so the target is exact by construction.
+/// Donor MS1 is moved by (source lo - donor lo) into the source isolation range, so its
+/// precursors look co-isolated. `None` when the source or a donor has no window.
+pub fn mix(run: &Run, q: &Query, p: &Params, donors: &[Donor]) -> Option<Sample> {
+    let block: Vec<&Window> = run.windows.iter().filter(|w| covers(w, q.mz)).collect();
+    let lo = block.iter().map(|w| w.lo).reduce(f64::min)?;
+    let sources = donors
+        .iter()
+        .map(|d| {
+            let b: Vec<&Window> = run.windows.iter().filter(|w| covers(w, d.mz)).collect();
+            let d_lo = b.iter().map(|w| w.lo).reduce(f64::min)?;
+            Some(Source { block: b, shift: d.shift, scale: d.scale, mz_offset: lo - d_lo })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut s = assemble_mixed(run, q, p, &block, &sources)?;
+    (s.own_lo, s.own_hi) = (s.lo, s.hi);
+    Some(s)
+}
+
+/// Not-own signal summed into a sample.
+struct Source<'a> {
+    block: Vec<&'a Window>,
+    shift: f64,
+    scale: f32,
+    /// Added to donor MS1 m/z (MS2 fragments keep their m/z).
+    mz_offset: f64,
 }
 
 fn covers(w: &Window, mz: f64) -> bool {
@@ -108,11 +147,12 @@ fn centred(scans: &[Scan], rt: f64, n: usize) -> &[Scan] {
 }
 
 fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sample> {
-    assemble_shifted(run, q, p, block, None)
+    assemble_mixed(run, q, p, block, &[])
 }
 
-/// `donor`: also add every scan `donor` seconds later (MS1 and MS2) as not-own signal.
-fn assemble_shifted(run: &Run, q: &Query, p: &Params, block: &[&Window], donor: Option<f64>) -> Option<Sample> {
+/// `block` as acquired (MS2 from windows covering the precursor is own), plus every donor
+/// source (MS1 and MS2) as not-own signal.
+fn assemble_mixed(run: &Run, q: &Query, p: &Params, block: &[&Window], donors: &[Source]) -> Option<Sample> {
     let t = p.scans.max(2);
     let reference = block.iter().find(|w| covers(w, q.mz) && w.scans.len() >= t)?;
     let rt: Vec<f64> = centred(&reference.scans, q.rt, t).iter().map(|s| s.rt).collect();
@@ -124,15 +164,20 @@ fn assemble_shifted(run: &Run, q: &Query, p: &Params, block: &[&Window], donor: 
     let lo = block.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
     let hi = block.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
     let mut pts = Vec::new();
-    let shifts: Vec<(f64, bool)> = std::iter::once((0.0, true)).chain(donor.map(|d| (d, false))).collect();
-    for &(shift, _) in &shifts {
-        binned(&mut pts, &run.ms1, lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH, &edges, true, shift);
+    let (m_lo, m_hi) = (lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH);
+    binned(&mut pts, &run.ms1, m_lo, m_hi, &edges, true, 0.0, 1.0, 0.0);
+    for d in donors {
+        let o = d.mz_offset;
+        binned(&mut pts, &run.ms1, m_lo - o, m_hi - o, &edges, true, d.shift, d.scale, o);
     }
     let (ms1, _) = group(&mut pts, t, p);
     pts.clear();
-    for &(shift, original) in &shifts {
-        for w in block {
-            binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, original && covers(w, q.mz), shift);
+    for w in block {
+        binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, covers(w, q.mz), 0.0, 1.0, 0.0);
+    }
+    for d in donors {
+        for w in &d.block {
+            binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, false, d.shift, d.scale, 0.0);
         }
     }
     let (ms2, ms2_target) = group(&mut pts, t, p);
@@ -152,8 +197,9 @@ fn assemble_shifted(run: &Run, q: &Query, p: &Params, block: &[&Window], donor: 
     })
 }
 
-/// Adds the peaks of `scans` within `[lo, hi]` as `(mz, cycle, intensity, own)`, taking each
-/// scan from `shift` seconds later (0: as acquired).
+/// Adds the peaks of `scans` within `[lo, hi]` as `(mz + offset, cycle, scale * intensity, own)`,
+/// taking each scan from `shift` seconds later (0: as acquired).
+#[allow(clippy::too_many_arguments)]
 fn binned(
     pts: &mut Vec<(f64, usize, f32, bool)>,
     scans: &[Scan],
@@ -162,6 +208,8 @@ fn binned(
     edges: &[f64],
     own: bool,
     shift: f64,
+    scale: f32,
+    offset: f64,
 ) {
     let a = scans.partition_point(|s| s.rt < edges[0] + shift);
     let b = scans.partition_point(|s| s.rt < edges[edges.len() - 1] + shift);
@@ -169,7 +217,7 @@ fn binned(
         let cycle = edges.partition_point(|&e| e <= s.rt - shift) - 1;
         let x = s.peaks.partition_point(|p| p.0 < lo);
         let y = s.peaks.partition_point(|p| p.0 <= hi);
-        pts.extend(s.peaks[x..y].iter().filter(|p| p.1 > 0.0).map(|&(mz, i)| (mz, cycle, i, own)));
+        pts.extend(s.peaks[x..y].iter().filter(|p| p.1 > 0.0).map(|&(mz, i)| (mz + offset, cycle, scale * i, own)));
     }
 }
 
@@ -263,5 +311,22 @@ mod tests {
         assert!((own - total).abs() / total < 1e-5, "{own} vs {total}");
         assert!(ov.ms2.int.iter().sum::<f32>() > 1.1 * total);
         assert!(ov.ms2_target.iter().any(|&y| y > 0.0 && y < 1.0));
+
+        // Mix: A's window plus B's window at the same RT, scaled by 0.5. Own intensity is still
+        // exactly A's window, the rest is 0.5 x B's window, and B's MS1 (502.5) is moved by
+        // -2 Th into A's range (500.5).
+        let donor = Donor { mz: 502.5, shift: 0.0, scale: 0.5 };
+        let mx = mix(&run, &q, &p, &[donor]).unwrap();
+        let b_win = pair(&run, &Query { mz: 502.5, ..q.clone() }, &p, 1).unwrap();
+        let own: f32 = mx.ms2.int.iter().zip(&mx.ms2_target).map(|(i, y)| i * y).sum();
+        let other: f32 = mx.ms2.int.iter().zip(&mx.ms2_target).map(|(i, y)| i * (1.0 - y)).sum();
+        let b_total: f32 = b_win.ms2.int.iter().sum();
+        assert!((own - total).abs() / total < 1e-5, "{own} vs {total}");
+        assert!((other - 0.5 * b_total).abs() / b_total < 1e-4, "{other} vs {}", 0.5 * b_total);
+        assert_eq!(mx.ms2.mz, vec![300.1, 350.0, 400.2]);
+        let ms1_500 = mx.ms1.mz.iter().position(|&m| (m - 500.5).abs() < 1e-3).unwrap();
+        let at = |track: usize, c: usize| mx.ms1.int[track * 16 + c];
+        assert!((at(ms1_500, 8) - 3.0 * (a[18] + 0.5 * b[18])).abs() / a[18] < 1e-4);
+        assert!(mix(&run, &q, &p, &[Donor { mz: 900.0, ..donor }]).is_none());
     }
 }

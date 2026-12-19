@@ -80,7 +80,7 @@ Ion counts add, so summing scans with a known source gives exact per-source labe
 |---|---|---|---|
 | `pair` (exists) | adjacent narrow windows at the same RT | per narrow window | narrow-window run |
 | `overlay` (exists) | own windows + the same windows `shift` s later | per copy | any DIA run |
-| `mix` (new) | a clean source window + K donor windows (other m/z, other RT, other run), each scaled by `alpha_k` | per donor | any DIA run |
+| `mix` (`window::mix`) | a clean source window + K donor windows (other m/z, other RT), each scaled by `alpha_k` | per donor | any DIA run |
 
 `mix` gives an adjustable interference level (sum of `alpha_k`), works on non-human runs and
 diaPASEF, and produces training samples where the target candidate set is known per source.
@@ -122,7 +122,7 @@ same number of steps and the same inputs.
 
 | # | Change | Compared with | Pass criterion |
 |---|---|---|---|
-| 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs |
+| 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs (done: `window::tests`; donors from other runs not yet) |
 | 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run |
 | 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level |
 | 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
