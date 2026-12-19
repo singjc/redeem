@@ -80,6 +80,10 @@ pub struct TrainJointArgs {
     /// Stop after this many optimiser steps (0: no limit).
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
+    /// Skip stores whose median MS2 window is wider than this (Th): narrow-to-wide labels need
+    /// narrow windows. 0: keep all.
+    #[arg(long, default_value_t = 4.0)]
+    pub max_window: f64,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -154,6 +158,14 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let files: Vec<Vec<Query>> = a.queries.iter().map(read).collect::<Result<_>>()?;
     anyhow::ensure!(files.len() == 1 || files.len() == runs.len(), "--queries: one file, or one per store");
     let queries: Vec<Vec<Query>> = (0..runs.len()).map(|r| files[r.min(files.len() - 1)].clone()).collect();
+    // Narrow stores only (median window <= --max-window).
+    let narrow = |r: &Run| {
+        let mut w: Vec<f64> = r.windows.iter().map(|w| w.hi - w.lo).collect();
+        w.sort_by(f64::total_cmp);
+        a.max_window <= 0.0 || w.get(w.len() / 2).is_some_and(|&m| m <= a.max_window)
+    };
+    let (runs, queries): (Vec<Run>, Vec<Vec<Query>>) = runs.into_iter().zip(queries).filter(|(r, _)| narrow(r)).unzip();
+    anyhow::ensure!(!runs.is_empty(), "no store with median window <= {} Th", a.max_window);
     let is_val = |q: &Query| {
         let peptide = q.precursor_id.split('/').next().unwrap_or("");
         (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
