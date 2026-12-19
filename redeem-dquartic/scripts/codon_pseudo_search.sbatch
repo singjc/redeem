@@ -10,7 +10,7 @@
 # go to `deconvolve` (e.g. --steps 1 for diffusion models). SUBCMD=deconvolve-joint for joint
 # models (then MODES=model: the raw baseline needs a per-query model config; RAW_FROM=runs/search_X
 # links an earlier run's raw-window outputs for the same queries).
-set -uo pipefail
+set -euo pipefail
 W=/nfs/research/juan/singj/dquartic
 cd "$W"
 SAGE=/nfs/research/juan/singj/raw_reanalysis_pilot_20261204/bin/sage-v0.15.0-beta.1/sage
