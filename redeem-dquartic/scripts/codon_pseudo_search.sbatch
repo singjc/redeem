@@ -26,7 +26,7 @@ for mode in ${MODES:-model raw}; do
   extra=(); [ $mode = raw ] && extra=(--raw)
   [ -n "${LIB:-}" ] && extra+=(--library "$LIB" --min-coeluting 4)
   # DEVICE=0 (submit with --gres=gpu:a100:1) runs the CUDA build; default CPU.
-  BIN=bin/dquartic; [ "${DEVICE:-cpu}" != cpu ] && { module load cuda/12.2.0; export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}; BIN=bin/dquartic-cuda; }
+  BIN=${DQ_BIN_DIR:-bin}/dquartic; [ "${DEVICE:-cpu}" != cpu ] && { module load cuda/12.2.0; export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}; BIN=${DQ_BIN_DIR:-bin}/dquartic-cuda; }
   $BIN ${SUBCMD:-deconvolve} --device "${DEVICE:-cpu}" --store "$STORE" --queries "$QUERIES" --model "$MODEL" \
     --out "$OUT/$mode.parquet" --mgf "$OUT/$mode.mgf" \
     "${extra[@]}" "$@" 2>&1 | tail -2

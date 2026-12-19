@@ -25,5 +25,5 @@ module load cuda/12.2.0
 export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}
 eval "$(python3 redeem/redeem-dquartic/scripts/pretrain_args.py runs/corpus/manifest.tsv)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-bin/dquartic-cuda train-joint --store "$STORE" --queries "$QUERIES" \
+"${DQ_BIN_DIR:-bin}/dquartic-cuda" train-joint --store "$STORE" --queries "$QUERIES" \
   --out runs/train_joint_${SLURM_JOB_ID} "$@" 2>&1
