@@ -505,7 +505,7 @@ impl JointModel {
         let valid = Tensor::cat(&[&b.cand_mask, &Tensor::ones((bs, 1), DType::F32, base.device())?], 1)?;
         let valid = b.ms2_mask.unsqueeze(2)?.broadcast_mul(&valid.unsqueeze(1)?)?;
         let denoise = ((pred - eps)?.sqr()? * &valid)?.sum_all()? / (valid.sum_all()? + 1e-6)?;
-        loss + (recon * 0.25)? + (denoise? * 0.25)?
+        (loss + (recon * 0.25)?)? + (denoise? * 0.25)?
     }
 
     pub fn infer(&self, b: &JointBatch, steps: usize, samples: usize, seed: u64) -> Result<(JointOut, Option<Tensor>)> {
