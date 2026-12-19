@@ -225,3 +225,99 @@ space), and the refiner scores each (track, candidate) from 5 scalars with no vi
 competing candidates. Batch 4 vs 16 also confounds control vs baseline. Next: a refiner
 that attends over candidates per track, a variance-preserving schedule started from the
 deterministic pass, matched batch size, and longer training.
+
+## Interference diffusion (replaces the Option B Gaussian refiner)
+
+Goal: raw DIA window in, one clean pseudo-spectrum per precursor out, with diffusion doing the
+separation. The noise is the interference itself (co-isolated precursors and background), not
+Gaussian noise on assignment logits. This is cold diffusion (Bansal et al. 2022) in
+assignment space, with the observed window as the fully degraded state.
+
+### State and forward process
+
+Per block, per MS2 value (track n, cycle c) and candidate k, the state is the fraction of the
+observed intensity I[n,c] currently attributed to k:
+
+    a_k(t) = s_k + t * (1 - s_k),   t in [0, 1]
+
+- s_k: clean share of k. Labels are per source (narrow window), so for a present candidate
+  s_k = y_src(k) (the summed share of its source); absent candidates have s_k = 0, so a_k = t.
+- t = 1: a_k = 1 for every candidate, i.e. each candidate's map is the whole observed window.
+  Inference starts here, from real data, not from random noise.
+- t = 0: each candidate's map is its own signal only.
+
+### Network
+
+The joint candidate model, conditioned on (a, t):
+- t embedding added to track and candidate tokens.
+- per-(n, c, k) features of the current state (a_k, plus the candidate's current estimated
+  XIC / spectrum cosine with its MS1 XIC) enter the track-candidate logits, so each
+  candidate's assignment depends on the current estimates of all competing candidates
+  through the softmax over candidates + unassigned.
+- Output (x0-prediction): clean shares over K candidates + unassigned, as now. Shares sum to
+  1 per value, so pseudo-spectra never exceed the observed intensity.
+
+### Training
+
+t ~ U(0, 1) per sample, with probability 0.25 of t = 1 (the one-shot case). Input state from
+the labels as above, loss = the existing source-level cross-entropy (`joint_loss`) on the
+predicted clean shares plus presence BCE. No candidate-level labels inside a source.
+
+Interference augmentation (Option A data): with probability `--mix-prob`, 1 to `--max-donors`
+donor windows (same store at a distant RT, or another store) are added to the block as extra
+sources at a random scale (`--donor-scale`, e.g. 0.3..1.5). Donor sources have no candidate,
+so their intensity is labelled `unassigned`. Exact labels for any interference level.
+
+### Sampling (cold diffusion, Bansal et al. Algorithm 2)
+
+    a = 1;  for i = N..1:  t = i/N, t' = (i-1)/N
+        s_hat = model(a, t)                 # clean shares (K + unassigned)
+        a = a - D(s_hat, t) + D(s_hat, t')  # D(s, t) = s + t (1 - s), candidates only
+    output: s_hat of the last step
+
+N = 1 is exactly the one-shot model, so 1-step vs N-step runs from the same checkpoint are the
+diffusion test. Optional `--noise` on a plus several samples gives per-peak share variance
+(`ms2_share_sd`).
+
+### Interfaces (src/joint.rs)
+
+- `JointConfig { ..., diffusion: bool (serde default false), sample_steps: usize (default 8),
+  noise: f32 (default 0) }`. Old configs (with or without `refinement_*`) still load; when
+  `diffusion` is false the model creates no new variables, so old checkpoints load unchanged.
+- `JointModel::forward(&b)` unchanged (one-shot, no state).
+- `JointModel::forward_t(&b, state: &Tensor /*[B,N,T,K]*/, t: &Tensor /*[B]*/) -> JointOut`.
+- `pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor>`: label-derived a(t) `[B,N,T,K]`.
+- `JointModel::train_loss(&b, presence_weight) -> Tensor` (samples t when `diffusion`).
+- `JointModel::infer(&b, steps, samples, seed) -> (JointOut, Option<Tensor /*[B,N,K+1] var*/>)`.
+- `evaluate_joint(model, val, dev, presence_weight, steps)`.
+The Option B Gaussian refiner (`refiner`, `predict`, `track_share` sampling) is removed.
+
+### Ownership for the implementation swarm
+
+- `diffusion-core`: src/joint.rs model, loss, `corrupt`, `forward_t`, `infer`,
+  `evaluate_joint`, removal of the Option B refiner, unit tests in joint.rs.
+- `interference-data`: donor mixing in a new src/joint_mix.rs (uses `window::Part`/`Donor`),
+  and src/train_joint.rs (loader, `--diffusion`, `--mix-prob`, `--max-donors`, `--donor-scale`,
+  `--sample-steps`, `--noise`, default batch 16, `steps.tsv` for TrackIO, validation at 1 and
+  N steps every epoch).
+- `inference-eval`: src/deconvolve_joint.rs (`--steps`, `--samples`, `--noise`, defaults from
+  config), scripts: evaluate one checkpoint at several step counts on held-out PXD046285 8 Th
+  and a summary table (peptides at 1% q, entrapment, model-only, runtime).
+Validation: Codon only (`scripts/codon_check.sh`), no local cargo builds.
+
+### Tests to pass before GPU runs
+
+1. `corrupt` gives a = 1 at t = 1, the source share at t = 0, t for absent candidates.
+2. `infer` with 1 step equals `forward_t` at t = 1; N steps are deterministic with noise 0;
+   shares normalised; padded candidates get nothing.
+3. Donor mixing: donor intensity is labelled unassigned exactly; source labels unchanged.
+4. Old plain checkpoint config loads and runs `infer`.
+5. Toy: a two-candidate overlapping window where N steps beats 1 step after training (the
+   point of the method; if this fails, stop before GPU).
+
+### Runs
+
+- Prerequisite: plain joint model, batch 16, 2 epochs (`59546507`, Sage `59546508`), must
+  approach the single-query model (40,390 peptides at 1% q) before the comparison is meaningful.
+- Diffusion model initialised from that checkpoint (`--init`), same data plus donor mixing,
+  evaluated at 1, 4 and 8 steps on held-out PXD046285 8 Th.
