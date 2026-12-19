@@ -268,8 +268,12 @@ Longer training helps the no-library model (`runs/train_56576931`, 4 more epochs
 with negatives): narrow validation 0.550 -> 0.573, held-out cosine 0.657 -> **0.684**, presence
 0.029 / 0.007 for real / absent queries. MS1-feature discovery on the 8 Th run: **40,390**
 peptides at 1.0% entrapment (13,033 not in direct Sage, 2.7%), the best so far. A larger model
-from scratch (`runs/train_57510884`: dim 256, 6 layers, 11.9M parameters, batch 16) reached 0.522
-narrow validation after its first epoch and is still training.
+from scratch (`runs/train_57510884`: dim 256, 6 layers, 11.9M parameters, batch 16) finished at
+0.545 narrow validation and 0.624 held-out cosine, with real / absent intensity fractions of
+0.023 / 0.005. On the same 8 Th MS1-feature benchmark it found 39,313 peptides at 1.0%
+entrapment (12,261 not in direct Sage, 2.7%). It took 5 h to deconvolve all 260,464 feature
+queries. The smaller checkpoint remains the best tested model. This comparison does not
+isolate model size because the larger model was trained from scratch.
 
 `train --overlay S` makes labels from any DIA run (no 2 Th run needed): the precursor's windows
 plus the same windows shifted by 30..S s as not-own signal. Validation still scores real
