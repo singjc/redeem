@@ -1,5 +1,4 @@
 #!/bin/bash
-#SBATCH -p gpu
 #SBATCH -t 12:00:00
 #SBATCH --mem=160G
 #SBATCH -c 32
