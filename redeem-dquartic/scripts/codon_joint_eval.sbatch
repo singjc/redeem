@@ -10,7 +10,7 @@ set -euo pipefail
 cd /nfs/research/juan/singj/dquartic
 train_id=$1
 shift
-scripts=redeem/redeem-dquartic/scripts
+scripts=${DQ_SOURCE:-redeem}/redeem-dquartic/scripts
 export STORE=runs/pxd046285/w8.parquet
 export QUERIES=runs/discovery_pxd046285_w8_nolibneg_long_feat/candidates.tsv
 export MODEL=runs/train_joint_$train_id
