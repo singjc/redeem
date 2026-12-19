@@ -6,6 +6,7 @@ pub mod deconvolve_joint;
 pub mod export;
 pub mod extract;
 pub mod joint;
+pub mod joint_mix;
 pub mod library;
 pub mod model;
 pub mod telemetry;

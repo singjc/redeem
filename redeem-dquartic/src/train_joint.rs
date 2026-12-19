@@ -105,6 +105,24 @@ pub struct TrainJointArgs {
     /// Assignment-space Gaussian noise scale for epsilon training and sampling (0: no-noise control).
     #[arg(long, default_value_t = 0.0)]
     pub refinement_noise: f32,
+    /// Train the assignment-space interference diffusion model.
+    #[arg(long, default_value_t = false)]
+    pub diffusion: bool,
+    /// Probability of constructing a mixed interference sample.
+    #[arg(long, default_value_t = 1.0)]
+    pub mix_prob: f64,
+    /// Maximum number of extra donor windows per sample.
+    #[arg(long, default_value_t = 2)]
+    pub max_donors: usize,
+    /// Inclusive donor intensity scale range, for example `0.1,1.0`.
+    #[arg(long, value_delimiter = ',', default_value = "0.1,1.0")]
+    pub donor_scale: Vec<f32>,
+    /// Number of assignment refinement steps used for validation and sampling.
+    #[arg(long, default_value_t = 8)]
+    pub sample_steps: usize,
+    /// Gaussian assignment noise used during sampling.
+    #[arg(long, default_value_t = 0.0)]
+    pub noise: f32,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -205,6 +223,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let cfg = JointConfig {
         scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank,
         refinement_steps: a.refinement_steps, refinement_noise: a.refinement_noise,
+        diffusion: a.diffusion, sample_steps: a.sample_steps, noise: a.noise,
     };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
@@ -250,6 +269,10 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     eprintln!("val blocks: {nc:.1} candidates ({np:.1} present), {:.1}% of MS2 intensity from windows without a candidate", 100.0 * un);
 
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
+    let mut steps_log = OpenOptions::new().create(true).append(true).open(a.out.join("steps.tsv"))?;
+    if steps_log.metadata()?.len() == 0 {
+        writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
+    }
     writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tcosine\tcosine_raw\tfrac_present\tfrac_absent\tpresence_present\tpresence_absent\tn_unique\tseconds\tcosine_src\tcosine_src_raw\tn_src")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &JointMetrics, secs: f64| -> Result<()> {
         eprintln!(
@@ -263,12 +286,12 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         )?;
         Ok(())
     };
-    report(&mut log, 0, 0, f64::NAN, &evaluate_joint(&model, &val, &dev, a.presence_weight)?, 0.0)?;
+    report(&mut log, 0, 0, f64::NAN, &evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?, 0.0)?;
     let targeted = |epoch: usize| -> Result<()> {
         if val_hint.is_empty() {
             return Ok(());
         }
-        let m = evaluate_joint(&model, &val_hint, &dev, a.presence_weight)?;
+        let m = evaluate_joint(&model, &val_hint, &dev, a.presence_weight, a.sample_steps)?;
         eprintln!(
             "epoch {epoch} with hints: per window {:.3} (raw {:.3}), presence {:.3} / {:.3}, intensity fraction absent {:.3}",
             m.cosine_src, m.cosine_src_raw, m.presence_present, m.presence_absent, m.frac_absent
@@ -315,10 +338,13 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
                     k as f64 / secs,
                     100.0 * waited / secs
                 );
+                writeln!(steps_log, "{epoch}\t{step}\t{:.5}\t{:.8}\t{:.5}\t{:.5}",
+                    acc / k as f64, lr_at(step, a.warmup, total, a.lr),
+                    k as f64 / secs, waited / secs)?;
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
-        let m = evaluate_joint(&model, &val, &dev, a.presence_weight)?;
+        let m = evaluate_joint(&model, &val, &dev, a.presence_weight, a.sample_steps)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
         targeted(epoch)?;
         vm.save(a.out.join("last.safetensors"))?;
