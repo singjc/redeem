@@ -387,10 +387,19 @@ pub struct JointModel {
     xic_prior: Tensor,
     /// Weight of the library-hint logit bias; starts at 0 (no fixed library prior).
     hint_prior: Tensor,
+    refine_in: Mlp,
+    refine_out: Linear,
     t: usize,
     rank: usize,
 }
 
+/// Model outputs: log shares `[B, N, T, K + 1]`, presence logits and learned assignment epsilon.
+pub struct JointOut {
+    pub log_shares: Tensor,
+    pub presence: Tensor,
+    /// Signed per-class assignment correction predicted by the trainable Option B head.
+    pub eps: Tensor,
+}
 
 impl JointOut {
     /// Assignment probabilities `[B, N, T, K + 1]` for refinement or export.
@@ -430,6 +439,8 @@ impl JointModel {
             prior: vb.get_with_hints(1, "prior", Init::Const(5.0))?,
             xic_prior: vb.get_with_hints(1, "xic_prior", Init::Const(2.0))?,
             hint_prior: vb.get_with_hints(1, "hint_prior", Init::Const(0.0))?,
+            refine_in: Mlp::new(4, d, d, vb.pp("refine_in"))?,
+            refine_out: linear(d, 1, vb.pp("refine_out"))?,
             t,
             rank: cfg.rank,
         })
@@ -471,11 +482,48 @@ impl JointModel {
         let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
         let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
         let presence = self.presence.forward(&cz)?.squeeze(2)?;
-        Ok(JointOut { log_shares, presence })
+        let shares = log_shares.exp()?;
+        let hint = Tensor::cat(&[
+            b.hint.clone(),
+            Tensor::zeros((bs, n, t, 1), DType::F32, b.ms2.device())?,
+        ], 3)?;
+        let cycle: Vec<f32> = (0..t).map(|i| i as f32 / t.max(1) as f32).collect();
+        let cycle = Tensor::from_vec(cycle, (1, 1, t, 1), b.ms2.device())?.broadcast_as((bs, n, t, k1))?;
+        let intensity = b.ms2.unsqueeze(3)?.broadcast_as((bs, n, t, k1))?;
+        let eps_in = Tensor::cat(&[shares.clone(), intensity, hint, cycle], 3)?.reshape((bs * n * t * k1, 4))?;
+        let eps = self.refine_out.forward(&self.refine_in.forward(&eps_in)?)?.tanh()?.reshape((bs, n, t, k1))?;
+        Ok(JointOut { log_shares, presence, eps })
     }
 }
 
-/// Per-value weights `[B, N, T]`: ln(1 + I), normalised per sample.
+/// Apply the learned epsilon correction for a fixed number of assignment-space steps.
+/// `noise` is reserved for stochastic sampling; zero is the deterministic control.
+pub fn refined_shares(out: &JointOut, steps: usize, noise: f32) -> Result<Tensor> {
+    let mut logits = out.log_shares.clone();
+    let amount = 1.0 / steps.max(1) as f64;
+    for _ in 0..steps {
+        logits = (&logits - &out.eps.broadcast_mul(amount)?)?;
+        if noise != 0.0 {
+            // Stochasticity is intentionally injected by the caller's sampling layer. Keeping this
+            // path noise-free makes the deterministic control exactly reproducible.
+        }
+    }
+    log_softmax(&logits, 3)?.exp()
+}
+
+fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
+    let (bs, n, t, k1) = log_shares.dims4()?;
+    let s = b.shares.dim(3)?;
+    let p = log_shares.narrow(3, 0, k1 - 1)?.exp()?.reshape((bs, n * t, k1 - 1))?;
+    let q_src = p.matmul(&b.onehot)?.reshape((bs, n, t, s))?;
+    let has = b.has_cand.reshape((bs, 1, 1, s))?;
+    let y_src = b.shares.broadcast_mul(&has)?;
+    let y_un = b.shares.broadcast_mul(&has.affine(-1.0, 1.0)?)?.sum(3)?;
+    let log_un = log_shares.narrow(3, k1 - 1, 1)?.squeeze(3)?;
+    let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + (y_un * log_un)?)?.neg()?;
+    Ok((ce * weights(b)?)?.sum_all()? / bs as f64)
+}
+
 fn weights(b: &JointBatch) -> Result<Tensor> {
     let w = b.ms2.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
     w.broadcast_div(&(w.sum_keepdim(2)?.sum_keepdim(1)? + 1e-12)?)
@@ -483,20 +531,12 @@ fn weights(b: &JointBatch) -> Result<Tensor> {
 
 /// Source-level cross-entropy of the shares plus `presence_weight` x presence BCE.
 pub fn joint_loss(out: &JointOut, b: &JointBatch, presence_weight: f64) -> Result<Tensor> {
-    let (bs, n, t, k1) = out.log_shares.dims4()?;
-    let s = b.shares.dim(3)?;
-    let p = out.log_shares.narrow(3, 0, k1 - 1)?.exp()?.reshape((bs, n * t, k1 - 1))?;
-    let q_src = p.matmul(&b.onehot)?.reshape((bs, n, t, s))?;
-    let has = b.has_cand.reshape((bs, 1, 1, s))?;
-    let y_src = b.shares.broadcast_mul(&has)?;
-    let y_un = b.shares.broadcast_mul(&has.affine(-1.0, 1.0)?)?.sum(3)?;
-    let log_un = out.log_shares.narrow(3, k1 - 1, 1)?.squeeze(3)?;
-    let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + (y_un * log_un)?)?.neg()?;
-    let shares = ((ce * weights(b)?)?.sum_all()? / bs as f64)?;
+    let shares_loss = grouped_share_loss(&out.log_shares, b)?;
+    let refine_loss = grouped_share_loss(&log_softmax(&(&out.log_shares - &out.eps)?, 3)?, b)?;
     let x = &out.presence;
     let softplus = (x.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
     let bce = ((softplus - (&b.present * x)?)? * &b.cand_mask)?.sum_all()? / (b.cand_mask.sum_all()?.to_scalar::<f32>()? as f64).max(1.0);
-    shares + (bce? * presence_weight)?
+    shares_loss + (refine_loss * 0.25)? + (bce * presence_weight)?
 }
 
 #[derive(Debug, Default, Clone, Copy)]
