@@ -832,7 +832,7 @@ mod tests {
         let pb: Vec<f32> = b.log_shares.exp().unwrap().flatten_all().unwrap().to_vec1().unwrap();
         assert_eq!(pa, pb);
         assert!(av.is_none() && bv.is_none());
-        let masks = batch.cand_mask.to_vec2().unwrap();
+        let masks = batch.cand_mask.to_vec2::<f32>().unwrap();
         for bi in 0..bs {
             for ni in 0..n_tracks {
                 for ti in 0..n_cycles {
