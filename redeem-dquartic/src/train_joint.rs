@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::Result;
 use candle_core::{DType, Device};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use rayon::prelude::*;
 
 use crate::extract::Run;
@@ -18,6 +18,7 @@ use crate::joint::{
     assign_hints, collate_joint, evaluate_joint, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
     JointSample,
 };
+use crate::joint_mix::{donors_for, mixed_joint_pair};
 use crate::library::{self, Library};
 use crate::window::{Params, Query};
 
@@ -109,13 +110,13 @@ pub struct TrainJointArgs {
     #[arg(long, default_value_t = false)]
     pub diffusion: bool,
     /// Probability of constructing a mixed interference sample.
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 0.5)]
     pub mix_prob: f64,
     /// Maximum number of extra donor windows per sample.
     #[arg(long, default_value_t = 2)]
     pub max_donors: usize,
     /// Inclusive donor intensity scale range, for example `0.1,1.0`.
-    #[arg(long, value_delimiter = ',', default_value = "0.1,1.0")]
+    #[arg(long, value_delimiter = ',', default_value = "0.3,1.5")]
     pub donor_scale: Vec<f32>,
     /// Number of assignment refinement steps used for validation and sampling.
     #[arg(long, default_value_t = 8)]
@@ -145,6 +146,9 @@ struct Loader {
     keys: Arc<Vec<String>>,
     hint_dropout: f64,
     decoy_hint: f64,
+    mix_prob: f64,
+    max_donors: usize,
+    donor_scale: (f32, f32),
 }
 
 impl Loader {
@@ -160,7 +164,12 @@ impl Loader {
                         let jp = JointParams { merge: l.merges[(h >> 32) as usize % l.merges.len()], ..l.jp.clone() };
                         let (ri, qi) = l.items[i];
                         let qs = &l.queries[ri];
-                        let mut s = joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)?;
+                        let mut s = if l.mix_prob > 0.0 && StdRng::seed_from_u64(h ^ 0xa5a5).gen::<f64>() < l.mix_prob {
+                            let ds = donors_for(qs, &qs[qi], l.max_donors, l.donor_scale, h ^ 0x41c6);
+                            mixed_joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, &ds, h)?
+                        } else {
+                            joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)?
+                        };
                         let mut rng = StdRng::seed_from_u64(h ^ 0x5bd1_e995);
                         assign_hints(&mut s.candidates, &l.library, &l.keys, l.hint_dropout, l.decoy_hint, &mut rng);
                         Some(s)
@@ -254,6 +263,9 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         keys: Arc::new(keys),
         hint_dropout: a.hint_dropout,
         decoy_hint: a.decoy_hint,
+        mix_prob: a.mix_prob,
+        max_donors: a.max_donors,
+        donor_scale: (a.donor_scale.first().copied().unwrap_or(0.1), a.donor_scale.get(1).copied().unwrap_or_else(|| a.donor_scale.first().copied().unwrap_or(1.0))),
     };
     let stride = (val_idx.len() / a.val_max.max(1)).max(1);
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
@@ -273,20 +285,22 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     if steps_log.metadata()?.len() == 0 {
         writeln!(steps_log, "epoch\tstep\tloss\tlr\tsteps_per_s\tdata_wait")?;
     }
-    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tcosine\tcosine_raw\tfrac_present\tfrac_absent\tpresence_present\tpresence_absent\tn_unique\tseconds\tcosine_src\tcosine_src_raw\tn_src")?;
-    let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &JointMetrics, secs: f64| -> Result<()> {
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tcosine\tcosine_raw\tfrac_present\tfrac_absent\tpresence_present\tpresence_absent\tn_unique\tseconds\tcosine_src\tcosine_src_raw\tn_src\tcosine_src_1\tcosine_src_N")?;
+    let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &JointMetrics, m1: &JointMetrics, mn: &JointMetrics, secs: f64| -> Result<()> {
         eprintln!(
             "epoch {epoch}: val loss {:.4}, cosine {:.3} (raw {:.3}, {} unique), per window {:.3} (raw {:.3}, {}), intensity fraction present {:.3} / absent {:.3}, presence {:.3} / {:.3} [{secs:.0}s]",
             m.loss, m.cosine, m.cosine_raw, m.n_unique, m.cosine_src, m.cosine_src_raw, m.n_src, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent
         );
         writeln!(
             log,
-            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{secs:.1}\t{:.5}\t{:.5}\t{}",
-            m.loss, m.cosine, m.cosine_raw, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent, m.n_unique, m.cosine_src, m.cosine_src_raw, m.n_src
+            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{secs:.1}\t{:.5}\t{:.5}\t{}\t{:.5}\t{:.5}",
+            m.loss, m.cosine, m.cosine_raw, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent, m.n_unique, m.cosine_src, m.cosine_src_raw, m.n_src, m1.cosine_src, mn.cosine_src
         )?;
         Ok(())
     };
-    report(&mut log, 0, 0, f64::NAN, &evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?, 0.0)?;
+    let m0_1 = evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?;
+    let m0_n = evaluate_joint(&model, &val, &dev, a.presence_weight, if a.diffusion { a.sample_steps } else { 1 })?;
+    report(&mut log, 0, 0, f64::NAN, &m0_n, &m0_1, &m0_n, 0.0)?;
     let targeted = |epoch: usize| -> Result<()> {
         if val_hint.is_empty() {
             return Ok(());
@@ -344,13 +358,14 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
-        let m = evaluate_joint(&model, &val, &dev, a.presence_weight, a.sample_steps)?;
-        report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
+        let m1 = evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?;
+        let mn = evaluate_joint(&model, &val, &dev, a.presence_weight, if a.diffusion { a.sample_steps } else { 1 })?;
+        report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &mn, &m1, &mn, t.elapsed().as_secs_f64())?;
         targeted(epoch)?;
         vm.save(a.out.join("last.safetensors"))?;
         // Best = highest per-window cosine (every labelled source counts).
-        if m.cosine_src > best {
-            best = m.cosine_src;
+        if mn.cosine_src > best {
+            best = mn.cosine_src;
             vm.save(a.out.join("best.safetensors"))?;
         }
     }

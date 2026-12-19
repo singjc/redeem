@@ -5,9 +5,52 @@
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-use crate::window::{Donor, Query};
+use crate::extract::Run;
+use crate::joint::{joint_pair, JointParams, JointSample};
+use crate::window::{covers, grid, tracks, Donor, Params, Part, Query, MS1_MARGIN_TH};
 
-/// Select between one and `max_donors` donor windows, with exact source identity retained in the
+pub fn mixed_joint_pair(
+    run: &Run,
+    queries: &[Query],
+    anchor: &Query,
+    p: &Params,
+    jp: &JointParams,
+    donors: &[Donor],
+    seed: u64,
+) -> Option<JointSample> {
+    let base = joint_pair(run, queries, anchor, p, jp, seed)?;
+    if donors.is_empty() {
+        return Some(base);
+    }
+    let t = p.scans.max(2);
+    let first = run.windows.iter().position(|w| covers(w, anchor.mz))?;
+    let b = first / jp.merge.max(1) * jp.merge.max(1);
+    let block = &run.windows[b..(b + jp.merge.max(1)).min(run.windows.len())];
+    let reference = block.iter().find(|w| covers(w, anchor.mz) && w.scans.len() >= t)?;
+    let (rt, _) = grid(reference, anchor.rt, t);
+    let mut edges = Vec::with_capacity(t + 1);
+    edges.push(rt[0] - (rt[1] - rt[0]) / 2.0);
+    for pair in rt.windows(2) { edges.push((pair[0] + pair[1]) / 2.0); }
+    edges.push(rt[t - 1] + (rt[t - 1] - rt[t - 2]) / 2.0);
+    let source_lo = block.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
+    let source_hi = block.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
+    let mut ms1_parts = vec![Part::new(&run.ms1, 0)];
+    let mut ms2_parts: Vec<Part> = block.iter().enumerate().map(|(i, w)| Part::new(&w.scans, i as u16)).collect();
+    let mut n_src = block.len();
+    for d in donors {
+        let donor_block: Vec<&crate::extract::Window> = run.windows.iter().filter(|w| covers(w, d.mz)).collect();
+        let donor_lo = donor_block.iter().map(|w| w.lo).reduce(f64::min)?;
+        let src = n_src as u16;
+        ms1_parts.push(Part { shift: d.shift, scale: d.scale, offset: source_lo - donor_lo, ..Part::new(&run.ms1, src) });
+        ms2_parts.extend(donor_block.iter().map(|w| Part { shift: d.shift, scale: d.scale, ..Part::new(&w.scans, src) }));
+        n_src += 1;
+    }
+    let (ms1, _) = tracks(&ms1_parts, source_lo - MS1_MARGIN_TH, source_hi + MS1_MARGIN_TH, &edges, p, 1);
+    let (ms2, shares) = tracks(&ms2_parts, 0.0, f64::INFINITY, &edges, p, n_src);
+    if ms2.mz.is_empty() { return None; }
+    Some(JointSample { lo: base.lo, hi: base.hi, rt: base.rt, ms1, ms2, n_src, shares, candidates: base.candidates })
+}
+
 /// returned `Donor` values.  The caller uses `window::tracks` to assemble the sources, so no peak
 /// binning logic is duplicated here.
 pub fn donors_for(queries: &[Query], anchor: &Query, max_donors: usize, scale: (f32, f32), seed: u64) -> Vec<Donor> {
@@ -34,16 +77,24 @@ pub fn donors_for(queries: &[Query], anchor: &Query, max_donors: usize, scale: (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::Scan;
 
-    /// DESIGN experiment 3: donor selection is RT-separated and has no target-source label.
+    /// DESIGN experiment 3: donor labels are exact and remain unassigned to candidates.
     #[test]
     fn design_test_3_donors_are_interference_only() {
-        let q = |id: &str, mz: f64, rt: f64| Query { precursor_id: id.into(), mz, charge: 2, rt };
-        let anchor = q("a", 500.0, 100.0);
-        let qs = vec![anchor.clone(), q("near", 510.0, 150.0), q("far", 520.0, 300.1), q("far2", 530.0, -100.1)];
-        let ds = donors_for(&qs, &anchor, 2, (0.1, 1.0), 7);
-        assert!((1..=2).contains(&ds.len()));
-        assert!(ds.iter().all(|d| (d.scale >= 0.1) && (d.scale <= 1.0)));
-        assert!(ds.iter().all(|d| (d.shift.abs() > 120.0)));
+        let p = Params { scans: 1, ppm: 10.0, min_points: 1 };
+        let own = vec![Scan::new(0.0, vec![(300.0, 10.0)])];
+        let donor = vec![Scan::new(0.0, vec![(300.0, 5.0)])];
+        let edges = [-1.0, 1.0];
+        let (clean, clean_y) = tracks(&[Part::new(&own, 0)], 0.0, f64::INFINITY, &edges, &p, 2);
+        let (mixed, y) = tracks(&[
+            Part::new(&own, 0),
+            Part { scale: 0.5, ..Part::new(&donor, 1) },
+        ], 0.0, f64::INFINITY, &edges, &p, 2);
+        assert_eq!(mixed.int.len(), 1);
+        assert!((y[0] + y[1] - 1.0).abs() < 1e-6);
+        assert!((y[1] - 0.2).abs() < 1e-6);
+        assert!((clean.int[0] * clean_y[0] - mixed.int[0] * y[0]).abs() < 1e-5);
+        assert!((mixed.int[0] * y[1] - 2.5).abs() < 1e-5);
     }
 }
