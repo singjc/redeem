@@ -204,5 +204,5 @@ renormalize across candidates and `unassigned`. The dataset remains real narrow-
 pairs for this first comparison. Donor augmentation is a separate experiment.
 
 Slurm: plain joint baseline `59498259` (search `59498414`), learned deterministic
-`59500294` (search `59500299`), and epsilon `59500302` (search `59500303`). The
-matched pair and searches use pinned code `e340325` and depend on build `59500293`.
+`59500737` (search `59500738`), and epsilon `59500739` (search `59500740`). The
+matched pair and searches use pinned code `4e2494f` and depend on build `59500736`.
