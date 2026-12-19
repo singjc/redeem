@@ -11,7 +11,11 @@ cd /nfs/research/juan/singj/dquartic
 train_id=$1
 shift
 suffix=${1:-}
-[ -n "$suffix" ] && shift
+if [[ "$suffix" == -* ]]; then
+  suffix=
+else
+  shift
+fi
 scripts=${DQ_SOURCE:-redeem}/redeem-dquartic/scripts
 export STORE=runs/pxd046285/w8.parquet
 export QUERIES=runs/discovery_pxd046285_w8_nolibneg_long_feat/candidates.tsv
