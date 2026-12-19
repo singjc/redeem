@@ -117,6 +117,15 @@ impl Mlp {
     pub(crate) fn new(i: usize, h: usize, o: usize, vb: VarBuilder) -> Result<Self> {
         Ok(Self(linear(i, h, vb.pp("a"))?, linear(h, o, vb.pp("b"))?))
     }
+    /// Same, with the output layer zero-initialised so the MLP starts as the zero map.
+    pub(crate) fn new_zero_out(i: usize, h: usize, o: usize, vb: VarBuilder) -> Result<Self> {
+        let vo = vb.pp("b");
+        let out = Linear::new(
+            vo.get_with_hints((o, h), "weight", candle_nn::init::Init::Const(0.0))?,
+            Some(vo.get_with_hints(o, "bias", candle_nn::init::Init::Const(0.0))?),
+        );
+        Ok(Self(linear(i, h, vb.pp("a"))?, out))
+    }
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.1.forward(&self.0.forward(x)?.gelu()?)
     }

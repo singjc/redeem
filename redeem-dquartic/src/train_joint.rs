@@ -236,10 +236,22 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
-    let mut vm = VarMap::new();
+    let vm = VarMap::new();
     let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     if let Some(init) = &a.init {
-        vm.load(init)?;
+        // Warm start: load every variable the checkpoint has. Diffusion-only variables absent from a
+        // plain checkpoint keep their (zero) initialisation, so the model starts as the plain one.
+        let file = unsafe { candle_core::safetensors::MmapedSafetensors::new(init)? };
+        let mut missing = Vec::new();
+        for (name, var) in vm.data().lock().unwrap().iter() {
+            match file.load(name, var.device()) {
+                Ok(t) => var.set(&t)?,
+                Err(_) if name.starts_with("diffusion_") => missing.push(name.clone()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        missing.sort();
+        eprintln!("init {}: {} diffusion variable(s) not in checkpoint, left at init: {:?}", init.display(), missing.len(), missing);
     }
     let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;

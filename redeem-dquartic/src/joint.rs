@@ -424,10 +424,14 @@ impl JointModel {
             diffusion: cfg.diffusion,
             sample_steps: cfg.sample_steps,
             noise: cfg.noise,
-            time_embed: if cfg.diffusion { Some(Mlp::new(1, d, d, vb.pp("diffusion_time"))?) } else { None },
+            time_embed: if cfg.diffusion { Some(Mlp::new_zero_out(1, d, d, vb.pp("diffusion_time"))?) } else { None },
             state_w1: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w1", Init::Const(0.0))?) } else { None },
             state_w2: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w2", Init::Const(0.0))?) } else { None },
-            state_summary: if cfg.diffusion { Some(linear(2, d, vb.pp("diffusion_state_summary"))?) } else { None },
+            // Zero-init so a diffusion model warm-started from a plain checkpoint starts as that model.
+            state_summary: if cfg.diffusion {
+                let vs = vb.pp("diffusion_state_summary");
+                Some(Linear::new(vs.get_with_hints((d, 2), "weight", Init::Const(0.0))?, Some(vs.get_with_hints(d, "bias", Init::Const(0.0))?)))
+            } else { None },
             t,
             rank: cfg.rank,
         })
