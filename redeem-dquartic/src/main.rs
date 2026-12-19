@@ -47,6 +47,8 @@ enum Cmd {
     },
     /// Train the deconvolution model on narrow-to-wide pairs.
     Train(redeem_dquartic::train::TrainArgs),
+    /// Train the joint candidate model: all candidates of a block compete for each MS2 value.
+    TrainJoint(redeem_dquartic::train_joint::TrainJointArgs),
     /// Deconvolute precursors with a trained model (Parquet: MS2 spectrum and MS1 isotopes).
     Deconvolve(redeem_dquartic::deconvolve::DeconvolveArgs),
     /// Predict fragment spectra of the query peptides with a redeem foundation checkpoint.
@@ -80,6 +82,7 @@ fn main() -> Result<()> {
         Cmd::Extract { raw, out, ppm, min_points } => run_extract(&raw, &out, ppm, min_points),
         Cmd::Pairs { store, queries, merge, opts } => run_pairs(&store, &queries, merge, &opts),
         Cmd::Train(args) => redeem_dquartic::train::train(&args),
+        Cmd::TrainJoint(args) => redeem_dquartic::train_joint::train_joint(&args),
         Cmd::Deconvolve(args) => redeem_dquartic::deconvolve::deconvolve(&args),
         Cmd::Library(args) => redeem_dquartic::library::build(&args),
     }

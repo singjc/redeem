@@ -107,17 +107,17 @@ fn time_embedding(t: &Tensor) -> Result<Tensor> {
 
 /// candle-nn's fused `LayerNorm` passes no gradient (forward-only op in candle 0.8), which
 /// silently froze everything below every norm; the foundation model's version is differentiable.
-fn layer_norm(d: usize, vb: VarBuilder) -> Result<LayerNorm> {
+pub(crate) fn layer_norm(d: usize, vb: VarBuilder) -> Result<LayerNorm> {
     LayerNorm::new(d, 1e-5, vb)
 }
 
-struct Mlp(Linear, Linear);
+pub(crate) struct Mlp(Linear, Linear);
 
 impl Mlp {
-    fn new(i: usize, h: usize, o: usize, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn new(i: usize, h: usize, o: usize, vb: VarBuilder) -> Result<Self> {
         Ok(Self(linear(i, h, vb.pp("a"))?, linear(h, o, vb.pp("b"))?))
     }
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.1.forward(&self.0.forward(x)?.gelu()?)
     }
 }
@@ -165,7 +165,7 @@ impl Attention {
     }
 }
 
-struct Block {
+pub(crate) struct Block {
     ln: Vec<LayerNorm>,
     ctx_self: Attention,
     ctx_from_ms2: Attention,
@@ -175,7 +175,7 @@ struct Block {
 }
 
 impl Block {
-    fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn new(d: usize, heads: usize, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
             ln: (0..7).map(|i| layer_norm(d, vb.pp(format!("ln{i}")))).collect::<Result<_>>()?,
             ctx_self: Attention::new(d, heads, vb.pp("ctx_self"))?,
@@ -187,7 +187,7 @@ impl Block {
     }
 
     /// `sim` `[B, N, 1 + M]`: elution cosine of each MS2 track to each context token.
-    fn forward(&self, h: &Tensor, c: &Tensor, h_mask: &Tensor, c_mask: &Tensor, sim: &Tensor) -> Result<(Tensor, Tensor)> {
+    pub(crate) fn forward(&self, h: &Tensor, c: &Tensor, h_mask: &Tensor, c_mask: &Tensor, sim: &Tensor) -> Result<(Tensor, Tensor)> {
         let ln = |i: usize, x: &Tensor| self.ln[i].forward(x);
         let x = ln(0, c)?;
         let c = (c + self.ctx_self.forward(&x, &x, c_mask, None)?)?;
@@ -229,12 +229,12 @@ pub struct Denoised {
 }
 
 /// Per-track features from `[B, N, T]` ln(1 + I): `[ln / 16, I / max_t I]`.
-fn profile(x: &Tensor) -> Result<Tensor> {
+pub(crate) fn profile(x: &Tensor) -> Result<Tensor> {
     Tensor::cat(&[(x / 16.0)?, relative(x)?], D::Minus1)
 }
 
 /// `I / max_t I` from ln(1 + I).
-fn relative(x: &Tensor) -> Result<Tensor> {
+pub(crate) fn relative(x: &Tensor) -> Result<Tensor> {
     let lin = (x.exp()? - 1.0)?;
     lin.broadcast_div(&(lin.max_keepdim(D::Minus1)? + 1.0)?)
 }

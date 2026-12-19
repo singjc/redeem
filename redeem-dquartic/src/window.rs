@@ -132,7 +132,7 @@ struct Source<'a> {
     mz_offset: f64,
 }
 
-fn covers(w: &Window, mz: f64) -> bool {
+pub(crate) fn covers(w: &Window, mz: f64) -> bool {
     w.lo <= mz && mz <= w.hi
 }
 
@@ -155,32 +155,19 @@ fn assemble(run: &Run, q: &Query, p: &Params, block: &[&Window]) -> Option<Sampl
 fn assemble_mixed(run: &Run, q: &Query, p: &Params, block: &[&Window], donors: &[Source]) -> Option<Sample> {
     let t = p.scans.max(2);
     let reference = block.iter().find(|w| covers(w, q.mz) && w.scans.len() >= t)?;
-    let rt: Vec<f64> = centred(&reference.scans, q.rt, t).iter().map(|s| s.rt).collect();
-    let mut edges = Vec::with_capacity(t + 1);
-    edges.push(rt[0] - (rt[1] - rt[0]) / 2.0);
-    edges.extend(rt.windows(2).map(|w| (w[0] + w[1]) / 2.0));
-    edges.push(rt[t - 1] + (rt[t - 1] - rt[t - 2]) / 2.0);
-
+    let (rt, edges) = grid(reference, q.rt, t);
     let lo = block.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
     let hi = block.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
-    let mut pts = Vec::new();
     let (m_lo, m_hi) = (lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH);
-    binned(&mut pts, &run.ms1, m_lo, m_hi, &edges, true, 0.0, 1.0, 0.0);
+    let mut ms1 = vec![Part::new(&run.ms1, 0)];
+    ms1.extend(donors.iter().map(|d| Part { shift: d.shift, scale: d.scale, offset: d.mz_offset, ..Part::new(&run.ms1, 0) }));
+    let (ms1, _) = tracks(&ms1, m_lo, m_hi, &edges, p, 1);
+    // Source 1 = own (windows covering the precursor), 0 = everything else.
+    let mut ms2: Vec<Part> = block.iter().map(|w| Part::new(&w.scans, covers(w, q.mz) as u16)).collect();
     for d in donors {
-        let o = d.mz_offset;
-        binned(&mut pts, &run.ms1, m_lo - o, m_hi - o, &edges, true, d.shift, d.scale, o);
+        ms2.extend(d.block.iter().map(|w| Part { shift: d.shift, scale: d.scale, ..Part::new(&w.scans, 0) }));
     }
-    let (ms1, _) = group(&mut pts, t, p);
-    pts.clear();
-    for w in block {
-        binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, covers(w, q.mz), 0.0, 1.0, 0.0);
-    }
-    for d in donors {
-        for w in &d.block {
-            binned(&mut pts, &w.scans, 0.0, f64::INFINITY, &edges, false, d.shift, d.scale, 0.0);
-        }
-    }
-    let (ms2, ms2_target) = group(&mut pts, t, p);
+    let (ms2, shares) = tracks(&ms2, 0.0, f64::INFINITY, &edges, p, 2);
     let own = || block.iter().filter(|w| covers(w, q.mz));
     Some(Sample {
         query: q.clone(),
@@ -191,64 +178,95 @@ fn assemble_mixed(run: &Run, q: &Query, p: &Params, block: &[&Window], donors: &
         rt: rt.iter().map(|&r| r as f32).collect(),
         ms1,
         ms2,
-        ms2_target,
+        ms2_target: shares.chunks(2).map(|s| s[1]).collect(),
         library: Vec::new(),
         instrument: 0,
     })
 }
 
-/// Adds the peaks of `scans` within `[lo, hi]` as `(mz + offset, cycle, scale * intensity, own)`,
-/// taking each scan from `shift` seconds later (0: as acquired).
-#[allow(clippy::too_many_arguments)]
-fn binned(
-    pts: &mut Vec<(f64, usize, f32, bool)>,
-    scans: &[Scan],
-    lo: f64,
-    hi: f64,
-    edges: &[f64],
-    own: bool,
-    shift: f64,
-    scale: f32,
-    offset: f64,
-) {
+/// The `t` cycles of `reference` centred on `rt`, and the `t + 1` bin edges between them.
+pub(crate) fn grid(reference: &Window, rt: f64, t: usize) -> (Vec<f64>, Vec<f64>) {
+    let rt: Vec<f64> = centred(&reference.scans, rt, t).iter().map(|s| s.rt).collect();
+    let t = rt.len();
+    let mut edges = Vec::with_capacity(t + 1);
+    edges.push(rt[0] - (rt[1] - rt[0]) / 2.0);
+    edges.extend(rt.windows(2).map(|w| (w[0] + w[1]) / 2.0));
+    edges.push(rt[t - 1] + (rt[t - 1] - rt[t - 2]) / 2.0);
+    (rt, edges)
+}
+
+/// Scans summed into a sample: taken `shift` s later, intensities times `scale`, m/z plus
+/// `offset`, labelled with source `src`.
+#[derive(Clone, Copy)]
+pub(crate) struct Part<'a> {
+    pub scans: &'a [Scan],
+    pub shift: f64,
+    pub scale: f32,
+    pub offset: f64,
+    pub src: u16,
+}
+
+impl<'a> Part<'a> {
+    pub fn new(scans: &'a [Scan], src: u16) -> Self {
+        Self { scans, shift: 0.0, scale: 1.0, offset: 0.0, src }
+    }
+}
+
+/// Bins the peaks of every part within `[lo, hi]` (before its offset) onto the cycle grid and
+/// groups them into tracks. Returns the tracks and, per `[track, cycle, source]`, the share of
+/// the value from each of `n_src` sources (0 where the value is 0).
+pub(crate) fn tracks(parts: &[Part], lo: f64, hi: f64, edges: &[f64], p: &Params, n_src: usize) -> (Tracks, Vec<f32>) {
+    let mut pts = Vec::new();
+    for part in parts {
+        binned(&mut pts, part, lo - part.offset, hi - part.offset, edges);
+    }
+    group(&mut pts, edges.len() - 1, p, n_src)
+}
+
+/// Adds the peaks of `part.scans` within `[lo, hi]` as `(mz + offset, cycle, scale * I, src)`.
+fn binned(pts: &mut Vec<(f64, usize, f32, u16)>, part: &Part, lo: f64, hi: f64, edges: &[f64]) {
+    let (scans, shift) = (part.scans, part.shift);
     let a = scans.partition_point(|s| s.rt < edges[0] + shift);
     let b = scans.partition_point(|s| s.rt < edges[edges.len() - 1] + shift);
     for s in &scans[a..b] {
         let cycle = edges.partition_point(|&e| e <= s.rt - shift) - 1;
         let x = s.peaks.partition_point(|p| p.0 < lo);
         let y = s.peaks.partition_point(|p| p.0 <= hi);
-        pts.extend(s.peaks[x..y].iter().filter(|p| p.1 > 0.0).map(|&(mz, i)| (mz + offset, cycle, scale * i, own)));
+        let peaks = s.peaks[x..y].iter().filter(|p| p.1 > 0.0);
+        pts.extend(peaks.map(|&(mz, i)| (mz + part.offset, cycle, part.scale * i, part.src)));
     }
 }
 
-/// Groups points into m/z tracks no wider than `ppm`; returns the tracks and their own-share.
-fn group(pts: &mut [(f64, usize, f32, bool)], t: usize, p: &Params) -> (Tracks, Vec<f32>) {
+/// Groups points into m/z tracks no wider than `ppm`; returns the tracks and their per-source
+/// shares `[track, cycle, n_src]`.
+fn group(pts: &mut [(f64, usize, f32, u16)], t: usize, p: &Params, n_src: usize) -> (Tracks, Vec<f32>) {
     pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut out, mut target) = (Tracks::default(), Vec::new());
-    let (mut row, mut own) = (vec![0f32; t], vec![0f32; t]);
+    let (mut out, mut shares) = (Tracks::default(), Vec::new());
+    let (mut row, mut by_src) = (vec![0f32; t], vec![0f32; t * n_src]);
     let mut i = 0;
     while i < pts.len() {
         let end = pts[i].0 * (1.0 + p.ppm * 1e-6);
         let j = i + pts[i..].partition_point(|x| x.0 <= end);
         row.fill(0.0);
-        own.fill(0.0);
+        by_src.fill(0.0);
         let (mut mz_sum, mut int_sum) = (0.0, 0.0);
-        for &(mz, c, int, is_own) in &pts[i..j] {
+        for &(mz, c, int, src) in &pts[i..j] {
             row[c] += int;
-            if is_own {
-                own[c] += int;
-            }
+            by_src[c * n_src + src as usize] += int;
             mz_sum += mz * int as f64;
             int_sum += int as f64;
         }
         if row.iter().filter(|&&x| x > 0.0).count() >= p.min_points {
             out.mz.push((mz_sum / int_sum) as f32);
             out.int.extend_from_slice(&row);
-            target.extend(row.iter().zip(&own).map(|(&r, &o)| if r > 0.0 { o / r } else { 0.0 }));
+            shares.extend(by_src.iter().enumerate().map(|(k, &v)| match row[k / n_src] {
+                r if r > 0.0 => v / r,
+                _ => 0.0,
+            }));
         }
         i = j;
     }
-    (out, target)
+    (out, shares)
 }
 
 #[cfg(test)]

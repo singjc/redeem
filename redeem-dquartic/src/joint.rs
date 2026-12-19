@@ -1,0 +1,536 @@
+//! Joint deconvolution: every candidate precursor of one isolation block competes for each MS2
+//! value (`DESIGN.md`, experiment 1).
+//!
+//! Per MS2 (track, cycle) the model predicts a softmax over the block's K candidates plus an
+//! `unassigned` class, so shares sum to 1: candidates cannot both claim one peak, and nothing
+//! can be given more than was observed.
+//!
+//! Labels are per source (narrow window in a narrow-to-wide pair). A source's share is matched
+//! by the summed shares of its present candidates (the split inside one source is free), the
+//! share of sources without a candidate by `unassigned`, and absent candidates (identified
+//! precursors moved away from their elution) should get nothing. A presence head per candidate
+//! is trained on present / absent.
+
+use std::collections::HashSet;
+
+use candle_core::{DType, Device, Module, Result, Tensor, D};
+use candle_nn::{init::Init, linear, ops::log_softmax, Linear, VarBuilder};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use redeem_properties::foundation::layers::FoundationLayerNorm as LayerNorm;
+use serde::{Deserialize, Serialize};
+
+use crate::batch::{ISOTOPE_DA, ISOTOPE_PPM};
+use crate::extract::Run;
+use crate::model::{layer_norm, profile, relative, Block, Mlp};
+use crate::window::{covers, grid, tracks, Params, Part, Query, Tracks, MS1_MARGIN_TH};
+
+/// A precursor hypothesis: an identification, an MS1 feature or a library query.
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub id: String,
+    pub mz: f64,
+    pub charge: i32,
+    /// Expected apex (seconds).
+    pub rt: f64,
+    /// Training only: index of the narrow window (source) holding it; `None` if absent.
+    pub source: Option<u16>,
+}
+
+/// One isolation block with all its candidates.
+pub struct JointSample {
+    pub lo: f32,
+    pub hi: f32,
+    pub rt: Vec<f32>,
+    pub ms1: Tracks,
+    pub ms2: Tracks,
+    pub n_src: usize,
+    /// `[track, cycle, n_src]` share of each MS2 value per source (training only).
+    pub shares: Vec<f32>,
+    pub candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JointParams {
+    /// Narrow windows summed into the block.
+    pub merge: usize,
+    pub max_candidates: usize,
+    /// Absent candidates added per sample.
+    pub negatives: usize,
+}
+
+/// Narrow-to-wide block around `anchor` with every identification in it as a candidate (source =
+/// its narrow window), plus up to `negatives` identifications of the block's m/z range that elute
+/// more than 120 s away, placed at a random time in the block (absent). `queries` sorted by m/z.
+pub fn joint_pair(run: &Run, queries: &[Query], anchor: &Query, p: &Params, jp: &JointParams, seed: u64) -> Option<JointSample> {
+    let t = p.scans.max(2);
+    let first = run.windows.iter().position(|w| covers(w, anchor.mz))?;
+    let b = first / jp.merge.max(1) * jp.merge.max(1);
+    let block = &run.windows[b..(b + jp.merge.max(1)).min(run.windows.len())];
+    let reference = block.iter().find(|w| covers(w, anchor.mz) && w.scans.len() >= t)?;
+    let (rt, edges) = grid(reference, anchor.rt, t);
+    let lo = block.iter().map(|w| w.lo).fold(f64::INFINITY, f64::min);
+    let hi = block.iter().map(|w| w.hi).fold(f64::NEG_INFINITY, f64::max);
+    let (ms1, _) = tracks(&[Part::new(&run.ms1, 0)], lo - MS1_MARGIN_TH, hi + MS1_MARGIN_TH, &edges, p, 1);
+    let parts: Vec<Part> = block.iter().enumerate().map(|(j, w)| Part::new(&w.scans, j as u16)).collect();
+    let (ms2, shares) = tracks(&parts, 0.0, f64::INFINITY, &edges, p, block.len());
+    if ms2.mz.is_empty() {
+        return None;
+    }
+    let source = |mz: f64| block.iter().position(|w| covers(w, mz)).map(|j| j as u16);
+    let (r0, r1) = (edges[0], edges[t]);
+    let range = &queries[queries.partition_point(|q| q.mz < lo)..queries.partition_point(|q| q.mz <= hi)];
+    let cand = |q: &Query, rt: f64, source: Option<u16>| Candidate { id: q.precursor_id.clone(), mz: q.mz, charge: q.charge, rt, source };
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut seen: HashSet<&str> = HashSet::from([anchor.precursor_id.as_str()]);
+    let mut present: Vec<&Query> = range.iter().filter(|q| (r0..r1).contains(&q.rt) && seen.insert(q.precursor_id.as_str())).collect();
+    present.shuffle(&mut rng);
+    let mut absent: Vec<&Query> =
+        range.iter().filter(|q| (q.rt - anchor.rt).abs() > 120.0 && !seen.contains(q.precursor_id.as_str())).collect();
+    absent.shuffle(&mut rng);
+    let n_neg = jp.negatives.min(absent.len()).min(jp.max_candidates.saturating_sub(1));
+    let mut candidates = vec![cand(anchor, anchor.rt, source(anchor.mz))];
+    let n_pos = jp.max_candidates.saturating_sub(1 + n_neg).min(present.len());
+    candidates.extend(present[..n_pos].iter().map(|q| cand(q, q.rt, source(q.mz))));
+    candidates.extend(absent[..n_neg].iter().map(|q| cand(q, rng.gen_range(rt[0]..=rt[t - 1]), None)));
+    Some(JointSample {
+        lo: lo as f32,
+        hi: hi as f32,
+        rt: rt.iter().map(|&r| r as f32).collect(),
+        ms1,
+        ms2,
+        n_src: block.len(),
+        shares,
+        candidates,
+    })
+}
+
+/// Padded joint batch.
+pub struct JointBatch {
+    /// `[B, N, T]` ln(1 + I), m/z `[B, N]`, mask `[B, N]`.
+    pub ms2: Tensor,
+    pub ms2_mz: Tensor,
+    pub ms2_mask: Tensor,
+    /// `[B, N, T, S]` per-source share.
+    pub shares: Tensor,
+    pub ms1: Tensor,
+    pub ms1_mz: Tensor,
+    pub ms1_mask: Tensor,
+    /// `[B, K, 5]` candidate features: m/z / 1000, z / 4, apex offset (block span units),
+    /// position in the block, block width / 24.
+    pub cand: Tensor,
+    /// `[B, K]` m/z and charge (isotope matching), mask.
+    pub cand_mz: Tensor,
+    pub cand_z: Tensor,
+    pub cand_mask: Tensor,
+    /// `[B, K, S]` one-hot source of present candidates (zero rows for absent ones).
+    pub onehot: Tensor,
+    /// `[B, S]` 1 if the source has a present candidate.
+    pub has_cand: Tensor,
+    /// `[B, K]` 1 for present candidates.
+    pub present: Tensor,
+    pub candidates: Vec<Vec<Candidate>>,
+    pub rt: Vec<Vec<f32>>,
+}
+
+impl JointBatch {
+    pub fn to_device(&self, d: &Device) -> Result<Self> {
+        let m = |t: &Tensor| t.to_device(d);
+        Ok(Self {
+            ms2: m(&self.ms2)?,
+            ms2_mz: m(&self.ms2_mz)?,
+            ms2_mask: m(&self.ms2_mask)?,
+            shares: m(&self.shares)?,
+            ms1: m(&self.ms1)?,
+            ms1_mz: m(&self.ms1_mz)?,
+            ms1_mask: m(&self.ms1_mask)?,
+            cand: m(&self.cand)?,
+            cand_mz: m(&self.cand_mz)?,
+            cand_z: m(&self.cand_z)?,
+            cand_mask: m(&self.cand_mask)?,
+            onehot: m(&self.onehot)?,
+            has_cand: m(&self.has_cand)?,
+            present: m(&self.present)?,
+            candidates: self.candidates.clone(),
+            rt: self.rt.clone(),
+        })
+    }
+}
+
+/// Indices of the `cap` most intense tracks, in m/z order.
+fn top(tr: &Tracks, t: usize, cap: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..tr.mz.len()).collect();
+    if idx.len() > cap {
+        let sum = |i: usize| tr.int[i * t..(i + 1) * t].iter().sum::<f32>();
+        idx.select_nth_unstable_by(cap, |&a, &b| sum(b).total_cmp(&sum(a)));
+        idx.truncate(cap);
+        idx.sort_unstable();
+    }
+    idx
+}
+
+/// Pads tracks to `[B, N, T]` ln(1 + I), m/z and mask; with `shares` also `[B, N, T, S]`.
+fn pad(
+    samples: &[JointSample],
+    get: impl Fn(&JointSample) -> &Tracks,
+    cap: usize,
+    t: usize,
+    s_max: Option<usize>,
+    dev: &Device,
+) -> Result<[Option<Tensor>; 4]> {
+    let keep: Vec<Vec<usize>> = samples.iter().map(|s| top(get(s), t, cap)).collect();
+    let (b, n) = (samples.len(), keep.iter().map(Vec::len).max().unwrap_or(0).max(1));
+    let sm = s_max.unwrap_or(0);
+    let (mut int, mut mz, mut mask) = (vec![0f32; b * n * t], vec![0f32; b * n], vec![0f32; b * n]);
+    let mut sh = vec![0f32; b * n * t * sm];
+    for (bi, (s, idx)) in samples.iter().zip(&keep).enumerate() {
+        let tr = get(s);
+        for (k, &i) in idx.iter().enumerate() {
+            for c in 0..t {
+                int[(bi * n + k) * t + c] = tr.int[i * t + c].ln_1p();
+                for src in 0..s.n_src.min(sm) {
+                    sh[((bi * n + k) * t + c) * sm + src] = s.shares[(i * t + c) * s.n_src + src];
+                }
+            }
+            mz[bi * n + k] = tr.mz[i];
+            mask[bi * n + k] = 1.0;
+        }
+    }
+    Ok([
+        Some(Tensor::from_vec(int, (b, n, t), dev)?),
+        Some(Tensor::from_vec(mz, (b, n), dev)?),
+        Some(Tensor::from_vec(mask, (b, n), dev)?),
+        s_max.map(|sm| Tensor::from_vec(sh, (b, n, t, sm), dev)).transpose()?,
+    ])
+}
+
+pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, dev: &Device) -> Result<JointBatch> {
+    let t = samples[0].rt.len();
+    let s_max = samples.iter().map(|s| s.n_src).max().unwrap_or(1).max(1);
+    let [ms2, ms2_mz, ms2_mask, shares] = pad(samples, |s| &s.ms2, max_ms2, t, Some(s_max), dev)?;
+    let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| &s.ms1, max_ms1, t, None, dev)?;
+    let (b, k) = (samples.len(), samples.iter().map(|s| s.candidates.len()).max().unwrap_or(1).max(1));
+    let (mut cand, mut cmz, mut cz, mut cmask) = (vec![0f32; b * k * 5], vec![0f32; b * k], vec![1f32; b * k], vec![0f32; b * k]);
+    let (mut onehot, mut has, mut present) = (vec![0f32; b * k * s_max], vec![0f32; b * s_max], vec![0f32; b * k]);
+    for (bi, s) in samples.iter().enumerate() {
+        let (r0, r1) = (s.rt[0] as f64, s.rt[t - 1] as f64);
+        let (mid, span) = ((r0 + r1) / 2.0, (r1 - r0).max(1e-3));
+        let width = (s.hi - s.lo).max(1e-3) as f64;
+        for (ci, c) in s.candidates.iter().enumerate() {
+            let i = bi * k + ci;
+            let f = [c.mz / 1000.0, c.charge as f64 / 4.0, (c.rt - mid) / span, (c.mz - s.lo as f64) / width, width / 24.0];
+            for (j, v) in f.iter().enumerate() {
+                cand[i * 5 + j] = *v as f32;
+            }
+            (cmz[i], cz[i], cmask[i]) = (c.mz as f32, c.charge.max(1) as f32, 1.0);
+            if let Some(src) = c.source {
+                onehot[i * s_max + src as usize] = 1.0;
+                has[bi * s_max + src as usize] = 1.0;
+                present[i] = 1.0;
+            }
+        }
+    }
+    Ok(JointBatch {
+        ms2: ms2.unwrap(),
+        ms2_mz: ms2_mz.unwrap(),
+        ms2_mask: ms2_mask.unwrap(),
+        shares: shares.unwrap(),
+        ms1: ms1.unwrap(),
+        ms1_mz: ms1_mz.unwrap(),
+        ms1_mask: ms1_mask.unwrap(),
+        cand: Tensor::from_vec(cand, (b, k, 5), dev)?,
+        cand_mz: Tensor::from_vec(cmz, (b, k), dev)?,
+        cand_z: Tensor::from_vec(cz, (b, k), dev)?,
+        cand_mask: Tensor::from_vec(cmask, (b, k), dev)?,
+        onehot: Tensor::from_vec(onehot, (b, k, s_max), dev)?,
+        has_cand: Tensor::from_vec(has, (b, s_max), dev)?,
+        present: Tensor::from_vec(present, (b, k), dev)?,
+        candidates: samples.iter().map(|s| s.candidates.clone()).collect(),
+        rt: samples.iter().map(|s| s.rt.clone()).collect(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JointConfig {
+    pub scans: usize,
+    pub dim: usize,
+    pub layers: usize,
+    pub heads: usize,
+    /// Rank of the bilinear track-candidate head.
+    pub rank: usize,
+}
+
+pub struct JointModel {
+    ms2_in: Mlp,
+    ms1_in: Mlp,
+    cand_in: Mlp,
+    blocks: Vec<Block>,
+    ln_ms2: LayerNorm,
+    ln_cand: LayerNorm,
+    head_ms2: Linear,
+    head_cand: Linear,
+    unassigned: Linear,
+    presence: Linear,
+    /// Weights of the elution priors: track-to-candidate XIC cosine, and the candidate's XIC at
+    /// the cycle.
+    prior: Tensor,
+    xic_prior: Tensor,
+    t: usize,
+    rank: usize,
+}
+
+/// Model outputs: log shares `[B, N, T, K + 1]` (last = unassigned) and presence logits `[B, K]`.
+pub struct JointOut {
+    pub log_shares: Tensor,
+    pub presence: Tensor,
+}
+
+/// Unit-norm relative profiles `[B, X, T]`.
+fn unit(rel: &Tensor) -> Result<Tensor> {
+    rel.broadcast_div(&(rel.sqr()?.sum_keepdim(2)?.sqrt()? + 1e-6)?)
+}
+
+/// Candidate isotope (0..=3) MS1 XICs `[B, K, T]` (max 1) and isotopes found `[B, K]`.
+fn candidate_xic(b: &JointBatch) -> Result<(Tensor, Tensor)> {
+    let iso = (b.ms1_mz.unsqueeze(1)?.broadcast_sub(&b.cand_mz.unsqueeze(2)?)?.broadcast_mul(&b.cand_z.unsqueeze(2)?)? / ISOTOPE_DA)?;
+    let off_da = ((iso.round()? - &iso)?.abs()? * ISOTOPE_DA)?.broadcast_div(&b.cand_z.unsqueeze(2)?)?;
+    let near = off_da.broadcast_lt(&(b.ms1_mz.unsqueeze(1)? * (ISOTOPE_PPM * 1e-6))?)?;
+    let range = iso.ge(-0.5)?.mul(&iso.le(3.5)?)?;
+    let w = near.mul(&range)?.to_dtype(DType::F32)?.broadcast_mul(&b.ms1_mask.unsqueeze(1)?)?;
+    let xic = w.matmul(&(b.ms1.exp()? - 1.0)?.relu()?)?;
+    let xic = xic.broadcast_div(&(xic.max_keepdim(D::Minus1)? + 1.0)?)?;
+    Ok((xic, w.sum(2)?))
+}
+
+impl JointModel {
+    pub fn new(cfg: &JointConfig, vb: VarBuilder) -> Result<Self> {
+        let (t, d) = (cfg.scans, cfg.dim);
+        Ok(Self {
+            ms2_in: Mlp::new(2 * t + 2, d, d, vb.pp("ms2_in"))?,
+            ms1_in: Mlp::new(2 * t + 1, d, d, vb.pp("ms1_in"))?,
+            cand_in: Mlp::new(t + 6, d, d, vb.pp("cand_in"))?,
+            blocks: (0..cfg.layers).map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}")))).collect::<Result<_>>()?,
+            ln_ms2: layer_norm(d, vb.pp("ln_ms2"))?,
+            ln_cand: layer_norm(d, vb.pp("ln_cand"))?,
+            head_ms2: linear(d, t * cfg.rank, vb.pp("head_ms2"))?,
+            head_cand: linear(d, cfg.rank, vb.pp("head_cand"))?,
+            unassigned: linear(d, t, vb.pp("unassigned"))?,
+            presence: linear(d, 1, vb.pp("presence"))?,
+            prior: vb.get_with_hints(1, "prior", Init::Const(5.0))?,
+            xic_prior: vb.get_with_hints(1, "xic_prior", Init::Const(2.0))?,
+            t,
+            rank: cfg.rank,
+        })
+    }
+
+    pub fn forward(&self, b: &JointBatch) -> Result<JointOut> {
+        let (bs, n, t) = b.ms2.dims3()?;
+        let k = b.cand_mz.dim(1)?;
+        assert_eq!(t, self.t, "batch cycles != model scans");
+        let (xic, n_iso) = candidate_xic(b)?;
+        let ms2_unit = unit(&relative(&b.ms2)?)?;
+        let sim_cand = ms2_unit.matmul(&unit(&xic)?.transpose(1, 2)?.contiguous()?)?;
+        let sim_ms1 = ms2_unit.matmul(&unit(&relative(&b.ms1)?)?.transpose(1, 2)?.contiguous()?)?;
+        let best_ms1 = sim_ms1.broadcast_add(&((&b.ms1_mask - 1.0)? * 2.0)?.unsqueeze(1)?)?.max_keepdim(2)?.clamp(-1f32, 1f32)?;
+
+        let ms2 = Tensor::cat(&[profile(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?, best_ms1], 2)?;
+        let ms1 = Tensor::cat(&[profile(&b.ms1)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?], 2)?;
+        let cand = Tensor::cat(&[xic.clone(), b.cand.clone(), (n_iso.unsqueeze(2)? / 4.0)?], 2)?;
+        let mut h = self.ms2_in.forward(&ms2)?;
+        let mut c = Tensor::cat(&[self.cand_in.forward(&cand)?, self.ms1_in.forward(&ms1)?], 1)?;
+        let c_mask = Tensor::cat(&[&b.cand_mask, &b.ms1_mask], 1)?;
+        let sim = Tensor::cat(&[&sim_cand, &sim_ms1], 2)?;
+        for blk in &self.blocks {
+            (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask, &sim)?;
+        }
+        let h = self.ln_ms2.forward(&h)?;
+        let cz = self.ln_cand.forward(&c.narrow(1, 0, k)?)?;
+        // Bilinear track-cycle x candidate logits `[B, N, T, K]`.
+        let hk = self.head_ms2.forward(&h)?.reshape((bs, n * t, self.rank))?;
+        let ck = self.head_cand.forward(&cz)?.transpose(1, 2)?.contiguous()?;
+        let logits = (hk.matmul(&ck)? / (self.rank as f64).sqrt())?.reshape((bs, n, t, k))?;
+        let prior = sim_cand.unsqueeze(2)?.broadcast_mul(&self.prior)?;
+        let xic_prior = xic.transpose(1, 2)?.unsqueeze(1)?.broadcast_mul(&self.xic_prior)?;
+        let pad = ((&b.cand_mask - 1.0)? * 1e9)?.reshape((bs, 1, 1, k))?;
+        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&pad)?;
+        let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
+        let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
+        let presence = self.presence.forward(&cz)?.squeeze(2)?;
+        Ok(JointOut { log_shares, presence })
+    }
+}
+
+/// Per-value weights `[B, N, T]`: ln(1 + I), normalised per sample.
+fn weights(b: &JointBatch) -> Result<Tensor> {
+    let w = b.ms2.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+    w.broadcast_div(&(w.sum_keepdim(2)?.sum_keepdim(1)? + 1e-12)?)
+}
+
+/// Source-level cross-entropy of the shares plus `presence_weight` x presence BCE.
+pub fn joint_loss(out: &JointOut, b: &JointBatch, presence_weight: f64) -> Result<Tensor> {
+    let (bs, n, t, k1) = out.log_shares.dims4()?;
+    let s = b.shares.dim(3)?;
+    let p = out.log_shares.narrow(3, 0, k1 - 1)?.exp()?.reshape((bs, n * t, k1 - 1))?;
+    let q_src = p.matmul(&b.onehot)?.reshape((bs, n, t, s))?;
+    let has = b.has_cand.reshape((bs, 1, 1, s))?;
+    let y_src = b.shares.broadcast_mul(&has)?;
+    let y_un = b.shares.broadcast_mul(&has.affine(-1.0, 1.0)?)?.sum(3)?;
+    let log_un = out.log_shares.narrow(3, k1 - 1, 1)?.squeeze(3)?;
+    let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + (y_un * log_un)?)?.neg()?;
+    let shares = ((ce * weights(b)?)?.sum_all()? / bs as f64)?;
+    let x = &out.presence;
+    let softplus = (x.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+    let bce = ((softplus - (&b.present * x)?)? * &b.cand_mask)?.sum_all()? / (b.cand_mask.sum_all()?.to_scalar::<f32>()? as f64).max(1.0);
+    shares + (bce? * presence_weight)?
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JointMetrics {
+    pub loss: f64,
+    /// Mean cosine of predicted to true spectrum, for present candidates alone in their source.
+    pub cosine: f64,
+    /// The same with no deconvolution (the whole block).
+    pub cosine_raw: f64,
+    /// Mean share of block MS2 intensity given to present / absent candidates.
+    pub frac_present: f64,
+    pub frac_absent: f64,
+    /// Mean presence probability of present / absent candidates.
+    pub presence_present: f64,
+    pub presence_absent: f64,
+    pub n_unique: usize,
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let d = norm(a) * norm(b);
+    if d > 0.0 { dot / d } else { 0.0 }
+}
+
+/// Validation metrics over batches.
+pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64) -> Result<JointMetrics> {
+    let mut m = JointMetrics::default();
+    let (mut np, mut na) = (0usize, 0usize);
+    for b in val {
+        let b = b.to_device(dev)?;
+        let out = model.forward(&b)?;
+        m.loss += joint_loss(&out, &b, presence_weight)?.to_scalar::<f32>()? as f64 / val.len() as f64;
+        let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+        // Spectra `[B, N, K + 1]` and true per-source spectra `[B, N, S]`.
+        let pred: Vec<Vec<Vec<f32>>> = out.log_shares.exp()?.broadcast_mul(&lin.unsqueeze(3)?)?.sum(2)?.to_vec3()?;
+        let truth: Vec<Vec<Vec<f32>>> = b.shares.broadcast_mul(&lin.unsqueeze(3)?)?.sum(2)?.to_vec3()?;
+        let raw: Vec<Vec<f32>> = lin.sum(2)?.to_vec2()?;
+        let pres: Vec<Vec<f32>> = candle_nn::ops::sigmoid(&out.presence)?.to_vec2()?;
+        for (bi, cands) in b.candidates.iter().enumerate() {
+            let total: f64 = raw[bi].iter().map(|&x| x as f64).sum::<f64>().max(1e-9);
+            for (ci, c) in cands.iter().enumerate() {
+                let spec: Vec<f64> = pred[bi].iter().map(|r| r[ci] as f64).collect();
+                let frac = spec.iter().sum::<f64>() / total;
+                match c.source {
+                    Some(src) => {
+                        (m.frac_present, m.presence_present, np) = (m.frac_present + frac, m.presence_present + pres[bi][ci] as f64, np + 1);
+                        if cands.iter().filter(|o| o.source == Some(src)).count() == 1 {
+                            let want: Vec<f64> = truth[bi].iter().map(|r| r[src as usize] as f64).collect();
+                            let all: Vec<f64> = raw[bi].iter().map(|&x| x as f64).collect();
+                            m.cosine += cosine(&spec, &want);
+                            m.cosine_raw += cosine(&all, &want);
+                            m.n_unique += 1;
+                        }
+                    }
+                    None => (m.frac_absent, m.presence_absent, na) = (m.frac_absent + frac, m.presence_absent + pres[bi][ci] as f64, na + 1),
+                }
+            }
+        }
+    }
+    let (u, np, na) = (m.n_unique.max(1) as f64, np.max(1) as f64, na.max(1) as f64);
+    (m.cosine, m.cosine_raw) = (m.cosine / u, m.cosine_raw / u);
+    (m.frac_present, m.presence_present) = (m.frac_present / np, m.presence_present / np);
+    (m.frac_absent, m.presence_absent) = (m.frac_absent / na, m.presence_absent / na);
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{Scan, Window};
+    use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarMap};
+
+    /// Gaussian elution over `n` cycles (3 s each).
+    fn elution(n: usize, apex: f64, scale: f32) -> Vec<f32> {
+        (0..n).map(|i| scale * (-((i as f64 - apex).powi(2)) / 4.0).exp() as f32).collect()
+    }
+
+    /// Two 2 Th windows; A (500.5, z 2) in window 0 and B (502.5) in window 1, apexes `a` and `b`.
+    /// 300.1 is A's fragment, 400.2 B's, 350.0 is shared.
+    fn run(a: f64, b: f64) -> Run {
+        let (ea, eb) = (elution(80, a, 1e6), elution(80, b, 5e5));
+        let iso = |mz: f64, e: &[f32], i: usize| [(mz, e[i]), (mz + ISOTOPE_DA / 2.0, 0.5 * e[i])];
+        let ms1 = (0..80)
+            .map(|i| Scan::new(i as f64 * 3.0, iso(500.5, &ea, i).into_iter().chain(iso(502.5, &eb, i)).collect()))
+            .collect();
+        let win = |lo: f64, peaks: &dyn Fn(usize) -> Vec<(f64, f32)>| Window {
+            lo,
+            hi: lo + 2.0,
+            scans: (0..80).map(|i| Scan::new(i as f64 * 3.0 + 1.0, peaks(i))).collect(),
+        };
+        Run {
+            ms1,
+            windows: vec![
+                win(499.5, &|i| vec![(300.1, ea[i]), (350.0, ea[i])]),
+                win(501.5, &|i| vec![(350.0, eb[i]), (400.2, eb[i])]),
+            ],
+        }
+    }
+
+    fn q(id: &str, mz: f64, rt: f64) -> Query {
+        Query { precursor_id: id.into(), mz, charge: 2, rt }
+    }
+
+    #[test]
+    fn joint_pair_labels_and_learns() {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 1 };
+        // C is an identification in window 0 eluting far away: an absent candidate.
+        let queries = vec![q("A", 500.5, 54.0), q("C", 501.0, 230.0), q("B", 502.5, 60.0)];
+        let s = joint_pair(&run(18.0, 20.0), &queries, &queries[0], &p, &jp, 1).unwrap();
+        assert_eq!((s.lo, s.hi, s.n_src), (499.5, 503.5, 2));
+        let ids: Vec<(&str, Option<u16>)> = s.candidates.iter().map(|c| (c.id.as_str(), c.source)).collect();
+        assert_eq!(ids, vec![("A", Some(0)), ("B", Some(1)), ("C", None)]);
+        assert_eq!(s.ms2.mz, vec![300.1, 350.0, 400.2]);
+        // Shares per value sum to 1 where there is signal; the shared track is split.
+        for (i, ch) in s.shares.chunks(2).enumerate() {
+            let sum: f32 = ch.iter().sum();
+            assert!(s.ms2.int[i] == 0.0 || (sum - 1.0).abs() < 1e-5);
+        }
+        let shared = &s.shares[(8 + 4) * 2..(8 + 4) * 2 + 2];
+        assert!(shared[0] > 0.0 && shared[1] > 0.0);
+
+        // Training: many apex pairs; which window's MS1 co-elutes with which fragment varies,
+        // so only elution matching splits the shared track.
+        let mut samples = Vec::new();
+        for (i, (a, b)) in [(14.0, 20.0), (20.0, 14.0), (16.0, 21.0), (21.0, 16.0), (15.0, 19.0), (19.0, 15.0)].into_iter().enumerate() {
+            let queries = vec![q("A", 500.5, a * 3.0), q("C", 501.0, 230.0), q("B", 502.5, b * 3.0)];
+            samples.push(joint_pair(&run(a, b), &queries, &q("A", 500.5, 52.0), &p, &jp, i as u64).unwrap());
+        }
+        let batch = collate_joint(&samples, 64, 64, &Device::Cpu).unwrap();
+        assert_eq!(batch.shares.dims(), &[6, 3, 8, 2]);
+        assert_eq!(batch.onehot.dims(), &[6, 3, 2]);
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8 };
+        let vm = VarMap::new();
+        let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let out = model.forward(&batch).unwrap();
+        assert_eq!(out.log_shares.dims(), &[6, 3, 8, 4]);
+        let sums: Vec<f32> = out.log_shares.exp().unwrap().sum(3).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert!(sums.iter().all(|s| (s - 1.0).abs() < 1e-4));
+        let first = joint_loss(&out, &batch, 1.0).unwrap().to_scalar::<f32>().unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 3e-3, ..Default::default() }).unwrap();
+        for _ in 0..200 {
+            let l = joint_loss(&model.forward(&batch).unwrap(), &batch, 1.0).unwrap();
+            opt.backward_step(&l).unwrap();
+        }
+        let m = evaluate_joint(&model, &[batch], &Device::Cpu, 1.0).unwrap();
+        assert!(m.loss < 0.3 * first as f64, "{first} -> {}", m.loss);
+        assert!(m.cosine > 0.99 && m.cosine > m.cosine_raw, "{m:?}");
+        assert!(m.frac_absent < 0.05 && m.presence_absent < 0.2 && m.presence_present > 0.8, "{m:?}");
+    }
+}
