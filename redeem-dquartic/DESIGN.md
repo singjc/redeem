@@ -123,7 +123,7 @@ same number of steps and the same inputs.
 | # | Change | Compared with | Pass criterion |
 |---|---|---|---|
 | 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs (done: `window::tests`; donors from other runs not yet) |
-| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run (implemented: `train-joint`, `deconvolve-joint`; not yet trained) |
+| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run (implemented: `train-joint`, `deconvolve-joint`; not yet trained). Note: `56576931` was trained with library-narrowed peptide targets (`--peptide-target 0.8`) and overlay on wide stores; the joint model uses window-level labels on narrow stores only, so labels and data differ as well as the architecture. |
 | 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level |
 | 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
 | 4 | + ion mobility | 1-3 on diaPASEF | same benchmark on a timsTOF run |
@@ -142,6 +142,14 @@ precursor-feature recall (features with a confident ID / IDs with a feature), an
   identified ones of their window. At inference, MS1 features play the role of the
   identifications; whether training on identifications transfers to feature candidates is
   the first thing the benchmark tests.
+- CPU smoke test on one real Astral 2 Th store (ci_astral_2th_mixed run 01, 69,690
+  identifications), 400 steps, dim 64, 2 layers, merge 4/8, 24 candidates: validation blocks
+  held 23.8 candidates (19.8 present, so the cap of 24 was hit; default now 64) and only 3.9% of
+  MS2 intensity came from windows without a candidate. Loss 2.66 -> 2.25, presence present /
+  absent 0.84 / 0.73, cosine for candidates alone in their window 0.31 -> 0.40 (raw window
+  0.43, 101 candidates). Too short to judge; it shows the pipeline runs end to end, not that
+  the model works. `deconvolve-joint` on the same store wrote 3,484 pseudo-spectra (1/20 of
+  the identifications as candidates) in 48 s on CPU.
 - Candidate budget per window K: MS1 features on Astral give ~260k queries per run. K per
   window is set by feature density; a cap (e.g. 64) with feature-intensity ordering keeps memory
   bounded.

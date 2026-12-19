@@ -418,6 +418,11 @@ pub struct JointMetrics {
     pub presence_present: f64,
     pub presence_absent: f64,
     pub n_unique: usize,
+    /// Mean cosine of the summed spectra of a source's present candidates to the source's true
+    /// spectrum, over every source with a present candidate (covers all labelled windows).
+    pub cosine_src: f64,
+    pub cosine_src_raw: f64,
+    pub n_src: usize,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -460,13 +465,47 @@ pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, pres
                     None => (m.frac_absent, m.presence_absent, na) = (m.frac_absent + frac, m.presence_absent + pres[bi][ci] as f64, na + 1),
                 }
             }
+            let all: Vec<f64> = raw[bi].iter().map(|&x| x as f64).collect();
+            let mut sources: Vec<u16> = cands.iter().filter_map(|c| c.source).collect();
+            sources.sort_unstable();
+            sources.dedup();
+            for src in sources {
+                let mut spec = vec![0.0; all.len()];
+                for (ci, _) in cands.iter().enumerate().filter(|(_, c)| c.source == Some(src)) {
+                    spec.iter_mut().zip(&pred[bi]).for_each(|(s, r)| *s += r[ci] as f64);
+                }
+                let want: Vec<f64> = truth[bi].iter().map(|r| r[src as usize] as f64).collect();
+                m.cosine_src += cosine(&spec, &want);
+                m.cosine_src_raw += cosine(&all, &want);
+                m.n_src += 1;
+            }
         }
     }
+    let s = m.n_src.max(1) as f64;
+    (m.cosine_src, m.cosine_src_raw) = (m.cosine_src / s, m.cosine_src_raw / s);
     let (u, np, na) = (m.n_unique.max(1) as f64, np.max(1) as f64, na.max(1) as f64);
     (m.cosine, m.cosine_raw) = (m.cosine / u, m.cosine_raw / u);
     (m.frac_present, m.presence_present) = (m.frac_present / np, m.presence_present / np);
     (m.frac_absent, m.presence_absent) = (m.frac_absent / na, m.presence_absent / na);
     Ok(m)
+}
+
+/// Label statistics over batches: mean candidates and present candidates per block, and the share
+/// of block MS2 intensity whose source has no present candidate (the `unassigned` target).
+pub fn label_stats(val: &[JointBatch]) -> Result<(f64, f64, f64)> {
+    let (mut blocks, mut cands, mut present, mut un, mut total) = (0usize, 0.0, 0.0, 0.0, 0.0);
+    for b in val {
+        blocks += b.candidates.len();
+        cands += b.cand_mask.sum_all()?.to_scalar::<f32>()? as f64;
+        present += b.present.sum_all()?.to_scalar::<f32>()? as f64;
+        let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+        let s = b.shares.dim(3)?;
+        let none = b.has_cand.affine(-1.0, 1.0)?.reshape((b.has_cand.dim(0)?, 1, 1, s))?;
+        un += b.shares.broadcast_mul(&none)?.sum(3)?.mul(&lin)?.sum_all()?.to_scalar::<f32>()? as f64;
+        total += lin.sum_all()?.to_scalar::<f32>()? as f64;
+    }
+    let n = blocks.max(1) as f64;
+    Ok((cands / n, present / n, un / total.max(1e-9)))
 }
 
 #[cfg(test)]
@@ -551,6 +590,8 @@ mod tests {
         let m = evaluate_joint(&model, &[batch], &Device::Cpu, 1.0).unwrap();
         assert!(m.loss < 0.3 * first as f64, "{first} -> {}", m.loss);
         assert!(m.cosine > 0.99 && m.cosine > m.cosine_raw, "{m:?}");
+        // One block per source here, so both cosines cover the same candidates.
+        assert!(m.cosine_src > 0.99 && m.n_src == m.n_unique && m.n_src >= 10, "{m:?}");
         assert!(m.frac_absent < 0.05 && m.presence_absent < 0.2 && m.presence_present > 0.8, "{m:?}");
     }
 }

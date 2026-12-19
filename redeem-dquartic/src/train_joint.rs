@@ -42,8 +42,9 @@ pub struct TrainJointArgs {
     pub max_tracks: usize,
     #[arg(long, default_value_t = 512)]
     pub max_ms1: usize,
-    /// Candidates per block (anchor + present identifications + absent ones).
-    #[arg(long, default_value_t = 32)]
+    /// Candidates per block (anchor + present identifications + absent ones). Astral 2 Th
+    /// blocks of 4-8 windows hold more than 24 identifications within 32 cycles.
+    #[arg(long, default_value_t = 64)]
     pub max_candidates: usize,
     /// Absent candidates per block (identifications of the block eluting > 120 s away).
     #[arg(long, default_value_t = 4)]
@@ -199,18 +200,20 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
     let val: Vec<JointBatch> = loader.batches(val_pick, 0).iter().collect();
     eprintln!("{n_params} parameters, {} val batches, device {dev:?}", val.len());
+    let (nc, np, un) = crate::joint::label_stats(&val)?;
+    eprintln!("val blocks: {nc:.1} candidates ({np:.1} present), {:.1}% of MS2 intensity from windows without a candidate", 100.0 * un);
 
     let mut log = OpenOptions::new().create(true).append(true).open(a.out.join("metrics.tsv"))?;
-    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tcosine\tcosine_raw\tfrac_present\tfrac_absent\tpresence_present\tpresence_absent\tn_unique\tseconds")?;
+    writeln!(log, "epoch\tstep\ttrain_loss\tval_loss\tcosine\tcosine_raw\tfrac_present\tfrac_absent\tpresence_present\tpresence_absent\tn_unique\tseconds\tcosine_src\tcosine_src_raw\tn_src")?;
     let report = |log: &mut std::fs::File, epoch: usize, step: usize, train: f64, m: &JointMetrics, secs: f64| -> Result<()> {
         eprintln!(
-            "epoch {epoch}: val loss {:.4}, cosine {:.3} (raw {:.3}, {} unique), intensity fraction present {:.3} / absent {:.3}, presence {:.3} / {:.3} [{secs:.0}s]",
-            m.loss, m.cosine, m.cosine_raw, m.n_unique, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent
+            "epoch {epoch}: val loss {:.4}, cosine {:.3} (raw {:.3}, {} unique), per window {:.3} (raw {:.3}, {}), intensity fraction present {:.3} / absent {:.3}, presence {:.3} / {:.3} [{secs:.0}s]",
+            m.loss, m.cosine, m.cosine_raw, m.n_unique, m.cosine_src, m.cosine_src_raw, m.n_src, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent
         );
         writeln!(
             log,
-            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{secs:.1}",
-            m.loss, m.cosine, m.cosine_raw, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent, m.n_unique
+            "{epoch}\t{step}\t{train:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{secs:.1}\t{:.5}\t{:.5}\t{}",
+            m.loss, m.cosine, m.cosine_raw, m.frac_present, m.frac_absent, m.presence_present, m.presence_absent, m.n_unique, m.cosine_src, m.cosine_src_raw, m.n_src
         )?;
         Ok(())
     };
@@ -260,8 +263,9 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         let m = evaluate_joint(&model, &val, &dev, a.presence_weight)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
         vm.save(a.out.join("last.safetensors"))?;
-        if m.cosine > best {
-            best = m.cosine;
+        // Best = highest per-window cosine (every labelled source counts).
+        if m.cosine_src > best {
+            best = m.cosine_src;
             vm.save(a.out.join("best.safetensors"))?;
         }
     }
