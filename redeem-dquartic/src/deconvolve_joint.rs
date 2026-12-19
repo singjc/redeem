@@ -60,12 +60,15 @@ pub struct DeconvolveJointArgs {
     /// Predicted fragment library: candidates with an entry get it as a hint (targeted mode).
     #[arg(long)]
     pub library: Option<PathBuf>,
-    /// Override assignment-space refinement passes (0 uses the model config).
+    /// Diffusion/refinement steps (defaults to the model config's sample_steps).
     #[arg(long)]
-    pub refinement_steps: Option<usize>,
-    /// Number of independent assignment samples used by diffusion refinement.
+    pub steps: Option<usize>,
+    /// Number of stochastic diffusion samples.
     #[arg(long, default_value_t = 1)]
-    pub refinement_samples: usize,
+    pub samples: usize,
+    /// Diffusion noise scale (defaults to the model config's noise).
+    #[arg(long)]
+    pub noise: Option<f32>,
     #[arg(long, default_value = "0")]
     pub device: String,
 }
@@ -101,7 +104,11 @@ fn is_isotope(c: &Candidate, mz: f32) -> bool {
 pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     let dev = if a.device == "cpu" { Device::Cpu } else { Device::new_cuda(a.device.parse()?)? };
     let t0 = Instant::now();
-    let cfg: JointConfig = serde_json::from_slice(&std::fs::read(a.model.join("config.json")).context("model config.json")?)?;
+    let mut cfg: JointConfig = serde_json::from_slice(&std::fs::read(a.model.join("config.json")).context("model config.json")?)?;
+    let steps = a.steps.unwrap_or(cfg.sample_steps);
+    if let Some(noise) = a.noise {
+        cfg.noise = noise;
+    }
     let mut vm = VarMap::new();
     let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     vm.load(a.model.join(&a.weights))?;
@@ -109,7 +116,6 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     let queries: Vec<Query> = csv::ReaderBuilder::new().delimiter(b'\t').from_path(&a.queries)?.deserialize().collect::<Result<_, _>>()?;
     let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
     let t = cfg.scans;
-    let refinement_steps = a.refinement_steps.unwrap_or(cfg.refinement_steps);
     let mut blocks = tiles(&run, &queries, t, a.stride.unwrap_or(t / 2).max(1), a.max_candidates);
     if let Some(path) = &a.library {
         let lib = crate::library::load(path)?;
@@ -127,7 +133,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
             continue;
         }
         let b = collate_joint(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
-        let (out, uncertainty) = model.infer(&b, refinement_steps, a.refinement_samples, 0)?;
+        let (out, uncertainty) = model.infer(&b, steps, a.samples, 0)?;
         let variance: Option<Vec<Vec<Vec<f32>>>> = uncertainty.map(|u| u.to_vec3()).transpose()?;
         let share: Vec<Vec<Vec<Vec<f32>>>> = {
             let s = out.log_shares.exp()?;
@@ -179,7 +185,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
         }
     }
     write_outputs(&rows, &a.out, a.mgf.as_deref(), a.mzml.as_deref())?;
-    eprintln!("deconvoluted {} of {} candidates in {:.1}s -> {}", rows.mz.len(), queries.len(), t0.elapsed().as_secs_f64(), a.out.display());
+    eprintln!("deconvoluted {} of {} candidates in {:.1}s (steps={}, samples={}, noise={:.4}) -> {}", rows.mz.len(), queries.len(), t0.elapsed().as_secs_f64(), steps, a.samples, cfg.noise, a.out.display());
     Ok(())
 }
 

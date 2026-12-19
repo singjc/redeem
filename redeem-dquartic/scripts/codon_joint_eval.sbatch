@@ -10,11 +10,13 @@ set -euo pipefail
 cd /nfs/research/juan/singj/dquartic
 train_id=$1
 shift
+suffix=${1:-}
+[ -n "$suffix" ] && shift
 scripts=${DQ_SOURCE:-redeem}/redeem-dquartic/scripts
 export STORE=runs/pxd046285/w8.parquet
 export QUERIES=runs/discovery_pxd046285_w8_nolibneg_long_feat/candidates.tsv
 export MODEL=runs/train_joint_$train_id
-export TAG=joint_${train_id}_${SLURM_JOB_ID}
+export TAG=joint_${train_id}_${suffix:-$SLURM_JOB_ID}
 export DEVICE=0 SUBCMD=deconvolve-joint MODES=model
 export RAW_FROM=runs/search_discovery_pxd046285_w8_nolibneg_long_feat_pseudo
 unset LIB FASTA
