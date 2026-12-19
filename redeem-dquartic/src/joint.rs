@@ -575,7 +575,7 @@ pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
     }
     let clean = src.broadcast_mul(&b.present.reshape((bs, 1, 1, b.present.dim(1)?))?)?;
     let tt = t.reshape((bs, 1, 1, 1))?;
-    clean.broadcast_add(&(&tt * (1.0 - &clean))?)
+    clean.broadcast_add(&tt.broadcast_mul(&clean.affine(-1.0, 1.0)?)?)
 }
 
 fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
