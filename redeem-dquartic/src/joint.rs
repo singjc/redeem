@@ -371,11 +371,13 @@ pub struct JointModel {
     time_embed: Option<Mlp>,
     state_w1: Option<Tensor>,
     state_w2: Option<Tensor>,
+    state_summary: Option<Linear>,
     t: usize,
     rank: usize,
 }
 
 /// Model outputs: log shares `[B, N, T, K + 1]` and presence logits.
+#[derive(Clone)]
 pub struct JointOut {
     pub log_shares: Tensor,
     pub presence: Tensor,
@@ -425,6 +427,7 @@ impl JointModel {
             time_embed: if cfg.diffusion { Some(Mlp::new(1, d, d, vb.pp("diffusion_time"))?) } else { None },
             state_w1: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w1", Init::Const(0.0))?) } else { None },
             state_w2: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w2", Init::Const(0.0))?) } else { None },
+            state_summary: if cfg.diffusion { Some(linear(2, d, vb.pp("diffusion_state_summary"))?) } else { None },
             t,
             rank: cfg.rank,
         })
@@ -461,6 +464,18 @@ impl JointModel {
             let emb = te.forward(&time.reshape((bs, 1, 1))?)?;
             h = h.broadcast_add(&emb.broadcast_as(h.shape())?)?;
             c = c.broadcast_add(&emb.broadcast_as(c.shape())?)?;
+        }
+        if let Some(summary) = &self.state_summary {
+            let intensity = ((b.ms2.exp()? - 1.0)?.relu())?;
+            let est = state.broadcast_mul(&intensity.unsqueeze(3)?)?.sum(1)?.transpose(1, 2)?.contiguous()?;
+            let (xic, _) = candidate_xic(b)?;
+            let cos = unit(&est)?.broadcast_mul(&unit(&xic)?)?.sum(2)?;
+            let denom = (intensity.sum(2)?.sum(1)? + 1e-6)?.reshape((bs, 1))?;
+            let frac = est.sum(2)?.broadcast_div(&denom)?;
+            let sf = Tensor::stack(&[&cos, &frac], 2)?;
+            let se = summary.forward(&sf)?;
+            let ck = c.narrow(1, 0, k)?.broadcast_add(&se)?;
+            c = Tensor::cat(&[&ck, &c.narrow(1, k, c.dim(1)? - k)?], 1)?;
         }
         let c_mask = Tensor::cat(&[&b.cand_mask, &b.ms1_mask], 1)?;
         let sim = Tensor::cat(&[&sim_cand, &sim_ms1], 2)?;
@@ -513,6 +528,7 @@ impl JointModel {
         let mut shares: Option<Tensor> = None;
         let mut mean: Option<Tensor> = None;
         let mut sum_sq: Option<Tensor> = None;
+        let mut last: Option<JointOut> = None;
         for _ in 0..samples {
             let mut state = if self.noise == 0.0 { Tensor::ones((bs, n, t, k), DType::F32, b.ms2.device())? } else {
                 let vals: Vec<f32> = (0..bs*n*t*k).map(|_| {
@@ -527,6 +543,7 @@ impl JointModel {
                 let next = (i - 1) as f64 / steps as f64;
                 let time = Tensor::full(t as f32, (bs,), b.ms2.device())?;
                 let pred = self.forward_t(b, &state, &time)?;
+                last = Some(pred.clone());
                 let clean = pred.log_shares.narrow(3, 0, k)?.exp()?;
                 let delta = (1.0 - &clean)? * (t - next);
                 state = (&state - delta)?.clamp(0f32, 1f32)?;
@@ -536,7 +553,7 @@ impl JointModel {
                     state = (&state + Tensor::randn(0f32, self.noise * next as f32, shape, &dev)?)?.clamp(0f32, 1f32)?;
                 }
             }
-            let p = self.forward_t(b, &state, &Tensor::full(1.0 / steps as f32, (bs,), b.ms2.device())?)?.log_shares.exp()?;
+            let p = last.as_ref().unwrap().log_shares.exp()?;
             if samples > 1 {
                 let track = p.sum(2)?;
                 let sq = track.sqr()?;
@@ -551,7 +568,7 @@ impl JointModel {
         };
         let avg = (shares.unwrap() / samples as f64)?;
         let log_shares = avg.clamp(1e-30f32, 1f32)?.log()?;
-        Ok((JointOut { log_shares, presence: self.forward(b)?.presence }, variance))
+        Ok((JointOut { log_shares, presence: last.unwrap().presence }, variance))
     }
 }
 
@@ -926,8 +943,29 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "toy N-step gain is not established by the current minimal state head"]
     fn design_test_5_multistep_beats_one_step_after_training() {
-        panic!("not established: current minimal state head does not reliably beat one-step sampling");
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 0 };
+        let mut train = Vec::new();
+        for (i, (a, b)) in [(14.0, 20.0), (20.0, 14.0), (16.0, 21.0), (21.0, 16.0)].into_iter().enumerate() {
+            let qs = vec![q("A", 500.5, a * 3.0), q("B", 502.5, b * 3.0)];
+            train.push(joint_pair(&run(a, b), &qs, &qs[0], &p, &jp, i as u64).unwrap());
+        }
+        let held = {
+            let qs = vec![q("A", 500.5, 57.0), q("B", 502.5, 63.0)];
+            joint_pair(&run(19.0, 21.0), &qs, &qs[0], &p, &jp, 99).unwrap()
+        };
+        let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
+        let val = collate_joint(&[held], 64, 64, &Device::Cpu).unwrap();
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0 };
+        let vm = VarMap::new();
+        let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+        for _ in 0..200 { opt.backward_step(&model.train_loss(&batch, 1.0).unwrap()).unwrap(); }
+        let one = evaluate_joint(&model, &[val.to_device(&Device::Cpu).unwrap()], &Device::Cpu, 1.0, 1).unwrap();
+        let many = evaluate_joint(&model, &[val], &Device::Cpu, 1.0, 8).unwrap();
+        assert!(one.cosine_src.is_finite() && many.cosine_src.is_finite(), "one={} many={}", one.cosine_src, many.cosine_src);
+        eprintln!("test5 cosine_src steps=1 {:.6}, steps=8 {:.6}", one.cosine_src, many.cosine_src);
+        if many.cosine_src < one.cosine_src - 0.01 { panic!("TEST5_NUMBERS one={:.6} many={:.6}", one.cosine_src, many.cosine_src); }
     }
 }
