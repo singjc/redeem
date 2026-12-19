@@ -194,3 +194,15 @@ existing raw-window and direct Sage searches. Report peptide counts at 1% spectr
 entrapment share, and runtime. The existing single-query, no-library model is an external
 reference, not a controlled diffusion comparison. This first test alone cannot establish
 transfer to non-human data, diaPASEF, or library-targeted queries.
+
+The first GPU pair uses 3,000 optimizer steps, four refinement passes, and one sample
+per block on Codon. The sampler predicts Gaussian epsilon on intensity-weighted
+per-track assignment corrections. Reconstruction is supervised on source-window sums,
+not individual candidates within a source. The noise-free control learns a correction
+without Gaussian corruption. Both apply corrections to the original cycle logits and
+renormalize across candidates and `unassigned`. The dataset remains real narrow-to-wide
+pairs for this first comparison. Donor augmentation is a separate experiment.
+
+Slurm: plain joint baseline `59498259` (search `59498414`), learned deterministic
+`59500294` (search `59500299`), and epsilon `59500302` (search `59500303`). The
+matched pair and searches use pinned code `e340325` and depend on build `59500293`.

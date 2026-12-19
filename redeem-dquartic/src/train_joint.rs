@@ -102,7 +102,7 @@ pub struct TrainJointArgs {
     /// Option B assignment-space refinement steps recorded in the checkpoint config.
     #[arg(long, default_value_t = 0)]
     pub refinement_steps: usize,
-    /// Optional assignment-logit noise used by stochastic refinement at inference.
+    /// Assignment-space Gaussian noise scale for epsilon training and sampling (0: no-noise control).
     #[arg(long, default_value_t = 0.0)]
     pub refinement_noise: f32,
 }
