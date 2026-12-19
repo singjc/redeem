@@ -1,0 +1,142 @@
+# dquartic v2 design: one model for targeted and discovery deconvolution
+
+Status: proposal, not implemented. No GPU runs until it is agreed.
+
+## What the current model can and cannot learn
+
+Current model (`src/model.rs`): one query precursor per sample. Tokens are the MS2 tracks of
+its window, the MS1 tracks around it and one precursor token. The head predicts, per MS2
+(track, cycle), the share that belongs to the query. Library fragments enter as a per-track
+hint (`ms2_lib`) and a fixed prior on the logits.
+
+Labels (`src/window.rs`):
+
+- `pair`: adjacent 2 Th windows summed into a virtual wide window. Target = share from the
+  narrow window(s) that isolate the precursor.
+- `overlay`: the precursor's windows plus the same windows `shift` s later. Target = share from
+  the unshifted copy. With a library, `peptide_target` narrows "own" to the peptide.
+
+Consequences:
+
+1. The `pair` label is "this signal survives a 2 Th isolation", not "this signal is from this
+   precursor". All precursors in one 2 Th window get the same target, so the model cannot learn
+   to separate them from these labels. Separation below 2 Th has to come from elution shape,
+   isotope pattern and (diaPASEF) ion mobility, and nothing supervises it.
+2. Queries are deconvolved independently. Two candidates can both claim the full intensity of
+   one fragment. Nothing forces the shares of a peak to add up to the observed intensity.
+3. The library hint is attached to MS2 tracks and has a fixed logit prior. With wrong
+   candidates the hint matches some tracks by chance and the model trusts it: 12.4% entrapment
+   on Sage candidates with the library model, 3.3% without it (1.8% with negatives training).
+4. Diffusion used Gaussian noise on shares or on the own map. Removing Gaussian noise is
+   denoising, not separation. Measured: eps 0.30 vs deterministic 0.707 narrow val cosine.
+5. No ion-mobility axis.
+
+## Inputs: raw map always, targeted information as optional, droppable hints
+
+| Input | Always present | Role |
+|---|---|---|
+| Raw MS2 tracks of the window (`[track, cycle]`, later `[track, cycle, mobility]`) | yes | The evidence. The only thing intensity can be assigned from. |
+| Raw MS1 tracks around the window | yes | Isotope pattern and elution of every candidate. |
+| Candidate tokens: m/z, charge, apex RT (and mobility) | yes | From run MS1 features (discovery) and/or library queries (targeted). |
+| Library fragment hints per candidate: m/z, predicted relative intensity | no | Attached to the candidate token, not to the MS2 tracks. Cross-attention lets the candidate look for its fragments. |
+| Targeted extracted traces for library fragments with no detected track | no | Extra MS2 tokens flagged `extracted`, so weak predicted fragments can still be scored. Never given a label of their own. |
+
+Rules for hints during training:
+
+- Drop all hints for a candidate with p = 0.5 (one model serves both modes).
+- Replace hints with a decoy peptide's fragments with p = 0.2, target unchanged. The model must
+  learn that a hint counts only when the raw data agrees.
+- No fixed logit prior from the library. Its effect must be learned and can be zero.
+
+## Model: all candidates in a window, competing for each peak
+
+```
+raw MS2 tokens  <->  raw MS1 tokens  <->  candidate tokens (+ hint tokens per candidate)
+                                   |
+             per MS2 (track, cycle): softmax over [candidate_1 .. candidate_K, unassigned]
+             per candidate: presence logit
+```
+
+- Shares of a value over all candidates plus `unassigned` sum to 1. Candidates compete, and no
+  candidate can be given more intensity than was observed.
+- `unassigned` absorbs noise, precursors outside the candidate list and ions that are not
+  peptide fragments.
+- Presence per candidate replaces the current "own intensity fraction" as the absent-query
+  score.
+- Attention cost stays sub-quadratic in MS2 tracks: tracks attend to candidates and MS1, not to
+  each other (same pattern as now).
+- Cross-window context: a candidate near a window edge appears in both windows, with one
+  presence and spectrum per window, merged at export.
+
+Discovery = candidates from MS1 features only. Targeted = feature candidates plus library
+queries, with hints. A library query that is not seen should get low presence and leave
+intensity to the other candidates or `unassigned`.
+
+## Labels: synthetic mixing with known sources
+
+Ion counts add, so summing scans with a known source gives exact per-source labels:
+
+| Generator | Mixes | Label resolution | Needs |
+|---|---|---|---|
+| `pair` (exists) | adjacent narrow windows at the same RT | per narrow window | narrow-window run |
+| `overlay` (exists) | own windows + the same windows `shift` s later | per copy | any DIA run |
+| `mix` (new) | a clean source window + K donor windows (other m/z, other RT, other run), each scaled by `alpha_k` | per donor | any DIA run |
+
+`mix` gives an adjustable interference level (sum of `alpha_k`), works on non-human runs and
+diaPASEF, and produces training samples where the target candidate set is known per source.
+Inside one source window, precursors are still not resolved. Two ways to get precursor-level
+labels, both for training only:
+
+1. Narrow source windows (2 Th or narrower) and confident single-precursor IDs (q <= 0.01,
+   no second ID within the window and RT tolerance) from the narrow run.
+2. Matched fragments of confident IDs (`peptide_target`), with unmatched peaks left as
+   `unknown`, excluded from the loss instead of labelled not-own.
+
+The circularity risk (labels from the same search engine that scores the output) is accepted
+for training labels only. Evaluation always uses entrapment, never these labels.
+
+## Diffusion: interference is the noise
+
+The original dquartic called the not-own part of the window (window - own) the "noise". Keep
+that meaning and drop the Gaussian noise:
+
+- Forward process: `x_t = x_0 + sum_k alpha_k(t) * donor_k`, `alpha_k(0) = 0`, increasing in t.
+  `x_0` is the clean source window. This is a deterministic, non-Gaussian degradation (as in
+  cold-diffusion-style models) and the training data come directly from `mix`.
+- The network sees `x_t`, t and the candidates and predicts the interference component
+  (`x_t - x_0`), i.e. "predict the noise". `x_0` estimate = `x_t` - predicted interference,
+  clamped to `[0, x_t]` per value.
+- Sampling: start at the observed window. Its interference level is unknown, so either a
+  small head estimates the start t, or sampling always starts at t = 1. Remove a fraction of the
+  predicted interference per step, re-predict. Shares of each candidate are recomputed each
+  step, so an assignment made for one candidate changes what is left for the others.
+- Stochastic sampling (Gaussian noise added only to the assignment logits, small, per step)
+  gives several plausible separations. Per-peak variance across samples is an ambiguity
+  score, usable as a search rescoring feature.
+
+Expected gain is on shared and coeluting fragments and on presence calibration, not on mean
+cosine for clean precursors. Diffusion stays only if it beats a deterministic refiner with the
+same number of steps and the same inputs.
+
+## Experiments, in order
+
+| # | Change | Compared with | Pass criterion |
+|---|---|---|---|
+| 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs |
+| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run |
+| 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level |
+| 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
+| 4 | + ion mobility | 1-3 on diaPASEF | same benchmark on a timsTOF run |
+
+Held-out sets: PXD046285 (Astral, human, 8 Th + 2 Th), one non-human DIA run, one diaPASEF
+run. Every run reports targeted and discovery mode, peptides at 1% FDR, entrapment share,
+precursor-feature recall (features with a confident ID / IDs with a feature), and runtime.
+
+## Open questions
+
+- Candidate budget per window K: MS1 features on Astral give ~260k queries per run. K per
+  window is set by feature density; a cap (e.g. 64) with feature-intensity ordering keeps memory
+  bounded.
+- Whether candidates should be per window (simple) or per precursor across windows (better for
+  staggered and variable windows).
+- Mobility binning for diaPASEF: per-frame tracks vs mobility as a track feature.
