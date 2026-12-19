@@ -482,7 +482,8 @@ impl JointModel {
         let p = base.narrow(2, 0, k)?.contiguous()?;
         let group = p.matmul(&b.onehot)?;
         // Lift only the known group sums. Within a group retain the deterministic split.
-        let lifted = (&p * (y.broadcast_div(&(group + 1e-6)?)?.matmul(&b.onehot.transpose(1, 2)?.contiguous()?)?)?)?;
+        let ratio = y.broadcast_div(&(group + 1e-6)?)?;
+        let lifted = (&p * ratio.matmul(&b.onehot.transpose(1, 2)?.contiguous()?)?)?;
         let un = y.broadcast_mul(&b.has_cand.affine(-1.0, 1.0)?.reshape((bs, 1, s))?)?.sum_keepdim(2)?;
         let target = Tensor::cat(&[lifted, un], 2)?;
         let x0 = ((target + 1e-5)?.log()? - (&base + 1e-5)?.log()?)?.clamp(-6f32, 6f32)?;
@@ -574,7 +575,7 @@ fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
     let y_un = b.shares.broadcast_mul(&has.affine(-1.0, 1.0)?)?.sum(3)?;
     let log_un = log_shares.narrow(3, k1 - 1, 1)?.squeeze(3)?;
     let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + (y_un * log_un)?)?.neg()?;
-    Ok((ce * weights(b)?)?.sum_all()? / bs as f64)
+    (ce * weights(b)?)?.sum_all()? / bs as f64
 }
 
 fn weights(b: &JointBatch) -> Result<Tensor> {
@@ -588,7 +589,7 @@ pub fn joint_loss(out: &JointOut, b: &JointBatch, presence_weight: f64) -> Resul
     let x = &out.presence;
     let softplus = (x.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
     let bce = ((softplus - (&b.present * x)?)? * &b.cand_mask)?.sum_all()? / (b.cand_mask.sum_all()?.to_scalar::<f32>()? as f64).max(1.0);
-    shares_loss + (bce * presence_weight)?
+    shares_loss + (bce? * presence_weight)?
 }
 
 #[derive(Debug, Default, Clone, Copy)]
