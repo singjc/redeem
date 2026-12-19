@@ -348,3 +348,27 @@ Validation: Codon only (`scripts/codon_check.sh`), no local cargo builds.
   plain `59548576` (eval `59548578`) and diffusion `59548577` (evals at 1/4/8 steps
   `59548579`/`59548580`/`59548581`). The plain fine-tune controls for the extra epoch and the
   donor mixing, which the baseline build (4e2494f) did not have.
+
+### Step count (1db35b0)
+
+The original Gaussian dquartic needed 500 to 1000 denoising steps. Here the state is continuous
+in t (trained with t ~ U(0, 1)), so any step count can be used at inference without retraining.
+The sampler now detaches each step (1000 chained steps overflowed the stack on drop).
+
+Toy sweep (`design_step_sweep`, 6 training blocks, 3 held-out, 400 steps, three random inits
+per setting), held-out `cosine_src` at 1 / 8 / 128 / 1000 steps:
+
+| training | run 0 | run 1 | run 2 |
+|---|---|---|---|
+| plain cold | 0.974 / 0.979 / 0.980 / 0.980 | 0.968 / 0.971 / 0.972 / 0.972 | 0.926 / 0.921 / 0.918 / 0.918 |
+| self-cond 0.5 | 0.973 / 0.977 / 0.978 / 0.978 | 0.957 / 0.946 / 0.943 / 0.942 | 0.949 / 0.940 / 0.937 / 0.937 |
+
+Every curve is flat by about 128 steps (the sampler approaches its continuous-time limit). Whether
+more steps help or hurt depends on the init, so the toy cannot answer the question. `--self-cond`
+(corrupt the model's own detached one-step prediction instead of the truth, so small-t states
+are not copyable) showed no toy benefit and is tested on real data as a separate arm.
+
+Real-data sweeps on 20 labelled validation batches at 1, 2, 4, ..., 512, 1000 steps
+(`train-joint --epochs 0 --init ... --sweep-steps`, writes sweep.tsv), build `59549725`:
+- diffusion arm `59548577` -> sweep `59549745`
+- self-cond 0.5 arm `59549746` (Sage evals at 1/4/8 steps `59549748`-`59549750`) -> sweep `59549747`
