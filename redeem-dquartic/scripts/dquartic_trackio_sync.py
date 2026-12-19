@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -60,6 +61,36 @@ def read_rows(path: Path) -> list[dict]:
             except ValueError:
                 row[key] = None
         rows.append(row)
+    return rows
+
+
+# `train-joint` writes no steps.tsv; its progress lines go to the Slurm log instead:
+#   epoch 1 step 100/3000: loss 2.4094, 0.51 steps/s, 0% waiting for data
+LOG_STEP = re.compile(r"^epoch (\d+) step (\d+)/\d+: loss ([-+0-9.eEnNaA]+), ([0-9.]+) steps/s, ([0-9.]+)% waiting")
+
+
+def slurm_log(run_dir: Path) -> Path | None:
+    """`runs/train_joint_<job>` -> `logs/train_joint.<job>.out` (codon_train_joint.sbatch)."""
+    prefix, _, job = run_dir.name.rpartition("_")
+    if not job.isdigit() or not prefix:
+        return None
+    path = run_dir.parent.parent / "logs" / f"{prefix}.{job}.out"
+    return path if path.exists() else None
+
+
+def log_steps(path: Path | None) -> list[dict]:
+    """Step rows parsed from a Slurm log, shaped like steps.tsv rows."""
+    if path is None:
+        return []
+    rows = []
+    with path.open(errors="replace") as handle:
+        for line in handle:
+            m = LOG_STEP.match(line)
+            if m and line.endswith("\n"):
+                loss = float(m[3])
+                rows.append({"epoch": float(m[1]), "step": float(m[2]),
+                             "loss": loss if math.isfinite(loss) else None,
+                             "steps_per_s": float(m[4]), "data_wait": float(m[5]) / 100})
     return rows
 
 
@@ -206,7 +237,8 @@ def sync_run(name: str, run_dir: Path, args, state_dir: Path) -> int:
     epochs_done, telemetry_done = set(state.get("epochs", [])), set(state.get("telemetry", []))
 
     events = []  # (step, order, kind, item)
-    for row in read_rows(run_dir / "steps.tsv"):
+    steps = read_rows(run_dir / "steps.tsv") or log_steps(slurm_log(run_dir))
+    for row in steps:
         if row.get("step") is not None and row["step"] > last_step:
             events.append((int(row["step"]), 0, "step", row))
     for row in read_rows(run_dir / "metrics.tsv"):
