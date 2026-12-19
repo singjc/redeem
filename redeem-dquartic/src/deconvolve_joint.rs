@@ -14,8 +14,7 @@ use rayon::prelude::*;
 use crate::batch::{ISOTOPE_DA, ISOTOPE_PPM};
 use crate::deconvolve::{write_outputs, Rows};
 use crate::extract::Run;
-use crate::joint::{collate_joint, joint_extract, refine_assignment, AssignmentRefinerConfig, Candidate, JointConfig, JointModel, JointSample};
-use rand::{rngs::StdRng, SeedableRng};
+use crate::joint::{collate_joint, joint_extract, AssignmentRefinerConfig, Candidate, JointConfig, JointModel, JointSample};
 use crate::window::{covers, Params, Query};
 
 #[derive(clap::Args, Debug)]
@@ -134,23 +133,13 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
             continue;
         }
         let b = collate_joint(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
-        let out = model.forward(&b)?;
-        let mut share: Vec<Vec<Vec<Vec<f32>>>> = {
+        let (out, _uncertainty) = model.infer(&b, refine.steps, a.refinement_samples, 0)?;
+        let share: Vec<Vec<Vec<Vec<f32>>>> = {
             let s = out.log_shares.exp()?;
             let (bs, n, tt, k1) = s.dims4()?;
             let flat: Vec<f32> = s.flatten_all()?.to_vec1()?;
             (0..bs).map(|i| (0..n).map(|k| (0..tt).map(|c| flat[((i * n + k) * tt + c) * k1..((i * n + k) * tt + c + 1) * k1].to_vec()).collect()).collect()).collect()
         };
-        if refine.steps > 0 {
-            let mut rng = StdRng::seed_from_u64(0);
-            for sample in &mut share {
-                for track in sample {
-                    for cycle in track {
-                        refine_assignment(cycle, refine, &mut rng);
-                    }
-                }
-            }
-        }
         let presence: Vec<Vec<f32>> = sigmoid(&out.presence)?.to_vec2()?;
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let mz2: Vec<Vec<f32>> = b.ms2_mz.to_vec2()?;

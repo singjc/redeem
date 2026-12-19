@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::extract::Run;
 use crate::joint::{
-    assign_hints, collate_joint, evaluate_joint, joint_loss, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
+    assign_hints, collate_joint, evaluate_joint, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
     JointSample,
 };
 use crate::library::{self, Library};
@@ -300,7 +300,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
             let b = b.to_device(&dev)?;
-            let l = joint_loss(&model.forward(&b)?, &b, a.presence_weight)?;
+            let l = model.train_loss(&b, a.presence_weight)?;
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;
             (acc, k, epoch_loss, epoch_k) = (acc + l, k + 1, epoch_loss + l, epoch_k + 1);
