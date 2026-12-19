@@ -8,7 +8,6 @@ pub mod extract;
 pub mod joint;
 pub mod library;
 pub mod model;
-pub mod refinement;
 pub mod telemetry;
 pub mod train;
 pub mod train_joint;
