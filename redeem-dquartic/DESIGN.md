@@ -118,6 +118,31 @@ Expected gain is on shared and coeluting fragments and on presence calibration, 
 cosine for clean precursors. Diffusion stays only if it beats a deterministic refiner with the
 same number of steps and the same inputs.
 
+### Concrete formulation for the joint model (to agree before coding experiment 3)
+
+The joint model already outputs, per MS2 (track, cycle), shares over K candidates plus
+`unassigned`. Two places diffusion can act:
+
+| | A. Data space (interference mixing) | B. Assignment space (shares) |
+|---|---|---|
+| x0 | clean source window | true shares (per source; split inside a source free) |
+| x_t | x0 + sum_k alpha_k(t) donor_k (`window::mix`) | shares moved from x0 toward an uninformed assignment (uniform, or the deterministic pass) by t |
+| "noise" the network predicts | donor intensity per value | mis-assigned mass x_t - x0 |
+| labels | exact for any DIA run, any species, diaPASEF | as now: narrow windows only |
+| sampling | start at the observed window, unknown t | start at uniform shares, refine in N steps, conditioned on the raw window |
+
+Recommendation: B for the sampler, A for the training data. Train the refiner on B with t
+drawn per sample, on inputs built by A at random interference levels, so the conditioning
+window covers clean to heavily mixed cases. Diffuse per (track, candidate), the
+intensity-weighted mean over cycles, not per (track, cycle): the old model's comment records
+that per-cycle noise averages out over T copies and leaks the answer. Inference: 4-8 steps,
+several stochastic samples, per-peak share variance exported as an ambiguity column.
+Control: the same network with the same steps and no noise (deterministic refiner).
+
+Decision needed: whether the research goal is the original dquartic map diffusion (A as the
+sampler: generate the clean map) or assignment refinement (B). A keeps the original framing;
+B is cheaper and matches what the joint model outputs.
+
 ## Experiments, in order
 
 | # | Change | Compared with | Pass criterion |
