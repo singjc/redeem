@@ -333,13 +333,20 @@ pub struct JointConfig {
     pub heads: usize,
     /// Rank of the bilinear track-candidate head.
     pub rank: usize,
-    /// Assignment-space refinement passes. Zero preserves the original deterministic model.
+    /// Legacy fields are retained for config compatibility and ignored.
     #[serde(default)]
     pub refinement_steps: usize,
-    /// Standard deviation of optional log-share noise during refinement.
     #[serde(default)]
     pub refinement_noise: f32,
+    #[serde(default)]
+    pub diffusion: bool,
+    #[serde(default = "default_sample_steps")]
+    pub sample_steps: usize,
+    #[serde(default)]
+    pub noise: f32,
 }
+
+fn default_sample_steps() -> usize { 8 }
 
 pub struct JointModel {
     ms2_in: Mlp,
@@ -358,8 +365,8 @@ pub struct JointModel {
     xic_prior: Tensor,
     /// Weight of the library-hint logit bias; starts at 0 (no fixed library prior).
     hint_prior: Tensor,
-    refiner: Option<(Mlp, Linear)>,
-    steps: usize,
+    diffusion: bool,
+    sample_steps: usize,
     noise: f32,
     t: usize,
     rank: usize,
@@ -409,11 +416,9 @@ impl JointModel {
             prior: vb.get_with_hints(1, "prior", Init::Const(5.0))?,
             xic_prior: vb.get_with_hints(1, "xic_prior", Init::Const(2.0))?,
             hint_prior: vb.get_with_hints(1, "hint_prior", Init::Const(0.0))?,
-            refiner: if cfg.refinement_steps == 0 { None } else {
-                Some((Mlp::new(5, 16, 16, vb.pp("refine_in"))?, linear(16, 1, vb.pp("refine_out"))?))
-            },
-            steps: cfg.refinement_steps,
-            noise: cfg.refinement_noise,
+            diffusion: cfg.diffusion,
+            sample_steps: cfg.sample_steps,
+            noise: cfg.noise,
             t,
             rank: cfg.rank,
         })
@@ -422,7 +427,17 @@ impl JointModel {
     pub fn forward(&self, b: &JointBatch) -> Result<JointOut> {
         let (bs, n, t) = b.ms2.dims3()?;
         let k = b.cand_mz.dim(1)?;
+        let state = Tensor::zeros((bs, n, t, k), DType::F32, b.ms2.device())?;
+        let time = Tensor::zeros((bs,), DType::F32, b.ms2.device())?;
+        self.forward_t(b, &state, &time)
+    }
+
+    /// Forward pass conditioned on the current assignment state `a` and diffusion time `t`.
+    pub fn forward_t(&self, b: &JointBatch, state: &Tensor, time: &Tensor) -> Result<JointOut> {
+        let (bs, n, t) = b.ms2.dims3()?;
+        let k = b.cand_mz.dim(1)?;
         assert_eq!(t, self.t, "batch cycles != model scans");
+        assert_eq!(state.dims(), &[bs, n, t, k]);
         let (xic, n_iso) = candidate_xic(b)?;
         let ms2_unit = unit(&relative(&b.ms2)?)?;
         let sim_cand = ms2_unit.matmul(&unit(&xic)?.transpose(1, 2)?.contiguous()?)?;
@@ -451,99 +466,68 @@ impl JointModel {
         let xic_prior = xic.transpose(1, 2)?.unsqueeze(1)?.broadcast_mul(&self.xic_prior)?;
         let pad = ((&b.cand_mask - 1.0)? * 1e9)?.reshape((bs, 1, 1, k))?;
         let hint = b.hint.unsqueeze(2)?.broadcast_mul(&self.hint_prior)?;
-        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&hint)?.broadcast_add(&pad)?;
+        // The state is deliberately kept scalar per (track, cycle, candidate).  It enters the
+        // competing logits directly, so every candidate sees the others through softmax without
+        // allocating a hidden-width B*N*T*K tensor.  Time is also injected into both token
+        // streams as a cheap scalar conditioning signal.
+        let time4 = time.reshape((bs, 1, 1, 1))?;
+        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&hint)?
+            .broadcast_add(&state)?.broadcast_add(&time4.broadcast_mul(&state.affine(-1.0, 1.0)?)?)?.broadcast_add(&pad)?;
         let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
         let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
         let presence = self.presence.forward(&cz)?.squeeze(2)?;
         Ok(JointOut { log_shares, presence })
     }
 
-    fn predict(&self, state: &Tensor, base: &Tensor, t: &Tensor, b: &JointBatch) -> Result<Tensor> {
-        let Some((input, output)) = &self.refiner else { candle_core::bail!("checkpoint has no refiner") };
-        let (bs, n, k1) = base.dims3()?;
-        let zero = Tensor::zeros((bs, n, 1), DType::F32, base.device())?;
-        let (xic, _) = candidate_xic(b)?;
-        let sim = unit(&relative(&b.ms2)?)?.matmul(&unit(&xic)?.transpose(1, 2)?.contiguous()?)?;
-        let sim = Tensor::cat(&[&sim, &zero], 2)?;
-        let hint = Tensor::cat(&[&b.hint, &zero], 2)?;
-        let features = Tensor::stack(&[state, base, &sim, &hint, &t.broadcast_as(base.shape())?], 3)?;
-        output.forward(&input.forward(&features.reshape((bs * n * k1, 5))?)?)?.reshape((bs, n, k1))
-    }
-
     pub fn train_loss(&self, b: &JointBatch, presence_weight: f64) -> Result<Tensor> {
-        let out = self.forward(b)?;
-        let loss = joint_loss(&out, b, presence_weight)?;
-        if self.refiner.is_none() { return Ok(loss); }
-        let base = track_share(&out.log_shares.exp()?, b)?.detach();
-        let (bs, n, k1) = base.dims3()?;
-        let k = k1 - 1;
-        let s = b.has_cand.dim(1)?;
-        let y = track_share(&b.shares, b)?;
-        let p = base.narrow(2, 0, k)?.contiguous()?;
-        let group = p.matmul(&b.onehot)?;
-        // Lift only the known group sums. Within a group retain the deterministic split.
-        let ratio = y.broadcast_div(&(group + 1e-6)?)?;
-        let lifted = (&p * ratio.matmul(&b.onehot.transpose(1, 2)?.contiguous()?)?)?;
-        let un = y.broadcast_mul(&b.has_cand.affine(-1.0, 1.0)?.reshape((bs, 1, s))?)?.sum_keepdim(2)?;
-        let target = Tensor::cat(&[lifted, un], 2)?;
-        let x0 = ((target + 1e-5)?.log()? - (&base + 1e-5)?.log()?)?.clamp(-6f32, 6f32)?;
-        let t = Tensor::rand(0f32, 1f32, (bs, 1, 1), base.device())?;
-        let alpha = t.affine(-0.9, 1.)?;
-        let sigma = (&t * self.noise as f64)?;
-        let eps = Tensor::randn(0f32, 1f32, (bs, n, k1), base.device())?;
-        let state = if self.noise > 0.0 {
-            (x0.broadcast_mul(&alpha)? + eps.broadcast_mul(&sigma)?)?
-        } else {
-            x0.broadcast_mul(&t.affine(-1., 1.)?)?
-        };
-        let pred = self.predict(&state, &base, &t, b)?;
-        let xhat = if self.noise > 0.0 {
-            (&state - pred.broadcast_mul(&sigma)?)?.broadcast_div(&alpha)?
-        } else { pred.clone() };
-        let logits = out.log_shares.broadcast_add(&xhat.clamp(-8f32, 8f32)?.unsqueeze(2)?)?;
-        let recon = grouped_share_loss(&log_softmax(&logits, 3)?, b)?;
-        if self.noise == 0.0 { return loss + (recon * 0.25)?; }
-        let valid = Tensor::cat(&[&b.cand_mask, &Tensor::ones((bs, 1), DType::F32, base.device())?], 1)?;
-        let valid = b.ms2_mask.unsqueeze(2)?.broadcast_mul(&valid.unsqueeze(1)?)?;
-        let denoise = ((pred - eps)?.sqr()? * &valid)?.sum_all()? / (valid.sum_all()? + 1e-6)?;
-        (loss + (recon * 0.25)?)? + (denoise? * 0.25)?
+        if !self.diffusion { return joint_loss(&self.forward(b)?, b, presence_weight); }
+        let (bs, _, _, _) = b.shares.dims4()?;
+        let mut time = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?;
+        let mask = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?.lt(0.25)?;
+        time = (&time * mask.to_dtype(DType::F32)?.affine(-1.0, 1.0)?)?;
+        let state = corrupt(b, &time)?;
+        let out = self.forward_t(b, &state, &time)?;
+        joint_loss(&out, b, presence_weight)
     }
 
     pub fn infer(&self, b: &JointBatch, steps: usize, samples: usize, seed: u64) -> Result<(JointOut, Option<Tensor>)> {
-        let out = self.forward(b)?;
-        if self.refiner.is_none() || steps == 0 { return Ok((out, None)); }
-        let base = track_share(&out.log_shares.exp()?, b)?;
-        let (bs, n, k1) = base.dims3()?;
+        if !self.diffusion || steps == 0 { return Ok((self.forward(b)?, None)); }
+        let (bs, n, t) = b.ms2.dims3()?;
+        let k = b.cand_mz.dim(1)?;
+        let k1 = k + 1;
         let mut rng = StdRng::seed_from_u64(seed);
         let samples = if self.noise > 0. { samples.max(1) } else { 1 };
         let mut shares: Option<Tensor> = None;
         let mut mean: Option<Tensor> = None;
         let mut sum_sq: Option<Tensor> = None;
         for _ in 0..samples {
-            let mut state = if self.noise == 0.0 { base.zeros_like()? } else {
-                let vals: Vec<f32> = (0..base.elem_count()).map(|_| {
+            let mut state = if self.noise == 0.0 { Tensor::ones((bs, n, t, k), DType::F32, b.ms2.device())? } else {
+                let vals: Vec<f32> = (0..bs*n*t*k).map(|_| {
                     let u = rng.gen_range(f32::MIN_POSITIVE..1.0f32);
                     let v = rng.gen_range(0.0f32..1.0);
                     (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos() * self.noise
                 }).collect();
-                Tensor::from_vec(vals, (bs, n, k1), base.device())?
+                Tensor::from_vec(vals, (bs, n, t, k), b.ms2.device())?
             };
             for i in (1..=steps).rev() {
                 let t = i as f64 / steps as f64;
                 let next = (i - 1) as f64 / steps as f64;
-                let time = Tensor::full(t as f32, (bs, 1, 1), base.device())?;
-                let pred = self.predict(&state, &base, &time, b)?;
+                let time = Tensor::full(t as f32, (bs,), b.ms2.device())?;
+                let pred = self.forward_t(b, &state, &time)?;
+                let clean = pred.log_shares.narrow(3, 0, k)?.exp()?;
+                let d_t = (&clean + (&state * (t - 1.0))?)?;
+                let d_next = (&clean + (&state * (next - 1.0))?)?;
+                state = (&state - d_t + d_next)?;
                 if self.noise > 0.0 {
-                    let sigma = self.noise as f64;
-                    let x0 = ((&state - (&pred * (t * sigma))?)? / (1. - 0.9 * t))?.clamp(-8f32, 8f32)?;
-                    state = ((x0 * (1. - 0.9 * next))? + (&pred * (next * sigma))?)?;
-                } else {
-                    state = (pred.clamp(-8f32, 8f32)? * (1. - next))?;
+                    let shape = state.shape().clone();
+                    let dev = state.device().clone();
+                    state = (&state + Tensor::randn(0f32, self.noise, shape, &dev)?)?;
                 }
             }
-            let p = log_softmax(&out.log_shares.broadcast_add(&state.unsqueeze(2)?)?, 3)?.exp()?;
+            let final_out = self.forward_t(b, &state, &Tensor::zeros((bs,), DType::F32, b.ms2.device())?)?;
+            let p = final_out.log_shares.exp()?;
             if samples > 1 {
-                let track = track_share(&p, b)?;
+                let track = p.sum(2)?;
                 let sq = track.sqr()?;
                 mean = Some(if let Some(acc) = mean { (acc + &track)? } else { track });
                 sum_sq = Some(if let Some(acc) = sum_sq { (acc + &sq)? } else { sq });
@@ -554,8 +538,9 @@ impl JointModel {
             (Some(m), Some(q)) => Some(((q / samples as f64)? - (m / samples as f64)?.sqr()?)?.relu()?),
             _ => None,
         };
-        let log_shares = (shares.unwrap() / samples as f64)?.clamp(1e-30f32, 1f32)?.log()?;
-        Ok((JointOut { log_shares, presence: out.presence }, variance))
+        let avg = (shares.unwrap() / samples as f64)?;
+        let log_shares = avg.clamp(1e-30f32, 1f32)?.log()?;
+        Ok((JointOut { log_shares, presence: self.forward(b)?.presence }, variance))
     }
 }
 
@@ -563,6 +548,16 @@ fn track_share(p: &Tensor, b: &JointBatch) -> Result<Tensor> {
     let w = (b.ms2.exp()? - 1.)?.relu()?;
     let w = w.broadcast_div(&(w.sum_keepdim(2)? + 1e-12)?)?;
     p.broadcast_mul(&w.unsqueeze(3)?)?.sum(2)
+}
+
+/// Cold-diffusion corruption in assignment space. Present candidates use their source share,
+/// absent candidates start at zero, and t=1 gives every candidate the fully degraded assignment.
+pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
+    let (bs, _, _, _) = b.shares.dims4()?;
+    let src = b.shares.matmul(&b.onehot.transpose(1, 2)?.contiguous()?)?;
+    let clean = src.broadcast_mul(&b.present.reshape((bs, 1, 1, b.present.dim(1)?))?)?;
+    let tt = t.reshape((bs, 1, 1, 1))?;
+    clean.broadcast_add(&(&tt * (1.0 - &clean))?)
 }
 
 fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
@@ -621,12 +616,12 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// Validation metrics over batches.
-pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64) -> Result<JointMetrics> {
+pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, steps: usize) -> Result<JointMetrics> {
     let mut m = JointMetrics::default();
     let (mut np, mut na) = (0usize, 0usize);
     for b in val {
         let b = b.to_device(dev)?;
-        let (out, _) = model.infer(&b, model.steps, 1, 0)?;
+        let (out, _) = model.infer(&b, steps, 1, 0)?;
         m.loss += joint_loss(&out, &b, presence_weight)?.to_scalar::<f32>()? as f64 / val.len() as f64;
         let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
         // Spectra `[B, N, K + 1]` and true per-source spectra `[B, N, S]`.
@@ -786,7 +781,7 @@ mod tests {
         assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
         assert!(none.iter().all(|c| c.library.is_empty()));
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let out = model.forward(&batch).unwrap();
@@ -799,7 +794,7 @@ mod tests {
             let l = joint_loss(&model.forward(&batch).unwrap(), &batch, 1.0).unwrap();
             opt.backward_step(&l).unwrap();
         }
-        let m = evaluate_joint(&model, &[batch], &Device::Cpu, 1.0).unwrap();
+        let m = evaluate_joint(&model, &[batch], &Device::Cpu, 1.0, 0).unwrap();
         assert!(m.loss < 0.3 * first as f64, "{first} -> {}", m.loss);
         assert!(m.cosine > 0.99 && m.cosine > m.cosine_raw, "{m:?}");
         // One candidate per source in this toy, so both cosines cover the same windows.
@@ -817,7 +812,7 @@ mod tests {
         s1.candidates.truncate(2);
         let batch = collate_joint(&[s0, s1], 64, 64, &Device::Cpu).unwrap();
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let loss = model.train_loss(&batch, 1.0).unwrap();
@@ -847,7 +842,7 @@ mod tests {
             }
         }
 
-        let noisy_cfg = JointConfig { refinement_noise: 0.1, ..cfg };
+        let noisy_cfg = JointConfig { noise: 0.1, ..cfg };
         let noisy_vm = VarMap::new();
         let noisy = JointModel::new(&noisy_cfg, VarBuilder::from_varmap(&noisy_vm, DType::F32, &Device::Cpu)).unwrap();
         let noisy_loss = noisy.train_loss(&batch, 1.0).unwrap();
