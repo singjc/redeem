@@ -181,3 +181,16 @@ precursor-feature recall (features with a confident ID / IDs with a feature), an
 - Whether candidates should be per window (simple) or per precursor across windows (better for
   staggered and variable windows).
 - Mobility binning for diaPASEF: per-frame tracks vs mobility as a track feature.
+
+### First Option B GPU comparison
+
+Train the learned deterministic and noise-predicting refiners on the same held-out split,
+with the same architecture budget, optimizer step cap, and number of refinement passes.
+Start with one sample per block in both arms. Treat a multi-sample diffusion ensemble as a
+separate, higher-cost uncertainty experiment, not as the compute-matched comparison.
+
+For the initial discovery test, reuse the exact 8 Th PXD046285 MS1 feature list and the
+existing raw-window and direct Sage searches. Report peptide counts at 1% spectrum q,
+entrapment share, and runtime. The existing single-query, no-library model is an external
+reference, not a controlled diffusion comparison. This first test alone cannot establish
+transfer to non-human data, diaPASEF, or library-targeted queries.
