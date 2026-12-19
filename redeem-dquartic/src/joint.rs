@@ -564,8 +564,15 @@ fn track_share(p: &Tensor, b: &JointBatch) -> Result<Tensor> {
 /// Cold-diffusion corruption in assignment space. Present candidates use their source share,
 /// absent candidates start at zero, and t=1 gives every candidate the fully degraded assignment.
 pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
-    let (bs, _, _, _) = b.shares.dims4()?;
-    let src = b.shares.matmul(&b.onehot.transpose(1, 2)?.contiguous()?)?;
+    let (bs, n, cycles, _) = b.shares.dims4()?;
+    let k = b.present.dim(1)?;
+    let s = b.shares.dim(3)?;
+    let mut src = Tensor::zeros((bs, n, cycles, k), DType::F32, b.shares.device())?;
+    for si in 0..s {
+        let sh = b.shares.narrow(3, si, 1)?.broadcast_as((bs, n, cycles, k))?;
+        let oh = b.onehot.narrow(2, si, 1)?.reshape((bs, 1, 1, k))?.broadcast_as((bs, n, cycles, k))?;
+        src = (&src + sh.broadcast_mul(&oh)?)?;
+    }
     let clean = src.broadcast_mul(&b.present.reshape((bs, 1, 1, b.present.dim(1)?))?)?;
     let tt = t.reshape((bs, 1, 1, 1))?;
     clean.broadcast_add(&(&tt * (1.0 - &clean))?)
@@ -885,7 +892,6 @@ mod tests {
         assert!(variance.iter().flatten().flatten().all(|v| v.is_finite() && *v >= 0.0));
     }
 
-    #[ignore = "corrupt tensor layout needs follow-up against padded candidate/source dimensions"]
     #[test]
     fn design_test_1_corrupt_states() {
         let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
