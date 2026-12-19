@@ -806,4 +806,75 @@ mod tests {
         assert!(m.cosine_src > 0.99 && m.n_src == m.n_unique && m.n_src >= 10, "{m:?}");
         assert!(m.frac_absent < 0.05 && m.presence_absent < 0.2 && m.presence_present > 0.8, "{m:?}");
     }
+
+    #[test]
+    fn learned_refinement_loss_and_infer_are_finite_normalized_reproducible_and_masked() {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 1 };
+        let queries = vec![q("A", 500.5, 54.0), q("C", 501.0, 230.0), q("B", 502.5, 60.0)];
+        let s0 = joint_pair(&run(18.0, 20.0), &queries, &queries[0], &p, &jp, 11).unwrap();
+        let mut s1 = joint_pair(&run(20.0, 18.0), &queries, &queries[0], &p, &jp, 12).unwrap();
+        s1.candidates.truncate(2);
+        let batch = collate_joint(&[s0, s1], 64, 64, &Device::Cpu).unwrap();
+
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0 };
+        let vm = VarMap::new();
+        let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let loss = model.train_loss(&batch, 1.0).unwrap();
+        assert!(loss.to_scalar::<f32>().unwrap().is_finite());
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 1e-3, ..Default::default() }).unwrap();
+        opt.backward_step(&loss).unwrap();
+
+        let (a, av) = model.infer(&batch, 2, 3, 7).unwrap();
+        let (b, bv) = model.infer(&batch, 2, 3, 7).unwrap();
+        let (bs, n_tracks, n_cycles, n_classes) = a.log_shares.dims4().unwrap();
+        let pa: Vec<f32> = a.log_shares.exp().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let pb: Vec<f32> = b.log_shares.exp().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(pa, pb);
+        assert!(av.is_none() && bv.is_none());
+        let masks = batch.cand_mask.to_vec2().unwrap();
+        for bi in 0..bs {
+            for ni in 0..n_tracks {
+                for ti in 0..n_cycles {
+                    let start = ((bi * n_tracks + ni) * n_cycles + ti) * n_classes;
+                    let probs = &pa[start..start + n_classes];
+                    assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+                    assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+                    for (ci, &p) in probs.iter().enumerate().take(masks[bi].len()) {
+                        if masks[bi][ci] == 0.0 { assert!(p < 1e-6, "masked candidate received share {p}"); }
+                    }
+                }
+            }
+        }
+
+        let noisy_cfg = JointConfig { refinement_noise: 0.1, ..cfg };
+        let noisy_vm = VarMap::new();
+        let noisy = JointModel::new(&noisy_cfg, VarBuilder::from_varmap(&noisy_vm, DType::F32, &Device::Cpu)).unwrap();
+        let noisy_loss = noisy.train_loss(&batch, 1.0).unwrap();
+        assert!(noisy_loss.to_scalar::<f32>().unwrap().is_finite());
+        let mut noisy_opt = AdamW::new(noisy_vm.all_vars(), ParamsAdamW { lr: 1e-3, ..Default::default() }).unwrap();
+        noisy_opt.backward_step(&noisy_loss).unwrap();
+        let (out, variance) = noisy.infer(&batch, 2, 3, 19).unwrap();
+        let (out2, variance2) = noisy.infer(&batch, 2, 3, 19).unwrap();
+        let probs: Vec<f32> = out.log_shares.exp().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let probs2: Vec<f32> = out2.log_shares.exp().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(probs, probs2);
+        assert!(probs.iter().all(|p| p.is_finite()));
+        for bi in 0..bs {
+            for ni in 0..n_tracks {
+                for ti in 0..n_cycles {
+                    let start = ((bi * n_tracks + ni) * n_cycles + ti) * n_classes;
+                    let row = &probs[start..start + n_classes];
+                    assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+                    for (ci, &p) in row.iter().enumerate().take(masks[bi].len()) {
+                        if masks[bi][ci] == 0.0 { assert!(p < 1e-6, "diffusion masked candidate received share {p}"); }
+                    }
+                }
+            }
+        }
+        let variance = variance.expect("diffusion inference should return variance").to_vec3().unwrap();
+        let variance2 = variance2.expect("diffusion inference should return variance").to_vec3().unwrap();
+        assert_eq!(variance, variance2);
+        assert!(variance.iter().flatten().flatten().all(|v| v.is_finite() && *v >= 0.0));
+    }
 }
