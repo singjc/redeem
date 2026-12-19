@@ -124,7 +124,7 @@ same number of steps and the same inputs.
 |---|---|---|---|
 | 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs (done: `window::tests`; donors from other runs not yet) |
 | 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run (implemented: `train-joint`, `deconvolve-joint`; not yet trained). Note: `56576931` was trained with library-narrowed peptide targets (`--peptide-target 0.8`) and overlay on wide stores; the joint model uses window-level labels on narrow stores only, so labels and data differ as well as the architecture. |
-| 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level |
+| 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level (implemented: `train-joint --library --hint-dropout 0.5 --decoy-hint 0.2`, `deconvolve-joint --library`; hints enter as candidate features, a per-track feature and a logit bias whose weight starts at 0; validation reports both modes) |
 | 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
 | 4 | + ion mobility | 1-3 on diaPASEF | same benchmark on a timsTOF run |
 

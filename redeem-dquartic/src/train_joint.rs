@@ -14,7 +14,11 @@ use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use rayon::prelude::*;
 
 use crate::extract::Run;
-use crate::joint::{collate_joint, evaluate_joint, joint_loss, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams, JointSample};
+use crate::joint::{
+    assign_hints, collate_joint, evaluate_joint, joint_loss, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
+    JointSample,
+};
+use crate::library::{self, Library};
 use crate::window::{Params, Query};
 
 #[derive(clap::Args, Debug, serde::Serialize)]
@@ -85,6 +89,16 @@ pub struct TrainJointArgs {
     /// narrow windows. 0: keep all.
     #[arg(long, default_value_t = 4.0)]
     pub max_window: f64,
+    /// Predicted fragment libraries (`dquartic library`, comma-separated) used as optional
+    /// candidate hints. Without them the model is trained for discovery only.
+    #[arg(long, value_delimiter = ',')]
+    pub library: Vec<PathBuf>,
+    /// Probability that a candidate gets no hint (so one model serves both modes).
+    #[arg(long, default_value_t = 0.5)]
+    pub hint_dropout: f64,
+    /// Probability that a candidate gets a random other precursor's fragments as its hint.
+    #[arg(long, default_value_t = 0.2)]
+    pub decoy_hint: f64,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -103,6 +117,10 @@ struct Loader {
     batch: usize,
     max_tracks: usize,
     max_ms1: usize,
+    library: Arc<Library>,
+    keys: Arc<Vec<String>>,
+    hint_dropout: f64,
+    decoy_hint: f64,
 }
 
 impl Loader {
@@ -118,7 +136,10 @@ impl Loader {
                         let jp = JointParams { merge: l.merges[(h >> 32) as usize % l.merges.len()], ..l.jp.clone() };
                         let (ri, qi) = l.items[i];
                         let qs = &l.queries[ri];
-                        joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)
+                        let mut s = joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)?;
+                        let mut rng = StdRng::seed_from_u64(h ^ 0x5bd1_e995);
+                        assign_hints(&mut s.candidates, &l.library, &l.keys, l.hint_dropout, l.decoy_hint, &mut rng);
+                        Some(s)
                     })
                     .collect();
                 if samples.is_empty() {
@@ -185,6 +206,12 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     }
     let n_params: usize = vm.all_vars().iter().map(|v| v.elem_count()).sum();
     let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: a.lr, weight_decay: 0.01, ..Default::default() })?;
+    let mut lib = Library::default();
+    for p in &a.library {
+        lib.extend(library::load(p)?);
+    }
+    let mut keys: Vec<String> = lib.keys().cloned().collect();
+    keys.sort_unstable();
     let loader = Loader {
         runs: Arc::new(runs),
         queries: Arc::new(queries),
@@ -195,10 +222,20 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         batch: a.batch,
         max_tracks: a.max_tracks,
         max_ms1: a.max_ms1,
+        library: Arc::new(lib),
+        keys: Arc::new(keys),
+        hint_dropout: a.hint_dropout,
+        decoy_hint: a.decoy_hint,
     };
     let stride = (val_idx.len() / a.val_max.max(1)).max(1);
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
-    let val: Vec<JointBatch> = loader.batches(val_pick, 0).iter().collect();
+    // Validation without hints (discovery mode) and, with a library, with every candidate's own
+    // hint (targeted mode).
+    let val: Vec<JointBatch> = Loader { hint_dropout: 1.0, ..loader.clone() }.batches(val_pick.clone(), 0).iter().collect();
+    let val_hint: Vec<JointBatch> = match a.library.is_empty() {
+        true => Vec::new(),
+        false => Loader { hint_dropout: 0.0, decoy_hint: 0.0, ..loader.clone() }.batches(val_pick, 0).iter().collect(),
+    };
     eprintln!("{n_params} parameters, {} val batches, device {dev:?}", val.len());
     let (nc, np, un) = crate::joint::label_stats(&val)?;
     eprintln!("val blocks: {nc:.1} candidates ({np:.1} present), {:.1}% of MS2 intensity from windows without a candidate", 100.0 * un);
@@ -218,6 +255,18 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         Ok(())
     };
     report(&mut log, 0, 0, f64::NAN, &evaluate_joint(&model, &val, &dev, a.presence_weight)?, 0.0)?;
+    let targeted = |epoch: usize| -> Result<()> {
+        if val_hint.is_empty() {
+            return Ok(());
+        }
+        let m = evaluate_joint(&model, &val_hint, &dev, a.presence_weight)?;
+        eprintln!(
+            "epoch {epoch} with hints: per window {:.3} (raw {:.3}), presence {:.3} / {:.3}, intensity fraction absent {:.3}",
+            m.cosine_src, m.cosine_src_raw, m.presence_present, m.presence_absent, m.frac_absent
+        );
+        Ok(())
+    };
+    targeted(0)?;
 
     let mut total = a.epochs * train_idx.len().div_ceil(a.batch);
     if a.max_steps > 0 {
@@ -262,6 +311,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         }
         let m = evaluate_joint(&model, &val, &dev, a.presence_weight)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &m, t.elapsed().as_secs_f64())?;
+        targeted(epoch)?;
         vm.save(a.out.join("last.safetensors"))?;
         // Best = highest per-window cosine (every labelled source counts).
         if m.cosine_src > best {

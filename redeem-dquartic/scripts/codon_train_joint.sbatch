@@ -7,7 +7,9 @@
 #SBATCH -o logs/train_joint.%j.out
 # Joint candidate model (DESIGN.md, experiment 1) on every narrow-window corpus store with
 # queries (pretrain_args.py; train-joint drops stores with median window > --max-window).
-# Extra arguments go to `train-joint`. Then the 8 Th discovery benchmark:
+# Extra arguments go to `train-joint` (experiment 2, hints: --library
+# runs/astral/library_prod49531653_ep50.parquet,runs/corpus/union.library.parquet). Then the 8 Th
+# discovery benchmark:
 #   J=$(sbatch --parsable redeem/redeem-dquartic/scripts/codon_train_joint.sbatch --epochs 4)
 #   sbatch --dependency=afterok:$J --export=ALL,RAW=...,STORE=...,MODEL=runs/train_joint_$J,\
 #     TAG=pxd046285_w8_joint_feat,QUERY_SOURCE=features,SUBCMD=deconvolve-joint,MODES=model,\

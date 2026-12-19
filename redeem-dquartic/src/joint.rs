@@ -34,6 +34,11 @@ pub struct Candidate {
     pub rt: f64,
     /// Training only: index of the narrow window (source) holding it; `None` if absent.
     pub source: Option<u16>,
+    /// Optional hint: predicted fragments `(mz, relative intensity)` sorted by m/z; empty for
+    /// discovery candidates. Training drops it or swaps in a decoy peptide's fragments, so the
+    /// model learns to use it only where the raw data agrees.
+    #[serde(skip)]
+    pub library: Vec<(f32, f32)>,
 }
 
 /// One isolation block with all its candidates.
@@ -79,7 +84,14 @@ pub fn joint_pair(run: &Run, queries: &[Query], anchor: &Query, p: &Params, jp: 
     let source = |mz: f64| block.iter().position(|w| covers(w, mz)).map(|j| j as u16);
     let (r0, r1) = (edges[0], edges[t]);
     let range = &queries[queries.partition_point(|q| q.mz < lo)..queries.partition_point(|q| q.mz <= hi)];
-    let cand = |q: &Query, rt: f64, source: Option<u16>| Candidate { id: q.precursor_id.clone(), mz: q.mz, charge: q.charge, rt, source };
+    let cand = |q: &Query, rt: f64, source: Option<u16>| Candidate {
+        id: q.precursor_id.clone(),
+        mz: q.mz,
+        charge: q.charge,
+        rt,
+        source,
+        library: Vec::new(),
+    };
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut seen: HashSet<&str> = HashSet::from([anchor.precursor_id.as_str()]);
@@ -125,6 +137,22 @@ pub fn joint_extract(run: &Run, wi: usize, rt: f64, candidates: Vec<Candidate>, 
     })
 }
 
+/// Sets each candidate's hint: none with probability `dropout`, a random other precursor's
+/// fragments (a decoy hint, target unchanged) with probability `decoy`, else its own library
+/// entry (none if missing). `keys` are the library's precursor ids.
+pub fn assign_hints(cands: &mut [Candidate], lib: &crate::library::Library, keys: &[String], dropout: f64, decoy: f64, rng: &mut impl Rng) {
+    for c in cands {
+        let u: f64 = rng.gen();
+        c.library = if u < dropout || keys.is_empty() {
+            Vec::new()
+        } else if u < dropout + decoy {
+            lib.get(&keys[rng.gen_range(0..keys.len())]).cloned().unwrap_or_default()
+        } else {
+            lib.get(&c.id).cloned().unwrap_or_default()
+        };
+    }
+}
+
 /// Padded joint batch.
 pub struct JointBatch {
     /// `[B, N, T]` ln(1 + I), m/z `[B, N]`, mask `[B, N]`.
@@ -136,13 +164,16 @@ pub struct JointBatch {
     pub ms1: Tensor,
     pub ms1_mz: Tensor,
     pub ms1_mask: Tensor,
-    /// `[B, K, 5]` candidate features: m/z / 1000, z / 4, apex offset (block span units),
-    /// position in the block, block width / 24.
+    /// `[B, K, CAND_F]` candidate features: m/z / 1000, z / 4, apex offset (block span units),
+    /// position in the block, block width / 24, has a hint, share of hinted fragments matched.
     pub cand: Tensor,
     /// `[B, K]` m/z and charge (isotope matching), mask.
     pub cand_mz: Tensor,
     pub cand_z: Tensor,
     pub cand_mask: Tensor,
+    /// `[B, N, K]` predicted relative intensity of the fragment of candidate k that MS2 track n
+    /// matches (20 ppm), 0 without a hint.
+    pub hint: Tensor,
     /// `[B, K, S]` one-hot source of present candidates (zero rows for absent ones).
     pub onehot: Tensor,
     /// `[B, S]` 1 if the source has a present candidate.
@@ -168,6 +199,7 @@ impl JointBatch {
             cand_mz: m(&self.cand_mz)?,
             cand_z: m(&self.cand_z)?,
             cand_mask: m(&self.cand_mask)?,
+            hint: m(&self.hint)?,
             onehot: m(&self.onehot)?,
             has_cand: m(&self.has_cand)?,
             present: m(&self.present)?,
@@ -224,13 +256,20 @@ fn pad(
     ])
 }
 
+/// Candidate feature count (see [`JointBatch::cand`]).
+const CAND_F: usize = 7;
+
 pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, dev: &Device) -> Result<JointBatch> {
     let t = samples[0].rt.len();
     let s_max = samples.iter().map(|s| s.n_src).max().unwrap_or(1).max(1);
     let [ms2, ms2_mz, ms2_mask, shares] = pad(samples, |s| &s.ms2, max_ms2, t, Some(s_max), dev)?;
     let [ms1, ms1_mz, ms1_mask, _] = pad(samples, |s| &s.ms1, max_ms1, t, None, dev)?;
+    let (ms2_mz, ms2_mask) = (ms2_mz.unwrap(), ms2_mask.unwrap());
+    let (mzs, masks): (Vec<Vec<f32>>, Vec<Vec<f32>>) = (ms2_mz.to_vec2()?, ms2_mask.to_vec2()?);
+    let n = mzs[0].len();
     let (b, k) = (samples.len(), samples.iter().map(|s| s.candidates.len()).max().unwrap_or(1).max(1));
-    let (mut cand, mut cmz, mut cz, mut cmask) = (vec![0f32; b * k * 5], vec![0f32; b * k], vec![1f32; b * k], vec![0f32; b * k]);
+    let (mut cand, mut cmz, mut cz, mut cmask) = (vec![0f32; b * k * CAND_F], vec![0f32; b * k], vec![1f32; b * k], vec![0f32; b * k]);
+    let mut hint = vec![0f32; b * n * k];
     let (mut onehot, mut has, mut present) = (vec![0f32; b * k * s_max], vec![0f32; b * s_max], vec![0f32; b * k]);
     for (bi, s) in samples.iter().enumerate() {
         let (r0, r1) = (s.rt[0] as f64, s.rt[t - 1] as f64);
@@ -238,9 +277,24 @@ pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, de
         let width = (s.hi - s.lo).max(1e-3) as f64;
         for (ci, c) in s.candidates.iter().enumerate() {
             let i = bi * k + ci;
-            let f = [c.mz / 1000.0, c.charge as f64 / 4.0, (c.rt - mid) / span, (c.mz - s.lo as f64) / width, width / 24.0];
+            let mut found = 0usize;
+            for tr in (0..n).filter(|&tr| masks[bi][tr] > 0.0 && !c.library.is_empty()) {
+                let v = crate::library::matched(&c.library, mzs[bi][tr], 20.0);
+                hint[(bi * n + tr) * k + ci] = v;
+                found += (v > 0.0) as usize;
+            }
+            let has_hint = !c.library.is_empty();
+            let f = [
+                c.mz / 1000.0,
+                c.charge as f64 / 4.0,
+                (c.rt - mid) / span,
+                (c.mz - s.lo as f64) / width,
+                width / 24.0,
+                has_hint as u8 as f64,
+                if has_hint { (found as f64 / c.library.len() as f64).min(1.0) } else { 0.0 },
+            ];
             for (j, v) in f.iter().enumerate() {
-                cand[i * 5 + j] = *v as f32;
+                cand[i * CAND_F + j] = *v as f32;
             }
             (cmz[i], cz[i], cmask[i]) = (c.mz as f32, c.charge.max(1) as f32, 1.0);
             if let Some(src) = c.source {
@@ -252,16 +306,17 @@ pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, de
     }
     Ok(JointBatch {
         ms2: ms2.unwrap(),
-        ms2_mz: ms2_mz.unwrap(),
-        ms2_mask: ms2_mask.unwrap(),
+        ms2_mz,
+        ms2_mask,
         shares: shares.unwrap(),
         ms1: ms1.unwrap(),
         ms1_mz: ms1_mz.unwrap(),
         ms1_mask: ms1_mask.unwrap(),
-        cand: Tensor::from_vec(cand, (b, k, 5), dev)?,
+        cand: Tensor::from_vec(cand, (b, k, CAND_F), dev)?,
         cand_mz: Tensor::from_vec(cmz, (b, k), dev)?,
         cand_z: Tensor::from_vec(cz, (b, k), dev)?,
         cand_mask: Tensor::from_vec(cmask, (b, k), dev)?,
+        hint: Tensor::from_vec(hint, (b, n, k), dev)?,
         onehot: Tensor::from_vec(onehot, (b, k, s_max), dev)?,
         has_cand: Tensor::from_vec(has, (b, s_max), dev)?,
         present: Tensor::from_vec(present, (b, k), dev)?,
@@ -295,6 +350,8 @@ pub struct JointModel {
     /// the cycle.
     prior: Tensor,
     xic_prior: Tensor,
+    /// Weight of the library-hint logit bias; starts at 0 (no fixed library prior).
+    hint_prior: Tensor,
     t: usize,
     rank: usize,
 }
@@ -326,9 +383,9 @@ impl JointModel {
     pub fn new(cfg: &JointConfig, vb: VarBuilder) -> Result<Self> {
         let (t, d) = (cfg.scans, cfg.dim);
         Ok(Self {
-            ms2_in: Mlp::new(2 * t + 2, d, d, vb.pp("ms2_in"))?,
+            ms2_in: Mlp::new(2 * t + 3, d, d, vb.pp("ms2_in"))?,
             ms1_in: Mlp::new(2 * t + 1, d, d, vb.pp("ms1_in"))?,
-            cand_in: Mlp::new(t + 6, d, d, vb.pp("cand_in"))?,
+            cand_in: Mlp::new(t + CAND_F + 1, d, d, vb.pp("cand_in"))?,
             blocks: (0..cfg.layers).map(|i| Block::new(d, cfg.heads, vb.pp(format!("block{i}")))).collect::<Result<_>>()?,
             ln_ms2: layer_norm(d, vb.pp("ln_ms2"))?,
             ln_cand: layer_norm(d, vb.pp("ln_cand"))?,
@@ -338,6 +395,7 @@ impl JointModel {
             presence: linear(d, 1, vb.pp("presence"))?,
             prior: vb.get_with_hints(1, "prior", Init::Const(5.0))?,
             xic_prior: vb.get_with_hints(1, "xic_prior", Init::Const(2.0))?,
+            hint_prior: vb.get_with_hints(1, "hint_prior", Init::Const(0.0))?,
             t,
             rank: cfg.rank,
         })
@@ -353,7 +411,9 @@ impl JointModel {
         let sim_ms1 = ms2_unit.matmul(&unit(&relative(&b.ms1)?)?.transpose(1, 2)?.contiguous()?)?;
         let best_ms1 = sim_ms1.broadcast_add(&((&b.ms1_mask - 1.0)? * 2.0)?.unsqueeze(1)?)?.max_keepdim(2)?.clamp(-1f32, 1f32)?;
 
-        let ms2 = Tensor::cat(&[profile(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?, best_ms1], 2)?;
+        // Per track: is it a hinted fragment of any candidate (max predicted intensity).
+        let any_hint = b.hint.max_keepdim(2)?;
+        let ms2 = Tensor::cat(&[profile(&b.ms2)?, (b.ms2_mz.unsqueeze(2)? / 1000.0)?, best_ms1, any_hint], 2)?;
         let ms1 = Tensor::cat(&[profile(&b.ms1)?, (b.ms1_mz.unsqueeze(2)? / 1000.0)?], 2)?;
         let cand = Tensor::cat(&[xic.clone(), b.cand.clone(), (n_iso.unsqueeze(2)? / 4.0)?], 2)?;
         let mut h = self.ms2_in.forward(&ms2)?;
@@ -372,7 +432,8 @@ impl JointModel {
         let prior = sim_cand.unsqueeze(2)?.broadcast_mul(&self.prior)?;
         let xic_prior = xic.transpose(1, 2)?.unsqueeze(1)?.broadcast_mul(&self.xic_prior)?;
         let pad = ((&b.cand_mask - 1.0)? * 1e9)?.reshape((bs, 1, 1, k))?;
-        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&pad)?;
+        let hint = b.hint.unsqueeze(2)?.broadcast_mul(&self.hint_prior)?;
+        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&hint)?.broadcast_add(&pad)?;
         let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
         let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
         let presence = self.presence.forward(&cz)?.squeeze(2)?;
@@ -574,6 +635,30 @@ mod tests {
         let batch = collate_joint(&samples, 64, 64, &Device::Cpu).unwrap();
         assert_eq!(batch.shares.dims(), &[6, 3, 8, 2]);
         assert_eq!(batch.onehot.dims(), &[6, 3, 2]);
+        assert_eq!(batch.hint.sum_all().unwrap().to_scalar::<f32>().unwrap(), 0.0);
+
+        // Hints: A predicts 300.1 (1.0) and 350.0 (0.5); with dropout 0 and no decoys every
+        // candidate gets its own entry, and the hint tensor marks the matching tracks.
+        let lib: crate::library::Library =
+            [("A".to_string(), vec![(300.1, 1.0), (350.0, 0.5)]), ("B".to_string(), vec![(350.0, 0.3), (400.2, 1.0)])].into();
+        let keys: Vec<String> = lib.keys().cloned().collect();
+        let mut hinted: Vec<JointSample> = Vec::new();
+        for (i, (a, b)) in [(14.0, 20.0), (20.0, 14.0)].into_iter().enumerate() {
+            let queries = vec![q("A", 500.5, a * 3.0), q("C", 501.0, 230.0), q("B", 502.5, b * 3.0)];
+            let mut s = joint_pair(&run(a, b), &queries, &q("A", 500.5, 52.0), &p, &jp, i as u64).unwrap();
+            assign_hints(&mut s.candidates, &lib, &keys, 0.0, 0.0, &mut StdRng::seed_from_u64(0));
+            hinted.push(s);
+        }
+        let hb = collate_joint(&hinted, 64, 64, &Device::Cpu).unwrap();
+        let h: Vec<Vec<Vec<f32>>> = hb.hint.to_vec3().unwrap();
+        // Tracks 300.1, 350.0, 400.2; candidates A, B, C (C has no library entry).
+        assert_eq!(h[0], vec![vec![1.0, 0.0, 0.0], vec![0.5, 0.3, 0.0], vec![0.0, 1.0, 0.0]]);
+        let cand: Vec<Vec<Vec<f32>>> = hb.cand.to_vec3().unwrap();
+        assert_eq!((cand[0][0][5], cand[0][0][6], cand[0][2][5]), (1.0, 1.0, 0.0));
+        let mut none = hinted[0].candidates.clone();
+        assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
+        assert!(none.iter().all(|c| c.library.is_empty()));
+
         let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();

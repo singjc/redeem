@@ -57,6 +57,9 @@ pub struct DeconvolveJointArgs {
     /// Drop candidates below this presence probability.
     #[arg(long, default_value_t = 0.0)]
     pub min_presence: f32,
+    /// Predicted fragment library: candidates with an entry get it as a hint (targeted mode).
+    #[arg(long)]
+    pub library: Option<PathBuf>,
     #[arg(long, default_value = "0")]
     pub device: String,
 }
@@ -71,7 +74,7 @@ fn tiles(run: &Run, queries: &[Query], t: usize, stride: usize, cap: usize) -> V
         let i = scans.partition_point(|s| s.rt < q.rt).min(scans.len() - 1);
         let centres = (scans.len() - t) / stride + 1;
         let tile = ((i.saturating_sub(t / 2) as f64 / stride as f64).round() as usize).min(centres - 1);
-        let c = Candidate { id: q.precursor_id.clone(), mz: q.mz, charge: q.charge, rt: q.rt, source: None };
+        let c = Candidate { id: q.precursor_id.clone(), mz: q.mz, charge: q.charge, rt: q.rt, source: None, library: Vec::new() };
         by_tile.entry((wi, tile)).or_default().push(c);
     }
     let mut out = Vec::new();
@@ -100,7 +103,13 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     let queries: Vec<Query> = csv::ReaderBuilder::new().delimiter(b'\t').from_path(&a.queries)?.deserialize().collect::<Result<_, _>>()?;
     let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
     let t = cfg.scans;
-    let blocks = tiles(&run, &queries, t, a.stride.unwrap_or(t / 2).max(1), a.max_candidates);
+    let mut blocks = tiles(&run, &queries, t, a.stride.unwrap_or(t / 2).max(1), a.max_candidates);
+    if let Some(path) = &a.library {
+        let lib = crate::library::load(path)?;
+        let cands = blocks.iter_mut().flat_map(|b| b.2.iter_mut());
+        let hinted = cands.filter_map(|c| lib.get(&c.id).map(|l| c.library = l.clone())).count();
+        eprintln!("library hints for {hinted} candidates");
+    }
     let n_cand: usize = blocks.iter().map(|b| b.2.len()).sum();
     eprintln!("{} candidates in {} blocks ({:.1}s)", n_cand, blocks.len(), t0.elapsed().as_secs_f64());
 
