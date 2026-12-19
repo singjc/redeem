@@ -872,8 +872,8 @@ mod tests {
                 }
             }
         }
-        let variance = variance.expect("diffusion inference should return variance").to_vec3().unwrap();
-        let variance2 = variance2.expect("diffusion inference should return variance").to_vec3().unwrap();
+        let variance = variance.expect("diffusion inference should return variance").to_vec3::<f32>().unwrap();
+        let variance2 = variance2.expect("diffusion inference should return variance").to_vec3::<f32>().unwrap();
         assert_eq!(variance, variance2);
         assert!(variance.iter().flatten().flatten().all(|v| v.is_finite() && *v >= 0.0));
     }
