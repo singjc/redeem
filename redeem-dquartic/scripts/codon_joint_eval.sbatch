@@ -13,7 +13,7 @@ shift
 suffix=${1:-}
 if [[ "$suffix" == -* ]]; then
   suffix=
-else
+elif [ $# -gt 0 ]; then
   shift
 fi
 scripts=${DQ_SOURCE:-redeem}/redeem-dquartic/scripts
