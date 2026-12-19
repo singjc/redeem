@@ -14,7 +14,8 @@ use rayon::prelude::*;
 use crate::batch::{ISOTOPE_DA, ISOTOPE_PPM};
 use crate::deconvolve::{write_outputs, Rows};
 use crate::extract::Run;
-use crate::joint::{collate_joint, joint_extract, Candidate, JointConfig, JointModel, JointSample};
+use crate::joint::{collate_joint, joint_extract, refine_assignment, AssignmentRefinerConfig, Candidate, JointConfig, JointModel, JointSample};
+use rand::{rngs::StdRng, SeedableRng};
 use crate::window::{covers, Params, Query};
 
 #[derive(clap::Args, Debug)]
@@ -60,6 +61,15 @@ pub struct DeconvolveJointArgs {
     /// Predicted fragment library: candidates with an entry get it as a hint (targeted mode).
     #[arg(long)]
     pub library: Option<PathBuf>,
+    /// Override assignment-space refinement passes (0 uses the model config).
+    #[arg(long)]
+    pub refinement_steps: Option<usize>,
+    /// Override stochastic assignment-logit noise (0 is deterministic).
+    #[arg(long)]
+    pub refinement_noise: Option<f32>,
+    /// Number of independent assignment samples. The first sample is always deterministic when noise is zero.
+    #[arg(long, default_value_t = 1)]
+    pub refinement_samples: usize,
     #[arg(long, default_value = "0")]
     pub device: String,
 }
@@ -103,6 +113,10 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     let queries: Vec<Query> = csv::ReaderBuilder::new().delimiter(b'\t').from_path(&a.queries)?.deserialize().collect::<Result<_, _>>()?;
     let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
     let t = cfg.scans;
+    let refine = AssignmentRefinerConfig {
+        steps: a.refinement_steps.unwrap_or(cfg.refinement_steps),
+        noise: a.refinement_noise.unwrap_or(cfg.refinement_noise),
+    };
     let mut blocks = tiles(&run, &queries, t, a.stride.unwrap_or(t / 2).max(1), a.max_candidates);
     if let Some(path) = &a.library {
         let lib = crate::library::load(path)?;
@@ -121,12 +135,22 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
         }
         let b = collate_joint(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
         let out = model.forward(&b)?;
-        let share: Vec<Vec<Vec<Vec<f32>>>> = {
+        let mut share: Vec<Vec<Vec<Vec<f32>>>> = {
             let s = out.log_shares.exp()?;
             let (bs, n, tt, k1) = s.dims4()?;
             let flat: Vec<f32> = s.flatten_all()?.to_vec1()?;
             (0..bs).map(|i| (0..n).map(|k| (0..tt).map(|c| flat[((i * n + k) * tt + c) * k1..((i * n + k) * tt + c + 1) * k1].to_vec()).collect()).collect()).collect()
         };
+        if refine.steps > 0 {
+            let mut rng = StdRng::seed_from_u64(0);
+            for sample in &mut share {
+                for track in sample {
+                    for cycle in track {
+                        refine_assignment(cycle, refine, &mut rng);
+                    }
+                }
+            }
+        }
         let presence: Vec<Vec<f32>> = sigmoid(&out.presence)?.to_vec2()?;
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
         let mz2: Vec<Vec<f32>> = b.ms2_mz.to_vec2()?;

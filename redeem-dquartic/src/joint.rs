@@ -333,6 +333,41 @@ pub struct JointConfig {
     pub heads: usize,
     /// Rank of the bilinear track-candidate head.
     pub rank: usize,
+    /// Assignment-space refinement passes. Zero preserves the original deterministic model.
+    #[serde(default)]
+    pub refinement_steps: usize,
+    /// Standard deviation of optional log-share noise during refinement.
+    #[serde(default)]
+    pub refinement_noise: f32,
+}
+
+/// Option B assignment-space sampler settings shared by training and inference.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AssignmentRefinerConfig {
+    pub steps: usize,
+    pub noise: f32,
+}
+
+impl Default for AssignmentRefinerConfig {
+    fn default() -> Self { Self { steps: 0, noise: 0.0 } }
+}
+
+/// Refine one categorical assignment in place. The last entry is `unassigned`.
+/// This deliberately remains a small, model-independent API so assignment-core/owl can provide
+/// the sampler without changing the joint model or serialized checkpoints.
+pub fn refine_assignment(shares: &mut [f32], cfg: AssignmentRefinerConfig, rng: &mut impl Rng) {
+    if shares.is_empty() || cfg.steps == 0 { return; }
+    let n = shares.len() as f32;
+    for _ in 0..cfg.steps {
+        let temperature = 1.0 / (1.0 + 0.25 / n.sqrt());
+        let mut sum = 0.0;
+        for p in shares.iter_mut() {
+            let noise = if cfg.noise > 0.0 { rng.gen_range(-cfg.noise..=cfg.noise) } else { 0.0 };
+            *p = ((*p).max(1e-8).ln() / temperature + noise).exp();
+            sum += *p;
+        }
+        for p in shares.iter_mut() { *p /= sum.max(f32::MIN_POSITIVE); }
+    }
 }
 
 pub struct JointModel {
@@ -356,13 +391,12 @@ pub struct JointModel {
     rank: usize,
 }
 
-/// Model outputs: log shares `[B, N, T, K + 1]` (last = unassigned) and presence logits `[B, K]`.
-pub struct JointOut {
-    pub log_shares: Tensor,
-    pub presence: Tensor,
+
+impl JointOut {
+    /// Assignment probabilities `[B, N, T, K + 1]` for refinement or export.
+    pub fn shares(&self) -> Result<Tensor> { self.log_shares.exp() }
 }
 
-/// Unit-norm relative profiles `[B, X, T]`.
 fn unit(rel: &Tensor) -> Result<Tensor> {
     rel.broadcast_div(&(rel.sqr()?.sum_keepdim(2)?.sqrt()? + 1e-6)?)
 }
@@ -659,7 +693,7 @@ mod tests {
         assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
         assert!(none.iter().all(|c| c.library.is_empty()));
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let out = model.forward(&batch).unwrap();

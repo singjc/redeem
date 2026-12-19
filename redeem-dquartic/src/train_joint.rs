@@ -99,6 +99,12 @@ pub struct TrainJointArgs {
     /// Probability that a candidate gets a random other precursor's fragments as its hint.
     #[arg(long, default_value_t = 0.2)]
     pub decoy_hint: f64,
+    /// Option B assignment-space refinement steps recorded in the checkpoint config.
+    #[arg(long, default_value_t = 0)]
+    pub refinement_steps: usize,
+    /// Optional assignment-logit noise used by stochastic refinement at inference.
+    #[arg(long, default_value_t = 0.0)]
+    pub refinement_noise: f32,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -196,7 +202,10 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let (val_idx, train_idx): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| is_val(&queries[items[i].0][items[i].1]));
     eprintln!("loaded {} store(s), {} train / {} val anchors ({:.1}s)", runs.len(), train_idx.len(), val_idx.len(), t0.elapsed().as_secs_f64());
 
-    let cfg = JointConfig { scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank };
+    let cfg = JointConfig {
+        scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank,
+        refinement_steps: a.refinement_steps, refinement_noise: a.refinement_noise,
+    };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let mut vm = VarMap::new();
