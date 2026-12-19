@@ -590,7 +590,7 @@ mod tests {
         let m = evaluate_joint(&model, &[batch], &Device::Cpu, 1.0).unwrap();
         assert!(m.loss < 0.3 * first as f64, "{first} -> {}", m.loss);
         assert!(m.cosine > 0.99 && m.cosine > m.cosine_raw, "{m:?}");
-        // One block per source here, so both cosines cover the same candidates.
+        // One candidate per source in this toy, so both cosines cover the same windows.
         assert!(m.cosine_src > 0.99 && m.n_src == m.n_unique && m.n_src >= 10, "{m:?}");
         assert!(m.frac_absent < 0.05 && m.presence_absent < 0.2 && m.presence_present > 0.8, "{m:?}");
     }
