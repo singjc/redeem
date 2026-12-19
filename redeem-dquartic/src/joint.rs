@@ -344,6 +344,11 @@ pub struct JointConfig {
     pub sample_steps: usize,
     #[serde(default)]
     pub noise: f32,
+    /// Fraction of training examples whose corrupted state is built from the model's own detached
+    /// one-step prediction instead of the true shares, so the network learns to correct its own
+    /// errors at small t instead of copying the state (sampler exposure bias).
+    #[serde(default)]
+    pub self_cond: f32,
 }
 
 fn default_sample_steps() -> usize { 8 }
@@ -368,6 +373,7 @@ pub struct JointModel {
     diffusion: bool,
     sample_steps: usize,
     noise: f32,
+    self_cond: f32,
     time_embed: Option<Mlp>,
     state_w1: Option<Tensor>,
     state_w2: Option<Tensor>,
@@ -424,6 +430,7 @@ impl JointModel {
             diffusion: cfg.diffusion,
             sample_steps: cfg.sample_steps,
             noise: cfg.noise,
+            self_cond: cfg.self_cond,
             time_embed: if cfg.diffusion { Some(Mlp::new_zero_out(1, d, d, vb.pp("diffusion_time"))?) } else { None },
             state_w1: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w1", Init::Const(0.0))?) } else { None },
             state_w2: if cfg.diffusion { Some(vb.get_with_hints(1, "diffusion_state_w2", Init::Const(0.0))?) } else { None },
@@ -517,7 +524,16 @@ impl JointModel {
         let mut time = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?;
         let mask = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?.lt(0.25)?;
         time = (&time * mask.to_dtype(DType::F32)?.affine(-1.0, 1.0)?)?;
-        let state = corrupt(b, &time)?;
+        let mut clean = clean_state(b)?;
+        if self.self_cond > 0.0 {
+            let (_, n, t, k) = clean.dims4()?;
+            let ones = Tensor::ones((bs, n, t, k), DType::F32, b.ms2.device())?;
+            let first = self.forward_t(b, &ones, &Tensor::ones((bs,), DType::F32, b.ms2.device())?)?;
+            let guess = first.log_shares.narrow(3, 0, k)?.exp()?.detach();
+            let m = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?.lt(self.self_cond)?.to_dtype(DType::F32)?.reshape((bs, 1, 1, 1))?;
+            clean = (guess.broadcast_mul(&m)? + clean.broadcast_mul(&m.affine(-1.0, 1.0)?)?)?;
+        }
+        let state = interpolate(&clean, &time)?;
         let out = self.forward_t(b, &state, &time)?;
         joint_loss(&out, b, presence_weight)
     }
@@ -547,10 +563,13 @@ impl JointModel {
                 let next = (i - 1) as f64 / steps as f64;
                 let time = Tensor::full(t as f32, (bs,), b.ms2.device())?;
                 let pred = self.forward_t(b, &state, &time)?;
+                let pred = JointOut { log_shares: pred.log_shares.detach(), presence: pred.presence.detach() };
                 last = Some(pred.clone());
                 let clean = pred.log_shares.narrow(3, 0, k)?.exp()?;
                 let delta = (1.0 - &clean)? * (t - next);
-                state = (&state - delta)?.clamp(0f32, 1f32)?;
+                // Detach: inference needs no graph, and chaining 500-1000 steps of graph both
+                // holds every step's activations and overflows the stack when dropped.
+                state = (&state - delta)?.clamp(0f32, 1f32)?.detach();
                 if self.noise > 0.0 && next > 0.0 {
                     let shape = state.shape().clone();
                     let dev = state.device().clone();
@@ -585,6 +604,11 @@ fn track_share(p: &Tensor, b: &JointBatch) -> Result<Tensor> {
 /// Cold-diffusion corruption in assignment space. Present candidates use their source share,
 /// absent candidates start at zero, and t=1 gives every candidate the fully degraded assignment.
 pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
+    interpolate(&clean_state(b)?, t)
+}
+
+/// True per-candidate shares `[B, N, T, K]` (absent candidates 0), the t = 0 state.
+fn clean_state(b: &JointBatch) -> Result<Tensor> {
     let (bs, n, cycles, _) = b.shares.dims4()?;
     let k = b.present.dim(1)?;
     let s = b.shares.dim(3)?;
@@ -594,8 +618,12 @@ pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
         let oh = b.onehot.narrow(2, si, 1)?.reshape((bs, 1, 1, k))?;
         src = (&src + sh.broadcast_mul(&oh)?)?;
     }
-    let clean = src.broadcast_mul(&b.present.reshape((bs, 1, 1, b.present.dim(1)?))?)?;
-    let tt = t.reshape((bs, 1, 1, 1))?;
+    src.broadcast_mul(&b.present.reshape((bs, 1, 1, k))?)
+}
+
+/// Cold forward process `a = s + t (1 - s)` with per-example t `[B]`.
+fn interpolate(clean: &Tensor, t: &Tensor) -> Result<Tensor> {
+    let tt = t.reshape((clean.dim(0)?, 1, 1, 1))?;
     clean.broadcast_add(&tt.broadcast_mul(&clean.affine(-1.0, 1.0)?)?)
 }
 
@@ -820,7 +848,7 @@ mod tests {
         assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
         assert!(none.iter().all(|c| c.library.is_empty()));
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let out = model.forward(&batch).unwrap();
@@ -852,7 +880,7 @@ mod tests {
         s1.candidates.truncate(2);
         let batch = collate_joint(&[s0, s1], 64, 64, &Device::Cpu).unwrap();
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let loss = model.train_loss(&batch, 1.0).unwrap();
@@ -928,7 +956,7 @@ mod tests {
 
     #[test]
     fn design_test_2_one_step_is_normalized() {
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
@@ -961,7 +989,7 @@ mod tests {
         };
         let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
         let val = collate_joint(&[held], 64, 64, &Device::Cpu).unwrap();
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
@@ -971,5 +999,37 @@ mod tests {
         assert!(one.cosine_src.is_finite() && many.cosine_src.is_finite(), "one={} many={}", one.cosine_src, many.cosine_src);
         eprintln!("test5 cosine_src steps=1 {:.6}, steps=8 {:.6}", one.cosine_src, many.cosine_src);
         if many.cosine_src < one.cosine_src - 0.01 { panic!("TEST5_NUMBERS one={:.6} many={:.6}", one.cosine_src, many.cosine_src); }
+    }
+
+    /// Toy step sweep up to the 500-1000 step regime of the original Gaussian dquartic.
+    /// Run explicitly: `cargo test design_step_sweep -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "diagnostic sweep, prints cosine_src per step count"]
+    fn design_step_sweep() {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 0 };
+        let mut train = Vec::new();
+        for (i, (a, b)) in [(14.0, 20.0), (20.0, 14.0), (16.0, 21.0), (21.0, 16.0), (15.0, 18.0), (18.0, 15.0)].into_iter().enumerate() {
+            let qs = vec![q("A", 500.5, a * 3.0), q("B", 502.5, b * 3.0)];
+            train.push(joint_pair(&run(a, b), &qs, &qs[0], &p, &jp, i as u64).unwrap());
+        }
+        let held: Vec<_> = [(19.0, 21.0), (17.0, 19.0), (20.0, 19.0)].into_iter().enumerate().map(|(i, (a, b))| {
+            let qs = vec![q("A", 500.5, a * 3.0), q("B", 502.5, b * 3.0)];
+            joint_pair(&run(a, b), &qs, &qs[0], &p, &jp, 99 + i as u64).unwrap()
+        }).collect();
+        let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
+        let val = collate_joint(&held, 64, 64, &Device::Cpu).unwrap();
+        for (seed, sc) in [(0, 0.0f32), (1, 0.0), (2, 0.0), (0, 0.5), (1, 0.5), (2, 0.5)] {
+            let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: sc };
+            let vm = VarMap::new();
+            let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+            let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+            for _ in 0..400 { opt.backward_step(&model.train_loss(&batch, 1.0).unwrap()).unwrap(); }
+            let row: Vec<String> = [1usize, 2, 8, 32, 128, 512, 1000].iter().map(|&s| {
+                let m = evaluate_joint(&model, &[val.to_device(&Device::Cpu).unwrap()], &Device::Cpu, 1.0, s).unwrap();
+                format!("{s}:{:.5}", m.cosine_src)
+            }).collect();
+            eprintln!("sweep self_cond{sc} run{seed} {}", row.join(" "));
+        }
     }
 }

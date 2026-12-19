@@ -124,6 +124,17 @@ pub struct TrainJointArgs {
     /// Gaussian assignment noise used during sampling.
     #[arg(long, default_value_t = 0.0)]
     pub noise: f32,
+    /// After training (or right away with `--epochs 0 --init <ckpt>`), evaluate the best model's
+    /// per-window cosine on the first `--sweep-batches` validation batches at each of these step
+    /// counts, e.g. `1,8,32,128,512,1000`. Written to sweep.tsv one row at a time.
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_steps: Vec<usize>,
+    #[arg(long, default_value_t = 20)]
+    pub sweep_batches: usize,
+    /// Fraction of diffusion training examples whose corrupted state starts from the model's own
+    /// detached one-step prediction (teaches correction instead of copying at small t).
+    #[arg(long, default_value_t = 0.0)]
+    pub self_cond: f32,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -232,11 +243,11 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let cfg = JointConfig {
         scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank,
         refinement_steps: a.refinement_steps, refinement_noise: a.refinement_noise,
-        diffusion: a.diffusion, sample_steps: a.sample_steps, noise: a.noise,
+        diffusion: a.diffusion, sample_steps: a.sample_steps, noise: a.noise, self_cond: a.self_cond,
     };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
-    let vm = VarMap::new();
+    let mut vm = VarMap::new();
     let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     if let Some(init) = &a.init {
         // Warm start: load every variable the checkpoint has. Diffusion-only variables absent from a
@@ -379,6 +390,23 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         if mn.cosine_src > best {
             best = mn.cosine_src;
             vm.save(a.out.join("best.safetensors"))?;
+        }
+    }
+    if !a.sweep_steps.is_empty() {
+        let best_path = a.out.join("best.safetensors");
+        if best_path.exists() {
+            vm.load(&best_path)?;
+        }
+        let sub = &val[..a.sweep_batches.min(val.len())];
+        let mut sw = OpenOptions::new().create(true).append(true).open(a.out.join("sweep.tsv"))?;
+        writeln!(sw, "steps\tcosine_src\tcosine_src_raw\tn_src\tseconds")?;
+        for &s in &a.sweep_steps {
+            let t0 = Instant::now();
+            let m = evaluate_joint(&model, sub, &dev, a.presence_weight, s.max(1))?;
+            let secs = t0.elapsed().as_secs_f64();
+            eprintln!("sweep steps {s}: per window {:.4} (raw {:.4}, {}) [{secs:.0}s]", m.cosine_src, m.cosine_src_raw, m.n_src);
+            writeln!(sw, "{s}\t{:.5}\t{:.5}\t{}\t{secs:.1}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
+            sw.flush()?;
         }
     }
     Ok(())
