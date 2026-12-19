@@ -569,8 +569,8 @@ pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor> {
     let s = b.shares.dim(3)?;
     let mut src = Tensor::zeros((bs, n, cycles, k), DType::F32, b.shares.device())?;
     for si in 0..s {
-        let sh = b.shares.narrow(3, si, 1)?.broadcast_as((bs, n, cycles, k))?;
-        let oh = b.onehot.narrow(2, si, 1)?.reshape((bs, 1, 1, k))?.broadcast_as((bs, n, cycles, k))?;
+        let sh = b.shares.narrow(3, si, 1)?;
+        let oh = b.onehot.narrow(2, si, 1)?.reshape((bs, 1, 1, k))?;
         src = (&src + sh.broadcast_mul(&oh)?)?;
     }
     let clean = src.broadcast_mul(&b.present.reshape((bs, 1, 1, b.present.dim(1)?))?)?;
@@ -898,7 +898,8 @@ mod tests {
         let jp = JointParams { merge: 2, max_candidates: 8, negatives: 1 };
         let qs = vec![q("A", 500.5, 54.0), q("C", 501.0, 230.0), q("B", 502.5, 60.0)];
         let b = collate_joint(&[joint_pair(&run(18.0, 20.0), &qs, &qs[0], &p, &jp, 1).unwrap()], 64, 64, &Device::Cpu).unwrap();
-        let z = corrupt(&b, &Tensor::zeros((1,), DType::F32, &Device::Cpu).unwrap()).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let zt = corrupt(&b, &Tensor::zeros((1,), DType::F32, &Device::Cpu).unwrap()).unwrap_or_else(|e| panic!("corrupt t0: {e:?}"));
+        let z = zt.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(z.len(), b.present.elem_count() * b.shares.dim(1).unwrap() * b.shares.dim(2).unwrap());
         let o = corrupt(&b, &Tensor::ones((1,), DType::F32, &Device::Cpu).unwrap()).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(o.iter().all(|x| (*x - 1.0).abs() < 1e-6));
