@@ -206,3 +206,22 @@ pairs for this first comparison. Donor augmentation is a separate experiment.
 Slurm: plain joint baseline `59498259` (search `59498414`), learned deterministic
 `59500737` (search `59500738`), and epsilon `59500739` (search `59500740`). The
 matched pair and searches use pinned code `4e2494f` and depend on build `59500736`.
+
+### First Option B results (PXD046285 8 Th, MS1-feature candidates, peptides at 1% q)
+
+| Run | Val per-window cosine (raw 0.376) | Sage peptides (entrapment) | Model-only peptides (entrapment) |
+|---|---|---|---|
+| Joint baseline, batch 16 (`59498259`) | 0.452 | 25,475 (1.1%) | 4,399 (5.4%) |
+| No-noise refiner, batch 4 (`59500737`) | 0.426 | 23,015 (1.2%) | 3,596 (6.3%) |
+| Epsilon refiner, batch 4, noise 2 (`59500739`) | 0.291 | 6,284 (0.8%) | 127 (41%) |
+
+References on the same candidates: raw window 8,611 (1.2%), direct Sage 33,269 (3.0%),
+single-query no-lib model `56576931` 40,390 (1.0%). All three joint runs are 3,000 steps
+(about 1/3 of one epoch), so none is converged, and the joint baseline still trails the
+single-query model by 15k peptides. The epsilon arm fails: it was below raw at
+initialisation (0.349) and fell further. Likely causes in this implementation: the sampler
+divides by alpha(1) = 0.1 at the first step (10x error amplification at sigma 2 in log-share
+space), and the refiner scores each (track, candidate) from 5 scalars with no view of the
+competing candidates. Batch 4 vs 16 also confounds control vs baseline. Next: a refiner
+that attends over candidates per track, a variance-preserving schedule started from the
+deterministic pass, matched batch size, and longer training.
