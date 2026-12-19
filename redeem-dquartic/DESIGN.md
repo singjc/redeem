@@ -321,3 +321,30 @@ Validation: Codon only (`scripts/codon_check.sh`), no local cargo builds.
   approach the single-query model (40,390 peptides at 1% q) before the comparison is meaningful.
 - Diffusion model initialised from that checkpoint (`--init`), same data plus donor mixing,
   evaluated at 1, 4 and 8 steps on held-out PXD046285 8 Th.
+
+### Implementation status (4364e95)
+
+- Tests 1 to 5 pass on Codon (full suite 13 passed, 1 ignored: the legacy Option B test).
+- The network adds a per-candidate state summary: cosine of the candidate's current estimated
+  XIC (sum over tracks of intensity times state) with its MS1 XIC, and its share of block
+  intensity, projected to the candidate token. All diffusion-only variables (time MLP output,
+  state scalars, summary projection) start at zero, and `--init` loads a plain checkpoint while
+  leaving them at init, so the warm-started model starts as the plain model.
+- Test 5 toy (two candidates share a fragment, separable by elution; 200 AdamW steps, dim 16),
+  held-out `cosine_src`, four independent runs:
+
+  | steps = 1 | steps = 8 |
+  |---|---|
+  | 0.9462 | 0.9570 |
+  | 0.9720 | 0.9772 |
+  | 0.9899 | 0.9922 |
+  | 0.9774 | 0.9789 |
+
+  8 steps beat 1 step in every run, by 0.002 to 0.011. The gain is small and the toy is near its
+  ceiling, so this clears the gate but says little about size on real data.
+
+- Queued after the baseline (build `59548560`), matched fine-tunes from
+  `runs/train_joint_59546507/best.safetensors`, 1 epoch, batch 16, lr 3e-4, mix-prob 0.5:
+  plain `59548576` (eval `59548578`) and diffusion `59548577` (evals at 1/4/8 steps
+  `59548579`/`59548580`/`59548581`). The plain fine-tune controls for the extra epoch and the
+  donor mixing, which the baseline build (4e2494f) did not have.
