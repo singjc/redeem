@@ -123,7 +123,7 @@ same number of steps and the same inputs.
 | # | Change | Compared with | Pass criterion |
 |---|---|---|---|
 | 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs (done: `window::tests`; donors from other runs not yet) |
-| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run |
+| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run (implemented: `train-joint`, `deconvolve-joint`; not yet trained) |
 | 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level |
 | 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
 | 4 | + ion mobility | 1-3 on diaPASEF | same benchmark on a timsTOF run |
@@ -134,6 +134,14 @@ precursor-feature recall (features with a confident ID / IDs with a feature), an
 
 ## Open questions
 
+- Experiment 1 as implemented (`src/joint.rs`): candidates in training are the 1% FDR
+  identifications of the narrow run inside the block's m/z range and RT span, plus absent ones
+  (identifications of the same m/z range eluting > 120 s away, placed at a random RT). The
+  share label is per narrow window, so two identified precursors in one narrow window are
+  free to split its signal, and unidentified precursors' signal is assigned to the
+  identified ones of their window. At inference, MS1 features play the role of the
+  identifications; whether training on identifications transfers to feature candidates is
+  the first thing the benchmark tests.
 - Candidate budget per window K: MS1 features on Astral give ~260k queries per run. K per
   window is set by feature density; a cap (e.g. 64) with feature-intensity ordering keeps memory
   bounded.

@@ -2,6 +2,7 @@
 
 pub mod batch;
 pub mod deconvolve;
+pub mod deconvolve_joint;
 pub mod export;
 pub mod extract;
 pub mod joint;

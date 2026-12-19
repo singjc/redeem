@@ -105,6 +105,26 @@ pub fn joint_pair(run: &Run, queries: &[Query], anchor: &Query, p: &Params, jp: 
     })
 }
 
+/// Inference block: window `wi` as acquired, `t` cycles centred on `rt`, with `candidates`
+/// (source unknown). One source: shares are all 1.
+pub fn joint_extract(run: &Run, wi: usize, rt: f64, candidates: Vec<Candidate>, p: &Params) -> Option<JointSample> {
+    let t = p.scans.max(2);
+    let w = run.windows.get(wi).filter(|w| w.scans.len() >= t)?;
+    let (rt, edges) = grid(w, rt, t);
+    let (ms1, _) = tracks(&[Part::new(&run.ms1, 0)], w.lo - MS1_MARGIN_TH, w.hi + MS1_MARGIN_TH, &edges, p, 1);
+    let (ms2, shares) = tracks(&[Part::new(&w.scans, 0)], 0.0, f64::INFINITY, &edges, p, 1);
+    (!ms2.mz.is_empty()).then(|| JointSample {
+        lo: w.lo as f32,
+        hi: w.hi as f32,
+        rt: rt.iter().map(|&r| r as f32).collect(),
+        ms1,
+        ms2,
+        n_src: 1,
+        shares,
+        candidates,
+    })
+}
+
 /// Padded joint batch.
 pub struct JointBatch {
     /// `[B, N, T]` ln(1 + I), m/z `[B, N]`, mask `[B, N]`.

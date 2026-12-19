@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
+use arrow::array::{ArrayRef, Float32Array, Float64Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
 use candle_core::{DType, Device};
@@ -103,19 +103,22 @@ pub struct DeconvolveArgs {
     pub device: String,
 }
 
+/// Output rows, one per deconvoluted precursor.
 #[derive(Default)]
-struct Rows {
-    id: Vec<String>,
-    mz: Vec<f64>,
-    charge: Vec<i32>,
-    query_rt: Vec<f64>,
-    rt: Vec<Vec<f32>>,
-    ms2_mz: Vec<Vec<f32>>,
-    ms2_int: Vec<Vec<f32>>,
-    ms2_share: Vec<Vec<f32>>,
-    ms2_share_sd: Vec<Vec<f32>>,
-    ms1_mz: Vec<Vec<f32>>,
-    ms1_int: Vec<Vec<f32>>,
+pub(crate) struct Rows {
+    pub id: Vec<String>,
+    pub mz: Vec<f64>,
+    pub charge: Vec<i32>,
+    pub query_rt: Vec<f64>,
+    pub rt: Vec<Vec<f32>>,
+    pub ms2_mz: Vec<Vec<f32>>,
+    pub ms2_int: Vec<Vec<f32>>,
+    pub ms2_share: Vec<Vec<f32>>,
+    pub ms2_share_sd: Vec<Vec<f32>>,
+    pub ms1_mz: Vec<Vec<f32>>,
+    pub ms1_int: Vec<Vec<f32>>,
+    /// Joint model only: presence probability (written as a column when non-empty).
+    pub presence: Vec<f32>,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -240,6 +243,27 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         }
     }
 
+    write_outputs(&rows, &a.out, a.mgf.as_deref(), a.mzml.as_deref())?;
+    eprintln!(
+        "deconvoluted {} of {} precursors in {:.1}s -> {}",
+        rows.mz.len(),
+        queries.len(),
+        t0.elapsed().as_secs_f64(),
+        a.out.display()
+    );
+    if scored > 0 {
+        eprintln!(
+            "vs narrow-window truth (merge {}): cosine {:.3} (raw {:.3}) over {scored} precursors",
+            a.merge,
+            cos / scored as f64,
+            cos_raw / scored as f64
+        );
+    }
+    Ok(())
+}
+
+/// Writes `rows` as Parquet to `out`, and optionally as MGF / mzML pseudo-spectra.
+pub(crate) fn write_outputs(rows: &Rows, out: &std::path::Path, mgf: Option<&std::path::Path>, mzml: Option<&std::path::Path>) -> Result<()> {
     let f32_list = |name: &str| Field::new(name, DataType::List(item::<Float32Type>()), false);
     let schema = Arc::new(Schema::new(vec![
         Field::new("precursor_id", DataType::Utf8, false),
@@ -265,6 +289,15 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
         list::<Float32Type>(&rows.ms1_mz),
         list::<Float32Type>(&rows.ms1_int),
     ];
+    let (schema, cols) = if rows.presence.is_empty() {
+        (schema, cols)
+    } else {
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields.push(Field::new("presence", DataType::Float32, false));
+        let mut cols = cols;
+        cols.push(Arc::new(Float32Array::from(rows.presence.clone())));
+        (Arc::new(Schema::new(fields)), cols)
+    };
     let pseudo = || -> Vec<Pseudo> {
         (0..rows.mz.len())
             .map(|i| {
@@ -274,30 +307,15 @@ pub fn deconvolve(a: &DeconvolveArgs) -> Result<()> {
             })
             .collect()
     };
-    if let Some(p) = &a.mgf {
+    if let Some(p) = mgf {
         write_mgf(p, &pseudo())?;
     }
-    if let Some(p) = &a.mzml {
+    if let Some(p) = mzml {
         write_mzml(p, &pseudo())?;
     }
     let props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?)).build();
-    let mut w = ArrowWriter::try_new(File::create(&a.out)?, schema.clone(), Some(props))?;
+    let mut w = ArrowWriter::try_new(File::create(&out)?, schema.clone(), Some(props))?;
     w.write(&RecordBatch::try_new(schema, cols)?)?;
     w.close()?;
-    eprintln!(
-        "deconvoluted {} of {} precursors in {:.1}s -> {}",
-        rows.mz.len(),
-        queries.len(),
-        t0.elapsed().as_secs_f64(),
-        a.out.display()
-    );
-    if scored > 0 {
-        eprintln!(
-            "vs narrow-window truth (merge {}): cosine {:.3} (raw {:.3}) over {scored} precursors",
-            a.merge,
-            cos / scored as f64,
-            cos_raw / scored as f64
-        );
-    }
     Ok(())
 }

@@ -51,6 +51,8 @@ enum Cmd {
     TrainJoint(redeem_dquartic::train_joint::TrainJointArgs),
     /// Deconvolute precursors with a trained model (Parquet: MS2 spectrum and MS1 isotopes).
     Deconvolve(redeem_dquartic::deconvolve::DeconvolveArgs),
+    /// Deconvolute all candidates of each window tile jointly with a `train-joint` model.
+    DeconvolveJoint(redeem_dquartic::deconvolve_joint::DeconvolveJointArgs),
     /// Predict fragment spectra of the query peptides with a redeem foundation checkpoint.
     Library(redeem_dquartic::library::LibraryArgs),
 }
@@ -84,6 +86,7 @@ fn main() -> Result<()> {
         Cmd::Train(args) => redeem_dquartic::train::train(&args),
         Cmd::TrainJoint(args) => redeem_dquartic::train_joint::train_joint(&args),
         Cmd::Deconvolve(args) => redeem_dquartic::deconvolve::deconvolve(&args),
+        Cmd::DeconvolveJoint(args) => redeem_dquartic::deconvolve_joint::deconvolve_joint(&args),
         Cmd::Library(args) => redeem_dquartic::library::build(&args),
     }
 }
