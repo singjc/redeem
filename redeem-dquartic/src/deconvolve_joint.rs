@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use crate::batch::{ISOTOPE_DA, ISOTOPE_PPM};
 use crate::deconvolve::{write_outputs, Rows};
 use crate::extract::Run;
-use crate::joint::{collate_joint, joint_extract, AssignmentRefinerConfig, Candidate, JointConfig, JointModel, JointSample};
+use crate::joint::{collate_joint, joint_extract, Candidate, JointConfig, JointModel, JointSample};
 use crate::window::{covers, Params, Query};
 
 #[derive(clap::Args, Debug)]
@@ -63,10 +63,7 @@ pub struct DeconvolveJointArgs {
     /// Override assignment-space refinement passes (0 uses the model config).
     #[arg(long)]
     pub refinement_steps: Option<usize>,
-    /// Override stochastic assignment-logit noise (0 is deterministic).
-    #[arg(long)]
-    pub refinement_noise: Option<f32>,
-    /// Number of independent assignment samples. The first sample is always deterministic when noise is zero.
+    /// Number of independent assignment samples used by diffusion refinement.
     #[arg(long, default_value_t = 1)]
     pub refinement_samples: usize,
     #[arg(long, default_value = "0")]
@@ -112,10 +109,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     let queries: Vec<Query> = csv::ReaderBuilder::new().delimiter(b'\t').from_path(&a.queries)?.deserialize().collect::<Result<_, _>>()?;
     let p = Params { scans: cfg.scans, ppm: a.ppm, min_points: a.min_points };
     let t = cfg.scans;
-    let refine = AssignmentRefinerConfig {
-        steps: a.refinement_steps.unwrap_or(cfg.refinement_steps),
-        noise: a.refinement_noise.unwrap_or(cfg.refinement_noise),
-    };
+    let refinement_steps = a.refinement_steps.unwrap_or(cfg.refinement_steps);
     let mut blocks = tiles(&run, &queries, t, a.stride.unwrap_or(t / 2).max(1), a.max_candidates);
     if let Some(path) = &a.library {
         let lib = crate::library::load(path)?;
@@ -133,7 +127,8 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
             continue;
         }
         let b = collate_joint(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
-        let (out, _uncertainty) = model.infer(&b, refine.steps, a.refinement_samples, 0)?;
+        let (out, uncertainty) = model.infer(&b, refinement_steps, a.refinement_samples, 0)?;
+        let variance: Option<Vec<Vec<Vec<f32>>>> = uncertainty.map(|u| u.to_vec3()).transpose()?;
         let share: Vec<Vec<Vec<Vec<f32>>>> = {
             let s = out.log_shares.exp()?;
             let (bs, n, tt, k1) = s.dims4()?;
@@ -150,7 +145,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 if presence[i][ci] < a.min_presence {
                     continue;
                 }
-                let (mut out_mz, mut out_int, mut out_share) = (vec![], vec![], vec![]);
+                let (mut out_mz, mut out_int, mut out_share, mut out_sd) = (vec![], vec![], vec![], vec![]);
                 for k in 0..n {
                     let (mut pred, mut raw) = (0.0f64, 0.0f64);
                     for cy in 0..t {
@@ -163,6 +158,8 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                         out_mz.push(mz2[i][k]);
                         out_int.push(pred as f32);
                         out_share.push(mean);
+                        let v = variance.as_ref().and_then(|vv| vv.get(i)).and_then(|v| v.get(k)).and_then(|v| v.get(ci)).copied().unwrap_or(0.0);
+                        out_sd.push(v.max(0.0).sqrt());
                     }
                 }
                 let iso: Vec<usize> = (0..s.ms1.mz.len()).filter(|&m| is_isotope(c, s.ms1.mz[m])).collect();
@@ -171,7 +168,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 rows.charge.push(c.charge);
                 rows.query_rt.push(c.rt);
                 rows.rt.push(s.rt.clone());
-                rows.ms2_share_sd.push(vec![0.0; out_mz.len()]);
+                rows.ms2_share_sd.push(out_sd);
                 rows.ms2_mz.push(out_mz);
                 rows.ms2_int.push(out_int);
                 rows.ms2_share.push(out_share);
