@@ -692,8 +692,19 @@ pub fn train_foundation_model(
     // space and the historical shuffle are unchanged) and are only removed from each live epoch's
     // order, from the balanced sampler's pool and from the mobility consensus examples.
     let max_sequence_len = training.model.peptide.max_sequence_len;
+    // The inverse decoders encode each residue, each modification and a trailing EOS as
+    // one token apiece into a fixed `inverse.max_tokens` width (the decoder position
+    // embedding has exactly that many rows). A peptide inside `max_sequence_len` residues
+    // can still overflow this width when it stacks many modifications: production run
+    // 59116466 failed in epoch 23 on a 32-residue peptide carrying 55 modification tokens
+    // (88 > 80). Exclude those records from each live epoch too, mirroring the residue
+    // skip, so the width stays fixed and the resume checkpoint remains shape-compatible.
+    let max_inverse_tokens = training.model.inverse.max_tokens;
     let fits_encoder = |index: usize| {
-        corpus.records[index].peptidoform.sequence.chars().count() <= max_sequence_len
+        let peptidoform = &corpus.records[index].peptidoform;
+        let residues = peptidoform.sequence.chars().count();
+        residues <= max_sequence_len
+            && residues + peptidoform.modifications.len() + 1 <= max_inverse_tokens
     };
     let live_train_indices: Vec<usize> = train_indices
         .iter()
@@ -740,6 +751,18 @@ pub fn train_foundation_model(
     eprintln!(
         "foundation_train_overlength_skipped records={} max_sequence_len={max_sequence_len}",
         train_indices.len() - live_train_indices.len()
+    );
+    let token_overflow_skipped = train_indices
+        .iter()
+        .filter(|&&index| {
+            let peptidoform = &corpus.records[index].peptidoform;
+            let residues = peptidoform.sequence.chars().count();
+            residues <= max_sequence_len
+                && residues + peptidoform.modifications.len() + 1 > max_inverse_tokens
+        })
+        .count();
+    eprintln!(
+        "foundation_train_token_overflow_skipped records={token_overflow_skipped} max_tokens={max_inverse_tokens}"
     );
     // Built before any model or output initialisation so a share/partition mismatch fails
     // without leaving a non-empty output directory behind.
