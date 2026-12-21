@@ -372,3 +372,26 @@ Real-data sweeps on 20 labelled validation batches at 1, 2, 4, ..., 512, 1000 st
 (`train-joint --epochs 0 --init ... --sweep-steps`, writes sweep.tsv), build `59549725`:
 - diffusion arm `59548577` -> sweep `59549745`
 - self-cond 0.5 arm `59549746` (Sage evals at 1/4/8 steps `59549748`-`59549750`) -> sweep `59549747`
+
+### Long plain baseline (59546507) result
+
+Batch 16, 2 epochs (60,832 steps, 32.8 h on one A100). Narrow-window validation improved a lot:
+per-window cosine 0.430 -> 0.520 -> 0.591 (raw 0.376), per-candidate 0.529, absent-candidate
+intensity 0.005. Held-out PXD046285 8 Th Sage, MS1-feature candidates, peptides at 1% q:
+
+| min-share | peptides | entrapment | model-only (entrapment) |
+|---|---|---|---|
+| 0.05 (default) | 17,367 | 1.1% | 1,646 (9.5%) |
+| 0.01 | 16,957 | 1.0% | 1,341 (10.3%) |
+| 0.0 | 17,278 | 1.1% | 1,269 (11.7%) |
+
+Short 3,000-step baseline: 25,475. Single-query model: 40,390. Direct Sage: 33,269.
+
+Longer training made the held-out search worse while the in-distribution metric rose. It is not
+the peak threshold (all three thresholds agree, and 4364e95 reproduces the 4e2494f number). 55% of
+pseudo-spectra are empty at 0.05: the model concentrates each fragment on few candidates and the
+8 Th blocks look nothing like the 2 Th training blocks (the trainer drops wide-window stores), so
+confident wrong assignments cost more than the short model's smeared ones. Training on wider
+windows (or mixing several narrow windows into one synthetic wide window) is the likely fix and
+should come before judging diffusion on 8 Th. The queued fine-tunes are still a matched test:
+plain and diffusion both start from this checkpoint with donor mixing.
