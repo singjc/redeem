@@ -2082,6 +2082,36 @@ fn scheduled_learning_rate(
     config.learning_rate * ratio
 }
 
+/// Relational knowledge-distillation loss on residue embeddings.
+///
+/// Matches the student's row-normalized residue self-similarity (Gram) matrix to the teacher's.
+/// Because the comparison is in the `[L, L]` similarity space, it is independent of the embedding
+/// width, so a narrow student (e.g. model_dim 160) can be matched to the 320-wide teacher with no
+/// projection parameters. Padded residues are masked out on both axes.
+fn residue_relational_distillation(
+    student: &Tensor,
+    teacher: &Tensor,
+    residue_mask: &Tensor,
+) -> candle_core::Result<Tensor> {
+    // student/teacher: [B, L, D_s] / [B, L, D_t]; residue_mask: [B, L].
+    let eps = 1e-6;
+    let normalize = |e: &Tensor| -> candle_core::Result<Tensor> {
+        let norm = e.sqr()?.sum_keepdim(2)?.sqrt()?; // [B, L, 1]
+        e.broadcast_div(&(norm + eps)?)
+    };
+    let sn = normalize(student)?;
+    let tn = normalize(teacher)?;
+    let gs = sn.matmul(&sn.transpose(1, 2)?.contiguous()?)?; // [B, L, L]
+    let gt = tn.matmul(&tn.transpose(1, 2)?.contiguous()?)?;
+    let diff = (gs - gt)?.sqr()?; // [B, L, L]
+    // Pairwise mask m_i * m_j over valid residues.
+    let m = residue_mask; // [B, L]
+    let pair_mask = m.unsqueeze(2)?.broadcast_mul(&m.unsqueeze(1)?)?; // [B, L, L]
+    let masked = diff.broadcast_mul(&pair_mask)?;
+    let denom = pair_mask.sum_all()?.to_scalar::<f32>()?.max(1.0) as f64;
+    masked.sum_all()?.affine(1.0 / denom, 0.0)
+}
+
 fn batch_loss(
     model: &FoundationModel,
     records: &[FoundationTrainingRecord],
@@ -2112,15 +2142,20 @@ fn batch_loss(
     let targets = normalized_targets(&views.first.targets, model.target_normalization())?;
     let d = config.distillation;
     let forward_distillation = d.rt_weight > 0.0 || d.ccs_weight > 0.0 || d.ms2_weight > 0.0;
-    // Skip the forward teacher pass entirely when no forward term is weighted.
-    let forward_teacher = teacher.filter(|_| forward_distillation);
+    let embedding_distillation = d.embedding_weight > 0.0;
+    // Skip the forward teacher pass entirely when no forward/embedding term is weighted.
+    let forward_teacher = teacher.filter(|_| forward_distillation || embedding_distillation);
+    let mut teacher_residue_embeddings: Option<Tensor> = None;
     let teacher_outputs = if let Some(teacher) = forward_teacher {
         let output =
             teacher.forward_properties_t(&views.first.input, &views.first.context, false)?;
+        if embedding_distillation {
+            teacher_residue_embeddings = Some(output.foundation.residue_embeddings.detach());
+        }
         FoundationTeacherOutputs {
-            rt: Some(output.rt.detach()),
-            ccs: Some(output.ccs.detach()),
-            ms2: Some(output.ms2.detach()),
+            rt: forward_distillation.then(|| output.rt.detach()),
+            ccs: forward_distillation.then(|| output.ccs.detach()),
+            ms2: forward_distillation.then(|| output.ms2.detach()),
             inverse_token_logits: None,
         }
     } else {
@@ -2139,10 +2174,25 @@ fn batch_loss(
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
     let mut terms: Vec<(&'static str, Tensor)> = Vec::new();
-    if forward_teacher.is_some() {
+    if forward_teacher.is_some() && forward_distillation {
         let weighted = (distilled.total - &forward.total)?;
         terms.push(("distillation", weighted.clone()));
         total = (total + weighted)?;
+    }
+    // Relational (RKD) residue-embedding distillation: match the teacher's row-normalized
+    // residue self-similarity. Width-agnostic, so a narrower student can be matched to the
+    // 320-wide teacher without any projection parameters.
+    if embedding_distillation {
+        if let Some(teacher_emb) = teacher_residue_embeddings.as_ref() {
+            let rkd = residue_relational_distillation(
+                &first.foundation.residue_embeddings,
+                teacher_emb,
+                &views.first.input.residue_mask,
+            )?;
+            let weighted = rkd.affine(d.embedding_weight, 0.0)?;
+            terms.push(("embedding", weighted.clone()));
+            total = (total + weighted)?;
+        }
     }
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
@@ -3396,6 +3446,7 @@ mod tests {
             ccs_weight: 0.3,
             ms2_weight: 0.4,
             inverse_token_weight: 0.5,
+            embedding_weight: 0.6,
         };
         config.teacher_initialization_checkpoint = Some(PathBuf::from("teacher/initialization"));
         config.inverse_weight = 0.0;
@@ -4059,6 +4110,67 @@ mod tests {
         assert!(loss.scalars.inverse.is_none());
     }
 
+    /// Relational embedding distillation must run when the student is narrower than the
+    /// teacher (different model_dim), proving the loss is width-agnostic, and must add an
+    /// "embedding" term that scales with the configured weight.
+    #[test]
+    fn relational_embedding_distillation_is_width_agnostic_and_weighted() {
+        // Student model_dim 16, teacher model_dim 32: a projection-free match is only possible
+        // because the RKD loss compares [L, L] self-similarity, not raw embeddings.
+        let student = tiny_distillation_model_with(1, 1, |config| {
+            config.peptide.model_dim = 16;
+            config.peptide.num_attention_heads = 2;
+        });
+        let teacher = tiny_distillation_model(2, 1);
+        assert_ne!(
+            student.config().peptide.model_dim,
+            teacher.config().peptide.model_dim
+        );
+        let records = spectrum_records();
+        let base = staged_training_config(
+            &FoundationTrainingConfig::default(),
+            FoundationCurriculumStage::Property,
+        );
+        let run = |embedding_weight: f64| {
+            let mut staged = base.clone();
+            staged.distillation = FoundationDistillationConfig {
+                embedding_weight,
+                ..FoundationDistillationConfig::default()
+            };
+            batch_loss(
+                &student,
+                &records,
+                student.peptide_collator(),
+                &staged,
+                7,
+                false,
+                &Device::Cpu,
+                Some(&teacher),
+            )
+            .unwrap()
+        };
+        let weighted = run(0.5);
+        let names: Vec<_> = weighted.terms.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"embedding"), "{names:?}");
+        // No forward teacher term when only embedding distillation is enabled.
+        assert!(!names.contains(&"distillation"), "{names:?}");
+        assert!(weighted.total.to_scalar::<f32>().unwrap().is_finite());
+        // The embedding term scales linearly with the weight.
+        let term = |loss: &BatchLoss| {
+            loss.terms
+                .iter()
+                .find(|(name, _)| *name == "embedding")
+                .map(|(_, t)| t.to_scalar::<f32>().unwrap())
+                .unwrap()
+        };
+        let half = term(&weighted);
+        let full = term(&run(1.0));
+        assert!(
+            (full - 2.0 * half).abs() <= 1e-4 * full.abs().max(1.0),
+            "embedding term should scale with weight: half={half} full={full}"
+        );
+    }
+
     /// RT-only distillation must not trip the shape check on an inactive MS2 term
     /// when the teacher emits a different number of fragment channels.
     #[test]
@@ -4283,6 +4395,7 @@ mod tests {
                 ccs_weight: weight,
                 ms2_weight: weight,
                 inverse_token_weight: 0.0,
+                embedding_weight: 0.0,
             };
             batch_loss(
                 &student,
