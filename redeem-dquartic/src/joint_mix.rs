@@ -41,7 +41,9 @@ pub fn mixed_joint_pair(
         let donor_block: Vec<&crate::extract::Window> = run.windows.iter().filter(|w| covers(w, d.mz)).collect();
         let donor_lo = donor_block.iter().map(|w| w.lo).reduce(f64::min)?;
         let src = n_src as u16;
-        ms1_parts.push(Part { shift: d.shift, scale: d.scale, offset: source_lo - donor_lo, ..Part::new(&run.ms1, src) });
+        // MS1 tracks are built with a single source (their shares are discarded), so donor MS1
+        // parts must use source 0; a donor index here overran the share buffer (59548576).
+        ms1_parts.push(Part { shift: d.shift, scale: d.scale, offset: source_lo - donor_lo, ..Part::new(&run.ms1, 0) });
         ms2_parts.extend(donor_block.iter().map(|w| Part { shift: d.shift, scale: d.scale, ..Part::new(&w.scans, src) }));
         n_src += 1;
     }
