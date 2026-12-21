@@ -389,9 +389,15 @@ Short 3,000-step baseline: 25,475. Single-query model: 40,390. Direct Sage: 33,2
 
 Longer training made the held-out search worse while the in-distribution metric rose. It is not
 the peak threshold (all three thresholds agree, and 4364e95 reproduces the 4e2494f number). 55% of
-pseudo-spectra are empty at 0.05: the model concentrates each fragment on few candidates and the
-8 Th blocks look nothing like the 2 Th training blocks (the trainer drops wide-window stores), so
-confident wrong assignments cost more than the short model's smeared ones. Training on wider
-windows (or mixing several narrow windows into one synthetic wide window) is the likely fix and
-should come before judging diffusion on 8 Th. The queued fine-tunes are still a matched test:
+pseudo-spectra are empty at 0.05: the model concentrates each fragment on few candidates. Training
+blocks are synthetic: 4, 8 or 12 adjacent narrow windows merged (`--merge 4,8,12`), and real
+wide-window stores are dropped (`--max-window`). In a merged block each narrow window is its own
+acquisition, so a candidate's fragments still carry its source window's scan timing and intensity
+pattern; in a real 8 Th window every precursor shares every scan. Longer training likely exploits
+that merge artefact, which makes confident wrong assignments on real wide windows. Candidate fixes:
+train on real wide-window stores (labels from narrow runs of the same sample are not available, so
+this needs a different target), or make merged blocks indistinguishable from real wide windows
+(re-bin all source scans onto one shared cycle grid with matched noise). Early stopping on a
+held-out wide-window search, not narrow validation, is the cheap guard meanwhile.
+The queued fine-tunes are still a matched test:
 plain and diffusion both start from this checkpoint with donor mixing.
