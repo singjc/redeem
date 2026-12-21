@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::properties::util::validate_tsv_or_csv_file;
+use redeem_foundation::InverseDecodeConfig;
 use redeem_peptdeep::pretrained::PretrainedModel;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -42,6 +43,10 @@ pub struct PropertyInferenceConfig {
     /// Optional explicit decoder head selection (e.g., "small", "mlp", "linear") to force
     /// a given head layout when loading checkpoints.
     pub head_type: Option<String>,
+    /// Optional inverse (de-novo) decode policy. When omitted the model keeps its
+    /// default greedy single-path decoder; set `beam_width`/`enforce_precursor_mass`
+    /// to run mass-aware beam decoding for held-out inverse evaluation.
+    pub foundation_inverse_decode: Option<InverseDecodeConfig>,
 }
 
 impl Default for PropertyInferenceConfig {
@@ -68,6 +73,7 @@ impl Default for PropertyInferenceConfig {
             normalization_override_mean: None,
             normalization_override_std: None,
             head_type: None,
+            foundation_inverse_decode: None,
         }
     }
 }
@@ -122,6 +128,7 @@ impl PropertyInferenceConfig {
         load_or_default!(normalization_override_mean);
         load_or_default!(normalization_override_std);
         load_or_default!(head_type);
+        load_or_default!(foundation_inverse_decode);
 
         // Apply CLI overrides
         if let Some(model_path) = matches.get_one::<PathBuf>("model_path") {

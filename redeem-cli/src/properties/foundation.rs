@@ -84,7 +84,19 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
         anyhow::bail!("foundation inference max records must be positive");
     }
 
-    let model = Model::load(&config.model_path, device)?;
+    let mut model = Model::load(&config.model_path, device)?;
+    if let Some(decode) = config.foundation_inverse_decode.clone() {
+        println!(
+            "inverse_decode beam_width={} enforce_precursor_mass={} mass_tolerance_da={} min_residues={} length_norm_power={} max_candidates={}",
+            decode.beam_width,
+            decode.enforce_precursor_mass,
+            decode.mass_tolerance_da,
+            decode.min_residues,
+            decode.length_normalization_power,
+            decode.max_candidates,
+        );
+        model.set_inverse_decode(decode);
+    }
     let mut records =
         load_foundation_records_from_run_partition(&config.inference_data, partition)?;
     if config.foundation_spectra_only {

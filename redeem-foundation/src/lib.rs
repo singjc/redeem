@@ -173,8 +173,8 @@ pub use normalization::{
 
 pub use runtime::{
     blind_prediction_record, read_foundation_checkpoint_metadata, theoretical_precursor_mz,
-    CheckpointMetadata, Model, ModelConfig, PeptideBackbone, RecordEmbeddings, RecordPrediction,
-    SpecialistConfig,
+    CheckpointMetadata, InverseDecodeConfig, Model, ModelConfig, PeptideBackbone, RecordEmbeddings,
+    RecordPrediction, SpecialistConfig,
 };
 
 pub use training::{
