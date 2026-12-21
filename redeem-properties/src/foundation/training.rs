@@ -449,6 +449,9 @@ impl FoundationTrainingConfig {
         }
         self.ms2_loss.validate()?;
         self.distillation.validate().map_err(anyhow::Error::msg)?;
+        if self.distillation.embedding_weight > 0.0 && self.teacher_checkpoint.is_none() {
+            anyhow::bail!("foundation distillation embedding_weight requires teacher_checkpoint");
+        }
         Ok(())
     }
 }
@@ -2094,22 +2097,33 @@ fn residue_relational_distillation(
     residue_mask: &Tensor,
 ) -> candle_core::Result<Tensor> {
     // student/teacher: [B, L, D_s] / [B, L, D_t]; residue_mask: [B, L].
-    let eps = 1e-6;
+    let (batch, length, _) = student.dims3()?;
+    let (teacher_batch, teacher_length, _) = teacher.dims3()?;
+    let (mask_batch, mask_length) = residue_mask.dims2()?;
+    if (batch, length) != (teacher_batch, teacher_length)
+        || (batch, length) != (mask_batch, mask_length)
+    {
+        candle_core::bail!(
+            "relational distillation shape mismatch: student [{batch}, {length}, _], teacher [{teacher_batch}, {teacher_length}, _], mask [{mask_batch}, {mask_length}]"
+        );
+    }
+    // eps inside the sqrt keeps the gradient finite for all-zero (e.g. padded) rows.
     let normalize = |e: &Tensor| -> candle_core::Result<Tensor> {
-        let norm = e.sqr()?.sum_keepdim(2)?.sqrt()?; // [B, L, 1]
-        e.broadcast_div(&(norm + eps)?)
+        let norm = (e.sqr()?.sum_keepdim(2)? + 1e-12)?.sqrt()?; // [B, L, 1]
+        e.broadcast_div(&norm)
     };
     let sn = normalize(student)?;
-    let tn = normalize(teacher)?;
+    let tn = normalize(&teacher.detach())?;
     let gs = sn.matmul(&sn.transpose(1, 2)?.contiguous()?)?; // [B, L, L]
     let gt = tn.matmul(&tn.transpose(1, 2)?.contiguous()?)?;
     let diff = (gs - gt)?.sqr()?; // [B, L, L]
     // Pairwise mask m_i * m_j over valid residues.
-    let m = residue_mask; // [B, L]
+    let m = residue_mask.to_dtype(diff.dtype())?; // [B, L]
     let pair_mask = m.unsqueeze(2)?.broadcast_mul(&m.unsqueeze(1)?)?; // [B, L, L]
-    let masked = diff.broadcast_mul(&pair_mask)?;
-    let denom = pair_mask.sum_all()?.to_scalar::<f32>()?.max(1.0) as f64;
-    masked.sum_all()?.affine(1.0 / denom, 0.0)
+    let masked = (diff * &pair_mask)?;
+    // Tensor-side denominator: no host sync, and an all-padding batch yields 0, not NaN.
+    let denom = pair_mask.sum_all()?.clamp(1.0, f64::INFINITY)?;
+    masked.sum_all()?.div(&denom)
 }
 
 fn batch_loss(
@@ -3175,6 +3189,10 @@ fn append_history(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "relational_distillation_tests.rs"]
+mod relational_distillation_tests;
 
 #[cfg(test)]
 mod tests {
