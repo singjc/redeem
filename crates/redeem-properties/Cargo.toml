@@ -9,9 +9,9 @@ license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
-redeem-core = { path = "../redeem-core" }
+redeem-core.workspace = true
 redeem-peptdeep = { path = "../redeem-peptdeep", default-features = false }
-redeem-foundation = { path = "../redeem-foundation" }
+redeem-foundation.workspace = true
 
 [features]
 default = ["legacy-peptdeep-models", "pretrained-download"]

@@ -9,24 +9,22 @@ license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
-redeem-core = { path = "../redeem-core" }
-redeem-nn = { path = "../redeem-nn" }
-redeem-foundation-featurizer = { path = "../redeem-foundation-featurizer" }
-anyhow = "1.0"
-csv = "1.1"
-log = "0.4.0"
-rayon = "1.5"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml = "0.9"
+redeem-core.workspace = true
+redeem-nn.workspace = true
+redeem-foundation-featurizer.workspace = true
+anyhow.workspace = true
+csv.workspace = true
+log.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
 
 [dependencies.candle-core]
-version = "0.8.4"
-default-features = false
+workspace = true
 
 [dependencies.candle-nn]
-version = "0.8.4"
-default-features = false
+workspace = true
 
 [dependencies.candle-onnx-export]
 package = "candle-onnx-export"
@@ -43,4 +41,4 @@ name = "foundation_export_onnx"
 required-features = ["onnx-export"]
 
 [dev-dependencies]
-env_logger = "0.11"
+env_logger.workspace = true
