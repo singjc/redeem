@@ -84,7 +84,7 @@ jobs:
         pip install maturin pytest numpy
 
     - name: Build & install Python bindings
-      working-directory: crates/redeem-properties-py
+      working-directory: redeem-properties-py
       run: |
         source ../.venv/bin/activate
         maturin develop --release
@@ -92,4 +92,4 @@ jobs:
     - name: Run Python tests
       run: |
         source .venv/bin/activate
-        python -m pytest crates/redeem-properties-py/tests/ -v
+        python -m pytest redeem-properties-py/tests/ -v

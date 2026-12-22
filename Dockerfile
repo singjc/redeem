@@ -57,7 +57,16 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=${CARGO_RELEASE_DEBUG}
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY redeem-classifiers ./redeem-classifiers
+COPY redeem-cli ./redeem-cli
+COPY redeem-core ./redeem-core
+COPY redeem-foundation ./redeem-foundation
+COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
+COPY redeem-io ./redeem-io
+COPY redeem-nn ./redeem-nn
+COPY redeem-peptdeep ./redeem-peptdeep
+COPY redeem-properties ./redeem-properties
+COPY redeem-properties-py ./redeem-properties-py
 COPY scripts ./scripts
 
 # Build the production CLI and the frozen production foundation identifier. Keep
@@ -70,7 +79,7 @@ RUN set -eux; \
     FOUNDATION_EXAMPLES="foundation_identify_stream"; \
     EXAMPLE_ARGS=""; \
     for example_name in ${FOUNDATION_EXAMPLES}; do \
-        test -f "crates/redeem-foundation/examples/${example_name}.rs"; \
+        test -f "redeem-foundation/examples/${example_name}.rs"; \
         EXAMPLE_ARGS="${EXAMPLE_ARGS} --example ${example_name}"; \
     done; \
     cargo build --release --locked -p redeem-foundation --features cuda ${EXAMPLE_ARGS}; \
@@ -129,7 +138,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 WORKDIR /work
 
-COPY crates/redeem-foundation/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
+COPY redeem-foundation/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
 
 ENV MAX_JOBS=${PYTHON_BUILD_THREADS}
 ENV CMAKE_BUILD_PARALLEL_LEVEL=${PYTHON_BUILD_THREADS}

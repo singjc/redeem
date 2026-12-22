@@ -29,14 +29,14 @@ jobs:
         run: pip install maturin
 
       - name: Build wheel
-        working-directory: crates/redeem-properties-py
+        working-directory: redeem-properties-py
         run: maturin build --release --interpreter python${{ matrix.python-version }} --out dist
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
-          path: crates/redeem-properties-py/dist/*.whl
+          path: redeem-properties-py/dist/*.whl
 
   build-sdist:
     name: Build source distribution
@@ -56,14 +56,14 @@ jobs:
         run: pip install maturin
 
       - name: Build sdist
-        working-directory: crates/redeem-properties-py
+        working-directory: redeem-properties-py
         run: maturin sdist --out dist
 
       - name: Upload sdist artifact
         uses: actions/upload-artifact@v4
         with:
           name: sdist
-          path: crates/redeem-properties-py/dist/*.tar.gz
+          path: redeem-properties-py/dist/*.tar.gz
 
   publish-to-pypi:
     name: Publish to PyPI
