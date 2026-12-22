@@ -100,7 +100,7 @@ jobs:
           dir="${BINARY_NAME}-${tag}-${{ matrix.target }}"
           mkdir -p "${dir}"
           cp "target/${{ matrix.target }}/release/${BINARY_NAME}" "${dir}/"
-          cp redeem-cli/README.md "${dir}/"
+          cp crates/redeem-cli/README.md "${dir}/"
           cp LICENSE "${dir}/"
           tar czf "${dir}.tar.gz" "${dir}"
           echo "ASSET=${dir}.tar.gz" >> "$GITHUB_ENV"
@@ -113,7 +113,7 @@ jobs:
           $dir = "${env:BINARY_NAME}-${tag}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $dir
           Copy-Item "target/${{ matrix.target }}/release/${env:BINARY_NAME}.exe" "$dir/"
-          Copy-Item "redeem-cli/README.md" "$dir/"
+          Copy-Item "crates/redeem-cli/README.md" "$dir/"
           Copy-Item "LICENSE" "$dir/"
           Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
           echo "ASSET=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append

@@ -3024,23 +3024,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "redeem-foundation-featurizer"
-version = "0.1.3"
+name = "redeem-core"
+version = "0.1.0"
 dependencies = [
- "candle-core 0.8.4",
+ "anyhow",
  "serde",
 ]
 
 [[package]]
-name = "redeem-openms-ffi"
+name = "redeem-foundation-featurizer"
 version = "0.1.3"
 dependencies = [
- "anyhow",
  "candle-core 0.8.4",
- "csv",
- "once_cell",
- "redeem-properties",
- "zip 2.4.2",
+ "redeem-core",
+ "serde",
 ]
 
 [[package]]
@@ -3059,6 +3056,7 @@ dependencies = [
  "log",
  "once_cell",
  "rayon",
+ "redeem-core",
  "redeem-foundation-featurizer",
  "regex",
  "reqwest",
@@ -3079,6 +3077,7 @@ dependencies = [
  "candle-core 0.8.4",
  "numpy",
  "pyo3",
+ "redeem-core",
  "redeem-properties",
 ]
 

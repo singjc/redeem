@@ -102,4 +102,4 @@ jobs:
     - name: Run Python tests
       run: |
         source .venv/bin/activate
-        python -m pytest redeem-properties-py/tests/ -v
+        python -m pytest crates/redeem-properties-py/tests/ -v

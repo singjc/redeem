@@ -14,17 +14,16 @@
 [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/)
 [![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://redeem-properties.readthedocs.io/)
 
-ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep learning models for peptide property prediction and machine learning classifiers for PSM rescoring. It is designed to be used as a library in other tools (e.g. [Sage](https://github.com/lazear/sage)).
+ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep learning models for peptide property prediction and machine learning classifiers for PSM rescoring.
 
 ## Crates
 
 | Crate | Description | Status | Docs |
 |-------|-------------|--------|------|
-| [`redeem-cli`](redeem-cli/) | Command-line interface for ReDeeM | [Releases](https://github.com/singjc/redeem/releases) | [README](redeem-cli/) |
-| [`redeem-classifiers`](redeem-classifiers/) | Semi-supervised PSM rescoring (GBDT, XGBoost, SVM) | *Not published* | [README](redeem-classifiers/) |
-| [`redeem-openms-ffi`](redeem-openms-ffi/) | Prebuilt C ABI bridge for OpenMS integration | [Releases](https://github.com/singjc/redeem/releases) | [README](redeem-openms-ffi/) |
-| [`redeem-properties`](redeem-properties/) | Peptide property prediction (RT, CCS, MS2) using candle | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](redeem-properties/) |
-| [`redeem-properties-py`](redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
+| [`redeem-cli`](crates/redeem-cli/) | Command-line interface for ReDeeM | [Releases](https://github.com/singjc/redeem/releases) | [README](crates/redeem-cli/) |
+| [`redeem-classifiers`](crates/redeem-classifiers/) | Semi-supervised PSM rescoring (GBDT, XGBoost, SVM) | *Not published* | [README](crates/redeem-classifiers/) |
+| [`redeem-properties`](crates/redeem-properties/) | Peptide property prediction (RT, CCS, MS2) using candle | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](crates/redeem-properties/) |
+| [`redeem-properties-py`](crates/redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](crates/redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
 
 ## Installation
 
@@ -49,22 +48,6 @@ For DataFrame output support:
 ```bash
 pip install "redeem_properties[pandas]"   # or [polars]
 ```
-
-### OpenMS FFI bundles
-
-Prebuilt `redeem-openms-ffi` static-library bundles are published as GitHub
-release assets for supported OpenMS target platforms. OpenMS consumes those
-artifacts automatically by platform when `WITH_REDEEM=ON`:
-
-```bash
-cmake -S /path/to/OpenMS -B build \
-  -DWITH_REDEEM=ON
-```
-
-You can pin a specific release with `-DREDEEM_FFI_VERSION=v0.1.0`, or override
-the download entirely with `-DREDEEM_FFI_LIBRARY=/path/to/libredeem_openms_ffi.a`.
-See [redeem-openms-ffi/README.md](redeem-openms-ffi/README.md) for bundle
-contents, workflow-dispatch testing, and manual packaging instructions.
 
 ## Quick Example
 
@@ -102,7 +85,7 @@ df = model.predict_df(
 4  SKEEET[+79.9663]SIDVAGKP       2   20    timsTOF  26.884516  535.355408      1.324961     785.35581        y                1        9   218.158798  967.449573
 ```
 
-See the [Python bindings README](redeem-properties-py/README.md) for full usage, including MS2 prediction, DataFrame output, and the unified `PropertyPrediction` helper.
+See the [Python bindings README](crates/redeem-properties-py/README.md) for full usage, including MS2 prediction, DataFrame output, and the unified `PropertyPrediction` helper.
 
 ### Rust
 

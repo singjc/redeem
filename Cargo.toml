@@ -1,27 +1,10 @@
 [workspace]
-members = [
-    "redeem-openms-ffi",
-    "redeem-classifiers",
-    "redeem-foundation-featurizer",
-    "redeem-cli",
-    "redeem-properties",
-    "redeem-properties-py",
-]
+members = ["crates/*"]
 
 resolver = "2"
-
-[patch.crates-io]
-redeem-properties = { path = "redeem-properties" }
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
-
-[profile.openms-ffi-release]
-inherits = "release"
-lto = false
-codegen-units = 16
-debug = false
-strip = "debuginfo"
