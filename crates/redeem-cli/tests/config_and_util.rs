@@ -83,7 +83,7 @@ fn score_config_default_values() {
     assert!(cfg.train_fdr > 0.0);
     assert!(cfg.max_iterations > 0);
     assert!(!cfg.deduplicate);
-    assert!(!cfg.scale_features);
+    assert!(cfg.scale_features);
     assert!(!cfg.normalize_scores);
 }
 

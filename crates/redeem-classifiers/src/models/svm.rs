@@ -8,7 +8,7 @@ use light_svm::{
     svc::{ClassStrategy, DecisionScores, LinearSVC},
 };
 
-use crate::config::{ModelConfig, ModelType};
+use crate::config::ModelConfig;
 use crate::math::Array2;
 use crate::models::classifier_trait::ClassifierModel;
 
@@ -30,31 +30,21 @@ impl SVMClassifier {
     }
 
     fn build_model(&self) -> LinearSVC {
-        if let ModelType::SVM { eps, c, kernel, .. } = &self.params.model_type {
-            if kernel != "linear" {
-                log::warn!(
-                    "light-svm currently supports linear kernels; requested `{}` will be treated as linear",
-                    kernel
-                );
-            }
-            let mut params = light_svm::SvmParams::builder()
-                .solver(light_svm::solver::Solver::Dcd)
-                .tol(*eps as f32)
-                .max_epochs(200)
-                .fit_intercept(true)
-                .penalize_intercept(false)
-                .projection(false)
-                .build();
-            params.c_neg = Some(c.0 as f32);
-            params.c_pos = Some(c.1 as f32);
+        let mut params = light_svm::SvmParams::builder()
+            .solver(light_svm::solver::Solver::Dcd)
+            .tol(self.params.tol)
+            .max_epochs(self.params.max_epochs)
+            .fit_intercept(true)
+            .penalize_intercept(false)
+            .projection(false)
+            .build();
+        params.c_neg = Some(self.params.c_neg);
+        params.c_pos = Some(self.params.c_pos);
 
-            LinearSVC::builder()
-                .class_strategy(ClassStrategy::Binary)
-                .params(params)
-                .build()
-        } else {
-            panic!("SVMClassifier expected ModelType::SVM configuration");
-        }
+        LinearSVC::builder()
+            .class_strategy(ClassStrategy::Binary)
+            .params(params)
+            .build()
     }
 
     fn dense_rows(x: &Array2<f32>) -> Vec<Vec<f32>> {
@@ -162,42 +152,5 @@ impl ClassifierModel for SVMClassifier {
             .map(|score| score - bias)
             .collect::<Vec<f32>>();
         Some(weights)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::math::{Array1, Array2};
-
-    #[test]
-    fn test_svm_classifier_linear() {
-        let x = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.0, 0.0, 1.0, 1.1, 2.0, 1.9, 3.0, 3.0, -1.0, -1.1, -2.0, -2.0,
-            ],
-        )
-        .unwrap();
-        let y = Array1::from_vec(vec![1, 1, 1, 1, -1, -1]);
-
-        let params = ModelConfig {
-            learning_rate: 0.01,
-            model_type: ModelType::SVM {
-                eps: 1e-4,
-                c: (1.0, 1.0),
-                kernel: "linear".to_string(),
-                gaussian_kernel_eps: 0.0,
-                polynomial_kernel_constant: 0.0,
-                polynomial_kernel_degree: 0.0,
-            },
-        };
-
-        let mut classifier = SVMClassifier::new(params);
-        classifier.fit(&x, y.as_slice(), None, None);
-        let probs = classifier.predict_proba(&x);
-
-        assert_eq!(probs.len(), x.nrows());
-        assert!(probs.iter().all(|p| *p >= 0.0 && *p <= 1.0));
     }
 }

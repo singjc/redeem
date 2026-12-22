@@ -14,6 +14,7 @@ redeem-nn = { path = "../redeem-nn" }
 redeem-peptdeep = { path = "../redeem-peptdeep" }
 redeem-foundation = { path = "../redeem-foundation" }
 redeem-classifiers = { path = "../redeem-classifiers" }
+redeem-io = { path = "../redeem-io" }
 env_logger = "0.11.8"
 log = "0.4"
 clap = { version="4.0", features = ["cargo", "unicode"] }
@@ -40,8 +41,6 @@ features = []
 [features]
 default = []
 cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-peptdeep/cuda", "redeem-foundation/cuda"]
-svm = ["redeem-classifiers/svm"]
-xgboost = ["redeem-classifiers/xgboost"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -30,7 +30,7 @@ jobs:
         run: pip install maturin
 
       - name: Build Python extension
-        working-directory: redeem-properties-py
+        working-directory: crates/redeem-properties-py
         run: maturin develop --release --features pretrained
 
       - name: Install Sphinx dependencies

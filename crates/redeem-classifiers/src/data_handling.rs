@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 
-use crate::error::ExperimentError;
 use crate::math::{Array1, Array2};
 use crate::stats::tdc;
+use anyhow::{bail, Result};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,16 +58,15 @@ pub struct Experiment {
 }
 
 impl Experiment {
-    pub fn new(
-        x: Array2<f32>,
-        y: Array1<i32>,
-        psm_metadata: PsmMetadata,
-    ) -> Result<Self, ExperimentError> {
+    pub fn new(x: Array2<f32>, y: Array1<i32>, psm_metadata: PsmMetadata) -> Result<Self> {
         let n_samples = x.nrows();
 
         // Validate dimensions
         if y.len() != n_samples {
-            return Err(ExperimentError::DimensionMismatch(n_samples, y.len()));
+            bail!(
+                "feature rows ({n_samples}) do not match labels ({})",
+                y.len()
+            );
         }
 
         // Check classes
@@ -75,9 +74,9 @@ impl Experiment {
         let has_decoy = y.iter().any(|&label| label == -1);
 
         match (has_target, has_decoy) {
-            (false, false) => return Err(ExperimentError::SingleClass(true)), // Arbitrary
-            (true, false) => return Err(ExperimentError::SingleClass(true)),
-            (false, true) => return Err(ExperimentError::SingleClass(false)),
+            (false, false) | (true, false) | (false, true) => {
+                bail!("experiment must contain both target (+1) and decoy (-1) labels")
+            }
             (true, true) => (), // Continue
         }
 
@@ -121,9 +120,14 @@ impl Experiment {
     /// An Array1<i32> where 1 indicates a positive example, -1 indicates a negative example,
     /// and 0 removes the PSM from training. Typically, 0 is reserved for targets below
     /// the specified FDR threshold.
-    pub fn update_labels(&self, scores: &Array1<f32>, eval_fdr: f32, desc: bool) -> Array1<i32> {
+    pub fn update_labels(
+        &self,
+        scores: &Array1<f32>,
+        eval_fdr: f32,
+        desc: bool,
+    ) -> Result<Array1<i32>> {
         let targets = self.y.mapv(|&v| v == 1);
-        let qvals = tdc(scores, &targets, desc);
+        let qvals = tdc(scores, &targets, desc)?;
 
         let greater_than_fdr = qvals.mapv(|&v| v > eval_fdr);
         let unlabeled = (&greater_than_fdr) & (&targets);
@@ -137,7 +141,7 @@ impl Experiment {
             }
         }
 
-        new_labels
+        Ok(new_labels)
     }
 
     /// Update the "rank" feature column based on new classifier scores.

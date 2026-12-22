@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use redeem_classifiers::config::ModelConfig;
 use redeem_classifiers::data_handling::{PsmMetadata, RankGrouping};
-use redeem_classifiers::io::read_pin_tsv;
 use redeem_classifiers::math::Array1;
 use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
 use redeem_classifiers::stats::tdc;
+use redeem_io::pin::read_pin_tsv;
 
 /// Parameters for running the semi-supervised scorer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,8 +20,9 @@ use redeem_classifiers::stats::tdc;
 pub struct ScoreConfig {
     pub model: ModelConfig,
     pub train_fdr: f32,
-    pub xeval_num_iter: usize,
+    pub folds: usize,
     pub max_iterations: usize,
+    pub seed: u64,
     pub class_pct: Option<(f64, f64)>,
     pub scale_features: bool,
     pub normalize_scores: bool,
@@ -34,10 +35,11 @@ impl Default for ScoreConfig {
         Self {
             model: ModelConfig::default(),
             train_fdr: 0.01,
-            xeval_num_iter: 5,
+            folds: 5,
             max_iterations: 10,
+            seed: 0,
             class_pct: None,
-            scale_features: false,
+            scale_features: true,
             normalize_scores: false,
             rank_grouping: RankGrouping::Percolator,
             deduplicate: false,
@@ -75,43 +77,54 @@ pub fn score_pin_with_config<P: AsRef<Path>>(pin_path: P, config_path: P) -> Res
 /// Run the semi-supervised scorer using a Percolator .pin TSV input.
 pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<ScoreResult> {
     let pin_data = read_pin_tsv(pin_path)?;
-    let targets = pin_data.y.mapv(|&v| v == 1);
-    let labels = pin_data.y.clone();
+    let targets = Array1::from_vec(pin_data.labels.iter().map(|&v| v == 1).collect());
+    let labels = Array1::from_vec(pin_data.labels.clone());
+    let metadata = PsmMetadata {
+        spec_id: pin_data.spec_ids,
+        file_id: pin_data.file_ids,
+        feature_names: pin_data.feature_names,
+        scan_nr: Some(pin_data.scan_nrs),
+        exp_mass: Some(pin_data.exp_masses),
+    };
+    let x = redeem_classifiers::math::Array2::from_shape_vec(
+        (labels.len(), pin_data.n_features),
+        pin_data.features,
+    )?;
     let mut learner = SemiSupervisedLearner::new(
-        config.model.model_type.clone(),
-        config.model.learning_rate,
+        config.model.clone(),
         config.train_fdr,
-        config.xeval_num_iter,
+        config.folds,
         config.max_iterations,
         config.class_pct,
         config.scale_features,
         config.normalize_scores,
         config.rank_grouping,
+        config.seed,
     );
 
-    let (predictions, ranks) = learner.fit(pin_data.x, pin_data.y, pin_data.metadata.clone())?;
+    let (predictions, ranks) = learner.fit(x, labels.clone(), metadata.clone())?;
     let default_direction = learner.feature_weights().map(|weights| weights.to_vec());
 
     let (predictions, ranks, targets, labels, metadata, row_mapping) = if config.deduplicate {
-        let keep = dedup_keep_mask(&pin_data.metadata, &predictions, config.rank_grouping);
+        let keep = dedup_keep_mask(&metadata, &predictions, config.rank_grouping);
         let mapping = build_row_mapping(&keep);
         (
             filter_array1(&predictions, &keep),
             filter_array1(&ranks, &keep),
             filter_array1(&targets, &keep),
             filter_array1(&labels, &keep),
-            pin_data.metadata.filter_by_indices(&keep_indices(&keep)),
+            metadata.filter_by_indices(&keep_indices(&keep)),
             Some(mapping),
         )
     } else {
-        (predictions, ranks, targets, labels, pin_data.metadata, None)
+        (predictions, ranks, targets, labels, metadata, None)
     };
 
     let qvalues = tdc(&predictions, &targets, true);
 
     Ok(ScoreResult {
         predictions,
-        qvalues,
+        qvalues: qvalues?,
         ranks,
         metadata,
         default_direction,
