@@ -5,7 +5,7 @@
 //! delegates to implementations of the `models::ClassifierModel` trait and
 //! centralizes preprocessing flags (scaling / score normalization) so the
 //! examples can pass flags through the CLI.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -198,7 +198,7 @@ impl SemiSupervisedLearner {
             return vec![Vec::new()];
         }
         let n_folds = requested_folds.max(2).min(n_samples);
-        let mut spectra: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+        let mut spectra: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
         for (idx, (file_id, spec_id)) in experiment
             .psm_metadata
             .file_id
