@@ -6,8 +6,8 @@
 
 use super::acquisition_context::pride_accession;
 use super::auxiliary_supervision::{
-    chemistry_summary_targets, conformation_proxy_targets_v0520, masked_bce_with_logits,
-    masked_mse, pair_interaction_targets,
+    chemistry_summary_targets, conformation_proxy_targets, masked_bce_with_logits, masked_mse,
+    pair_interaction_targets,
 };
 use super::causal::{
     foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy,
@@ -1843,11 +1843,8 @@ fn mobility_consensus_batch_loss(
             .ok_or_else(|| {
                 anyhow::anyhow!("conformation auxiliary requested without enabled mobility head")
             })?;
-        let target = conformation_proxy_targets_v0520(
-            &owned,
-            model.config().peptide.max_sequence_len,
-            device,
-        )?;
+        let target =
+            conformation_proxy_targets(&owned, model.config().peptide.max_sequence_len, device)?;
         let mask = Tensor::ones(target.dims().to_vec(), candle_core::DType::F32, device)?;
         let loss = masked_mse(proxy, &target, &mask)?;
         let weighted = loss.affine(conformation_proxy_weight, 0.0)?;
@@ -2080,7 +2077,7 @@ fn batch_loss(
                     "conformation auxiliary enabled without the native mobility specialist"
                 )
             })?;
-            let target = conformation_proxy_targets_v0520(records, sequence_len, device)?;
+            let target = conformation_proxy_targets(records, sequence_len, device)?;
             let mask = Tensor::ones(target.dims().to_vec(), candle_core::DType::F32, device)?;
             let loss = masked_mse(prediction, &target, &mask)?;
             let weighted = loss.affine(config.conformation_proxy_weight, 0.0)?;

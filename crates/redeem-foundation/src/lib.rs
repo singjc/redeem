@@ -68,7 +68,7 @@ pub use chemistry::{
 
 pub use config::{
     FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138, FOUNDATION_V3_FIXTURE_SHAPE,
+    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA, FOUNDATION_V3_FIXTURE_SHAPE,
 };
 
 pub use collate::{
@@ -149,10 +149,9 @@ pub use featurize::{
 
 pub use fragment_likelihood::{
     foundation_fragment_likelihood_score, FoundationFragmentLikelihoodScore,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE_V0230,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE_V0230,
+    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE,
+    FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM,
+    FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
 };
 
 pub use fragment_relation::{
@@ -160,48 +159,39 @@ pub use fragment_relation::{
     foundation_fragment_relation_legacy_log_prior,
     foundation_fragment_relation_validate_mass_geometry, FoundationFragmentCleavageGeometry,
     FoundationFragmentRelationBatch, FoundationFragmentRelationFeatureRows,
-    PeptideSpectrumFragmentRelationEnergy, FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA_V0240,
-    FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE_V0240,
-    FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN_V0240,
-    FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS_V0240,
-    FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY_V0240,
-    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240, FOUNDATION_FRAGMENT_RELATION_HIDDEN_V0240,
-    FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET_V0240,
-    FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS_V0240, FOUNDATION_FRAGMENT_RELATION_OBJECTIVE_V0240,
-    FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE_V0240, FOUNDATION_FRAGMENT_RELATION_POOLED_V0240,
-    FOUNDATION_FRAGMENT_RELATION_PPM_V0240,
+    PeptideSpectrumFragmentRelationEnergy, FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA,
+    FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE, FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN,
+    FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS, FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY,
+    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM, FOUNDATION_FRAGMENT_RELATION_HIDDEN,
+    FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET, FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS,
+    FOUNDATION_FRAGMENT_RELATION_OBJECTIVE, FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE,
+    FOUNDATION_FRAGMENT_RELATION_POOLED, FOUNDATION_FRAGMENT_RELATION_PPM,
 };
 
 pub use identifier_api::{
-    FoundationPracticalIdentifierCatalogCandidateV0752, FoundationPracticalIdentifierCatalogV0752,
-    FoundationPracticalIdentifierModificationSiteV0752,
-    FoundationPracticalIdentifierModificationV0752, FoundationPracticalIdentifierPeakV0752,
-    FoundationPracticalIdentifierRequestV0752, FoundationPracticalIdentifierResponseV0752,
-    FoundationPracticalIdentifierResultHitV0752, FoundationPracticalIdentifierServiceV0752,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA_V0752,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION_V0752,
-    FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K_V0752,
+    FoundationPracticalIdentifierCatalog, FoundationPracticalIdentifierCatalogCandidate,
+    FoundationPracticalIdentifierModification, FoundationPracticalIdentifierModificationSite,
+    FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
+    FoundationPracticalIdentifierResponse, FoundationPracticalIdentifierResultHit,
+    FoundationPracticalIdentifierService, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
+    FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION, FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K,
 };
 
 pub use identifier_batch::{
-    materialize_catalog_v0760, FoundationPracticalIdentifierBatchRequestV0760,
-    FoundationPracticalIdentifierBatchResponseV0760,
-    FoundationPracticalIdentifierBatchServiceV0760,
-    FoundationPracticalIdentifierSearchSpaceEntryV0760,
-    FoundationPracticalIdentifierSearchSpaceV0760,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA_V0760,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA_V0760,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION_V0760,
-    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA_V0760,
+    FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierBatchResponse,
+    FoundationPracticalIdentifierBatchService, FoundationPracticalIdentifierSearchSpace,
+    FoundationPracticalIdentifierSearchSpaceEntry,
+    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA,
+    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION,
+    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
 };
 
 pub use identifier_core::{
-    FoundationPracticalIdentifierBuildTimingsV0751, FoundationPracticalIdentifierCandidateV0751,
-    FoundationPracticalIdentifierHitV0751, FoundationPracticalIdentifierV0751,
-    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE_V0751,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY_V0751,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751,
-    FOUNDATION_PRACTICAL_IDENTIFIER_SCORE_V0751, FOUNDATION_PRACTICAL_IDENTIFIER_VERSION_V0751,
+    FoundationPracticalIdentifier, FoundationPracticalIdentifierBuildTimings,
+    FoundationPracticalIdentifierCandidate, FoundationPracticalIdentifierHit,
+    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
+    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
+    FOUNDATION_PRACTICAL_IDENTIFIER_VERSION,
 };
 
 pub use loss::{
@@ -262,13 +252,13 @@ pub use split::{
 
 // Stable production names; historical schema and provenance values remain unchanged.
 pub use identifier_api::{
-    FoundationPracticalIdentifierCatalogV0752 as FoundationIdentifierCatalog,
-    FoundationPracticalIdentifierRequestV0752 as FoundationIdentifierRequest,
-    FoundationPracticalIdentifierResponseV0752 as FoundationIdentifierResponse,
-    FoundationPracticalIdentifierServiceV0752 as FoundationIdentifierService,
+    FoundationPracticalIdentifierCatalog as FoundationIdentifierCatalog,
+    FoundationPracticalIdentifierRequest as FoundationIdentifierRequest,
+    FoundationPracticalIdentifierResponse as FoundationIdentifierResponse,
+    FoundationPracticalIdentifierService as FoundationIdentifierService,
 };
 pub use identifier_batch::{
-    FoundationPracticalIdentifierBatchRequestV0760 as FoundationIdentifierBatchRequest,
-    FoundationPracticalIdentifierBatchResponseV0760 as FoundationIdentifierBatchResponse,
-    FoundationPracticalIdentifierBatchServiceV0760 as FoundationIdentifierBatchService,
+    FoundationPracticalIdentifierBatchRequest as FoundationIdentifierBatchRequest,
+    FoundationPracticalIdentifierBatchResponse as FoundationIdentifierBatchResponse,
+    FoundationPracticalIdentifierBatchService as FoundationIdentifierBatchService,
 };

@@ -200,7 +200,7 @@ impl Default for FoundationModelConfig {
         peptide.transformer_layers = 8;
         peptide.dropout = 0.05;
         peptide.contrastive_dim = 128;
-        peptide.ms2_output_activation = FoundationMs2OutputActivation::SoftplusV0138;
+        peptide.ms2_output_activation = FoundationMs2OutputActivation::Softplus;
         peptide.ccs_context_mode = FoundationCcsContextMode::NeutralMassCharge;
         peptide.ccs_physics_baseline = None;
 

@@ -228,7 +228,7 @@ impl Default for FoundationMs2LossConfig {
 impl FoundationMs2LossConfig {
     /// Controlled v0.13.7 first hypothesis: preserve raw calibrated MSE and add
     /// a shape term whose initial contribution is of comparable order.
-    pub fn spectral_shape_v0137() -> Self {
+    pub fn spectral_shape() -> Self {
         Self {
             pointwise_weight: 1.0,
             cosine_weight: 0.25,
@@ -621,7 +621,7 @@ mod tests {
             &prediction,
             &target,
             &mask,
-            FoundationMs2LossConfig::spectral_shape_v0137(),
+            FoundationMs2LossConfig::spectral_shape(),
         )
         .unwrap();
         let cosine = losses.cosine.to_scalar::<f32>().unwrap();
@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn v0137_default_preserves_raw_pointwise_calibration() {
-        let config = FoundationMs2LossConfig::spectral_shape_v0137();
+        let config = FoundationMs2LossConfig::spectral_shape();
         assert_eq!(config.pointwise_weight, 1.0);
         assert_eq!(config.cosine_weight, 0.25);
         assert_eq!(config.pearson_weight, 0.25);

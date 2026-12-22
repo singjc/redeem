@@ -4,7 +4,7 @@ use super::ccs_physics::FOUNDATION_CCS_PHYSICS_FEATURE_COUNT;
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{
     FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
+    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA,
 };
 use super::featurize::FoundationBatch;
 use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
@@ -571,15 +571,15 @@ pub fn apply_ms2_output_activation(
 ) -> Result<Tensor> {
     match activation {
         FoundationMs2OutputActivation::Relu => logits.relu(),
-        FoundationMs2OutputActivation::SoftplusV0138 => {
+        FoundationMs2OutputActivation::Softplus => {
             let positive = logits.relu()?;
             let tail = logits
                 .abs()?
-                .affine(-FOUNDATION_MS2_SOFTPLUS_BETA_V0138, 0.0)?
+                .affine(-FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?
                 .exp()?;
             let tail = (tail + 1.0)?
                 .log()?
-                .affine(1.0 / FOUNDATION_MS2_SOFTPLUS_BETA_V0138, 0.0)?;
+                .affine(1.0 / FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?;
             (&positive + &tail)
         }
     }

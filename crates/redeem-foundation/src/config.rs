@@ -16,7 +16,8 @@ pub enum FoundationMs2OutputActivation {
     #[default]
     Relu,
     /// v0.13.8 smooth positive rescue: Softplus with fixed beta=5.
-    SoftplusV0138,
+    #[serde(rename = "softplus-v0138")]
+    Softplus,
 }
 
 impl FoundationMs2OutputActivation {
@@ -24,7 +25,7 @@ impl FoundationMs2OutputActivation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Relu => "relu",
-            Self::SoftplusV0138 => "softplus-v0138",
+            Self::Softplus => "softplus-v0138",
         }
     }
 }
@@ -35,7 +36,7 @@ impl std::str::FromStr for FoundationMs2OutputActivation {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "relu" => Ok(Self::Relu),
-            "softplus-v0138" | "softplus" => Ok(Self::SoftplusV0138),
+            "softplus-v0138" | "softplus" => Ok(Self::Softplus),
             other => Err(format!(
                 "unsupported foundation MS2 output activation {other:?}; expected relu or softplus-v0138"
             )),
@@ -44,7 +45,7 @@ impl std::str::FromStr for FoundationMs2OutputActivation {
 }
 
 /// Fixed Softplus beta used by the v0.13.8 controlled activation rescue.
-pub const FOUNDATION_MS2_SOFTPLUS_BETA_V0138: f64 = 5.0;
+pub const FOUNDATION_MS2_SOFTPLUS_BETA: f64 = 5.0;
 
 /// Canonical compact-v3 fixture shape: sequence length, atoms per residue, atom features.
 pub const FOUNDATION_V3_FIXTURE_SHAPE: [usize; 3] = [64, 24, 12];

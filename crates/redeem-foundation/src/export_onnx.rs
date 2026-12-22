@@ -917,8 +917,8 @@ pub fn build_foundation_ms2_specialist_head_graph(
         FoundationMs2OutputActivation::Relu => {
             ops::relu(&mut graph, intensity_logits, "intensity")?
         }
-        FoundationMs2OutputActivation::SoftplusV0138 => {
-            add_stable_softplus_v0138(&mut graph, "ms2", "intensity_logits", "intensity")?;
+        FoundationMs2OutputActivation::Softplus => {
+            add_stable_softplus(&mut graph, "ms2", "intensity_logits", "intensity")?;
             Value::new(
                 "intensity",
                 TensorElementType::Float32,
@@ -3769,8 +3769,8 @@ pub fn build_foundation_ms2_composed_graph(
     );
     let base = match metadata.model.peptide.ms2_output_activation {
         FoundationMs2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
-        FoundationMs2OutputActivation::SoftplusV0138 => {
-            add_stable_softplus_v0138(&mut graph, "base", "base_logits", "base_output")?;
+        FoundationMs2OutputActivation::Softplus => {
+            add_stable_softplus(&mut graph, "base", "base_logits", "base_output")?;
             Value::new(
                 "base_output",
                 TensorElementType::Float32,
@@ -7457,7 +7457,7 @@ fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize], values: &[
 
 /// Emit the numerically stable v0138 Softplus used natively:
 /// `relu(x) + log(1 + exp(-beta * |x|)) / beta`, so large logits cannot overflow `exp`.
-fn add_stable_softplus_v0138(
+fn add_stable_softplus(
     graph: &mut OnnxGraph,
     prefix: &str,
     input: &str,
@@ -9207,7 +9207,7 @@ mod tests {
     #[test]
     fn stable_softplus_lowering_avoids_unbounded_exp() {
         let mut graph = OnnxGraph::new("softplus");
-        add_stable_softplus_v0138(&mut graph, "t", "x", "y").unwrap();
+        add_stable_softplus(&mut graph, "t", "x", "y").unwrap();
         let ops: Vec<_> = graph.nodes().iter().map(|n| n.op_type.as_str()).collect();
         assert_eq!(
             ops,

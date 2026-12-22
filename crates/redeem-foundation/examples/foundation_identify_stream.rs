@@ -1,10 +1,9 @@
 use anyhow::{bail, Context, Result};
 use redeem_foundation::{
-    FoundationPracticalIdentifierBatchRequestV0760, FoundationPracticalIdentifierCatalogV0752,
-    FoundationPracticalIdentifierPeakV0752, FoundationPracticalIdentifierRequestV0752,
-    FoundationPracticalIdentifierSearchSpaceV0760, FoundationPracticalIdentifierServiceV0752,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA_V0752,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751,
+    FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierCatalog,
+    FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
+    FoundationPracticalIdentifierSearchSpace, FoundationPracticalIdentifierService,
+    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +13,8 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const V0770_VERSION: &str = "v0.77.0-practical-identifier-stream";
-const V0770_RUNTIME: &str = "grouped_spectra_tsv_stream_to_frozen_v0752_service";
+const STREAM_VERSION: &str = "v0.77.0-practical-identifier-stream";
+const STREAM_RUNTIME: &str = "grouped_spectra_tsv_stream_to_frozen_v0752_service";
 const FIXTURE_SEARCH_SPACE: &str =
     include_str!("../tests/fixtures/foundation_identifier_v0760/search_space.yaml");
 const FIXTURE_BATCH: &str =
@@ -52,7 +51,7 @@ struct PendingRequest {
     observed_precursor_mz: f64,
     observed_charge: i32,
     top_k: usize,
-    peaks: Vec<FoundationPracticalIdentifierPeakV0752>,
+    peaks: Vec<FoundationPracticalIdentifierPeak>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +139,7 @@ fn ensure_output_parent(path: &Path) -> Result<()> {
 }
 
 fn write_batch_tsv<W: Write>(
-    batch: &FoundationPracticalIdentifierBatchRequestV0760,
+    batch: &FoundationPracticalIdentifierBatchRequest,
     writer: W,
 ) -> Result<()> {
     if batch.requests.is_empty() {
@@ -188,12 +187,12 @@ fn write_batch_tsv<W: Write>(
 }
 
 fn finish_request<W: Write>(
-    service: &FoundationPracticalIdentifierServiceV0752,
+    service: &FoundationPracticalIdentifierService,
     hits: &mut csv::Writer<W>,
     request: PendingRequest,
 ) -> Result<(usize, usize)> {
-    let response = service.identify(&FoundationPracticalIdentifierRequestV0752 {
-        schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA_V0752.to_string(),
+    let response = service.identify(&FoundationPracticalIdentifierRequest {
+        schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
         query_id: request.query_id,
         observed_precursor_mz: request.observed_precursor_mz,
         observed_charge: request.observed_charge,
@@ -216,7 +215,7 @@ fn finish_request<W: Write>(
 }
 
 fn identify_stream<R: Read, W: Write>(
-    service: &FoundationPracticalIdentifierServiceV0752,
+    service: &FoundationPracticalIdentifierService,
     input: R,
     output: W,
 ) -> Result<StreamCounts> {
@@ -307,7 +306,7 @@ fn identify_stream<R: Read, W: Write>(
                 row.query_id
             );
         }
-        current.peaks.push(FoundationPracticalIdentifierPeakV0752 {
+        current.peaks.push(FoundationPracticalIdentifierPeak {
             mz: row.peak_mz,
             intensity: row.intensity,
         });
@@ -333,7 +332,7 @@ fn run_batch_to_tsv(batch_path: &Path, output_spectra: &Path) -> Result<()> {
     ensure_output_parent(output_spectra)?;
     let batch_yaml = fs::read_to_string(batch_path)
         .with_context(|| format!("failed to read batch {}", batch_path.display()))?;
-    let batch = FoundationPracticalIdentifierBatchRequestV0760::from_yaml_str(&batch_yaml)?;
+    let batch = FoundationPracticalIdentifierBatchRequest::from_yaml_str(&batch_yaml)?;
     let file = File::create(output_spectra)
         .with_context(|| format!("failed to create spectra TSV {}", output_spectra.display()))?;
     write_batch_tsv(&batch, file)?;
@@ -342,8 +341,8 @@ fn run_batch_to_tsv(batch_path: &Path, output_spectra: &Path) -> Result<()> {
         .iter()
         .map(|request| request.peaks.len())
         .sum();
-    println!("v0770_version={V0770_VERSION}");
-    println!("runtime={V0770_RUNTIME}");
+    println!("v0770_version={STREAM_VERSION}");
+    println!("runtime={STREAM_RUNTIME}");
     println!("request_count={}", batch.requests.len());
     println!("peak_rows={peak_rows}");
     println!("protected_data_required=NO");
@@ -369,8 +368,8 @@ fn run_identify_stream(
     ensure_output_parent(output_summary)?;
     let catalog_yaml = fs::read_to_string(catalog_path)
         .with_context(|| format!("failed to read catalog {}", catalog_path.display()))?;
-    let catalog = FoundationPracticalIdentifierCatalogV0752::from_yaml_str(&catalog_yaml)?;
-    let service = FoundationPracticalIdentifierServiceV0752::new(catalog)?;
+    let catalog = FoundationPracticalIdentifierCatalog::from_yaml_str(&catalog_yaml)?;
+    let service = FoundationPracticalIdentifierService::new(catalog)?;
     let input = File::open(spectra_path)
         .with_context(|| format!("failed to open spectra TSV {}", spectra_path.display()))?;
     let output = File::create(output_hits)
@@ -396,7 +395,7 @@ fn run_identify_stream(
                 "target_forcing\tNO\n",
                 "protected_data_required\tNO\n"
             ),
-            V0770_RUNTIME,
+            STREAM_RUNTIME,
             service.catalog_fingerprint(),
             service.catalog_size(),
             counts.requests,
@@ -404,11 +403,11 @@ fn run_identify_stream(
             counts.candidates_scored,
             counts.returned_hits,
             elapsed,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751,
+            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
         ),
     )?;
-    println!("v0770_version={V0770_VERSION}");
-    println!("runtime={V0770_RUNTIME}");
+    println!("v0770_version={STREAM_VERSION}");
+    println!("runtime={STREAM_RUNTIME}");
     println!("catalog_fingerprint={}", service.catalog_fingerprint());
     println!("catalog_size={}", service.catalog_size());
     println!("request_count={}", counts.requests);
@@ -416,7 +415,7 @@ fn run_identify_stream(
     println!("total_candidates_scored={}", counts.candidates_scored);
     println!("total_returned_hits={}", counts.returned_hits);
     println!("elapsed_seconds={elapsed:.6}");
-    println!("candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751}");
+    println!("candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
     println!("target_forcing=NO");
     println!("protected_data_required=NO");
     println!("output_hits={}", output_hits.display());
@@ -426,10 +425,10 @@ fn run_identify_stream(
 
 fn self_test() -> Result<()> {
     let search_space =
-        FoundationPracticalIdentifierSearchSpaceV0760::from_yaml_str(FIXTURE_SEARCH_SPACE)?;
+        FoundationPracticalIdentifierSearchSpace::from_yaml_str(FIXTURE_SEARCH_SPACE)?;
     let catalog = search_space.materialize_catalog()?;
-    let service = FoundationPracticalIdentifierServiceV0752::new(catalog)?;
-    let batch = FoundationPracticalIdentifierBatchRequestV0760::from_yaml_str(FIXTURE_BATCH)?;
+    let service = FoundationPracticalIdentifierService::new(catalog)?;
+    let batch = FoundationPracticalIdentifierBatchRequest::from_yaml_str(FIXTURE_BATCH)?;
     let mut spectra = Vec::new();
     write_batch_tsv(&batch, &mut spectra)?;
     let mut hits = Vec::new();
@@ -451,12 +450,12 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[1] == "--self-test" {
         self_test()?;
         println!("v0770_practical_identifier_stream_self_test=PASS");
-        println!("v0770_candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751}");
+        println!("v0770_candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
         println!("v0770_protected_data_required=NO");
         return Ok(());
     }
     if args.len() == 2 && args[1] == "--version" {
-        println!("{V0770_VERSION}");
+        println!("{STREAM_VERSION}");
         return Ok(());
     }
     if args.len() == 2 && args[1] == "--help" {

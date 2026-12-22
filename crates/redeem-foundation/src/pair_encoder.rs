@@ -2280,7 +2280,7 @@ mod tests {
         let device = Device::Cpu;
         let mut config = smoke_config();
         config.ms2_output_activation =
-            super::super::config::FoundationMs2OutputActivation::SoftplusV0138;
+            super::super::config::FoundationMs2OutputActivation::Softplus;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(&[Peptidoform::unmodified("PEPTIDE")], &device)?;
         let context = PrecursorContextBatch::unknown(1, &device)?;
@@ -2321,7 +2321,7 @@ mod tests {
         let device = Device::Cpu;
         let mut config = smoke_config();
         config.ms2_output_activation =
-            super::super::config::FoundationMs2OutputActivation::SoftplusV0138;
+            super::super::config::FoundationMs2OutputActivation::Softplus;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(
             &[

@@ -22,52 +22,52 @@ use redeem_core::mass::{peptidoform_neutral_mass, residue_mass, PROTON_MASS_DA, 
 use std::collections::HashSet;
 
 /// Stable architecture identifier for the bounded v0.24 experiment.
-pub const FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE_V0240: &str =
+pub const FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE: &str =
     "same_spectrum_hard_negative_cleavage_peak_relational_residual_energy";
 /// Frozen v0.24 training objective.
-pub const FOUNDATION_FRAGMENT_RELATION_OBJECTIVE_V0240: &str =
+pub const FOUNDATION_FRAGMENT_RELATION_OBJECTIVE: &str =
     "positive_first_32way_listwise_fixed_negative_log_legacy_rank_prior_plus_fragment_peak_relation_residual";
 /// Four unambiguous core forward-MS2 channels: b1, b2, y1, y2.
-pub const FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS_V0240: usize = 4;
+pub const FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS: usize = 4;
 /// Fixed ppm tolerance inherited from v0.23.
-pub const FOUNDATION_FRAGMENT_RELATION_PPM_V0240: f64 = 20.0;
+pub const FOUNDATION_FRAGMENT_RELATION_PPM: f64 = 20.0;
 /// Fixed absolute tolerance floor inherited from v0.23.
-pub const FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA_V0240: f64 = 0.02;
+pub const FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA: f64 = 0.02;
 /// Peak cap retained from the inverse/forward spectrum representation.
-pub const FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS_V0240: usize = 256;
+pub const FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS: usize = 256;
 /// Number of local residue classes (20 canonical + unknown).
-pub const FOUNDATION_FRAGMENT_RELATION_RESIDUE_CLASSES_V0240: usize = 21;
+pub const FOUNDATION_FRAGMENT_RELATION_RESIDUE_CLASSES: usize = 21;
 /// Explicit CPU-side relation feature width.
-pub const FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240: usize = 77;
+pub const FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM: usize = 77;
 /// First relation MLP width.
-pub const FOUNDATION_FRAGMENT_RELATION_HIDDEN_V0240: usize = 64;
+pub const FOUNDATION_FRAGMENT_RELATION_HIDDEN: usize = 64;
 /// Pooled relation width.
-pub const FOUNDATION_FRAGMENT_RELATION_POOLED_V0240: usize = 32;
+pub const FOUNDATION_FRAGMENT_RELATION_POOLED: usize = 32;
 /// Candidate head hidden width.
-pub const FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN_V0240: usize = 16;
+pub const FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN: usize = 16;
 
 /// Feature offsets are public so focused regression tests can assert that the
 /// candidate-relative competition terms are actually present.
-pub const FOUNDATION_FRAGMENT_RELATION_LEFT_AA_OFFSET_V0240: usize = 0;
-pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_AA_OFFSET_V0240: usize = 21;
-pub const FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_MASS_V0240: usize = 42;
-pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_MASS_V0240: usize = 43;
-pub const FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_FLAG_V0240: usize = 44;
-pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_FLAG_V0240: usize = 45;
-pub const FOUNDATION_FRAGMENT_RELATION_PREDICTED_OFFSET_V0240: usize = 46;
-pub const FOUNDATION_FRAGMENT_RELATION_OBSERVED_OFFSET_V0240: usize = 50;
-pub const FOUNDATION_FRAGMENT_RELATION_MASS_ERROR_OFFSET_V0240: usize = 54;
-pub const FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET_V0240: usize = 58;
-pub const FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET_V0240: usize = 62;
-pub const FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_OBS_OFFSET_V0240: usize = 66;
-pub const FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_PRED_OFFSET_V0240: usize = 68;
-pub const FOUNDATION_FRAGMENT_RELATION_POSITION_V0240: usize = 70;
-pub const FOUNDATION_FRAGMENT_RELATION_REVERSE_POSITION_V0240: usize = 71;
-pub const FOUNDATION_FRAGMENT_RELATION_LENGTH_V0240: usize = 72;
-pub const FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE_V0240: usize = 73;
-pub const FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY_V0240: usize = 74;
-pub const FOUNDATION_FRAGMENT_RELATION_MEAN_COMPETITION_V0240: usize = 75;
-pub const FOUNDATION_FRAGMENT_RELATION_PRECURSOR_ERROR_V0240: usize = 76;
+pub const FOUNDATION_FRAGMENT_RELATION_LEFT_AA_OFFSET: usize = 0;
+pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_AA_OFFSET: usize = 21;
+pub const FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_MASS: usize = 42;
+pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_MASS: usize = 43;
+pub const FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_FLAG: usize = 44;
+pub const FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_FLAG: usize = 45;
+pub const FOUNDATION_FRAGMENT_RELATION_PREDICTED_OFFSET: usize = 46;
+pub const FOUNDATION_FRAGMENT_RELATION_OBSERVED_OFFSET: usize = 50;
+pub const FOUNDATION_FRAGMENT_RELATION_MASS_ERROR_OFFSET: usize = 54;
+pub const FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET: usize = 58;
+pub const FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET: usize = 62;
+pub const FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_OBS_OFFSET: usize = 66;
+pub const FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_PRED_OFFSET: usize = 68;
+pub const FOUNDATION_FRAGMENT_RELATION_POSITION: usize = 70;
+pub const FOUNDATION_FRAGMENT_RELATION_REVERSE_POSITION: usize = 71;
+pub const FOUNDATION_FRAGMENT_RELATION_LENGTH: usize = 72;
+pub const FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE: usize = 73;
+pub const FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY: usize = 74;
+pub const FOUNDATION_FRAGMENT_RELATION_MEAN_COMPETITION: usize = 75;
+pub const FOUNDATION_FRAGMENT_RELATION_PRECURSOR_ERROR: usize = 76;
 
 /// Fixed, label-free proposal prior used by the v0.24 residual energy.
 ///
@@ -105,7 +105,7 @@ impl FoundationFragmentRelationFeatureRows {
             candle_core::bail!("v0.24 relation batch requires non-empty candidates/cleavages");
         }
         let expected =
-            self.candidates * self.max_cleavages * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240;
+            self.candidates * self.max_cleavages * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM;
         if self.features.len() != expected {
             candle_core::bail!(
                 "v0.24 relation feature payload length {} != expected {expected}",
@@ -121,7 +121,7 @@ impl FoundationFragmentRelationFeatureRows {
                 (
                     self.candidates,
                     self.max_cleavages,
-                    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240,
+                    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM,
                 ),
                 device,
             )?,
@@ -190,22 +190,22 @@ impl PeptideSpectrumFragmentRelationEnergy {
         let root = vb.pp("fragment_relation_v0240");
         Ok(Self {
             relation_in: nn::linear(
-                FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240,
-                FOUNDATION_FRAGMENT_RELATION_HIDDEN_V0240,
+                FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM,
+                FOUNDATION_FRAGMENT_RELATION_HIDDEN,
                 root.pp("relation_in"),
             )?,
             relation_hidden: nn::linear(
-                FOUNDATION_FRAGMENT_RELATION_HIDDEN_V0240,
-                FOUNDATION_FRAGMENT_RELATION_POOLED_V0240,
+                FOUNDATION_FRAGMENT_RELATION_HIDDEN,
+                FOUNDATION_FRAGMENT_RELATION_POOLED,
                 root.pp("relation_hidden"),
             )?,
             candidate_hidden: nn::linear(
-                FOUNDATION_FRAGMENT_RELATION_POOLED_V0240,
-                FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN_V0240,
+                FOUNDATION_FRAGMENT_RELATION_POOLED,
+                FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN,
                 root.pp("candidate_hidden"),
             )?,
             candidate_out: nn::linear(
-                FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN_V0240,
+                FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN,
                 1,
                 root.pp("candidate_out"),
             )?,
@@ -226,10 +226,10 @@ impl PeptideSpectrumFragmentRelationEnergy {
             candle_core::bail!("v0.24 candidates_per_group must be positive");
         }
         let (candidate_count, cleavage_count, feature_dim) = batch.features.dims3()?;
-        if feature_dim != FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240 {
+        if feature_dim != FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM {
             candle_core::bail!(
                 "v0.24 relation feature width {feature_dim} != {}",
-                FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240
+                FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM
             );
         }
         if candidate_count % candidates_per_group != 0 {
@@ -245,12 +245,12 @@ impl PeptideSpectrumFragmentRelationEnergy {
         let hidden = self.relation_hidden.forward(&hidden)?.relu()?.reshape((
             candidate_count,
             cleavage_count,
-            FOUNDATION_FRAGMENT_RELATION_POOLED_V0240,
+            FOUNDATION_FRAGMENT_RELATION_POOLED,
         ))?;
         let mask = batch.mask.unsqueeze(2)?.broadcast_as((
             candidate_count,
             cleavage_count,
-            FOUNDATION_FRAGMENT_RELATION_POOLED_V0240,
+            FOUNDATION_FRAGMENT_RELATION_POOLED,
         ))?;
         let pooled_sum = hidden.broadcast_mul(&mask)?.sum(1)?;
         let denominator = batch.mask.sum(1)?.clamp(1.0, f64::INFINITY)?.unsqueeze(1)?;
@@ -301,7 +301,7 @@ pub fn foundation_fragment_relation_features(
     }
 
     let mut all_matches =
-        Vec::<Vec<[PeakMatch; FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS_V0240]>>::with_capacity(
+        Vec::<Vec<[PeakMatch; FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS]>>::with_capacity(
             peptides.len(),
         );
     let mut prefix_masses = Vec::<Vec<f64>>::with_capacity(peptides.len());
@@ -362,10 +362,7 @@ pub fn foundation_fragment_relation_features(
         .sum::<f64>()
         .max(f64::EPSILON);
     let mut features =
-        vec![
-            0.0f32;
-            peptides.len() * max_cleavages * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240
-        ];
+        vec![0.0f32; peptides.len() * max_cleavages * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM];
     let mut mask = vec![0.0f32; peptides.len() * max_cleavages];
     let mut matched_relations = 0usize;
 
@@ -383,7 +380,7 @@ pub fn foundation_fragment_relation_features(
 
         let mut pred_max = 0.0f64;
         for row in predicted.iter().take(candidate_matches.len()) {
-            for channel in 0..FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS_V0240 {
+            for channel in 0..FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS {
                 if let Some(value) = row.get(channel) {
                     pred_max = pred_max.max(f64::from(*value).max(0.0));
                 }
@@ -421,35 +418,35 @@ pub fn foundation_fragment_relation_features(
 
         for cleavage_index in 0..candidate_matches.len() {
             let base = (candidate_index * max_cleavages + cleavage_index)
-                * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240;
-            let row = &mut features[base..base + FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240];
+                * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM;
+            let row = &mut features[base..base + FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM];
             let left_index = residue_class(chars[cleavage_index]);
             let right_index = residue_class(chars[cleavage_index + 1]);
-            row[FOUNDATION_FRAGMENT_RELATION_LEFT_AA_OFFSET_V0240 + left_index] = 1.0;
-            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_AA_OFFSET_V0240 + right_index] = 1.0;
-            row[FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_MASS_V0240] =
+            row[FOUNDATION_FRAGMENT_RELATION_LEFT_AA_OFFSET + left_index] = 1.0;
+            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_AA_OFFSET + right_index] = 1.0;
+            row[FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_MASS] =
                 (mod_mass[cleavage_index] / 100.0).clamp(-2.0, 2.0);
-            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_MASS_V0240] =
+            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_MASS] =
                 (mod_mass[cleavage_index + 1] / 100.0).clamp(-2.0, 2.0);
-            row[FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_FLAG_V0240] = mod_flag[cleavage_index];
-            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_FLAG_V0240] = mod_flag[cleavage_index + 1];
+            row[FOUNDATION_FRAGMENT_RELATION_LEFT_MOD_FLAG] = mod_flag[cleavage_index];
+            row[FOUNDATION_FRAGMENT_RELATION_RIGHT_MOD_FLAG] = mod_flag[cleavage_index + 1];
 
-            for channel in 0..FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS_V0240 {
+            for channel in 0..FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS {
                 let pred = predicted[cleavage_index]
                     .get(channel)
                     .copied()
                     .unwrap_or(0.0)
                     .max(0.0) as f64;
-                row[FOUNDATION_FRAGMENT_RELATION_PREDICTED_OFFSET_V0240 + channel] =
+                row[FOUNDATION_FRAGMENT_RELATION_PREDICTED_OFFSET + channel] =
                     (pred / pred_max).sqrt() as f32;
                 let relation = candidate_matches[cleavage_index][channel];
-                row[FOUNDATION_FRAGMENT_RELATION_OBSERVED_OFFSET_V0240 + channel] =
+                row[FOUNDATION_FRAGMENT_RELATION_OBSERVED_OFFSET + channel] =
                     relation.observed.max(0.0).sqrt();
-                row[FOUNDATION_FRAGMENT_RELATION_MASS_ERROR_OFFSET_V0240 + channel] =
+                row[FOUNDATION_FRAGMENT_RELATION_MASS_ERROR_OFFSET + channel] =
                     relation.normalized_error;
                 if let Some(index) = relation.peak_index {
-                    row[FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET_V0240 + channel] = 1.0;
-                    row[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET_V0240 + channel] =
+                    row[FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET + channel] = 1.0;
+                    row[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET + channel] =
                         1.0 / claim_counts[index].max(1) as f32;
                     matched_relations += 1;
                 }
@@ -459,7 +456,7 @@ pub fn foundation_fragment_relation_features(
             for pair in 0..2 {
                 let b = candidate_matches[cleavage_index][pair];
                 let y = candidate_matches[cleavage_index][pair + 2];
-                row[FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_OBS_OFFSET_V0240 + pair] =
+                row[FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_OBS_OFFSET + pair] =
                     b.observed.min(y.observed).max(0.0).sqrt();
                 let bp = predicted[cleavage_index]
                     .get(pair)
@@ -473,20 +470,19 @@ pub fn foundation_fragment_relation_features(
                     .unwrap_or(0.0)
                     .max(0.0) as f64
                     / pred_max;
-                row[FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_PRED_OFFSET_V0240 + pair] =
+                row[FOUNDATION_FRAGMENT_RELATION_COMPLEMENT_PRED_OFFSET + pair] =
                     (bp * yp).sqrt() as f32;
             }
 
             let denom = candidate_matches.len().max(1) as f32;
-            row[FOUNDATION_FRAGMENT_RELATION_POSITION_V0240] =
-                (cleavage_index as f32 + 1.0) / denom;
-            row[FOUNDATION_FRAGMENT_RELATION_REVERSE_POSITION_V0240] =
+            row[FOUNDATION_FRAGMENT_RELATION_POSITION] = (cleavage_index as f32 + 1.0) / denom;
+            row[FOUNDATION_FRAGMENT_RELATION_REVERSE_POSITION] =
                 (candidate_matches.len() - cleavage_index) as f32 / denom;
-            row[FOUNDATION_FRAGMENT_RELATION_LENGTH_V0240] = length_norm;
-            row[FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE_V0240] = peak_coverage;
-            row[FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY_V0240] = explained_fraction;
-            row[FOUNDATION_FRAGMENT_RELATION_MEAN_COMPETITION_V0240] = mean_competition;
-            row[FOUNDATION_FRAGMENT_RELATION_PRECURSOR_ERROR_V0240] = precursor_error;
+            row[FOUNDATION_FRAGMENT_RELATION_LENGTH] = length_norm;
+            row[FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE] = peak_coverage;
+            row[FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY] = explained_fraction;
+            row[FOUNDATION_FRAGMENT_RELATION_MEAN_COMPETITION] = mean_competition;
+            row[FOUNDATION_FRAGMENT_RELATION_PRECURSOR_ERROR] = precursor_error;
             mask[candidate_index * max_cleavages + cleavage_index] = 1.0;
         }
     }
@@ -562,7 +558,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<NormalizedPea
             .total_cmp(&left.intensity)
             .then_with(|| left.mz.total_cmp(&right.mz))
     });
-    peaks.truncate(FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS_V0240);
+    peaks.truncate(FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS);
     let max_intensity = peaks
         .iter()
         .map(|peak| f64::from(peak.intensity))
@@ -583,8 +579,8 @@ fn best_peak_match(theoretical_mz: f64, peaks: &[NormalizedPeak]) -> PeakMatch {
     if !(theoretical_mz > 0.0 && theoretical_mz.is_finite()) {
         return PeakMatch::default();
     }
-    let tolerance = FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA_V0240
-        .max(theoretical_mz * FOUNDATION_FRAGMENT_RELATION_PPM_V0240 * 1.0e-6);
+    let tolerance = FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA
+        .max(theoretical_mz * FOUNDATION_FRAGMENT_RELATION_PPM * 1.0e-6);
     let lower = theoretical_mz - tolerance;
     let upper = theoretical_mz + tolerance;
     let start = peaks.partition_point(|peak| peak.mz < lower);
@@ -777,7 +773,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rows.features.len(),
-            63 * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM_V0240
+            63 * FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM
         );
         assert_eq!(rows.mask.iter().filter(|&&value| value > 0.5).count(), 1);
         assert_eq!(rows.candidates, 1);
@@ -804,12 +800,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            (single.features[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET_V0240] - 1.0).abs()
-                < 1e-6
+            (single.features[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET] - 1.0).abs() < 1e-6
         );
         assert!(
-            (shared.features[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET_V0240] - 0.5).abs()
-                < 1e-6
+            (shared.features[FOUNDATION_FRAGMENT_RELATION_INVERSE_CLAIM_OFFSET] - 0.5).abs() < 1e-6
         );
         assert_eq!(shared.contested_peaks, 1);
     }

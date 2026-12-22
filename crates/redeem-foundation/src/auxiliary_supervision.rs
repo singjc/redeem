@@ -9,16 +9,16 @@ use anyhow::Result;
 use candle_core::{Device, Tensor};
 use redeem_core::mass::peptidoform_neutral_mass;
 
-const FOUNDATION_V0500_PAIR_CLASS_COUNT: usize = 6;
-const FOUNDATION_V0500_CHEMISTRY_SUMMARY_DIM: usize = 8;
-const FOUNDATION_V0520_CONFORMATION_PROXY_DIM: usize = 14;
+const FOUNDATION_PAIR_CLASS_COUNT: usize = 6;
+const FOUNDATION_CHEMISTRY_SUMMARY_DIM: usize = 8;
+const FOUNDATION_CONFORMATION_PROXY_DIM: usize = 14;
 
 pub(crate) fn chemistry_summary_targets(
     records: &[FoundationTrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut values = Vec::with_capacity(records.len() * FOUNDATION_V0500_CHEMISTRY_SUMMARY_DIM);
+    let mut values = Vec::with_capacity(records.len() * FOUNDATION_CHEMISTRY_SUMMARY_DIM);
     for record in records {
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
@@ -65,7 +65,7 @@ pub(crate) fn chemistry_summary_targets(
     }
     Tensor::from_vec(
         values,
-        (records.len(), FOUNDATION_V0500_CHEMISTRY_SUMMARY_DIM),
+        (records.len(), FOUNDATION_CHEMISTRY_SUMMARY_DIM),
         device,
     )
     .map_err(Into::into)
@@ -76,7 +76,7 @@ pub(crate) fn pair_interaction_targets(
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
-    let classes = FOUNDATION_V0500_PAIR_CLASS_COUNT;
+    let classes = FOUNDATION_PAIR_CLASS_COUNT;
     let mut target = vec![0.0f32; records.len() * max_sequence_len * max_sequence_len * classes];
     let mut mask = vec![0.0f32; target.len()];
     for (batch_index, record) in records.iter().enumerate() {
@@ -135,12 +135,12 @@ pub(crate) fn pair_interaction_targets(
     ))
 }
 
-pub(crate) fn conformation_proxy_targets_v0520(
+pub(crate) fn conformation_proxy_targets(
     records: &[FoundationTrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut values = Vec::with_capacity(records.len() * FOUNDATION_V0520_CONFORMATION_PROXY_DIM);
+    let mut values = Vec::with_capacity(records.len() * FOUNDATION_CONFORMATION_PROXY_DIM);
     for record in records {
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
@@ -196,7 +196,7 @@ pub(crate) fn conformation_proxy_targets_v0520(
     }
     Tensor::from_vec(
         values,
-        (records.len(), FOUNDATION_V0520_CONFORMATION_PROXY_DIM),
+        (records.len(), FOUNDATION_CONFORMATION_PROXY_DIM),
         device,
     )
     .map_err(Into::into)
@@ -281,7 +281,7 @@ mod tests {
     fn chemistry_and_conformation_proxies_match_research_dimensions() -> Result<()> {
         let samples = [sample("PEPTIDE"), sample("ACDE")];
         let chemistry = chemistry_summary_targets(&samples, 64, &Device::Cpu)?;
-        let conformation = conformation_proxy_targets_v0520(&samples, 64, &Device::Cpu)?;
+        let conformation = conformation_proxy_targets(&samples, 64, &Device::Cpu)?;
         assert_eq!(chemistry.dims(), &[2, 8]);
         assert_eq!(conformation.dims(), &[2, 14]);
         assert!(chemistry

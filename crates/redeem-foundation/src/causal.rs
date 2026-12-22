@@ -23,10 +23,10 @@ use std::path::Path;
 /// Validated v0.12.3 coefficient for combining fragment evidence with causal
 /// sequence likelihood. The coefficient was frozen before the 512-record
 /// confirmation slice and recovered every literal candidate-pool oracle there.
-pub const FOUNDATION_CAUSAL_RERANK_WEIGHT_V0123: f64 = 0.1;
+pub const FOUNDATION_CAUSAL_RERANK_WEIGHT: f64 = 0.1;
 
 /// Stable identifier for the validated v0.12.3 hybrid ranking policy.
-pub const FOUNDATION_CAUSAL_RERANK_POLICY_V0123: &str = "fragment_plus_0.1_ar_total_v1";
+pub const FOUNDATION_CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
 
 /// Combine fragment evidence with causal total log-likelihood.
 ///

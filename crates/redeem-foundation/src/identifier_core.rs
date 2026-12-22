@@ -11,8 +11,8 @@
 
 use super::featurize::Peptidoform;
 use super::fragment_likelihood::{
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230,
+    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS,
+    FOUNDATION_FRAGMENT_LIKELIHOOD_PPM,
 };
 use super::fragment_relation::foundation_fragment_cleavage_geometry;
 use super::spectrum::FoundationSpectrum;
@@ -23,22 +23,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 /// Integration version for the practical identifier API.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_VERSION_V0751: u32 = 751;
+pub const FOUNDATION_PRACTICAL_IDENTIFIER_VERSION: u32 = 751;
 /// Frozen architecture selected and protected-confirmed by v0.75.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE_V0751: &str =
+pub const FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE: &str =
     "observed_charge_neutral_mass256_plus_deterministic_open_ptm_fragment_geometry";
 /// Frozen deterministic score selected and protected-confirmed by v0.75.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_SCORE_V0751: &str =
+pub const FOUNDATION_PRACTICAL_IDENTIFIER_SCORE: &str =
     "open_ptm_core_b1_b2_y1_y2_uniform_sqrt_intensity_cosine_20ppm_abs0p02Da";
 /// Frozen candidate-generation policy. This value is not a tunable parameter.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY_V0751: &str =
+pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY: &str =
     "observed_charge_compatible_nearest_neutral_mass256_no_target_forcing";
 /// Number of same-charge neutral-mass-nearest candidates scored per query when available.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751: usize = 256;
+pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL: usize = 256;
 
 /// One peptidoform/charge candidate supplied to the practical identifier.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationPracticalIdentifierCandidateV0751 {
+pub struct FoundationPracticalIdentifierCandidate {
     /// Stable caller-provided key returned in ranked hits.
     pub key: String,
     /// Exact peptidoform chemistry used for neutral-mass and fragment calculations.
@@ -47,7 +47,7 @@ pub struct FoundationPracticalIdentifierCandidateV0751 {
     pub charge: i32,
 }
 
-impl FoundationPracticalIdentifierCandidateV0751 {
+impl FoundationPracticalIdentifierCandidate {
     /// Construct one candidate. Validation occurs when the identifier is built.
     pub fn new(key: impl Into<String>, peptidoform: Peptidoform, charge: i32) -> Self {
         Self {
@@ -59,7 +59,7 @@ impl FoundationPracticalIdentifierCandidateV0751 {
 }
 
 #[derive(Debug, Clone)]
-struct PreparedCandidateV0751 {
+struct PreparedCandidate {
     key: String,
     charge: i32,
     neutral_mass: f64,
@@ -68,14 +68,14 @@ struct PreparedCandidateV0751 {
 
 /// Build-time diagnostics only; they do not participate in ranking.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct FoundationPracticalIdentifierBuildTimingsV0751 {
+pub struct FoundationPracticalIdentifierBuildTimings {
     pub index_build_seconds: f64,
     pub geometry_precompute_seconds: f64,
 }
 
 /// One ranked practical-identifier candidate.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationPracticalIdentifierHitV0751 {
+pub struct FoundationPracticalIdentifierHit {
     /// One-based rank after deterministic geometry scoring.
     pub rank: usize,
     /// Zero-based position in the original candidate catalog.
@@ -94,15 +94,15 @@ pub struct FoundationPracticalIdentifierHitV0751 {
 
 /// Reusable frozen v0.75 practical identifier.
 #[derive(Debug, Clone)]
-pub struct FoundationPracticalIdentifierV0751 {
-    candidates: Vec<PreparedCandidateV0751>,
+pub struct FoundationPracticalIdentifier {
+    candidates: Vec<PreparedCandidate>,
     mass_sorted_by_charge: BTreeMap<i32, Vec<(f64, usize)>>,
-    build_timings: FoundationPracticalIdentifierBuildTimingsV0751,
+    build_timings: FoundationPracticalIdentifierBuildTimings,
 }
 
-impl FoundationPracticalIdentifierV0751 {
+impl FoundationPracticalIdentifier {
     /// Build and validate the frozen practical identifier candidate index.
-    pub fn new(candidates: Vec<FoundationPracticalIdentifierCandidateV0751>) -> Result<Self> {
+    pub fn new(candidates: Vec<FoundationPracticalIdentifierCandidate>) -> Result<Self> {
         if candidates.is_empty() {
             bail!("v0.75.1 practical identifier requires a non-empty candidate catalog");
         }
@@ -155,7 +155,7 @@ impl FoundationPracticalIdentifierV0751 {
             for cleavage in geometry {
                 fragment_mz.extend_from_slice(&cleavage.core_mz);
             }
-            prepared.push(PreparedCandidateV0751 {
+            prepared.push(PreparedCandidate {
                 key: candidate.key,
                 charge: candidate.charge,
                 neutral_mass,
@@ -167,7 +167,7 @@ impl FoundationPracticalIdentifierV0751 {
         Ok(Self {
             candidates: prepared,
             mass_sorted_by_charge,
-            build_timings: FoundationPracticalIdentifierBuildTimingsV0751 {
+            build_timings: FoundationPracticalIdentifierBuildTimings {
                 index_build_seconds,
                 geometry_precompute_seconds,
             },
@@ -180,7 +180,7 @@ impl FoundationPracticalIdentifierV0751 {
     }
 
     /// Build-time diagnostics. They do not affect ranking.
-    pub fn build_timings(&self) -> FoundationPracticalIdentifierBuildTimingsV0751 {
+    pub fn build_timings(&self) -> FoundationPracticalIdentifierBuildTimings {
         self.build_timings
     }
 
@@ -190,7 +190,7 @@ impl FoundationPracticalIdentifierV0751 {
         observed_charge: i32,
         observed_precursor_mz: f64,
         spectrum: &FoundationSpectrum,
-    ) -> Result<Vec<FoundationPracticalIdentifierHitV0751>> {
+    ) -> Result<Vec<FoundationPracticalIdentifierHit>> {
         let observed_neutral_mass = precursor_neutral_mass(observed_precursor_mz, observed_charge)
             .map_err(anyhow::Error::msg)?;
         self.identify_neutral_mass(observed_charge, observed_neutral_mass, spectrum)
@@ -202,7 +202,7 @@ impl FoundationPracticalIdentifierV0751 {
         observed_charge: i32,
         observed_neutral_mass: f64,
         spectrum: &FoundationSpectrum,
-    ) -> Result<Vec<FoundationPracticalIdentifierHitV0751>> {
+    ) -> Result<Vec<FoundationPracticalIdentifierHit>> {
         if observed_charge <= 0 {
             bail!("v0.75.1 observed precursor charge must be positive");
         }
@@ -210,7 +210,7 @@ impl FoundationPracticalIdentifierV0751 {
             bail!("v0.75.1 observed neutral mass must be positive and finite");
         }
 
-        let peaks = normalized_retained_peaks_v0751(spectrum);
+        let peaks = normalized_retained_peaks(spectrum);
         if peaks.is_empty() {
             bail!("v0.75.1 observed spectrum contains no finite positive peaks");
         }
@@ -224,10 +224,10 @@ impl FoundationPracticalIdentifierV0751 {
                     observed_charge
                 )
             })?;
-        let pool = nearest_mass_pool_v0751(
+        let pool = nearest_mass_pool(
             charge_mass_sorted,
             observed_neutral_mass,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751,
+            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
         );
         if pool.is_empty() {
             bail!("v0.75.1 same-charge candidate pool is empty");
@@ -239,7 +239,7 @@ impl FoundationPracticalIdentifierV0751 {
             if candidate.charge != observed_charge {
                 bail!("v0.75.1 charge-incompatible candidate escaped per-charge mass index");
             }
-            let score = geometry_uniform_score_v0751(&candidate.fragment_mz, &peaks);
+            let score = geometry_uniform_score(&candidate.fragment_mz, &peaks);
             if !score.is_finite() {
                 bail!("v0.75.1 geometry score is not finite");
             }
@@ -258,7 +258,7 @@ impl FoundationPracticalIdentifierV0751 {
             .enumerate()
             .map(|(rank0, (candidate_index, geometry_score))| {
                 let candidate = &self.candidates[candidate_index];
-                FoundationPracticalIdentifierHitV0751 {
+                FoundationPracticalIdentifierHit {
                     rank: rank0 + 1,
                     candidate_index,
                     key: candidate.key.clone(),
@@ -273,11 +273,7 @@ impl FoundationPracticalIdentifierV0751 {
     }
 }
 
-fn nearest_mass_pool_v0751(
-    mass_sorted: &[(f64, usize)],
-    observed_mass: f64,
-    count: usize,
-) -> Vec<usize> {
+fn nearest_mass_pool(mass_sorted: &[(f64, usize)], observed_mass: f64, count: usize) -> Vec<usize> {
     if mass_sorted.is_empty() || count == 0 {
         return Vec::new();
     }
@@ -313,7 +309,7 @@ fn nearest_mass_pool_v0751(
     out
 }
 
-fn normalized_retained_peaks_v0751(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
+fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
     let mut peaks = spectrum
         .peaks
         .iter()
@@ -331,7 +327,7 @@ fn normalized_retained_peaks_v0751(spectrum: &FoundationSpectrum) -> Vec<(f64, f
             .total_cmp(&left.intensity)
             .then_with(|| left.mz.total_cmp(&right.mz))
     });
-    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230);
+    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS);
     let max_intensity = peaks
         .iter()
         .map(|peak| f64::from(peak.intensity))
@@ -350,13 +346,13 @@ fn normalized_retained_peaks_v0751(spectrum: &FoundationSpectrum) -> Vec<(f64, f
     normalized
 }
 
-fn best_peak_support_fast_v0751(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f64 {
+fn best_peak_support_fast(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f64 {
     if !(theoretical_mz > 0.0 && theoretical_mz.is_finite()) {
         return 0.0;
     }
-    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230 * 1e-6)
-        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230 / 3.0);
-    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230);
+    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
     let low = theoretical_mz - cutoff;
     let high = theoretical_mz + cutoff;
     let start = peaks.partition_point(|row| row.0 < low);
@@ -372,14 +368,14 @@ fn best_peak_support_fast_v0751(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f6
     best
 }
 
-fn geometry_uniform_score_v0751(theoretical_mz: &[f64], peaks: &[(f64, f64)]) -> f64 {
+fn geometry_uniform_score(theoretical_mz: &[f64], peaks: &[(f64, f64)]) -> f64 {
     if theoretical_mz.is_empty() {
         return 0.0;
     }
     let mut dot = 0.0f64;
     let mut obs_norm = 0.0f64;
     for &mz in theoretical_mz {
-        let observed = best_peak_support_fast_v0751(mz, peaks).max(0.0);
+        let observed = best_peak_support_fast(mz, peaks).max(0.0);
         dot += observed.sqrt();
         obs_norm += observed;
     }
@@ -441,9 +437,9 @@ mod tests {
         let mut dot = 0.0f64;
         let mut obs_norm = 0.0f64;
         for &mz in theoretical_mz {
-            let sigma = (mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230 * 1e-6)
-                .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230 / 3.0);
-            let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230);
+            let sigma = (mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+                .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+            let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
             let low = mz - cutoff;
             let high = mz + cutoff;
             let start = peaks.partition_point(|row| row.0 < low);
@@ -467,15 +463,15 @@ mod tests {
     }
 
     #[test]
-    fn frozen_constants_match_v075_contract() {
-        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_VERSION_V0751, 751);
-        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751, 256);
+    fn frozen_constants_match_contract() {
+        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_VERSION, 751);
+        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, 256);
         assert_eq!(
-            FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE_V0751,
+            FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE,
             "observed_charge_neutral_mass256_plus_deterministic_open_ptm_fragment_geometry"
         );
         assert_eq!(
-            FOUNDATION_PRACTICAL_IDENTIFIER_SCORE_V0751,
+            FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
             "open_ptm_core_b1_b2_y1_y2_uniform_sqrt_intensity_cosine_20ppm_abs0p02Da"
         );
     }
@@ -486,7 +482,7 @@ mod tests {
         for observed in [99.5, 101.5, 102.0, 104.5] {
             for count in 0..=6 {
                 assert_eq!(
-                    nearest_mass_pool_v0751(&masses, observed, count),
+                    nearest_mass_pool(&masses, observed, count),
                     legacy_nearest_mass_pool(&masses, observed, count)
                 );
             }
@@ -498,7 +494,7 @@ mod tests {
         let theoretical = vec![100.0, 200.0, 300.0, 400.0];
         let peaks = vec![(99.999, 1.0), (200.001, 0.8), (250.0, 0.7), (399.999, 0.4)];
         assert_eq!(
-            geometry_uniform_score_v0751(&theoretical, &peaks),
+            geometry_uniform_score(&theoretical, &peaks),
             legacy_geometry_uniform_score(&theoretical, &peaks)
         );
     }
@@ -506,23 +502,23 @@ mod tests {
     #[test]
     fn practical_identifier_is_charge_isolated_and_deterministic() {
         let candidates = vec![
-            FoundationPracticalIdentifierCandidateV0751::new(
+            FoundationPracticalIdentifierCandidate::new(
                 "PEPTIDE|z2",
                 Peptidoform::unmodified("PEPTIDE"),
                 2,
             ),
-            FoundationPracticalIdentifierCandidateV0751::new(
+            FoundationPracticalIdentifierCandidate::new(
                 "PEPTIDK|z2",
                 Peptidoform::unmodified("PEPTIDK"),
                 2,
             ),
-            FoundationPracticalIdentifierCandidateV0751::new(
+            FoundationPracticalIdentifierCandidate::new(
                 "PEPTIDE|z3",
                 Peptidoform::unmodified("PEPTIDE"),
                 3,
             ),
         ];
-        let identifier = FoundationPracticalIdentifierV0751::new(candidates).unwrap();
+        let identifier = FoundationPracticalIdentifier::new(candidates).unwrap();
         let query_geometry =
             foundation_fragment_cleavage_geometry(&Peptidoform::unmodified("PEPTIDE")).unwrap();
         let spectrum = FoundationSpectrum::from_pairs(
@@ -547,24 +543,24 @@ mod tests {
     #[test]
     fn duplicate_keys_and_nonpositive_charges_fail_closed() {
         let duplicate = vec![
-            FoundationPracticalIdentifierCandidateV0751::new(
+            FoundationPracticalIdentifierCandidate::new(
                 "same",
                 Peptidoform::unmodified("PEPTIDE"),
                 2,
             ),
-            FoundationPracticalIdentifierCandidateV0751::new(
+            FoundationPracticalIdentifierCandidate::new(
                 "same",
                 Peptidoform::unmodified("PEPTIDK"),
                 2,
             ),
         ];
-        assert!(FoundationPracticalIdentifierV0751::new(duplicate).is_err());
+        assert!(FoundationPracticalIdentifier::new(duplicate).is_err());
 
-        let bad_charge = vec![FoundationPracticalIdentifierCandidateV0751::new(
+        let bad_charge = vec![FoundationPracticalIdentifierCandidate::new(
             "bad",
             Peptidoform::unmodified("PEPTIDE"),
             0,
         )];
-        assert!(FoundationPracticalIdentifierV0751::new(bad_charge).is_err());
+        assert!(FoundationPracticalIdentifier::new(bad_charge).is_err());
     }
 }

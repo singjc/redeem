@@ -22,17 +22,17 @@ use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
 use redeem_core::mass::{AMMONIA_MASS_DA, PROTON_MASS_DA, WATER_MASS_DA};
 
 /// Stable architecture identifier for the bounded v0.23 experiment.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE_V0230: &str =
+pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE: &str =
     "v01323_mass_aware_global_proposal_prior_plus_frozen_forward_ms2_cleavage_intensity_likelihood";
 /// Primary score definition.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE_V0230: &str =
+pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE: &str =
     "fixed_equal_rank_fusion_of_v01323_legacy_rank_and_sqrt_intensity_cosine_b1_b2_y1_y2";
 /// Fixed fragment matching tolerance in ppm.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230: f64 = 20.0;
+pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PPM: f64 = 20.0;
 /// Fixed absolute fragment matching floor in Da.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230: f64 = 0.02;
+pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA: f64 = 0.02;
 /// Historical inverse spectrum encoder retained at most this many peaks.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230: usize = 256;
+pub const FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS: usize = 256;
 
 /// One fixed candidate-to-spectrum biochemical likelihood summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -215,7 +215,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
             .total_cmp(&left.intensity)
             .then_with(|| left.mz.total_cmp(&right.mz))
     });
-    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230);
+    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS);
     let max_intensity = peaks
         .iter()
         .map(|peak| f64::from(peak.intensity))
@@ -238,9 +238,9 @@ fn best_peak_support(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f64 {
     if !(theoretical_mz > 0.0 && theoretical_mz.is_finite()) {
         return 0.0;
     }
-    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230 * 1e-6)
-        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230 / 3.0);
-    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230);
+    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
     let mut best = 0.0f64;
     for &(observed_mz, normalized_intensity) in peaks {
         let error = (observed_mz - theoretical_mz).abs();

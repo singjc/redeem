@@ -4,7 +4,7 @@ use redeem_foundation::model::{apply_ms2_output_activation, gradient_scaled_iden
 use redeem_foundation::{
     FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationMs2OutputActivation,
     PeptideFoundationEncoder, PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform,
-    PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
+    PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA,
 };
 
 #[test]
@@ -79,22 +79,21 @@ fn historical_foundation_config_defaults_ms2_activation_to_relu() {
 fn ms2_activation_change_is_parameter_compatible_but_semantically_distinct() {
     let relu = FoundationConfig::default();
     let mut softplus = relu.clone();
-    softplus.ms2_output_activation = FoundationMs2OutputActivation::SoftplusV0138;
+    softplus.ms2_output_activation = FoundationMs2OutputActivation::Softplus;
     assert_ne!(relu, softplus);
     assert!(relu.parameter_compatible_with(&softplus));
 }
 
 #[test]
-fn ms2_softplus_v0138_is_positive_and_restores_negative_logit_gradient() {
+fn ms2_softplus_is_positive_and_restores_negative_logit_gradient() {
     let device = Device::Cpu;
     let logits = Tensor::from_vec(vec![-0.5f32, 0.0, 0.5], 3, &device).unwrap();
-    let activated =
-        apply_ms2_output_activation(&logits, FoundationMs2OutputActivation::SoftplusV0138)
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+    let activated = apply_ms2_output_activation(&logits, FoundationMs2OutputActivation::Softplus)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
 
-    let expected_zero = (2.0f64.ln() / FOUNDATION_MS2_SOFTPLUS_BETA_V0138) as f32;
+    let expected_zero = (2.0f64.ln() / FOUNDATION_MS2_SOFTPLUS_BETA) as f32;
     assert!(activated[0] > 0.01 && activated[0] < 0.02);
     assert!((activated[1] - expected_zero).abs() < 1e-6);
     assert!((activated[2] - 0.5).abs() < 0.02);
@@ -106,8 +105,7 @@ fn ms2_softplus_v0138_is_positive_and_restores_negative_logit_gradient() {
             .unwrap()
     };
     let softplus =
-        apply_ms2_output_activation(&tracked, FoundationMs2OutputActivation::SoftplusV0138)
-            .unwrap();
+        apply_ms2_output_activation(&tracked, FoundationMs2OutputActivation::Softplus).unwrap();
     let gradients = softplus.sum_all().unwrap().backward().unwrap();
     let gradient = gradients
         .get(&tracked)
