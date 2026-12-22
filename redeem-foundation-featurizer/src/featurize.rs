@@ -322,7 +322,8 @@ pub struct PeptideGraphFeaturizer {
 
 impl PeptideGraphFeaturizer {
     /// Create a featurizer and validate the model configuration.
-    pub fn new(config: FoundationFeaturizerConfig) -> Result<Self> {
+    pub fn new(config: impl Into<FoundationFeaturizerConfig>) -> Result<Self> {
+        let config = config.into();
         config.validate().map_err(FeaturizerError)?;
         Ok(Self { config })
     }
@@ -708,5 +709,47 @@ mod tests {
             };
             assert!(featurizer.featurize_data(&[peptide]).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_invalid_modification_positions_before_grouping() {
+        let featurizer = PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
+        let cases = [
+            ("K", FoundationModificationSite::Residue(1), 1, 121),
+            ("KA", FoundationModificationSite::Residue(1), 0, 121),
+            ("KQ", FoundationModificationSite::NTerm, 1, 28),
+            ("KA", FoundationModificationSite::CTerm, 0, 1),
+            (
+                "K",
+                FoundationModificationSite::Residue(usize::MAX),
+                usize::MAX,
+                121,
+            ),
+        ];
+        for (sequence, site, index, id) in cases {
+            let input = PeptidoformInput {
+                sequence: sequence.into(),
+                modifications: vec![FoundationModification::unimod(
+                    site,
+                    index,
+                    id,
+                    crate::chemistry::common_unimod_definition(id)
+                        .unwrap()
+                        .mass_delta,
+                )],
+            };
+            let error = featurizer.featurize_data(&[input]).unwrap_err().to_string();
+            assert!(error.contains("modification"), "{sequence}: {error}");
+        }
+        let valid = PeptidoformInput {
+            sequence: "K".into(),
+            modifications: vec![FoundationModification::unimod(
+                FoundationModificationSite::Residue(0),
+                0,
+                121,
+                114.042927,
+            )],
+        };
+        assert!(featurizer.featurize_data(&[valid]).is_ok());
     }
 }

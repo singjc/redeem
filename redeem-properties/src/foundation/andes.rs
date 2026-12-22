@@ -7,7 +7,7 @@
 
 use super::{
     parse_modified_peptide, FoundationConfig, FoundationTensorBatch, PeptideGraphFeaturizer,
-    PeptidoformInput, TrainingContext,
+    PeptidoformInput, PrecursorContext, TrainingContext,
 };
 use anyhow::{bail, Context, Result};
 
@@ -73,18 +73,15 @@ impl AndesPeptideForm {
         config: FoundationConfig,
     ) -> Result<FoundationTensorBatch> {
         let (peptide, context) = self.into_foundation()?;
-        let mut batch = PeptideGraphFeaturizer::new(config)?.featurize_data(&[peptide])?;
-        batch.charge = vec![context.charge.unwrap_or_default() as f32];
-        batch.charge_present = vec![context.charge.is_some() as u8 as f32];
-        batch.precursor_mz = vec![context.precursor_mz.unwrap_or_default()];
-        batch.precursor_mz_present = vec![context.precursor_mz.is_some() as u8 as f32];
-        batch.nce = vec![context.nce.unwrap_or_default()];
-        batch.nce_present = vec![context.nce.is_some() as u8 as f32];
-        batch.instrument_ids = vec![context.instrument_id.unwrap_or_default()];
-        // Matches the training collator: id 0 is the learned unknown category.
-        batch.instrument_present =
-            vec![context.instrument_id.is_some_and(|id| id > 0) as u8 as f32];
-        batch.validate().map_err(anyhow::Error::msg)?;
+        let mut batch = PeptideGraphFeaturizer::new(config)?
+            .featurize_data(&[peptide])?;
+        batch.set_context(&[PrecursorContext {
+            charge: context.charge,
+            precursor_mz: context.precursor_mz,
+            nce: context.nce,
+            instrument_id: context.instrument_id,
+        }])?;
+        batch.validate()?;
         Ok(batch)
     }
 

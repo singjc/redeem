@@ -290,3 +290,14 @@ impl FoundationConfig {
         Ok(())
     }
 }
+
+/// Shape-only view consumed by the graph featurizer.
+impl From<FoundationConfig> for redeem_foundation_featurizer::FoundationFeaturizerConfig {
+    fn from(config: FoundationConfig) -> Self {
+        Self {
+            max_sequence_len: config.max_sequence_len,
+            max_atoms_per_residue: config.max_atoms_per_residue,
+            atom_feature_dim: config.atom_feature_dim,
+        }
+    }
+}

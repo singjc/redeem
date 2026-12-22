@@ -4,7 +4,7 @@
 //! `rt_norm`, `ccs_norm`, `ms2` (normalized graph outputs) and `expected.tsv` (denormalized).
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::slim::{
+use redeem_foundation_featurizer::{
     FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
     PeptideGraphFeaturizer, PeptidoformInput, PrecursorContext,
 };

@@ -145,8 +145,9 @@ pub use export_onnx::{
     FoundationModelExport, FoundationTensorTable,
 };
 pub use featurize::{
-    exact_graph_modification_for, FoundationBatch, FoundationModification,
-    FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
+    exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
+    FoundationModification, FoundationModificationSite, FoundationTensorBatch,
+    PeptideGraphFeaturizer, PeptidoformInput, PrecursorContext,
 };
 
 pub use fragment_likelihood::{
@@ -274,8 +275,3 @@ pub use identifier_batch::{
     FoundationPracticalIdentifierBatchResponseV0760 as FoundationIdentifierBatchResponse,
     FoundationPracticalIdentifierBatchServiceV0760 as FoundationIdentifierBatchService,
 };
-
-/// Slim Andes dependency boundary. The legacy Foundation APIs above remain unchanged.
-pub mod slim {
-    pub use redeem_foundation_featurizer::*;
-}

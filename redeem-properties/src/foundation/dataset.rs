@@ -2226,48 +2226,13 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             );
         }
 
-        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
-        let slim = crate::foundation::slim::PeptideGraphFeaturizer::new(
-            crate::foundation::slim::FoundationFeaturizerConfig {
-                max_atoms_per_residue: FoundationConfig::default().max_atoms_per_residue,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let featurizer =
+            PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
         for record in &report.records {
             let batch = featurizer
                 .featurize_data(std::slice::from_ref(&record.peptidoform))
                 .unwrap();
             assert_eq!(pseudo_atom_count(&batch), 0, "{:?}", record.peptidoform);
-            // The slim adapter featurizer produces identical tensors.
-            let slim_input = crate::foundation::slim::PeptidoformInput {
-                sequence: record.peptidoform.sequence.clone(),
-                modifications: record
-                    .peptidoform
-                    .modifications
-                    .iter()
-                    .map(|m| crate::foundation::slim::FoundationModification {
-                        residue_index: m.residue_index,
-                        mass_delta: m.mass_delta,
-                        unimod_id: m.unimod_id,
-                        site: match m.site {
-                            FoundationModificationSite::Residue(i) => {
-                                crate::foundation::slim::FoundationModificationSite::Residue(i)
-                            }
-                            FoundationModificationSite::NTerm => {
-                                crate::foundation::slim::FoundationModificationSite::NTerm
-                            }
-                            FoundationModificationSite::CTerm => {
-                                crate::foundation::slim::FoundationModificationSite::CTerm
-                            }
-                        },
-                    })
-                    .collect(),
-            };
-            let slim_batch = slim.featurize_data(&[slim_input]).unwrap();
-            assert_eq!(batch.atom_features, slim_batch.atom_features);
-            assert_eq!(batch.adjacency, slim_batch.adjacency);
-            assert_eq!(batch.atom_mask, slim_batch.atom_mask);
         }
     }
 

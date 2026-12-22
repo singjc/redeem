@@ -133,6 +133,7 @@ impl FoundationCollator {
     /// Construct a collator using the same shape configuration as the model.
     pub fn new(model_config: FoundationConfig, config: FoundationCollatorConfig) -> Result<Self> {
         config.corruption.validate()?;
+        model_config.validate().map_err(candle_core::Error::Msg)?;
         let featurizer = PeptideGraphFeaturizer::new(model_config.clone())?;
         Ok(Self {
             model_config,
