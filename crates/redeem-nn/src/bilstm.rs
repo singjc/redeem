@@ -97,7 +97,7 @@ impl BidirectionalLSTM {
         };
 
         let output_forward_states: Vec<rnn::LSTMState> =
-            lstm_forward.seq_init(&input, &state_forward)?;
+            lstm_forward.seq_init(input, &state_forward)?;
         let output_forward = Tensor::stack(
             &output_forward_states
                 .iter()
@@ -266,12 +266,12 @@ mod test {
             BidirectionalLSTM::new(input_size, hidden_size, num_layers, &vb)?;
 
         // Create initial hidden and cell states
-        let h0 = Tensor::zeros(
+        let _h0 = Tensor::zeros(
             (num_layers * 2, batch_size, hidden_size),
             DType::F32,
             &device,
         )?;
-        let c0 = Tensor::zeros(
+        let _c0 = Tensor::zeros(
             (num_layers * 2, batch_size, hidden_size),
             DType::F32,
             &device,
@@ -324,7 +324,7 @@ mod test {
                 Ok(values) => println!("Input tensor values: {:?}", values),
                 Err(e) => println!("Error converting tensor to vec: {:?}", e),
             }
-            let state = lstm.step(&inp, &states.last().unwrap())?;
+            let state = lstm.step(&inp, states.last().unwrap())?;
             states.push(state)
         }
 
@@ -339,7 +339,7 @@ mod test {
                 Ok(values) => println!("Input tensor values: {:?}", values),
                 Err(e) => println!("Error converting tensor to vec: {:?}", e),
             }
-            let state = lstm_rev.step(&inp, &states_rev.last().unwrap())?;
+            let state = lstm_rev.step(&inp, states_rev.last().unwrap())?;
             states_rev.push(state)
         }
 

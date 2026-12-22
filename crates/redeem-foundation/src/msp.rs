@@ -91,15 +91,13 @@ pub fn load_foundation_msp_reader<R: BufRead>(
                             .context(format!("MSP peak line {}", line_number + 1)));
                         }
                     } else {
-                        if peaks.len() > remaining_peak_lines {
-                            if config.strict {
-                                return Err(anyhow!(
+                        if peaks.len() > remaining_peak_lines && config.strict {
+                            return Err(anyhow!(
                                     "MSP peak line {} contains {} peaks but only {} remain from Num peaks",
                                     line_number + 1,
                                     peaks.len(),
                                     remaining_peak_lines
                                 ));
-                            }
                         }
                         let accepted = peaks.len().min(remaining_peak_lines);
                         entry.peaks.extend(peaks.into_iter().take(accepted));

@@ -18,16 +18,11 @@ use crate::utils::peptdeep_utils::{
 };
 use redeem_nn::device::get_tensor_stats;
 
-// Constants
-const CHARGE_FACTOR: f64 = 0.1;
-const NCE_FACTOR: f64 = 0.01;
-
 // Main Model Struct
 
 #[derive(Clone)]
 /// Represents an CNN-TF Collision Cross Section model.
 pub struct CCSCNNTFModel {
-    var_store: VarBuilder<'static>,
     varmap: VarMap,
     constants: ModelConstants,
     device: Device,
@@ -79,7 +74,6 @@ impl CCSCNNTFModel {
         let mod_to_feature = load_mod_to_feature_arc(&constants)?;
 
         Ok(Self {
-            var_store: varbuilder,
             varmap,
             constants,
             device,
@@ -221,7 +215,6 @@ impl ModelInterface for CCSCNNTFModel {
         // from a pretrained varstore so dropout and training-only layers
         // are disabled by default (prevents subtle mismatches).
         let mut model = Self {
-            var_store,
             varmap,
             constants,
             device,
@@ -260,7 +253,7 @@ impl ModelInterface for CCSCNNTFModel {
 
         let x = self.ccs_decoder.forward(&x)?;
 
-        Ok(x.squeeze(1)?)
+        x.squeeze(1)
     }
 
     /// Set model to evaluation mode for inference
@@ -337,7 +330,6 @@ mod tests {
     use crate::models::ccs_cnn_tf_model::CCSCNNTFModel;
     use crate::models::model_interface::ModelInterface;
     use candle_core::Device;
-    use std::path::PathBuf;
 
     #[test]
     fn test_encode_peptides() {

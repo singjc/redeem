@@ -9,7 +9,7 @@ pub fn find_header(headers: &StringRecord, aliases: &[&str]) -> Option<usize> {
         .iter()
         .position(|header| {
             let actual = normalize_header_name(header);
-            normalized.iter().any(|alias| actual == *alias)
+            normalized.contains(&actual)
         })
         .or_else(|| {
             normalized.iter().find_map(|alias| {

@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use crate::{
     building_blocks::building_blocks::{
         DecoderLinear, HiddenHfaceTransformer, Input26aaModPositionalEncoding, MetaEmbedding,
-        ModLossNN, MOD_FEATURE_SIZE,
+        MOD_FEATURE_SIZE,
     },
     models::model_interface::{
         create_var_map, load_tensors_from_model, ModelInterface, PropertyType,
@@ -16,21 +16,13 @@ use crate::{
     utils::peptdeep_utils::{load_mod_to_feature_arc, parse_model_constants, ModelConstants},
 };
 
-// Constants
-const CHARGE_FACTOR: f64 = 0.1;
-const NCE_FACTOR: f64 = 0.01;
-
 // Main Model Struct
 #[derive(Clone)]
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct MS2BertModel {
-    var_store: VarBuilder<'static>,
     varmap: VarMap,
     constants: ModelConstants,
     mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
-    fixed_sequence_len: usize,
-    // Total number of fragment types of a fragmentation position to predict
-    num_frag_types: usize,
     // Number of fragment types of a fragmentation position to predict, by default 0
     num_modloss_types: usize,
     // If True, the modloss layer will be disabled, by default True
@@ -43,14 +35,13 @@ pub struct MS2BertModel {
     meta_nn: MetaEmbedding,
     hidden_nn: HiddenHfaceTransformer,
     output_nn: DecoderLinear,
-    modloss_nn: ModLossNN,
 }
 
 impl MS2BertModel {
     fn from_varmap(
         varmap: VarMap,
         constants: ModelConstants,
-        fixed_sequence_len: usize,
+        _fixed_sequence_len: usize,
         num_frag_types: usize,
         num_modloss_types: usize,
         mask_modloss: bool,
@@ -102,31 +93,10 @@ impl MS2BertModel {
             vec!["output_nn.nn.0.bias", "output_nn.nn.2.bias"],
         )?;
 
-        let modloss_nn = ModLossNN::from_varstore(
-            var_store.clone(),
-            256,
-            4,
-            8,
-            1,
-            0.1,
-            false,
-            num_modloss_types,
-            "modloss_nn.0.bert",
-            vec![
-                "modloss_nn.1.nn.0.weight",
-                "modloss_nn.1.nn.1.weight",
-                "modloss_nn.1.nn.2.weight",
-            ],
-            vec!["modloss_nn.1.nn.0.bias", "modloss_nn.1.nn.2.bias"],
-        )?;
-
         Ok(Self {
-            var_store,
             varmap,
             constants,
             mod_to_feature,
-            fixed_sequence_len,
-            num_frag_types,
             num_modloss_types,
             mask_modloss,
             min_inten: 1e-4,
@@ -137,7 +107,6 @@ impl MS2BertModel {
             meta_nn,
             hidden_nn,
             output_nn,
-            modloss_nn,
         })
     }
 }
@@ -269,7 +238,7 @@ impl ModelInterface for MS2BertModel {
             .meta_nn
             .forward(&charge_out, &nce_out, &instrument_out)?
             .unsqueeze(1)?
-            .repeat(vec![1, seq_len as usize, 1])?;
+            .repeat(vec![1, seq_len, 1])?;
         log::trace!(
             "[MS2BertModel::forward] meta_x (post meta_nn) shape: {:?}, device: {:?}",
             meta_x.shape(),
@@ -350,7 +319,7 @@ impl ModelInterface for MS2BertModel {
             }
         }
 
-        Ok(out_x.i((.., 3.., ..))?)
+        out_x.i((.., 3.., ..))
     }
 
     /// Set model to evaluation mode for inference
@@ -455,10 +424,6 @@ impl fmt::Debug for MS2BertModel {
             "      (2): Linear(in_features=64, out_features=4, bias=True)"
         )?;
         writeln!(f, "    )")?;
-        writeln!(f, "  )")?;
-        writeln!(f, "  (modloss_nn): ModLossNN(")?;
-        writeln!(f, "    (0): HiddenHfaceTransformer(...)")?;
-        writeln!(f, "    (1): DecoderLinear(...)")?;
         writeln!(f, "  )")?;
         write!(f, ")")
     }

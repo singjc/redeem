@@ -20,11 +20,8 @@ workspace = true
 [dependencies.candle-nn]
 workspace = true
 
-[dependencies.candle-transformers]
-workspace = true
-
 [dev-dependencies]
 rayon.workspace = true
 
 [features]
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]

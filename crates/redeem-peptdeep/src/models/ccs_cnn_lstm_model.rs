@@ -1,6 +1,6 @@
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Dropout, Module, VarBuilder, VarMap};
+use candle_nn::{Dropout, Module, VarMap};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,25 +17,13 @@ use crate::{
     utils::peptdeep_utils::{load_mod_to_feature_arc, parse_model_constants, ModelConstants},
 };
 
-// Constants
-const CHARGE_FACTOR: f64 = 0.1;
-const NCE_FACTOR: f64 = 0.01;
-
 // Main Model Struct
 #[derive(Clone)]
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct CCSCNNLSTMModel {
-    var_store: VarBuilder<'static>,
     varmap: VarMap,
     constants: ModelConstants,
     mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
-    fixed_sequence_len: usize,
-    // Total number of fragment types of a fragmentation position to predict
-    num_frag_types: usize,
-    // Number of fragment types of a fragmentation position to predict, by default 0
-    num_modloss_types: usize,
-    // If True, the modloss layer will be disabled, by default True
-    mask_modloss: bool,
     device: Device,
     is_training: bool,
     dropout: Dropout,
@@ -65,10 +53,10 @@ impl ModelInterface for CCSCNNLSTMModel {
     fn new<P: AsRef<Path>>(
         model_path: P,
         constants_path: Option<P>,
-        fixed_sequence_len: usize,
-        num_frag_types: usize,
-        num_modloss_types: usize,
-        mask_modloss: bool,
+        _fixed_sequence_len: usize,
+        _num_frag_types: usize,
+        _num_modloss_types: usize,
+        _mask_modloss: bool,
         device: Device,
     ) -> Result<Self> {
         let tensor_data = load_tensors_from_model(model_path.as_ref(), &device)?;
@@ -123,14 +111,9 @@ impl ModelInterface for CCSCNNLSTMModel {
         .unwrap();
 
         Ok(CCSCNNLSTMModel {
-            var_store,
             varmap,
             constants,
             mod_to_feature,
-            fixed_sequence_len,
-            num_frag_types,
-            num_modloss_types,
-            mask_modloss,
             device,
             is_training: false,
             dropout,
@@ -159,7 +142,7 @@ impl ModelInterface for CCSCNNLSTMModel {
         let x = Tensor::cat(&[x, charge_out], 1)?;
         let x = self.ccs_decoder.forward(&x)?;
 
-        Ok(x.squeeze(1)?)
+        x.squeeze(1)
     }
 
     /// Set model to evaluation mode for inference
@@ -229,7 +212,7 @@ impl ModelInterface for CCSCNNLSTMModel {
 impl fmt::Debug for CCSCNNLSTMModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "ModelCCS_LSTM(")?;
-        writeln!(f, "  (dropout): Dropout(p={}, inplace={})", 0.1, false)?;
+        writeln!(f, "  (dropout): Dropout(p={}, inplace=false)", 0.1)?;
         writeln!(f, "  (ccs_encoder): Input_AA_CNN_LSTM_cat_Charge_Encoder(")?;
 
         // Mod Net

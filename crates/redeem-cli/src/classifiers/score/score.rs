@@ -166,13 +166,10 @@ pub fn write_score_output<P: AsRef<Path>>(
                 .position(|header| header.eq_ignore_ascii_case(name))
         })
         .collect();
-    let feature_weights = results.default_direction.as_ref().and_then(|weights| {
-        if weights.len() == feature_indices.len() {
-            Some(weights)
-        } else {
-            None
-        }
-    });
+    let feature_weights = results
+        .default_direction
+        .as_ref()
+        .filter(|&weights| weights.len() == feature_indices.len());
 
     let writer: Box<dyn std::io::Write> = match output_path {
         Some(path) => {
@@ -300,7 +297,7 @@ pub fn write_score_report<P: AsRef<Path>>(results: &ScoreResult, report_path: P)
     section.add_plot(qvalue_plot);
     report.add_section(section);
 
-    report.save_to_file(&report_path.as_ref().to_string_lossy().to_string())?;
+    report.save_to_file(report_path.as_ref().to_string_lossy().as_ref())?;
     Ok(())
 }
 

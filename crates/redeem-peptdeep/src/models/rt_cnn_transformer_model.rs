@@ -22,7 +22,6 @@ use redeem_nn::device::get_tensor_stats;
 #[derive(Clone)]
 /// Represents an CNN-TF Retention Time model.
 pub struct RTCNNTFModel {
-    var_store: VarBuilder<'static>,
     varmap: VarMap,
     constants: ModelConstants,
     device: Device,
@@ -76,7 +75,6 @@ impl RTCNNTFModel {
         let mod_to_feature = load_mod_to_feature_arc(&constants)?;
 
         Ok(Self {
-            var_store: varbuilder,
             varmap,
             constants,
             device,
@@ -287,7 +285,6 @@ impl ModelInterface for RTCNNTFModel {
         // was false but the nested `SeqTransformer` retained its default
         // `training=true` state (which would keep dropout active).
         let mut model = Self {
-            var_store,
             varmap,
             constants,
             device,
@@ -320,7 +317,7 @@ impl ModelInterface for RTCNNTFModel {
 
         let x = self.rt_decoder.forward(&x)?;
 
-        Ok(x.squeeze(1)?)
+        x.squeeze(1)
     }
 
     /// Set model to evaluation mode for inference

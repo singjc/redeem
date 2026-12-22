@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use candle_core::Device;
 use csv::Reader;
 use redeem_peptdeep::{
@@ -10,7 +10,7 @@ use redeem_peptdeep::{
         data_handling::{PeptideBatchData, PeptideData, TargetNormalization},
         peptdeep_utils::{
             get_modification_indices, get_modification_string, load_modifications,
-            remove_mass_shift, ModificationMap,
+            remove_mass_shift,
         },
     },
 };
@@ -24,7 +24,7 @@ fn run_prediction(model: &mut MS2BertModel, batch_data: &[PeptideData]) -> Resul
             batch
                 .instruments
                 .iter()
-                .map(|opt| opt.as_ref().map(|a| Arc::clone(a)))
+                .map(|opt| opt.as_ref().map(Arc::clone))
                 .collect::<Vec<_>>(),
         )
     } else {
@@ -112,7 +112,7 @@ fn main() -> Result<()> {
 
         let naked = remove_mass_shift(seq);
         let len = naked.len().saturating_sub(1);
-        charge_map.insert(seq.clone().to_string(), charge);
+        charge_map.insert(seq.to_string(), charge);
 
         let entry = data_map
             .entry(seq.to_string())

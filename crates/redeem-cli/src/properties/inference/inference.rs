@@ -107,7 +107,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
         Some(config.nce),
         Some(config.instrument.clone()),
         Some(config.normalization.clone().unwrap()),
-        norm_override.clone(),
+        norm_override,
         true,
         &modifications,
     )?;
@@ -190,16 +190,16 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
 
                 // For parity with the trainer, write a summary line for every tensor
                 let mut info_line = format!("{} shape={:?}", name, tensor.shape());
-                if let Ok(flat) = tensor.clone().flatten_all() {
-                    if let Ok(vals) = flat.to_vec1::<f32>() {
-                        let sample = vals
-                            .iter()
-                            .take(8)
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        info_line = format!("{} sample=[{}]", info_line, sample);
-                    }
+                if let Ok(flat) = tensor.clone().flatten_all()
+                    && let Ok(vals) = flat.to_vec1::<f32>()
+                {
+                    let sample = vals
+                        .iter()
+                        .take(8)
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    info_line = format!("{} sample=[{}]", info_line, sample);
                 }
                 list_lines.push(info_line);
             }
@@ -209,39 +209,37 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
             // Prefer a known decoder tensor name; fall back to first decoder-like tensor.
             let _sample_out = "analysis/model_load_sample_inference.txt";
             let mut sample_lines: Vec<String> = Vec::new();
-            sample_lines.push(format!("model_path={}", &config.model_path));
+            sample_lines.push(format!("model_path={}", config.model_path));
             if let Some((name, tensor)) = tensors
                 .iter()
                 .find(|(n, _)| n.to_lowercase().contains("rt_decoder.nn.0.weight"))
                 .cloned()
             {
-                if let Ok(flat) = tensor.clone().flatten_all() {
-                    if let Ok(vals) = flat.to_vec1::<f32>() {
-                        let sample = vals
-                            .iter()
-                            .take(8)
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        sample_lines.push(format!("{} sample=[{}]", name, sample));
-                    }
+                if let Ok(flat) = tensor.clone().flatten_all()
+                    && let Ok(vals) = flat.to_vec1::<f32>()
+                {
+                    let sample = vals
+                        .iter()
+                        .take(8)
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    sample_lines.push(format!("{} sample=[{}]", name, sample));
                 }
             } else if let Some((name, tensor)) = tensors
                 .iter()
                 .find(|(n, _)| n.to_lowercase().contains("decoder"))
                 .cloned()
+                && let Ok(flat) = tensor.clone().flatten_all()
+                && let Ok(vals) = flat.to_vec1::<f32>()
             {
-                if let Ok(flat) = tensor.clone().flatten_all() {
-                    if let Ok(vals) = flat.to_vec1::<f32>() {
-                        let sample = vals
-                            .iter()
-                            .take(8)
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        sample_lines.push(format!("{} sample=[{}]", name, sample));
-                    }
-                }
+                let sample = vals
+                    .iter()
+                    .take(8)
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                sample_lines.push(format!("{} sample=[{}]", name, sample));
             }
             // (suppressed) Deterministic model-load sample is not written to disk.
         }
@@ -311,8 +309,8 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
             let true_pep = &inference_data[i];
             let pred_pep = &inference_results[i];
             match normalize_field {
-                "ccs" => match (true_pep.ccs, pred_pep.ccs) {
-                    (Some(t), Some(p)) => {
+                "ccs" => {
+                    if let (Some(t), Some(p)) = (true_pep.ccs, pred_pep.ccs) {
                         let t_denorm = match norm_factor {
                             TargetNormalization::ZScore(mean, std) => {
                                 t as f64 * std as f64 + mean as f64
@@ -324,10 +322,9 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
                         };
                         true_and_pred.push((t_denorm, p as f64));
                     }
-                    _ => {}
-                },
-                _ => match (true_pep.retention_time, pred_pep.retention_time) {
-                    (Some(t), Some(p)) => {
+                }
+                _ => {
+                    if let (Some(t), Some(p)) = (true_pep.retention_time, pred_pep.retention_time) {
                         let t_denorm = match norm_factor {
                             TargetNormalization::ZScore(mean, std) => {
                                 t as f64 * std as f64 + mean as f64
@@ -339,8 +336,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
                         };
                         true_and_pred.push((t_denorm, p as f64));
                     }
-                    _ => {}
-                },
+                }
             }
         }
 
@@ -416,8 +412,8 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
             let true_pep = &inference_data[i];
             let pred_pep = &inference_results[i];
             match normalize_field {
-                "ccs" => match (true_pep.ccs, pred_pep.ccs) {
-                    (Some(t), Some(p)) => {
+                "ccs" => {
+                    if let (Some(t), Some(p)) = (true_pep.ccs, pred_pep.ccs) {
                         let t_denorm = match norm_factor {
                             TargetNormalization::ZScore(mean, std) => {
                                 t as f64 * std as f64 + mean as f64
@@ -432,10 +428,9 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
                         lengths.push(true_pep.naked_sequence_str().len() as f64);
                         charges.push(true_pep.charge.unwrap_or(0) as f64);
                     }
-                    _ => {}
-                },
-                _ => match (true_pep.retention_time, pred_pep.retention_time) {
-                    (Some(t), Some(p)) => {
+                }
+                _ => {
+                    if let (Some(t), Some(p)) = (true_pep.retention_time, pred_pep.retention_time) {
                         let t_denorm = match norm_factor {
                             TargetNormalization::ZScore(mean, std) => {
                                 t as f64 * std as f64 + mean as f64
@@ -450,8 +445,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
                         lengths.push(true_pep.naked_sequence_str().len() as f64);
                         charges.push(true_pep.charge.unwrap_or(0) as f64);
                     }
-                    _ => {}
-                },
+                }
             }
         }
 
@@ -510,7 +504,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
 
     // Save the report to HTML file
     let path = "redeem_inference_report.html";
-    report.save_to_file(&path.to_string())?;
+    report.save_to_file(path)?;
 
     let path = "redeem_inference_config.json";
     let json = serde_json::to_string_pretty(&config)?;

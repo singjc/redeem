@@ -122,7 +122,6 @@ pub fn get_tensor_stats(x: &Tensor) -> Result<(f32, f32, f32), candle_core::Erro
 mod tests {
     use super::*;
     use candle_core::utils::{cuda_is_available, metal_is_available};
-    use candle_core::{Device, Result, Tensor};
 
     #[test]
     fn test_device() {

@@ -121,7 +121,7 @@ pub fn write_peptide_data<P: AsRef<Path>>(
             ),
         };
 
-        writer.write_record(&[
+        writer.write_record([
             predicted_entry.modified_sequence_str(),
             predicted_entry.naked_sequence_str(),
             predicted_entry.mods_str(),
@@ -133,10 +133,7 @@ pub fn write_peptide_data<P: AsRef<Path>>(
                 .precursor_mass
                 .map_or(String::new(), |m| format!("{:.4}", m)),
             &predicted_entry.nce.map_or(String::new(), |n| n.to_string()),
-            &predicted_entry
-                .instrument_str()
-                .unwrap_or_default()
-                .to_string(),
+            predicted_entry.instrument_str().unwrap_or_default(),
             // keep compatibility: populate retention_time/ccs columns with predicted values
             &predicted_entry
                 .retention_time

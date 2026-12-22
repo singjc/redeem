@@ -8961,7 +8961,7 @@ mod tests {
     fn ms2_specialist_append_rejects_missing_checkpoint_before_splice() {
         let metadata = metadata();
         let mut graph = OnnxGraph::new("ms2_contract");
-        let error = append_ms2_specialist_output(
+        append_ms2_specialist_output(
             &mut graph,
             &metadata,
             &FoundationTensorTable::from_tensors(HashMap::new()),

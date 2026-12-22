@@ -49,7 +49,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             Some(config.nce),
             Some(config.instrument.clone()),
             Some(config.normalization.clone().unwrap()),
-            Some(norm_factor.clone()),
+            Some(norm_factor),
             true,
             &modifications,
         )
@@ -171,7 +171,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             "training",
             true,
             true,
-            norm_factor.clone(),
+            norm_factor,
             config.train_var_prefixes.clone(),
             config.warmup_fraction.map(|v| v as f64),
         )
@@ -285,7 +285,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         let mut validation_section = ReportSection::new("Validation");
 
         // Inference scatter plot
-        let val_peptides: Vec<PeptideData> = sample_peptides(&val_peptides.as_ref().unwrap(), 5000);
+        let val_peptides: Vec<PeptideData> = sample_peptides(val_peptides.as_ref().unwrap(), 5000);
         // (suppressed) Previously this wrote sampled peptide sequences to `analysis/`
         // for offline comparison with standalone inference. That diagnostic I/O has
         // been removed to keep runs clean; the sampled sequences are still available
@@ -343,7 +343,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
                         _ => None,
                     }
                 } else {
-                    return None;
+                    None
                 }
             })
             .unzip();
@@ -594,7 +594,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
 
     // Save the report to HTML file
     let path = "redeem_trainer_report.html";
-    report.save_to_file(&path.to_string())?;
+    report.save_to_file(path)?;
 
     // Save configuration to JSON file
     let path = "redeem_trainer_config.json";

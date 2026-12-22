@@ -128,7 +128,7 @@ impl MS2ModelWrapper {
         let vm = self.model.get_mut_varmap();
         let data = vm.data().lock().unwrap();
         let mut total: usize = 0;
-        for (_name, tensor) in data.iter() {
+        for tensor in data.values() {
             let shape = tensor.shape().dims();
             let numel: usize = shape.iter().product();
             total = total.saturating_add(numel);

@@ -119,8 +119,7 @@ pub(crate) fn pair_interaction_targets(
                     left_basic && right_basic,
                     terminal,
                 ];
-                let base = (((batch_index * max_sequence_len + i) * max_sequence_len + j) * classes)
-                    as usize;
+                let base = ((batch_index * max_sequence_len + i) * max_sequence_len + j) * classes;
                 for class_index in 0..classes {
                     target[base + class_index] = if labels[class_index] { 1.0 } else { 0.0 };
                     mask[base + class_index] = 1.0;

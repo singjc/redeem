@@ -147,7 +147,6 @@ fn train_config_serializes() {
 #[test]
 fn inference_config_default_values() {
     use redeem_cli::properties::inference::input::PropertyInferenceConfig;
-    use redeem_cli::properties::train::input::PropertyTrainConfig;
     let cfg = PropertyInferenceConfig::default();
     assert_eq!(cfg.model_arch, "rt_cnn_tf");
     assert_eq!(cfg.device, "cpu");

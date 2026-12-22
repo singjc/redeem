@@ -1,8 +1,8 @@
 //! General-purpose Candle layers: a fast inference `Linear`, a differentiable
 //! (optionally fused) `LayerNorm`, and masked multi-head self/cross attention.
 
-use candle_core::{DType, Module, Result, Tensor, D};
-use candle_nn::{self as nn, ops, Dropout, VarBuilder};
+use candle_core::{Module, Result, Tensor, D};
+use candle_nn::{self as nn, ops, VarBuilder};
 
 /// Drop-in for `candle_nn::Linear` (same constructors, same `weight`/`bias` names).
 ///

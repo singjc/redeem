@@ -6,9 +6,8 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs;
 #[cfg(feature = "pretrained-download")]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -542,7 +541,7 @@ pub fn download_pretrained_models_exist() -> Result<PathBuf, io::Error> {
 
     match result {
         Ok(path) => Ok(path.clone()),
-        Err(msg) => Err(io::Error::new(io::ErrorKind::Other, msg.clone())),
+        Err(msg) => Err(io::Error::other(msg.clone())),
     }
 }
 
@@ -586,27 +585,24 @@ fn download_pretrained_models_inner() -> Result<PathBuf, io::Error> {
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         let response = client
             .get(PRETRAINED_MODELS_URL)
             .header("Accept", "application/octet-stream")
             .send()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         if !response.status().is_success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "Failed to download pretrained models: HTTP {}",
-                    response.status()
-                ),
-            ));
+            return Err(io::Error::other(format!(
+                "Failed to download pretrained models: HTTP {}",
+                response.status()
+            )));
         }
 
         let bytes = response
             .bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         // Verify we got a real zip (starts with PK magic bytes)
         if bytes.len() < 4 || &bytes[..2] != b"PK" {
@@ -671,7 +667,6 @@ pub fn parse_instrument_index(instrument: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex::Regex;
 
     #[test]
     #[cfg(feature = "pretrained-download")]

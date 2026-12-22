@@ -22,13 +22,11 @@ enum ProgressMessage {
 /// * `count` - An atomic counter to track progress updates.
 /// * `sender` - A channel sender to send update messages.
 /// * `progress_thread` - An optional handle for the background progress update thread.
-/// * `description` - A description displayed alongside the progress bar.
 pub struct Progress {
     total: usize,
     count: AtomicUsize,                    // Atomic counter for tracking progress
     sender: mpsc::Sender<ProgressMessage>, // Channel to send updates and descriptions
     progress_thread: Option<thread::JoinHandle<()>>, // Background thread to update tqdm
-    description: String,                   // Description for the progress bar
 }
 
 impl Progress {
@@ -77,7 +75,6 @@ impl Progress {
             count,
             sender: tx,
             progress_thread: Some(handle),
-            description: description.to_string(),
         }
     }
 
@@ -220,7 +217,6 @@ pub fn print_tensor(
 mod tests {
     use super::*;
     use rayon::prelude::*;
-    use std::sync::{Arc, Mutex};
 
     #[test]
     fn test_progress_it() {

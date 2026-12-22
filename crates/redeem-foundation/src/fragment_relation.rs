@@ -16,7 +16,7 @@
 
 use super::featurize::{ModificationSite, Peptidoform};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
-use candle_core::{DType, Device, Module, Result, Tensor};
+use candle_core::{Device, Module, Result, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder};
 use redeem_core::mass::{peptidoform_neutral_mass, residue_mass, PROTON_MASS_DA, WATER_MASS_DA};
 use std::collections::HashSet;
@@ -748,6 +748,7 @@ fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>
 mod tests {
     use super::super::featurize::Modification;
     use super::*;
+    use candle_core::DType;
     use candle_nn::{VarBuilder, VarMap};
 
     fn spectrum_at_b1_a() -> FoundationSpectrum {

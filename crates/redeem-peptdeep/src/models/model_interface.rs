@@ -152,8 +152,8 @@ impl PredictionResult {
 
     pub fn get_prediction_entry(&self, index: usize) -> PredictionValue {
         match self {
-            PredictionResult::RTResult(vec) => PredictionValue::Single(vec[index].clone()),
-            PredictionResult::CCSResult(vec) => PredictionValue::Single(vec[index].clone()),
+            PredictionResult::RTResult(vec) => PredictionValue::Single(vec[index]),
+            PredictionResult::CCSResult(vec) => PredictionValue::Single(vec[index]),
             PredictionResult::MS2Result(vec) => PredictionValue::Matrix(vec[index].clone()),
         }
     }
@@ -231,7 +231,7 @@ pub fn read_output_normalization_from_varmap(varmap: &VarMap) -> Option<TargetNo
         .ok()?
         .to_vec1::<f32>()
         .ok()?;
-    let a = *values.get(0).unwrap_or(&0.0);
+    let a = *values.first().unwrap_or(&0.0);
     let b = *values.get(1).unwrap_or(&0.0);
 
     match kind.round() as i32 {
@@ -641,7 +641,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
             .unwrap_or(0);
 
         let expected_feat_dim = tensors
-            .get(0)
+            .first()
             .ok_or_else(|| anyhow::anyhow!("Empty input batch"))?
             .shape()
             .dims3()?
@@ -719,7 +719,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
         train_var_prefixes: Option<Vec<String>>,
         warmup_fraction: Option<f64>,
     ) -> Result<TrainingStepMetrics> {
-        let num_batches = (training_data.len() + batch_size - 1) / batch_size;
+        let num_batches = training_data.len().div_ceil(batch_size);
         let total_steps = num_batches * epochs;
         // Default warmup is 12% of total steps unless overridden.
         let warmup_frac = warmup_fraction.unwrap_or(0.12).clamp(0.0, 1.0);
@@ -974,9 +974,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
                     if track_metrics {
                         step_metrics.epochs.push(epoch);
                         step_metrics.steps.push(step_idx);
-                        step_metrics
-                            .learning_rates
-                            .push(lr_scheduler.get_last_lr() as f64);
+                        step_metrics.learning_rates.push(lr_scheduler.get_last_lr());
                         step_metrics.losses.push(loss_val);
                         step_metrics.phases.push(TrainingPhase::Train);
                         step_metrics.accuracies.push(acc);
@@ -1007,8 +1005,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
             let (avg_loss, std_loss) = compute_loss_stats(&batch_losses);
 
             if let Some(val_data) = validation_data {
-                let _val_batches =
-                    (val_data.len() + validation_batch_size - 1) / validation_batch_size;
+                let _val_batches = val_data.len().div_ceil(validation_batch_size);
 
                 // Ensure the model is in evaluation mode during validation so
                 // layers like Dropout are disabled
@@ -1223,7 +1220,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
         >,
         target_norm: TargetNormalization,
     ) -> Result<Vec<PeptideData>> {
-        let num_batches = (inference_data.len() + batch_size - 1) / batch_size;
+        let num_batches = inference_data.len().div_ceil(batch_size);
         info!(
             "Performing inference on {} peptide features ({} batches)",
             inference_data.len(),
@@ -1379,11 +1376,11 @@ pub trait ModelInterface: Send + Sync + ModelClone {
                     );
                     target_values = vec![0.0; batch_size];
                 }
-                Tensor::new(target_values, &self.get_device())?
+                Tensor::new(target_values, self.get_device())?
             }
             PropertyType::CCS => {
                 let target_values: Vec<f32> = batch.ccs.iter().map(|v| v.unwrap_or(0.0)).collect();
-                Tensor::new(target_values, &self.get_device())?
+                Tensor::new(target_values, self.get_device())?
             }
             PropertyType::MS2 => {
                 let batch_size = batch.ms2_intensities.len();
@@ -1436,7 +1433,7 @@ pub trait ModelInterface: Send + Sync + ModelClone {
                     }
                 }
 
-                Tensor::from_vec(targets, (batch_size, max_frag_len, 8), &self.get_device())?
+                Tensor::from_vec(targets, (batch_size, max_frag_len, 8), self.get_device())?
             }
         };
 

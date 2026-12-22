@@ -143,7 +143,7 @@ fn validate_pretrained(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         .extension()
         .and_then(|s| s.to_str())
         .map(|ext| model_path.with_extension(format!("{}.model_const.yaml", ext)))
-        .and_then(|cand| if cand.exists() { Some(cand) } else { None });
+        .filter(|cand| cand.exists());
 
     let (sidecar_exists, sidecar_path, sidecar_preview) = match sidecar_candidate.as_ref() {
         Some(p) => {
@@ -375,8 +375,8 @@ impl CCSModel {
         let device = get_device(use_cuda)?;
         let model_path_arg = std::path::Path::new(&model_path);
         let cpath_buf_opt: Option<std::path::PathBuf> =
-            constants_path.map(|s| std::path::PathBuf::from(s));
-        let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_ref().map(|p| p.as_path());
+            constants_path.map(std::path::PathBuf::from);
+        let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_deref();
 
         let wrapper = CCSModelWrapper::new(model_path_arg, cpath_arg_opt, &arch, device)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -408,7 +408,7 @@ impl CCSModel {
             .extension()
             .and_then(|s| s.to_str())
             .map(|ext| model_path.with_extension(format!("{}.model_const.yaml", ext)))
-            .and_then(|cand| if cand.exists() { Some(cand) } else { None });
+            .filter(|cand| cand.exists());
 
         // Build the wrapper while catching panics so we return a Python error
         let wrapper = {
@@ -485,7 +485,7 @@ impl CCSModel {
                     )));
                 }
                 let mut out = Vec::with_capacity(values.len());
-                for (ccs, charge) in values.into_iter().zip(charges.into_iter()) {
+                for (ccs, charge) in values.into_iter().zip(charges) {
                     let d = PyDict::new(py);
                     d.set_item("ccs", ccs)?;
                     d.set_item("charge", charge)?;
@@ -547,8 +547,8 @@ impl MS2Model {
         let device = get_device(use_cuda)?;
         let model_path_arg = std::path::Path::new(&model_path);
         let cpath_buf_opt: Option<std::path::PathBuf> =
-            constants_path.map(|s| std::path::PathBuf::from(s));
-        let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_ref().map(|p| p.as_path());
+            constants_path.map(std::path::PathBuf::from);
+        let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_deref();
 
         let wrapper = MS2ModelWrapper::new(model_path_arg, cpath_arg_opt, &arch, device)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -579,7 +579,7 @@ impl MS2Model {
             .extension()
             .and_then(|s| s.to_str())
             .map(|ext| model_path.with_extension(format!("{}.model_const.yaml", ext)))
-            .and_then(|cand| if cand.exists() { Some(cand) } else { None });
+            .filter(|cand| cand.exists());
 
         let wrapper = {
             let call = || match constants_candidate.as_ref() {

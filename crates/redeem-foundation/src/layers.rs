@@ -1,7 +1,7 @@
 //! Candle layers used by the hierarchical graph/Transformer encoder.
 
-use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
-use candle_nn::{self as nn, ops, Dropout, VarBuilder};
+use candle_core::{DType, Module, ModuleT, Result, Tensor};
+use candle_nn::{self as nn, Dropout, VarBuilder};
 
 use super::acquisition_context::FoundationInstrumentContextSpec;
 use redeem_nn::layers::{linear, LayerNorm, Linear, MultiHeadSelfAttention};

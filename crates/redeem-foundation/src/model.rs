@@ -580,7 +580,7 @@ pub fn apply_ms2_output_activation(
             let tail = (tail + 1.0)?
                 .log()?
                 .affine(1.0 / FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?;
-            (&positive + &tail)
+            &positive + &tail
         }
     }
 }
@@ -606,5 +606,5 @@ pub fn gradient_scaled_identity(input: &Tensor, scale: f64) -> Result<Tensor> {
     let detached = input.detach();
     let residual = (input - &detached)?;
     let scaled_residual = residual.affine(scale, 0.0)?;
-    (&detached + &scaled_residual)
+    &detached + &scaled_residual
 }

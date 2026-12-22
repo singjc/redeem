@@ -601,7 +601,7 @@ mod tests {
                 ModificationSite::Residue(0),
                 0,
                 121,
-                114.042927,
+                114.042_93,
             )],
         };
         assert!(featurizer.featurize_data(&[valid]).is_ok());

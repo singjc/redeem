@@ -827,7 +827,7 @@ pub fn train_foundation_model(
         );
         let mut teacher = FoundationModel::new(
             teacher_model_config,
-            normalization.clone(),
+            normalization,
             corpus.instrument_names.clone(),
             device.clone(),
         )?;
@@ -887,7 +887,7 @@ pub fn train_foundation_model(
         // Consensus targets are fitted on every eligible TRAIN record; examples whose
         // representative peptide cannot be featurized are dropped and the example metadata
         // (summary counts, mean weight, fingerprint) is recomputed for the retained set.
-        fitted.retain_examples(&fits_encoder);
+        fitted.retain_examples(fits_encoder);
         eprintln!(
             "foundation_mobility_consensus_overlength_skipped examples={}",
             fitted.dropped_examples
@@ -2418,7 +2418,7 @@ impl EvaluationAccumulator {
                 self.inverse_ptm_scaled_squared_error_sum,
                 self.inverse_ptm_site_count,
             )
-            .map(|mse| mse.sqrt() * f64::from(FOUNDATION_OPEN_PTM_MASS_SCALE_DA)),
+            .map(|mse| mse.sqrt() * FOUNDATION_OPEN_PTM_MASS_SCALE_DA),
             retrieval_queries: self.retrieval_queries,
             retrieval_top1_accuracy: ratio(
                 self.retrieval_top1_count as f64,

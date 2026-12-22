@@ -1414,7 +1414,7 @@ fn find_header_excluding(
     None
 }
 
-fn field<'a>(row: &'a StringRecord, index: Option<usize>) -> Option<&'a str> {
+fn field(row: &StringRecord, index: Option<usize>) -> Option<&str> {
     index.and_then(|index| row.get(index))
 }
 
@@ -1599,7 +1599,7 @@ fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Op
     // ETD z-radical is annotated `z.` / `z\u{2022}`; it shares the z channel family.
     // Strip any trailing non-alphabetic decoration so `z.` normalizes to `z`.
     let fragment_type = fragment_type.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-    let loss = loss.replace(' ', "").replace('_', "").replace('-', "");
+    let loss = loss.replace([' ', '_', '-'], "");
     let no_loss = loss.is_empty() || loss == "noloss" || loss == "none";
     if no_loss {
         return Ok(match (fragment_type, charge) {

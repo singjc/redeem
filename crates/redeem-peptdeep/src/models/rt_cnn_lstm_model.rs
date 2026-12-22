@@ -456,7 +456,7 @@ mod tests {
         ensure_models();
         let (model_path, constants_path) = resolved_model_and_constants();
         let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
-        let mut model =
+        let model =
             RTCNNLSTMModel::new(&model_path, Some(&constants_path), 0, 8, 4, true, device).unwrap();
 
         let test_peptides = vec![

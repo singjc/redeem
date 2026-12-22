@@ -237,7 +237,6 @@ mod tests {
     use candle_core::Device;
     use candle_core::Tensor;
     use std::collections::HashMap;
-    use std::path::PathBuf;
 
     /// Ensure pretrained models are downloaded before tests that need them.
     fn ensure_models() {
@@ -253,7 +252,7 @@ mod tests {
         let result = aa_indices_tensor(seq, &device).unwrap();
         println!("aa_indices_tensor Time taken: {:?}", start_time.elapsed());
         // expected result is [[0, 1, 7, 8, 3, 5, 23, 17, 13, 11, 25, 18, 0]]
-        let expect_out = Tensor::from_vec(
+        let _expect_out = Tensor::from_vec(
             vec![
                 0.0f32, 1.0f32, 7.0f32, 8.0f32, 3.0f32, 5.0f32, 23.0f32, 17.0f32, 13.0f32, 11.0f32,
                 25.0f32, 18.0f32, 0.0f32,
@@ -336,7 +335,7 @@ mod tests {
             .iter()
             .map(|&s| Arc::from(s.as_bytes().to_vec().into_boxed_slice()))
             .collect();
-        let mod_sites_arc: Vec<usize> = mod_sites.iter().map(|&s| s).collect();
+        let mod_sites_arc: Vec<usize> = mod_sites.iter().copied().collect();
         let start_time = std::time::Instant::now();
         let tensor_arc = get_mod_features_from_parsed_arc(
             &mod_names_arc,

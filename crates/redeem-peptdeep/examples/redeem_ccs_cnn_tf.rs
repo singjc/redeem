@@ -1,12 +1,9 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use candle_core::Device;
 use redeem_core::mass::ion_mobility_to_ccs_bruker;
-use redeem_peptdeep::{
-    models::{
-        ccs_cnn_tf_model::CCSCNNTFModel,
-        model_interface::{ModelInterface, PredictionResult},
-    },
-    utils::data_handling::PeptideData,
+use redeem_peptdeep::models::{
+    ccs_cnn_tf_model::CCSCNNTFModel,
+    model_interface::{ModelInterface, PredictionResult},
 };
 use std::{path::PathBuf, sync::Arc};
 

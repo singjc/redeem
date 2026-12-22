@@ -7,7 +7,7 @@ use crate::building_blocks::featurize::aa_one_hot;
 use redeem_nn::bilstm::BidirectionalLSTM;
 use redeem_nn::device::get_tensor_stats;
 use redeem_nn::sequential::{seq, Sequential};
-use redeem_nn::transformer::{BertEncoderModule, ModuleList, TransformerEncoder};
+use redeem_nn::transformer::TransformerEncoder;
 
 /// constants used by PeptDeep Models
 pub const AA_EMBEDDING_SIZE: usize = 27; // TODO: derive from constants yaml
@@ -377,11 +377,8 @@ impl DecoderSmall {
         nn_mod = nn_mod.add(linear2);
 
         // Try to load optional scalar
-        let scale = if let Ok(_) = varstore.get((1, 1), "scale.weight") {
-            match nn::linear(1, 1, varstore.pp("scale")) {
-                Ok(s) => Some(s),
-                Err(_) => None,
-            }
+        let scale = if varstore.get((1, 1), "scale.weight").is_ok() {
+            nn::linear(1, 1, varstore.pp("scale")).ok()
         } else {
             None
         };
@@ -399,7 +396,7 @@ impl Module for DecoderSmall {
                     if let Some(scale_layer) = &self.scale {
                         // Determine batch size from output
                         if let Ok((r, _c)) = out.shape().dims2() {
-                            let ones = vec![1.0f32; r * 1];
+                            let ones = vec![1.0f32; r];
                             if let Ok(ones_t) = Tensor::from_slice(&ones, (r, 1), out.device()) {
                                 if let Ok(scalar) = scale_layer.forward(&ones_t) {
                                     if let Ok(scaled) = out.mul(&scalar) {
@@ -509,13 +506,6 @@ struct AAEmbedding {
 }
 
 impl AAEmbedding {
-    fn new(hidden_size: usize, vb: &nn::VarBuilder) -> Result<Self> {
-        // Create the embedding layer
-        let embeddings = nn::embedding(AA_EMBEDDING_SIZE, hidden_size, vb.pp("embedding"))?;
-
-        Ok(Self { embeddings })
-    }
-
     fn from_varstore(varstore: &nn::VarBuilder, hidden_size: usize, name: &str) -> Result<Self> {
         let weight = varstore.get((AA_EMBEDDING_SIZE, hidden_size), name)?;
         let embeddings = nn::Embedding::new(weight, hidden_size);
@@ -537,44 +527,6 @@ struct PositionalEncoding {
 }
 
 impl PositionalEncoding {
-    fn new(out_features: usize, max_len: usize, device: &Device) -> Result<Self> {
-        let position = Tensor::arange(0, max_len as u32, device)?.unsqueeze(1)?;
-
-        let scalar = Tensor::new(-2.0 * std::f32::consts::PI / out_features as f32, device)?;
-        let div_term = Tensor::arange(0f32, (out_features / 2) as f32, device)?
-            .mul(&scalar)?
-            .exp()?;
-
-        let pe = Tensor::zeros((1, max_len, out_features), DType::F32, device)?;
-
-        let sin_term = position
-            .to_dtype(DType::F32)?
-            .matmul(&div_term.unsqueeze(0)?)?
-            .sin()?;
-        let cos_term = position
-            .to_dtype(DType::F32)?
-            .matmul(&div_term.unsqueeze(0)?)?
-            .cos()?;
-
-        // Assign sine terms
-        for i in 0..(out_features / 2) {
-            pe.slice_assign(
-                &[0..1, 0..max_len, (2 * i)..(2 * i + 1)],
-                &sin_term.narrow(1, i, 1)?,
-            )?;
-        }
-
-        // Assign cosine terms
-        for i in 0..(out_features / 2) {
-            pe.slice_assign(
-                &[0..1, 0..max_len, (2 * i + 1)..(2 * i + 2)],
-                &cos_term.narrow(1, i, 1)?,
-            )?;
-        }
-
-        Ok(Self { pe })
-    }
-
     fn from_varstore(
         varstore: &nn::VarBuilder,
         out_features: usize,
@@ -656,10 +608,6 @@ pub struct Input26aaModPositionalEncoding {
 }
 
 impl Input26aaModPositionalEncoding {
-    fn new(_out_features: usize, _max_len: usize, _device: &Device) -> Result<Self> {
-        todo!("new untrained instance of Input26aaModPositionalEncoding not implemented");
-    }
-
     pub fn from_varstore(
         varstore: &nn::VarBuilder,
         out_features: usize,
@@ -831,14 +779,14 @@ impl HiddenHfaceTransformer {
             Some(m) => {
                 // Unsqueeze and repeat to match attention scores shape
                 m.unsqueeze(1)?
-                    .repeat(vec![1, self.config.num_attention_heads as usize, 1])? // Shape: [batch_size, n_heads, seq_len]
+                    .repeat(vec![1, self.config.num_attention_heads, 1])? // Shape: [batch_size, n_heads, seq_len]
                     .unsqueeze(2)? // Add an extra dimension for broadcasting
             }
             None => {
                 // Create a new mask filled with zeros
                 let zeros_mask = Tensor::zeros((batch_size, 1, seq_len), DType::F32, x.device())?; // Shape: [batch_size, 1, seq_len]
                 zeros_mask
-                    .repeat(vec![1, self.config.num_attention_heads as usize, 1])? // Shape: [batch_size, n_heads, seq_len]
+                    .repeat(vec![1, self.config.num_attention_heads, 1])? // Shape: [batch_size, n_heads, seq_len]
                     .unsqueeze(2)? // Add an extra dimension for broadcasting
             }
         };
@@ -852,80 +800,6 @@ impl fmt::Debug for HiddenHfaceTransformer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HiddenHfaceTransformer")
             .field("bert_encoder", &"<BertEncoder>")
-            .finish()
-    }
-}
-
-/// For transfer learning of modloss frags
-#[derive(Clone)]
-pub struct ModLossNN {
-    modules: ModuleList,
-}
-
-impl ModLossNN {
-    fn new() -> Self {
-        unimplemented!();
-    }
-
-    pub fn from_varstore(
-        varstore: nn::VarBuilder,
-        hidden_dim: usize,
-        hidden_expand: usize,
-        nheads: usize,
-        nlayers: usize,
-        dropout: f64,
-        _output_attentions: bool,
-        decoder_linear_output_dim: usize,
-        bert_name: &str,
-        decoder_linear_names: Vec<&str>,
-        decoder_linear_bias_names: Vec<&str>,
-    ) -> Result<Self> {
-        let config = transformers::models::bert::Config {
-            hidden_size: hidden_dim,
-            intermediate_size: hidden_dim * hidden_expand,
-            num_attention_heads: nheads,
-            num_hidden_layers: nlayers,
-            hidden_dropout_prob: dropout,
-            ..Default::default()
-        };
-
-        let bert =
-            transformers::models::bert::BertEncoder::load(varstore.clone().pp(bert_name), &config)
-                .unwrap();
-        let bert_module = BertEncoderModule::new(bert);
-
-        let mut modules = ModuleList::new();
-        modules.push(bert_module);
-
-        let decoder_linear = DecoderLinear::from_varstore(
-            &varstore,
-            hidden_dim,
-            decoder_linear_output_dim,
-            decoder_linear_names,
-            decoder_linear_bias_names,
-        )
-        .unwrap();
-        modules.push(decoder_linear);
-
-        Ok(Self { modules })
-    }
-}
-
-impl Module for ModLossNN {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let mut output = xs.clone();
-        for module in self.modules.iter() {
-            output = module.forward(&output)?;
-        }
-        Ok(output)
-    }
-}
-
-impl fmt::Debug for ModLossNN {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModLossNN")
-            .field("modules[0]", &"<Hidden_HFace_Transformer>")
-            .field("modules[1]", &"<DecoderLinear>")
             .finish()
     }
 }
@@ -1045,7 +919,7 @@ impl Module for SeqCNN {
 
         let output = Tensor::cat(&[x, short, medium, long], 1)?;
 
-        Ok(output.transpose(1, 2)?)
+        output.transpose(1, 2)
     }
 }
 
@@ -1073,7 +947,7 @@ impl SeqLSTM {
 
 impl Module for SeqLSTM {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.lstm.forward(&x)?)
+        self.lstm.forward(x)
     }
 }
 
@@ -1153,13 +1027,13 @@ impl SeqTransformer {
     }
 
     pub fn forward_with_mask(&self, x: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
-        Ok(self.encoder.forward_with_mask(x, mask, self.training)?)
+        self.encoder.forward_with_mask(x, mask, self.training)
     }
 }
 
 impl Module for SeqTransformer {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.encoder.forward_with_mask(x, None, self.training)?)
+        self.encoder.forward_with_mask(x, None, self.training)
     }
 }
 
@@ -1236,7 +1110,7 @@ impl Encoder26aaModCnnLstmAttnSum {
         let input_dim = AA_EMBEDDING_SIZE + mod_hidden_dim;
         Ok(Self {
             mod_nn: ModEmbeddingFixFirstK::from_varstore(
-                &varstore,
+                varstore,
                 MOD_FEATURE_SIZE,
                 mod_hidden_dim,
                 names_mod_nn[0],
@@ -1266,7 +1140,7 @@ impl Encoder26aaModCnnLstmAttnSum {
 
         let additional_tensors: Vec<&Tensor> = vec![&mod_out];
 
-        let x = aa_one_hot(&aa_indices, &additional_tensors)
+        let x = aa_one_hot(aa_indices, &additional_tensors)
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
 
         // let (mean, min, max) = get_tensor_stats(&x)?;
@@ -1314,7 +1188,7 @@ impl Encoder26aaModChargeCnnLstmAttnSum {
         let input_dim = AA_EMBEDDING_SIZE + mod_hidden_dim + 1;
         Ok(Self {
             mod_nn: ModEmbeddingFixFirstK::from_varstore(
-                &varstore,
+                varstore,
                 MOD_FEATURE_SIZE,
                 mod_hidden_dim,
                 names_mod_nn[0],
@@ -1345,7 +1219,7 @@ impl Encoder26aaModChargeCnnLstmAttnSum {
         let charges_repeated = charges.unsqueeze(1)?.repeat(&[1, mod_x.dim(1)?, 1])?;
         let additional_tensors: Vec<&Tensor> = vec![&mod_x, &charges_repeated];
 
-        let x = aa_one_hot(&aa_indices, &additional_tensors)
+        let x = aa_one_hot(aa_indices, &additional_tensors)
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
 
         let (mean, min, max) = get_tensor_stats(&x)?;
@@ -1393,7 +1267,7 @@ impl Encoder26aaModCnnTransformerAttnSum {
         let input_dim = AA_EMBEDDING_SIZE + mod_hidden_dim;
         Ok(Self {
             mod_nn: ModEmbeddingFixFirstK::from_varstore(
-                &varstore,
+                varstore,
                 MOD_FEATURE_SIZE,
                 mod_hidden_dim,
                 names_mod_nn[0],
@@ -1428,9 +1302,7 @@ impl Encoder26aaModCnnTransformerAttnSum {
                     }
                 };
 
-                let lin = candle_nn::Linear::new(w.clone(), None);
-
-                lin
+                candle_nn::Linear::new(w.clone(), None)
             },
             input_transformer: SeqTransformer::from_varstore(
                 varstore.pp(transformer_pp).clone(),
@@ -1562,7 +1434,7 @@ impl Encoder26aaModChargeCnnTransformerAttnSum {
         let input_dim = AA_EMBEDDING_SIZE + mod_hidden_dim + 1;
         Ok(Self {
             mod_nn: ModEmbeddingFixFirstK::from_varstore(
-                &varstore,
+                varstore,
                 MOD_FEATURE_SIZE,
                 mod_hidden_dim,
                 names_mod_nn[0],
@@ -1938,43 +1810,6 @@ mod tests {
         .unwrap();
 
         println!("hidden_hface_transformer : {:?}", hidden_hface_transformer);
-    }
-
-    #[test]
-    fn test_mod_loss_nn() {
-        ensure_models();
-        let (model_path, constants_path) =
-            resolved_model_and_constants(PretrainedModel::AlphapeptdeepMs2Bert);
-
-        assert!(model_path.exists(), "Test model file does not exist");
-        assert!(
-            constants_path.exists(),
-            "Test constants file does not exist"
-        );
-
-        let var_store =
-            VarBuilder::from_pth(model_path, candle_core::DType::F32, &Device::Cpu).unwrap();
-
-        let mod_loss_nn = ModLossNN::from_varstore(
-            var_store,
-            256,
-            4,
-            8,
-            1,
-            0.1,
-            false,
-            4,
-            "modloss_nn.0.bert",
-            vec![
-                "modloss_nn.1.nn.0.weight",
-                "modloss_nn.1.nn.1.weight",
-                "modloss_nn.1.nn.2.weight",
-            ],
-            vec!["modloss_nn.1.nn.0.bias", "modloss_nn.1.nn.2.bias"],
-        )
-        .unwrap();
-
-        println!("mod_loss_nn : {:?}", mod_loss_nn);
     }
 
     #[cfg(feature = "legacy-peptdeep-models")]

@@ -3027,7 +3027,6 @@ dependencies = [
  "anyhow",
  "candle-core 0.8.4",
  "candle-nn 0.8.4",
- "candle-transformers",
  "log",
  "rayon",
  "serde",

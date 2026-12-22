@@ -1,76 +1,5 @@
-use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
-
 use candle_core::{Device, IndexOp, Result, Tensor};
 use candle_nn::{Dropout, LayerNorm, Linear, Module, VarBuilder};
-use candle_transformers::models::bert::BertEncoder;
-
-#[derive(Clone)]
-pub struct ModuleList {
-    modules: Vec<Arc<dyn Module>>,
-}
-
-impl ModuleList {
-    pub fn new() -> Self {
-        Self {
-            modules: Vec::new(),
-        }
-    }
-
-    pub fn push<M: Module + 'static>(&mut self, module: M) {
-        self.modules.push(Arc::new(module));
-    }
-
-    pub fn len(&self) -> usize {
-        self.modules.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.modules.is_empty()
-    }
-}
-
-impl Module for ModuleList {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let mut output = xs.clone();
-        for module in &self.modules {
-            output = module.forward(&output)?;
-        }
-        Ok(output)
-    }
-}
-
-impl Deref for ModuleList {
-    type Target = Vec<Arc<dyn Module>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.modules
-    }
-}
-
-impl DerefMut for ModuleList {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.modules
-    }
-}
-
-// BertEncoderModule remains the same
-pub struct BertEncoderModule {
-    encoder: BertEncoder,
-}
-
-impl BertEncoderModule {
-    pub fn new(encoder: BertEncoder) -> Self {
-        Self { encoder }
-    }
-}
-
-impl Module for BertEncoderModule {
-    fn forward(&self, hidden_states: &Tensor) -> Result<Tensor> {
-        let attention_mask = hidden_states.ones_like()?;
-        self.encoder.forward(hidden_states, &attention_mask)
-    }
-}
 
 /// A minimal Transformer encoder layer with multi-head self-attention, feedforward block,
 /// dropout, and optional sinusoidal positional encoding and padding mask support.
@@ -97,7 +26,7 @@ impl TransformerEncoder {
         let mut layers = Vec::new();
         for i in 0..num_layers {
             let layer = TransformerEncoderLayer::new(
-                &varbuilder.pp(&format!("layer_{}", i)),
+                &varbuilder.pp(format!("layer_{}", i)),
                 model_dim,
                 ff_dim,
                 num_heads,
@@ -132,7 +61,7 @@ impl TransformerEncoder {
 
         out = self.dropout.forward(&out, training)?;
 
-        for (_i, layer) in self.layers.iter().enumerate() {
+        for layer in self.layers.iter() {
             out = layer.forward(&out, padding_mask, training)?;
         }
         Ok(out)
@@ -245,7 +174,7 @@ impl MultiHeadAttention {
                     "[MultiHeadAttention] Failed during matmul for scores: {}",
                     e
                 );
-                return Err(e.into());
+                return Err(e);
             }
         };
 
@@ -258,7 +187,7 @@ impl MultiHeadAttention {
                 Ok(m) => m,
                 Err(e) => {
                     log::error!("[MultiHeadAttention] Failed to broadcast mask: {}", e);
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
             let neg_inf = Tensor::new(-1e9f32, x.device())?;
@@ -266,14 +195,14 @@ impl MultiHeadAttention {
                 Ok(m) => m,
                 Err(e) => {
                     log::error!("[MultiHeadAttention] Failed to scale mask: {}", e);
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
             scores = match scores.broadcast_add(&scaled_mask) {
                 Ok(s) => s,
                 Err(e) => {
                     log::error!("[MultiHeadAttention] Failed during masking: {}", e);
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
         }
@@ -282,7 +211,7 @@ impl MultiHeadAttention {
             Ok(a) => a,
             Err(e) => {
                 log::error!("[MultiHeadAttention] Failed during softmax: {}", e);
-                return Err(e.into());
+                return Err(e);
             }
         };
 
@@ -295,7 +224,7 @@ impl MultiHeadAttention {
                     "[MultiHeadAttention] Failed during attention context computation: {}",
                     e
                 );
-                return Err(e.into());
+                return Err(e);
             }
         };
 

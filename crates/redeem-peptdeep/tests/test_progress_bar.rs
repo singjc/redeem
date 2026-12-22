@@ -103,7 +103,7 @@ fn test_progress_bar_inference_simulation() {
             "[{}] Batch: {}/{}",
             context,
             batch_idx + 1,
-            (total_items + batch_size - 1) / batch_size
+            total_items.div_ceil(batch_size)
         ));
         progress.inc();
     }

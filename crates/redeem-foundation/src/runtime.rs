@@ -41,12 +41,12 @@ use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
 #[cfg(feature = "onnx-export")]
 use candle_onnx_export::ExportOptions;
-use redeem_core::mass::{
-    peptidoform_neutral_mass, precursor_neutral_mass, PROTON_MASS_DA, WATER_MASS_DA,
-};
+use redeem_core::mass::{precursor_neutral_mass, WATER_MASS_DA};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "onnx-export")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -1380,7 +1380,7 @@ impl FoundationModel {
         };
         let causal = self
             .causal_collator
-            .collate(&[record.peptidoform.clone()], &self.device)?;
+            .collate(std::slice::from_ref(&record.peptidoform), &self.device)?;
         let spectrum = self.spectrum_collator.collate(&[spectrum], &self.device)?;
         let peptide =
             self.peptide_collator
@@ -1956,7 +1956,8 @@ pub(crate) fn prediction_record_with_charge_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, HashMap};
+    use redeem_core::mass::peptidoform_neutral_mass;
+    use std::collections::BTreeMap;
 
     #[test]
     fn absent_charge_is_rejected_unless_rt_is_charge_invariant() {
