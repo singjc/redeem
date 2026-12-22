@@ -1,8 +1,10 @@
 use csv::StringRecord;
 
-pub fn find_header_idx(headers: &StringRecord, name: &str) -> Option<usize> {
-    let wanted = normalize_header_name(name);
-    headers.iter().position(|h| normalize_header_name(h) == wanted)
+pub fn find_header(headers: &StringRecord, aliases: &[&str]) -> Option<usize> {
+    aliases.iter().find_map(|alias| {
+        let wanted = normalize_header_name(alias);
+        headers.iter().position(|h| normalize_header_name(h) == wanted)
+    })
 }
 
 pub fn normalize_header_name(value: &str) -> String {

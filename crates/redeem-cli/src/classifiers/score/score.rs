@@ -77,8 +77,10 @@ pub fn score_pin_with_config<P: AsRef<Path>>(pin_path: P, config_path: P) -> Res
 /// Run the semi-supervised scorer using a Percolator .pin TSV input.
 pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<ScoreResult> {
     let pin_data = read_pin_tsv(pin_path)?;
-    let targets = pin_data.y.mapv(|&v| v == 1);
-    let labels = pin_data.y.clone();
+    let targets = Array1::from_vec(pin_data.labels.iter().map(|&v| v == 1).collect());
+    let labels = Array1::from_vec(pin_data.labels.clone());
+    let metadata = PsmMetadata { spec_id: pin_data.spec_ids, file_id: pin_data.file_ids, feature_names: pin_data.feature_names, scan_nr: Some(pin_data.scan_nrs), exp_mass: Some(pin_data.exp_masses) };
+    let x = redeem_classifiers::math::Array2::from_shape_vec((labels.len(), pin_data.n_features), pin_data.features)?;
     let mut learner = SemiSupervisedLearner::new(
         config.model.clone(),
         config.train_fdr,
@@ -91,22 +93,22 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         config.seed,
     );
 
-    let (predictions, ranks) = learner.fit(pin_data.x, pin_data.y, pin_data.metadata.clone())?;
+    let (predictions, ranks) = learner.fit(x, labels.clone(), metadata.clone())?;
     let default_direction = learner.feature_weights().map(|weights| weights.to_vec());
 
     let (predictions, ranks, targets, labels, metadata, row_mapping) = if config.deduplicate {
-        let keep = dedup_keep_mask(&pin_data.metadata, &predictions, config.rank_grouping);
+        let keep = dedup_keep_mask(&metadata, &predictions, config.rank_grouping);
         let mapping = build_row_mapping(&keep);
         (
             filter_array1(&predictions, &keep),
             filter_array1(&ranks, &keep),
             filter_array1(&targets, &keep),
             filter_array1(&labels, &keep),
-            pin_data.metadata.filter_by_indices(&keep_indices(&keep)),
+            metadata.filter_by_indices(&keep_indices(&keep)),
             Some(mapping),
         )
     } else {
-        (predictions, ranks, targets, labels, pin_data.metadata, None)
+        (predictions, ranks, targets, labels, metadata, None)
     };
 
     let qvalues = tdc(&predictions, &targets, true);
