@@ -1,12 +1,13 @@
 //! Conversion of peptide sequences into batched hierarchical molecular graphs.
 
-use super::chemistry::{
-    exact_graph_modification_at, residue_graph, ExactGraphModification, ModificationAttachmentSite,
-    ResidueModificationRequest, ATOM_FEATURE_DIM,
-};
 use crate::FoundationFeaturizerConfig;
 #[cfg(feature = "candle")]
 use candle_core::{DType, Device, Tensor};
+use redeem_core::chemistry::{residue_graph, ResidueModificationRequest, ATOM_FEATURE_DIM};
+pub use redeem_core::peptide::{
+    exact_graph_modification_for, FoundationModification, FoundationModificationSite,
+    PeptidoformInput,
+};
 
 /// Error raised by the featurizer (invalid configuration or unencodable peptide).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,136 +34,6 @@ macro_rules! bail {
     ($($t:tt)*) => { return Err(FeaturizerError(format!($($t)*))) };
 }
 use serde::{Deserialize, Serialize};
-
-/// Chemical scope of a peptide modification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FoundationModificationSite {
-    /// Modification is attached to a specific zero-based residue index.
-    Residue(usize),
-    /// Modification is attached to the peptide N terminus.
-    NTerm,
-    /// Modification is attached to the peptide C terminus.
-    CTerm,
-}
-
-/// A site-specific modification supplied to the chemistry featurizer.
-///
-/// `unimod_id` preserves canonical modification identity when the source table
-/// provides it.  `mass_delta` is retained for numerical compatibility and as a
-/// fallback for open/unknown mass-shift annotations.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FoundationModification {
-    /// Zero-based residue index used by the current residue-local graph.
-    ///
-    /// Terminal modifications are provisionally anchored to residue 0 or the
-    /// final residue respectively until explicit terminal graph nodes are added.
-    pub residue_index: usize,
-    /// Monoisotopic mass delta.
-    pub mass_delta: f32,
-    /// Canonical UniMod accession when known.
-    pub unimod_id: Option<u32>,
-    /// Chemical site/scope of the modification.
-    pub site: FoundationModificationSite,
-}
-
-impl FoundationModification {
-    /// Construct an unresolved/open mass-shift modification on a residue.
-    pub fn mass_delta(residue_index: usize, mass_delta: f32) -> Self {
-        Self::mass_delta_at_site(
-            FoundationModificationSite::Residue(residue_index),
-            residue_index,
-            mass_delta,
-        )
-    }
-
-    /// Construct an unresolved/open mass-shift modification at an explicit
-    /// residue or terminal site.
-    pub fn mass_delta_at_site(
-        site: FoundationModificationSite,
-        residue_index: usize,
-        mass_delta: f32,
-    ) -> Self {
-        Self {
-            residue_index,
-            mass_delta,
-            unimod_id: None,
-            site,
-        }
-    }
-
-    /// Construct a canonical UniMod modification.
-    pub fn unimod(
-        site: FoundationModificationSite,
-        residue_index: usize,
-        unimod_id: u32,
-        mass_delta: f32,
-    ) -> Self {
-        Self {
-            residue_index,
-            mass_delta,
-            unimod_id: Some(unimod_id),
-            site,
-        }
-    }
-
-    /// Residue-local chemistry request for this modification.
-    pub fn residue_request(&self) -> ResidueModificationRequest {
-        ResidueModificationRequest {
-            unimod_id: self.unimod_id,
-            site: match self.site {
-                FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
-                FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
-                FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
-            },
-            residue_index: self.residue_index,
-            mass_delta: self.mass_delta,
-        }
-    }
-
-    /// Stable human-readable identity used by reports and split keys.
-    pub fn identity_label(&self) -> String {
-        match self.unimod_id {
-            Some(id) => format!("UniMod:{id}"),
-            None => format!("Mass:{:+.4}", self.mass_delta),
-        }
-    }
-}
-
-/// Resolve the exact local graph transformation for one canonical modification.
-///
-/// Returning `None` is intentional: unsupported UniMod/site combinations and
-/// open mass shifts retain the generic pseudo-mass representation.
-pub fn exact_graph_modification_for(
-    residue: char,
-    modification: &FoundationModification,
-) -> Option<ExactGraphModification> {
-    let request = modification.residue_request();
-    exact_graph_modification_at(
-        request.unimod_id?,
-        residue,
-        request.site,
-        request.residue_index,
-    )
-}
-
-/// Input peptidoform consumed by the foundation featurizer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PeptidoformInput {
-    /// Unmodified amino-acid sequence.
-    pub sequence: String,
-    /// Site-specific modifications.
-    pub modifications: Vec<FoundationModification>,
-}
-
-impl PeptidoformInput {
-    /// Construct an unmodified peptidoform.
-    pub fn unmodified(sequence: impl Into<String>) -> Self {
-        Self {
-            sequence: sequence.into(),
-            modifications: Vec::new(),
-        }
-    }
-}
 
 /// CPU-owned, explicitly typed Foundation input tensors for language-neutral adapters.
 ///
@@ -713,7 +584,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_modification_positions_before_grouping() {
-        let featurizer = PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
+        let featurizer =
+            PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
         let cases = [
             ("K", FoundationModificationSite::Residue(1), 1, 121),
             ("KA", FoundationModificationSite::Residue(1), 0, 121),

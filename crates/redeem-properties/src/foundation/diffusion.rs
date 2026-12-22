@@ -23,6 +23,7 @@ use super::model::PrecursorContextBatch;
 use super::spectrum::{FoundationSpectrumBatch, FoundationSpectrumConfig};
 use candle_core::{DType, Device, Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, loss, Dropout, Embedding, Linear, VarBuilder};
+use redeem_core::mass::residue_mass;
 use serde::{Deserialize, Serialize};
 
 /// Padding token; never diffused or scored.
@@ -61,9 +62,6 @@ pub const FOUNDATION_OPEN_PTM_VOCAB_SIZE: usize = 32;
 /// Scale used to normalize signed modification masses for neural regression.
 /// This is a scale, not a bound: arbitrary finite mass shifts remain encodable.
 pub const FOUNDATION_OPEN_PTM_MASS_SCALE_DA: f64 = 500.0;
-
-const PROTON_MASS_DA: f64 = 1.007_276_466_77;
-pub const FOUNDATION_PEPTIDE_WATER_MASS_DA: f64 = 18.010_564_684;
 
 /// Configuration for the first spectrum-conditioned peptide diffusion model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1696,96 +1694,6 @@ pub fn foundation_spectrum_peptide_alignment_loss(
     contrastive_info_nce_loss(spectrum_embedding, peptide_embedding, temperature)
 }
 
-/// Neutral peptide mass including water and all modification deltas.
-pub fn foundation_peptidoform_neutral_mass(
-    peptide: &PeptidoformInput,
-) -> std::result::Result<f64, String> {
-    let mut mass = FOUNDATION_PEPTIDE_WATER_MASS_DA;
-    for residue in peptide.sequence.chars() {
-        mass += residue_mass(residue)
-            .ok_or_else(|| format!("unsupported residue '{residue}' for peptide mass"))?;
-    }
-    for modification in &peptide.modifications {
-        if !modification.mass_delta.is_finite() {
-            return Err(format!(
-                "non-finite modification mass for {}",
-                modification.identity_label()
-            ));
-        }
-        mass += modification.mass_delta as f64;
-    }
-    Ok(mass)
-}
-
-/// Convert measured precursor m/z and positive charge into neutral mass.
-pub fn foundation_precursor_neutral_mass(
-    precursor_mz: f64,
-    charge: i32,
-) -> std::result::Result<f64, String> {
-    if !(precursor_mz > 0.0 && precursor_mz.is_finite()) || charge <= 0 {
-        return Err("precursor m/z must be finite/positive and charge must be positive".into());
-    }
-    Ok(precursor_mz * charge as f64 - PROTON_MASS_DA * charge as f64)
-}
-
-/// Signed candidate-minus-observed neutral precursor mass error in Da.
-pub fn foundation_precursor_mass_error_da(
-    peptide: &PeptidoformInput,
-    precursor_mz: f64,
-    charge: i32,
-) -> std::result::Result<f64, String> {
-    Ok(foundation_peptidoform_neutral_mass(peptide)?
-        - foundation_precursor_neutral_mass(precursor_mz, charge)?)
-}
-
-/// Whether a candidate satisfies a hard precursor neutral-mass tolerance.
-pub fn foundation_precursor_mass_consistent(
-    peptide: &PeptidoformInput,
-    precursor_mz: f64,
-    charge: i32,
-    tolerance_da: f64,
-) -> std::result::Result<bool, String> {
-    if !(tolerance_da > 0.0 && tolerance_da.is_finite()) {
-        return Err("precursor mass tolerance must be positive and finite".into());
-    }
-    Ok(foundation_precursor_mass_error_da(peptide, precursor_mz, charge)?.abs() <= tolerance_da)
-}
-
-/// Monoisotopic neutral mass of one canonical amino-acid residue.
-///
-/// This helper is intentionally PTM-agnostic and is used by open-PTM fragment
-/// geometry so arbitrary finite modification deltas never need to pass through
-/// the closed diffusion token vocabulary.
-pub fn foundation_residue_mass_da(residue: char) -> Option<f64> {
-    residue_mass(residue)
-}
-
-fn residue_mass(residue: char) -> Option<f64> {
-    // Monoisotopic amino-acid residue masses (free amino acid minus H2O).
-    Some(match residue {
-        'A' => 71.037_113_805,
-        'C' => 103.009_184_505,
-        'D' => 115.026_943_065,
-        'E' => 129.042_593_135,
-        'F' => 147.068_413_945,
-        'G' => 57.021_463_735,
-        'H' => 137.058_911_875,
-        'I' | 'L' => 113.084_063_975,
-        'K' => 128.094_963_015,
-        'M' => 131.040_484_645,
-        'N' => 114.042_927_470,
-        'P' => 97.052_763_875,
-        'Q' => 128.058_577_540,
-        'R' => 156.101_111_050,
-        'S' => 87.032_028_435,
-        'T' => 101.047_678_505,
-        'V' => 99.068_413_945,
-        'W' => 186.079_312_980,
-        'Y' => 163.063_328_575,
-        _ => return None,
-    })
-}
-
 #[derive(Debug, Clone, Copy)]
 struct DiffusionRng {
     state: u64,
@@ -1818,6 +1726,10 @@ mod tests {
     use super::*;
     use crate::foundation::FoundationSpectrum;
     use candle_nn::{VarBuilder, VarMap};
+    use redeem_core::mass::{
+        peptidoform_neutral_mass, precursor_mass_consistent, precursor_mass_error_da,
+        PROTON_MASS_DA, WATER_MASS_DA,
+    };
 
     fn modified_peptide() -> PeptidoformInput {
         let oxidation = common_unimod_definition(35).unwrap();
@@ -1933,8 +1845,8 @@ mod tests {
             .take_while(|&token| token != FOUNDATION_DIFFUSION_PAD)
             .map(|token| foundation_diffusion_token_mass_da(token).unwrap())
             .sum();
-        let peptide_mass = foundation_peptidoform_neutral_mass(&peptide).unwrap();
-        assert!((token_mass + FOUNDATION_PEPTIDE_WATER_MASS_DA - peptide_mass).abs() < 1e-5);
+        let peptide_mass = peptidoform_neutral_mass(&peptide).unwrap();
+        assert!((token_mass + WATER_MASS_DA - peptide_mass).abs() < 1e-5);
         assert!(foundation_diffusion_residue_ptm_valid(
             FOUNDATION_DIFFUSION_OXIDATION,
             'M'
@@ -1951,11 +1863,11 @@ mod tests {
     fn precursor_mass_constraint_round_trips_theoretical_mz() {
         let peptide = modified_peptide();
         let charge = 2;
-        let neutral = foundation_peptidoform_neutral_mass(&peptide).unwrap();
+        let neutral = peptidoform_neutral_mass(&peptide).unwrap();
         let mz = (neutral + charge as f64 * PROTON_MASS_DA) / charge as f64;
-        let error = foundation_precursor_mass_error_da(&peptide, mz, charge).unwrap();
+        let error = precursor_mass_error_da(&peptide, mz, charge).unwrap();
         assert!(error.abs() < 1e-8);
-        assert!(foundation_precursor_mass_consistent(&peptide, mz, charge, 0.01).unwrap());
+        assert!(precursor_mass_consistent(&peptide, mz, charge, 0.01).unwrap());
     }
 
     #[test]

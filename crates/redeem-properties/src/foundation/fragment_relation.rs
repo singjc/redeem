@@ -14,14 +14,11 @@
 //! labels are used only by the same-spectrum listwise objective in the caller.
 //! Validation labels are consulted only after scores have been frozen.
 
-use super::diffusion::{
-    foundation_peptidoform_neutral_mass, foundation_residue_mass_da,
-    FOUNDATION_PEPTIDE_WATER_MASS_DA,
-};
 use super::featurize::{FoundationModificationSite, PeptidoformInput};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder};
+use redeem_core::mass::{peptidoform_neutral_mass, residue_mass, PROTON_MASS_DA, WATER_MASS_DA};
 use std::collections::HashSet;
 
 /// Stable architecture identifier for the bounded v0.24 experiment.
@@ -71,8 +68,6 @@ pub const FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE_V0240: usize = 73;
 pub const FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY_V0240: usize = 74;
 pub const FOUNDATION_FRAGMENT_RELATION_MEAN_COMPETITION_V0240: usize = 75;
 pub const FOUNDATION_FRAGMENT_RELATION_PRECURSOR_ERROR_V0240: usize = 76;
-
-const PROTON_MASS_DA: f64 = 1.007_276_466_77;
 
 /// Fixed, label-free proposal prior used by the v0.24 residual energy.
 ///
@@ -329,7 +324,7 @@ pub fn foundation_fragment_relation_features(
         let total = peptide_residue_mass(peptide)?;
         let mut candidate_matches = Vec::with_capacity(prefixes.len());
         for &prefix_mass in &prefixes {
-            let suffix_with_water = total - prefix_mass + FOUNDATION_PEPTIDE_WATER_MASS_DA;
+            let suffix_with_water = total - prefix_mass + WATER_MASS_DA;
             let mz = core_fragment_mz(prefix_mass, suffix_with_water);
             let matches = [
                 best_peak_match(mz[0], &peaks),
@@ -662,8 +657,7 @@ pub fn foundation_fragment_cleavage_geometry(
     let total_residue_mass = peptide_residue_mass(peptide)?;
     let mut geometry = Vec::with_capacity(prefixes.len());
     for (cleavage_index, prefix_mass_da) in prefixes.into_iter().enumerate() {
-        let suffix_with_water_mass_da =
-            total_residue_mass - prefix_mass_da + FOUNDATION_PEPTIDE_WATER_MASS_DA;
+        let suffix_with_water_mass_da = total_residue_mass - prefix_mass_da + WATER_MASS_DA;
         geometry.push(FoundationFragmentCleavageGeometry {
             cleavage_index,
             prefix_mass_da,
@@ -699,7 +693,7 @@ pub fn foundation_fragment_relation_validate_mass_geometry(
 }
 
 fn peptide_residue_mass(peptide: &PeptidoformInput) -> std::result::Result<f64, String> {
-    Ok(foundation_peptidoform_neutral_mass(peptide)? - FOUNDATION_PEPTIDE_WATER_MASS_DA)
+    Ok(peptidoform_neutral_mass(peptide)? - WATER_MASS_DA)
 }
 
 fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec<f64>, String> {
@@ -738,7 +732,7 @@ fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec
 
     let mut prefixes = Vec::with_capacity(residues.len().saturating_sub(1));
     for (residue_index, &residue) in residues.iter().enumerate() {
-        prefix_mass += foundation_residue_mass_da(residue)
+        prefix_mass += residue_mass(residue)
             .ok_or_else(|| format!("unsupported residue '{residue}' for fragment relation mass"))?;
         for modification in peptide.modifications.iter().filter(|modification| {
             modification.site == FoundationModificationSite::Residue(residue_index)

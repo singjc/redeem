@@ -66,11 +66,9 @@ pub fn compute_precursor_mz(proforma_sequence: &str, charge: i32) -> Result<f64>
         .first()
         .context("No molecular formula found for the peptide")?;
 
-    // Compute precursor m/z: (neutral_mass + charge * proton_mass) / charge
-    // Proton mass ≈ 1.00727646677 Da
-    let proton_mass: f64 = 1.007_276_466_77;
     let neutral_mass = formula.monoisotopic_mass().value;
-    let precursor_mz = (neutral_mass + (charge as f64) * proton_mass) / (charge as f64);
+    let precursor_mz =
+        (neutral_mass + (charge as f64) * redeem_core::mass::PROTON_MASS_DA) / (charge as f64);
 
     Ok(precursor_mz)
 }

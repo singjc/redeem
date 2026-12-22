@@ -73,8 +73,7 @@ impl AndesPeptideForm {
         config: FoundationConfig,
     ) -> Result<FoundationTensorBatch> {
         let (peptide, context) = self.into_foundation()?;
-        let mut batch = PeptideGraphFeaturizer::new(config)?
-            .featurize_data(&[peptide])?;
+        let mut batch = PeptideGraphFeaturizer::new(config)?.featurize_data(&[peptide])?;
         batch.set_context(&[PrecursorContext {
             charge: context.charge,
             precursor_mz: context.precursor_mz,

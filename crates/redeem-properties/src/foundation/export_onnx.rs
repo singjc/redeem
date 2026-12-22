@@ -660,11 +660,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let residues = graph.add_input(
         "contextual_residue_embeddings",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("sequence"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
     );
     let task = graph.add_input(
         "ms2_embedding",
@@ -674,10 +670,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let cleavage_mask = graph.add_input(
         "cleavage_mask",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage")]),
     );
     for (name, expected) in specs {
         let initializer = tensors
@@ -790,11 +783,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let task = Value::new(
         "ms2_task_broadcast",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     );
     let features = ops::concat(&mut graph, &[left, right, task], 2, "fragment_features")?;
     add_raw_node(
@@ -824,20 +813,12 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let features = Value::new(
         "fragment_projection",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     );
     graph.add_value_info(Value::new(
         "fragment_projection",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     ));
     let mut features = features;
     for index in 0..metadata.model.specialists.ms2_fragment_layers {
@@ -856,11 +837,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
         graph.add_value_info(Value::new(
             output_name.clone(),
             TensorElementType::Float32,
-            Shape::from_dims([
-                Dim::from("batch"),
-                Dim::from("cleavage"),
-                Dim::from(d),
-            ]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
         ));
         features = Value::new(
             output_name,
@@ -1545,19 +1522,81 @@ fn build_foundation_transformer_graph_with_namespace(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
-    graph.add_initializer(TensorData::from_i64("shape.batch_index", &[], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("shape.sequence_index", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("shape.axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    add_raw_node(&mut graph, "Shape", "shape.input", vec!["hidden".into()], vec![]);
-    for (name, index) in [("shape.batch", "shape.batch_index"), ("shape.sequence", "shape.sequence_index")] {
-        add_raw_node(&mut graph, "Gather", name, vec!["shape.input".into(), index.into()], vec![Attribute::int("axis", 0)]);
-        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "shape.axes".into()], vec![]);
+    graph.add_initializer(
+        TensorData::from_i64("shape.batch_index", &[], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("shape.sequence_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("shape.axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "shape.input",
+        vec!["hidden".into()],
+        vec![],
+    );
+    for (name, index) in [
+        ("shape.batch", "shape.batch_index"),
+        ("shape.sequence", "shape.sequence_index"),
+    ] {
+        add_raw_node(
+            &mut graph,
+            "Gather",
+            name,
+            vec!["shape.input".into(), index.into()],
+            vec![Attribute::int("axis", 0)],
+        );
+        add_raw_node(
+            &mut graph,
+            "Unsqueeze",
+            &format!("{name}_vec"),
+            vec![name.into(), "shape.axes".into()],
+            vec![],
+        );
     }
-    add_raw_node(&mut graph, "Concat", "shape.hidden", vec!["shape.batch_vec".into(), "shape.sequence_vec".into(), format!("{namespace}.shape_dim"),].into_iter().collect(), vec![Attribute::int("axis", 0)]);
-    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.shape_dim"), &[1], &[d as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    add_raw_node(&mut graph, "Concat", "shape.heads", vec!["shape.batch_vec".into(), "shape.sequence_vec".into(), format!("{namespace}.heads_dim"), format!("{namespace}.head_dim")], vec![Attribute::int("axis", 0)]);
-    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.heads_dim"), &[1], &[heads as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64(&format!("{namespace}.head_dim"), &[1], &[h as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.hidden",
+        vec![
+            "shape.batch_vec".into(),
+            "shape.sequence_vec".into(),
+            format!("{namespace}.shape_dim"),
+        ]
+        .into_iter()
+        .collect(),
+        vec![Attribute::int("axis", 0)],
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&format!("{namespace}.shape_dim"), &[1], &[d as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.heads",
+        vec![
+            "shape.batch_vec".into(),
+            "shape.sequence_vec".into(),
+            format!("{namespace}.heads_dim"),
+            format!("{namespace}.head_dim"),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&format!("{namespace}.heads_dim"), &[1], &[heads as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&format!("{namespace}.head_dim"), &[1], &[h as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
     for (name, value) in [
         ("scale", (h as f32).sqrt()),
         ("one", 1.0),
@@ -2389,16 +2428,71 @@ pub fn build_foundation_residue_embedding_graph(
         0,
         "position_embedding",
     )?;
-    graph.add_initializer(TensorData::from_i64("position_embedding.length_index", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("position_embedding.unsqueeze_axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("position_embedding.slice_start", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("position_embedding.slice_axis", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("position_embedding.slice_step", &[1], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    add_raw_node(&mut graph, "Shape", "position_embedding.residue_shape", vec![residue_ids.name.clone()], vec![]);
-    add_raw_node(&mut graph, "Gather", "position_embedding.length", vec!["position_embedding.residue_shape".into(), "position_embedding.length_index".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(&mut graph, "Unsqueeze", "position_embedding.length_vec", vec!["position_embedding.length".into(), "position_embedding.unsqueeze_axes".into()], vec![]);
-    add_raw_node(&mut graph, "Slice", "position_embedding_runtime", vec![position_embedding.name, "position_embedding.slice_start".into(), "position_embedding.length_vec".into(), "position_embedding.slice_axis".into(), "position_embedding.slice_step".into()], vec![]);
-    let position_embedding = Value::new("position_embedding_runtime", TensorElementType::Float32, Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]));
+    graph.add_initializer(
+        TensorData::from_i64("position_embedding.length_index", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("position_embedding.unsqueeze_axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("position_embedding.slice_start", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("position_embedding.slice_axis", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("position_embedding.slice_step", &[1], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "position_embedding.residue_shape",
+        vec![residue_ids.name.clone()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Gather",
+        "position_embedding.length",
+        vec![
+            "position_embedding.residue_shape".into(),
+            "position_embedding.length_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Unsqueeze",
+        "position_embedding.length_vec",
+        vec![
+            "position_embedding.length".into(),
+            "position_embedding.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Slice",
+        "position_embedding_runtime",
+        vec![
+            position_embedding.name,
+            "position_embedding.slice_start".into(),
+            "position_embedding.length_vec".into(),
+            "position_embedding.slice_axis".into(),
+            "position_embedding.slice_step".into(),
+        ],
+        vec![],
+    );
+    let position_embedding = Value::new(
+        "position_embedding_runtime",
+        TensorElementType::Float32,
+        Shape::from_dims([Dim::from("sequence"), Dim::from(model_dim)]),
+    );
     let summed = ops::add(&mut graph, chemistry, sequence_embedding, "residue_input")?;
     let summed = ops::add(
         &mut graph,
@@ -2505,7 +2599,10 @@ pub fn build_foundation_pair_initialization_graph(
         &mut graph,
         "Gather",
         "pair_rows.token_scalar",
-        vec!["pair_rows.hidden_shape".into(), "pair_rows.token_index".into()],
+        vec![
+            "pair_rows.hidden_shape".into(),
+            "pair_rows.token_index".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
@@ -2774,14 +2871,20 @@ pub fn build_foundation_pair_initialization_graph(
         &mut graph,
         "Gather",
         "pair_shape.token_scalar",
-        vec!["pair_shape.hidden_shape".into(), "pair_shape.token_index".into()],
+        vec![
+            "pair_shape.hidden_shape".into(),
+            "pair_shape.token_index".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
         &mut graph,
         "Unsqueeze",
         "pair_shape.token",
-        vec!["pair_shape.token_scalar".into(), "pair_shape.unsqueeze_axes".into()],
+        vec![
+            "pair_shape.token_scalar".into(),
+            "pair_shape.unsqueeze_axes".into(),
+        ],
         vec![],
     );
     add_raw_node(
@@ -2956,7 +3059,10 @@ pub fn build_foundation_pair_interaction_chain_graph(
                 ("pair_mask".to_string(), "pair_mask".to_string()),
             ]),
             HashMap::from([
-                ("residue_transition_masked".to_string(), next_residue.clone()),
+                (
+                    "residue_transition_masked".to_string(),
+                    next_residue.clone(),
+                ),
                 ("pair_transition_masked".to_string(), next_pair.clone()),
             ]),
         );
@@ -2966,7 +3072,11 @@ pub fn build_foundation_pair_interaction_chain_graph(
     graph.add_output(Value::new(
         "residue_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     ));
     graph.add_output(Value::new(
         "pair_state",
@@ -3040,7 +3150,11 @@ pub fn build_foundation_post_encoder_graph(
     graph.add_output(Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     ));
     graph.add_output(Value::new(
         "pair_state",
@@ -3094,10 +3208,7 @@ pub fn build_foundation_ms2_composed_graph(
     graph.add_input(
         "residue_mask",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("sequence"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     graph.add_input(
         "cleavage_mask",
@@ -3331,11 +3442,7 @@ pub fn build_foundation_ms2_composed_graph(
         graph.add_value_info(Value::new(
             format!("ms2_context_{index}"),
             TensorElementType::Float32,
-            Shape::from_dims([
-                Dim::from("batch"),
-                Dim::from("sequence"),
-                Dim::from(d),
-            ]),
+            Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(d)]),
         ));
         contextual_residues = Value::new(
             format!("ms2_context_{index}"),
@@ -3370,20 +3477,12 @@ pub fn build_foundation_ms2_composed_graph(
     graph.add_value_info(Value::new(
         "ms2_specialist_head.left_residues",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     ));
     graph.add_value_info(Value::new(
         "ms2_specialist_head.right_residues",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("cleavage"),
-            Dim::from(d),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(d)]),
     ));
     graph.add_value_info(Value::new(
         "ms2_specialist_head.ms2_task_expanded",
@@ -3491,21 +3590,30 @@ pub fn build_foundation_ms2_composed_graph(
         &mut graph,
         "Sub",
         "base_task_cleavage_dim",
-        vec!["base_task_token_dim".into(), "base_task_shape_minus_five".into()],
+        vec![
+            "base_task_token_dim".into(),
+            "base_task_shape_minus_five".into(),
+        ],
         vec![],
     );
     add_raw_node(
         &mut graph,
         "Unsqueeze",
         "base_task_cleavage_vec",
-        vec!["base_task_cleavage_dim".into(), "base_task_shape_unsqueeze_axes".into()],
+        vec![
+            "base_task_cleavage_dim".into(),
+            "base_task_shape_unsqueeze_axes".into(),
+        ],
         vec![],
     );
     add_raw_node(
         &mut graph,
         "Concat",
         "base_task_shape_tail",
-        vec!["base_task_cleavage_vec".into(), "base_task_shape_tail_dim".into()],
+        vec![
+            "base_task_cleavage_vec".into(),
+            "base_task_shape_tail_dim".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
@@ -3541,19 +3649,83 @@ pub fn build_foundation_ms2_composed_graph(
         Some("heads.ms2.hidden.bias"),
         "base_hidden_linear_flat",
     )?;
-    graph.add_initializer(TensorData::from_i64("ms2_shape.index_batch", &[], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("ms2_shape.index_length", &[], &[1]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("ms2_shape.axes", &[1], &[0]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("ms2_shape.ff", &[1], &[metadata.model.peptide.transformer_ff_dim as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    graph.add_initializer(TensorData::from_i64("ms2_shape.channels", &[1], &[channels as i64]).map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?);
-    add_raw_node(&mut graph, "Shape", "ms2_shape.task", vec!["base_task_broadcast".into()], vec![]);
-    for (name, index) in [("ms2_shape.batch", "ms2_shape.index_batch"), ("ms2_shape.length", "ms2_shape.index_length")] {
-        add_raw_node(&mut graph, "Gather", name, vec!["ms2_shape.task".into(), index.into()], vec![Attribute::int("axis", 0)]);
-        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "ms2_shape.axes".into()], vec![]);
+    graph.add_initializer(
+        TensorData::from_i64("ms2_shape.index_batch", &[], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("ms2_shape.index_length", &[], &[1])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("ms2_shape.axes", &[1], &[0])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64(
+            "ms2_shape.ff",
+            &[1],
+            &[metadata.model.peptide.transformer_ff_dim as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    graph.add_initializer(
+        TensorData::from_i64("ms2_shape.channels", &[1], &[channels as i64])
+            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "ms2_shape.task",
+        vec!["base_task_broadcast".into()],
+        vec![],
+    );
+    for (name, index) in [
+        ("ms2_shape.batch", "ms2_shape.index_batch"),
+        ("ms2_shape.length", "ms2_shape.index_length"),
+    ] {
+        add_raw_node(
+            &mut graph,
+            "Gather",
+            name,
+            vec!["ms2_shape.task".into(), index.into()],
+            vec![Attribute::int("axis", 0)],
+        );
+        add_raw_node(
+            &mut graph,
+            "Unsqueeze",
+            &format!("{name}_vec"),
+            vec![name.into(), "ms2_shape.axes".into()],
+            vec![],
+        );
     }
-    add_raw_node(&mut graph, "Concat", "ms2_shape.hidden", vec!["ms2_shape.batch_vec".into(), "ms2_shape.length_vec".into(), "ms2_shape.ff".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(&mut graph, "Reshape", "base_hidden_linear", vec![base_hidden_flat.name, "ms2_shape.hidden".into()], vec![]);
-    let base_hidden = Value::new("base_hidden_linear", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(metadata.model.peptide.transformer_ff_dim)]));
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "ms2_shape.hidden",
+        vec![
+            "ms2_shape.batch_vec".into(),
+            "ms2_shape.length_vec".into(),
+            "ms2_shape.ff".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Reshape",
+        "base_hidden_linear",
+        vec![base_hidden_flat.name, "ms2_shape.hidden".into()],
+        vec![],
+    );
+    let base_hidden = Value::new(
+        "base_hidden_linear",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("cleavage"),
+            Dim::from(metadata.model.peptide.transformer_ff_dim),
+        ]),
+    );
     let base_hidden = ops::relu(&mut graph, base_hidden, "base_hidden")?;
     let base_hidden_flat = ops::reshape_to(
         &mut graph,
@@ -3568,9 +3740,33 @@ pub fn build_foundation_ms2_composed_graph(
         Some("heads.ms2.output.bias"),
         "base_logits_flat",
     )?;
-    add_raw_node(&mut graph, "Concat", "ms2_shape.logits", vec!["ms2_shape.batch_vec".into(), "ms2_shape.length_vec".into(), "ms2_shape.channels".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(&mut graph, "Reshape", "base_logits", vec![base_logits_flat.name, "ms2_shape.logits".into()], vec![]);
-    let base_logits = Value::new("base_logits", TensorElementType::Float32, Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]));
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "ms2_shape.logits",
+        vec![
+            "ms2_shape.batch_vec".into(),
+            "ms2_shape.length_vec".into(),
+            "ms2_shape.channels".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Reshape",
+        "base_logits",
+        vec![base_logits_flat.name, "ms2_shape.logits".into()],
+        vec![],
+    );
+    let base_logits = Value::new(
+        "base_logits",
+        TensorElementType::Float32,
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("cleavage"),
+            Dim::from(channels),
+        ]),
+    );
     let base = match metadata.model.peptide.ms2_output_activation {
         FoundationMs2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
         FoundationMs2OutputActivation::SoftplusV0138 => {
@@ -3613,7 +3809,11 @@ pub fn build_foundation_ms2_composed_graph(
     let gate_logits = Value::new(
         "blend_gate_logits",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("cleavage"), Dim::from(channels)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("cleavage"),
+            Dim::from(channels),
+        ]),
     );
     let gate = ops::sigmoid(&mut graph, gate_logits, "blend_gate_sigmoid")?;
     graph.add_initializer(
@@ -3783,7 +3983,11 @@ pub fn build_foundation_rt_composed_graph(
     graph.add_output(Value::new(
         "normalized_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     ));
     graph.add_output(Value::new(
         "pair_state",
@@ -4290,19 +4494,12 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
     graph.add_input(
         "token_mask",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("tokens"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
     graph.add_input(
         "pair_mask",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("tokens"),
-            Dim::from("tokens"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
     );
     splice_encoder_graph(
         &mut graph,
@@ -4602,19 +4799,75 @@ pub(crate) fn append_residue_sequence_reshape(
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
-        TensorData::from_i64("residue_sequence.model_dim", &[1], &[metadata.model.peptide.model_dim as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        TensorData::from_i64(
+            "residue_sequence.model_dim",
+            &[1],
+            &[metadata.model.peptide.model_dim as i64],
+        )
+        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("residue_sequence.unsqueeze_axes", &[1], &[0])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
-    add_raw_node(graph, "Shape", "residue_sequence.input_shape", vec!["residue_ids".into()], vec![]);
-    add_raw_node(graph, "Gather", "residue_sequence.batch_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.batch_index".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(graph, "Gather", "residue_sequence.length_scalar", vec!["residue_sequence.input_shape".into(), "residue_sequence.length_index".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(graph, "Unsqueeze", "residue_sequence.batch", vec!["residue_sequence.batch_scalar".into(), "residue_sequence.unsqueeze_axes".into()], vec![]);
-    add_raw_node(graph, "Unsqueeze", "residue_sequence.length", vec!["residue_sequence.length_scalar".into(), "residue_sequence.unsqueeze_axes".into()], vec![]);
-    add_raw_node(graph, "Concat", "residue_sequence_shape", vec!["residue_sequence.batch".into(), "residue_sequence.length".into(), "residue_sequence.model_dim".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(
+        graph,
+        "Shape",
+        "residue_sequence.input_shape",
+        vec!["residue_ids".into()],
+        vec![],
+    );
+    add_raw_node(
+        graph,
+        "Gather",
+        "residue_sequence.batch_scalar",
+        vec![
+            "residue_sequence.input_shape".into(),
+            "residue_sequence.batch_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        graph,
+        "Gather",
+        "residue_sequence.length_scalar",
+        vec![
+            "residue_sequence.input_shape".into(),
+            "residue_sequence.length_index".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        graph,
+        "Unsqueeze",
+        "residue_sequence.batch",
+        vec![
+            "residue_sequence.batch_scalar".into(),
+            "residue_sequence.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        graph,
+        "Unsqueeze",
+        "residue_sequence.length",
+        vec![
+            "residue_sequence.length_scalar".into(),
+            "residue_sequence.unsqueeze_axes".into(),
+        ],
+        vec![],
+    );
+    add_raw_node(
+        graph,
+        "Concat",
+        "residue_sequence_shape",
+        vec![
+            "residue_sequence.batch".into(),
+            "residue_sequence.length".into(),
+            "residue_sequence.model_dim".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
     add_raw_node(
         graph,
         "Reshape",
@@ -4640,18 +4893,12 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
     graph.add_input(
         "residue_ids",
         TensorElementType::Uint32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("sequence"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     graph.add_input(
         "residue_mask",
         TensorElementType::Float32,
-        Shape::from_dims([
-            Dim::from("batch"),
-            Dim::from("sequence"),
-        ]),
+        Shape::from_dims([Dim::from("batch"), Dim::from("sequence")]),
     );
     splice_encoder_graph(
         &mut graph,
@@ -4953,7 +5200,11 @@ fn build_foundation_pair_interaction_graph_at(
     let hidden = graph.add_input(
         "residue_hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     );
     let pair = graph.add_input(
         "pair_state",
@@ -5011,14 +5262,46 @@ fn build_foundation_pair_interaction_graph_at(
                 .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
         );
     }
-    add_raw_node(&mut graph, "Shape", "shape.runtime.hidden", vec!["residue_hidden".into()], vec![]);
-    add_raw_node(&mut graph, "Shape", "shape.runtime.pair", vec!["pair_state".into()], vec![]);
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "shape.runtime.hidden",
+        vec!["residue_hidden".into()],
+        vec![],
+    );
+    add_raw_node(
+        &mut graph,
+        "Shape",
+        "shape.runtime.pair",
+        vec!["pair_state".into()],
+        vec![],
+    );
     for (name, source, index) in [
-        ("shape.runtime.batch", "shape.runtime.hidden", "shape.runtime.batch_index"),
-        ("shape.runtime.token", "shape.runtime.hidden", "shape.runtime.token_index"),
+        (
+            "shape.runtime.batch",
+            "shape.runtime.hidden",
+            "shape.runtime.batch_index",
+        ),
+        (
+            "shape.runtime.token",
+            "shape.runtime.hidden",
+            "shape.runtime.token_index",
+        ),
     ] {
-        add_raw_node(&mut graph, "Gather", name, vec![source.into(), index.into()], vec![Attribute::int("axis", 0)]);
-        add_raw_node(&mut graph, "Unsqueeze", &format!("{name}_vec"), vec![name.into(), "shape.runtime.unsqueeze_axes".into()], vec![]);
+        add_raw_node(
+            &mut graph,
+            "Gather",
+            name,
+            vec![source.into(), index.into()],
+            vec![Attribute::int("axis", 0)],
+        );
+        add_raw_node(
+            &mut graph,
+            "Unsqueeze",
+            &format!("{name}_vec"),
+            vec![name.into(), "shape.runtime.unsqueeze_axes".into()],
+            vec![],
+        );
     }
     graph.add_initializer(
         TensorData::from_i64("shape.runtime.model_dim", &[1], &[model_dim as i64])
@@ -5028,9 +5311,40 @@ fn build_foundation_pair_interaction_graph_at(
         TensorData::from_i64("shape.runtime.pair_dim", &[1], &[pair_dim as i64])
             .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
     );
-    add_raw_node(&mut graph, "Concat", "shape.hidden", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.model_dim".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(&mut graph, "Concat", "shape.pair", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.pair_dim".into()], vec![Attribute::int("axis", 0)]);
-    add_raw_node(&mut graph, "Concat", "shape.pair.rows", vec!["shape.runtime.batch_vec".into(), "shape.runtime.token_vec".into(), "shape.runtime.pair_dim".into()], vec![Attribute::int("axis", 0)]);
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.hidden",
+        vec![
+            "shape.runtime.batch_vec".into(),
+            "shape.runtime.token_vec".into(),
+            "shape.runtime.model_dim".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.pair",
+        vec![
+            "shape.runtime.batch_vec".into(),
+            "shape.runtime.token_vec".into(),
+            "shape.runtime.token_vec".into(),
+            "shape.runtime.pair_dim".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
+    add_raw_node(
+        &mut graph,
+        "Concat",
+        "shape.pair.rows",
+        vec![
+            "shape.runtime.batch_vec".into(),
+            "shape.runtime.token_vec".into(),
+            "shape.runtime.pair_dim".into(),
+        ],
+        vec![Attribute::int("axis", 0)],
+    );
     for (name, value) in [
         ("shape.pair.bias.batch_index", 0i64),
         ("shape.pair.bias.token_index", 1i64),
@@ -5108,7 +5422,10 @@ fn build_foundation_pair_interaction_graph_at(
         &mut graph,
         "Gather",
         "shape.attention.token_scalar",
-        vec!["shape.attention.hidden".into(), "shape.attention.token_index".into()],
+        vec![
+            "shape.attention.hidden".into(),
+            "shape.attention.token_index".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     graph.add_initializer(
@@ -5342,7 +5659,10 @@ fn build_foundation_pair_interaction_graph_at(
             &mut graph,
             "Concat",
             "context_isolation_bias.ends",
-            vec!["shape.runtime.token_vec".into(), "shape.runtime.token_vec".into()],
+            vec![
+                "shape.runtime.token_vec".into(),
+                "shape.runtime.token_vec".into(),
+            ],
             vec![Attribute::int("axis", 0)],
         );
         add!(
@@ -5676,7 +5996,11 @@ fn build_foundation_pair_interaction_graph_at(
     graph.add_output(Value::new(
         "residue_transition_masked",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     ));
     graph.add_output(Value::new(
         "pair_transition_masked",
@@ -5720,7 +6044,11 @@ pub fn build_foundation_output_normalization_graph(
     graph.add_input(
         "hidden",
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     );
     graph.add_input(
         "token_mask",
@@ -5763,7 +6091,11 @@ pub fn build_foundation_output_normalization_graph(
         Value::new(
             "normalized_hidden",
             TensorElementType::Float32,
-            Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+            Shape::from_dims([
+                Dim::from("batch"),
+                Dim::from("tokens"),
+                Dim::from(model_dim),
+            ]),
         ),
         mask,
         "output_hidden",
@@ -5771,7 +6103,11 @@ pub fn build_foundation_output_normalization_graph(
     graph.add_output(Value::new(
         output.name,
         TensorElementType::Float32,
-        Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from(model_dim)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("tokens"),
+            Dim::from(model_dim),
+        ]),
     ));
     Ok(graph)
 }
@@ -5956,7 +6292,11 @@ fn append_instrument_present_resolution(
     let known: Vec<f32> = (0..vocab as u32)
         .map(|id| {
             let alias = spec.map_or(id, |spec| spec.inference_id(id));
-            if alias == 0 { 0.0 } else { 1.0 }
+            if alias == 0 {
+                0.0
+            } else {
+                1.0
+            }
         })
         .collect();
     graph.add_initializer(
@@ -6118,7 +6458,11 @@ pub fn build_foundation_forward_graph_from_tensors(
         &[tokens as i64],
         &[1],
         "residue_raw_chemistry",
-        Shape::from_dims([Dim::from("batch"), Dim::from("sequence"), Dim::from(features)]),
+        Shape::from_dims([
+            Dim::from("batch"),
+            Dim::from("sequence"),
+            Dim::from(features),
+        ]),
     );
     let raw_shape = "raw_chemistry_shape";
     graph.add_initializer(
@@ -6524,7 +6868,10 @@ pub fn build_foundation_derived_pair_inputs_graph(
         &mut graph,
         "Add",
         "relative.token_scalar",
-        vec!["relative.sequence_scalar".into(), "relative.task_count".into()],
+        vec![
+            "relative.sequence_scalar".into(),
+            "relative.task_count".into(),
+        ],
         vec![],
     );
     add_raw_node(
@@ -6720,7 +7067,10 @@ pub fn build_foundation_specialist_context_graph(
         &mut graph,
         "Gather",
         "cleavage.sequence_scalar",
-        vec!["cleavage.residue_mask_shape".into(), "cleavage.shape_axis".into()],
+        vec![
+            "cleavage.residue_mask_shape".into(),
+            "cleavage.shape_axis".into(),
+        ],
         vec![Attribute::int("axis", 0)],
     );
     add_raw_node(
@@ -7232,13 +7582,25 @@ fn add_runtime_end_slice(
     let step_name = format!("{prefix}.step");
     let unsqueeze_axes = format!("{prefix}.unsqueeze_axes");
     let minus_one = format!("{prefix}.minus_one");
-    graph.add_initializer(TensorData::from_i64(&axis_index, &[], &[axis]).expect("valid runtime slice axis"));
-    graph.add_initializer(TensorData::from_i64(&start_name, &[1], &[start]).expect("valid runtime slice start"));
-    graph.add_initializer(TensorData::from_i64(&axis_name, &[1], &[axis]).expect("valid runtime slice axis vector"));
-    graph.add_initializer(TensorData::from_i64(&step_name, &[1], &[1]).expect("valid runtime slice step"));
-    graph.add_initializer(TensorData::from_i64(&unsqueeze_axes, &[1], &[0]).expect("valid runtime unsqueeze axis"));
+    graph.add_initializer(
+        TensorData::from_i64(&axis_index, &[], &[axis]).expect("valid runtime slice axis"),
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&start_name, &[1], &[start]).expect("valid runtime slice start"),
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&axis_name, &[1], &[axis]).expect("valid runtime slice axis vector"),
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&step_name, &[1], &[1]).expect("valid runtime slice step"),
+    );
+    graph.add_initializer(
+        TensorData::from_i64(&unsqueeze_axes, &[1], &[0]).expect("valid runtime unsqueeze axis"),
+    );
     if subtract_one {
-        graph.add_initializer(TensorData::from_i64(&minus_one, &[], &[1]).expect("valid runtime slice decrement"));
+        graph.add_initializer(
+            TensorData::from_i64(&minus_one, &[], &[1]).expect("valid runtime slice decrement"),
+        );
     }
     add_raw_node(
         graph,
@@ -8825,7 +9187,9 @@ mod tests {
             &FoundationTensorTable::from_tensors(HashMap::new()),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("missing Foundation checkpoint tensor"));
+        assert!(error
+            .to_string()
+            .contains("missing Foundation checkpoint tensor"));
     }
 
     #[test]

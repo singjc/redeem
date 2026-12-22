@@ -1091,8 +1091,7 @@ mod token_accuracy_tests {
                 logits[(row * width + pos) * classes + winner as usize] = 1.0;
             }
         }
-        let token_logits =
-            Tensor::from_vec(logits, (rows, width, classes), &device).unwrap();
+        let token_logits = Tensor::from_vec(logits, (rows, width, classes), &device).unwrap();
         let placeholder = Tensor::zeros((rows, width), DType::F32, &device).unwrap();
         let output = FoundationCausalOutput {
             token_logits,
@@ -1102,19 +1101,11 @@ mod token_accuracy_tests {
             spectrum_embedding: placeholder.clone(),
         };
         let pad = FOUNDATION_DIFFUSION_PAD;
-        let targets = Tensor::from_vec(
-            vec![5u32, 2, pad, 5, 2, pad],
-            (rows, width),
-            &device,
-        )
-        .unwrap();
+        let targets =
+            Tensor::from_vec(vec![5u32, 2, pad, 5, 2, pad], (rows, width), &device).unwrap();
         // Only the first two positions of each row are active prediction positions.
-        let mask = Tensor::from_vec(
-            vec![1f32, 1.0, 0.0, 1.0, 1.0, 0.0],
-            (rows, width),
-            &device,
-        )
-        .unwrap();
+        let mask =
+            Tensor::from_vec(vec![1f32, 1.0, 0.0, 1.0, 1.0, 0.0], (rows, width), &device).unwrap();
         let batch = FoundationCausalBatch {
             input: FoundationCausalInputBatch {
                 input_tokens: Tensor::zeros((rows, width), DType::U32, &device).unwrap(),
@@ -1132,4 +1123,3 @@ mod token_accuracy_tests {
         assert_eq!(accuracies, vec![(2, 2), (1, 2)]);
     }
 }
-

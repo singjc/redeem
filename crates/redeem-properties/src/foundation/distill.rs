@@ -23,9 +23,9 @@ use super::runtime::{
     prediction_record, FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
     FoundationPeptideBackbone, FoundationSpecialistConfig,
 };
-use crate::models::model_interface::{PredictionInput, PredictionModel, PredictionOutput};
 use anyhow::{ensure, Context, Result};
 use candle_core::Device;
+use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 

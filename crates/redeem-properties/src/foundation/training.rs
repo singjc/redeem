@@ -9,7 +9,9 @@ use super::auxiliary_supervision::{
     chemistry_summary_targets, conformation_proxy_targets_v0520, masked_bce_with_logits,
     masked_mse, pair_interaction_targets,
 };
-use super::causal::{foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy};
+use super::causal::{
+    foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy,
+};
 use super::ccs_alignment::fit_ccs_source_alignment;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
@@ -435,9 +437,7 @@ impl FoundationTrainingConfig {
             anyhow::bail!("foundation contrastive_temperature must be positive and finite");
         }
         if !(0.0..=1.0).contains(&self.inverse_scheduled_sampling_probability) {
-            anyhow::bail!(
-                "foundation inverse_scheduled_sampling_probability must be in [0, 1]"
-            );
+            anyhow::bail!("foundation inverse_scheduled_sampling_probability must be in [0, 1]");
         }
         self.ms2_loss.validate()?;
         self.distillation.validate().map_err(anyhow::Error::msg)?;
@@ -2139,20 +2139,19 @@ fn batch_loss(
             // fraction of prefix positions so free generation learns to recover
             // from its errors instead of collapsing (train only; eval stays
             // teacher-forced for comparable metrics).
-            let token_logits_source = if train
-                && config.inverse_scheduled_sampling_probability > 0.0
-            {
-                model.inverse_scheduled_sampling_forward(
-                    &causal_batch,
-                    &spectrum_batch,
-                    &clean.context,
-                    &inverse_output,
-                    config.inverse_scheduled_sampling_probability,
-                    seed,
-                )?
-            } else {
-                inverse_output.clone()
-            };
+            let token_logits_source =
+                if train && config.inverse_scheduled_sampling_probability > 0.0 {
+                    model.inverse_scheduled_sampling_forward(
+                        &causal_batch,
+                        &spectrum_batch,
+                        &clean.context,
+                        &inverse_output,
+                        config.inverse_scheduled_sampling_probability,
+                        seed,
+                    )?
+                } else {
+                    inverse_output.clone()
+                };
             let token_loss = super::causal::foundation_causal_next_token_loss(
                 &token_logits_source,
                 &causal_batch,
@@ -2724,7 +2723,7 @@ fn collect_records(
 fn accumulate_forward_metrics(
     aggregate: &mut EvaluationAccumulator,
     record: &FoundationTrainingRecord,
-    prediction: &crate::models::model_interface::PredictionOutput,
+    prediction: &redeem_core::PredictionOutput,
     cosine_epsilon: f64,
     rt_objective: RetentionTimeObjective,
 ) {

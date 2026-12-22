@@ -14,6 +14,7 @@
 //! `foundation_batch_predict --checkpoint STUDENT_DIR`.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
+use redeem_core::PredictionOutput;
 use redeem_properties::foundation::batch_prediction::{
     input_fingerprint, BatchPredictionRequest, BatchPredictionResponse,
 };
@@ -22,7 +23,6 @@ use redeem_properties::foundation::distill::{
     FoundationDistillConfig,
 };
 use redeem_properties::foundation::FoundationModel;
-use redeem_properties::models::model_interface::PredictionOutput;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {

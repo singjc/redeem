@@ -962,6 +962,8 @@ fn main() -> Result<()> {
         Some("score") => score(&args[1..]),
         Some("meta") => meta(&args[1..]),
         Some("targets") => targets(&args[1..]),
-        _ => anyhow::bail!("usage: foundation_f2_scorecard select|score|meta|targets|--self-test ..."),
+        _ => anyhow::bail!(
+            "usage: foundation_f2_scorecard select|score|meta|targets|--self-test ..."
+        ),
     }
 }

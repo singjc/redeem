@@ -1,8 +1,8 @@
 //! YAML subprocess bridge. See foundation_batch_predict.md for the contract.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
+use redeem_core::PredictionModel;
 use redeem_properties::foundation::{batch_prediction::BatchPredictionRequest, FoundationModel};
-use redeem_properties::models::model_interface::PredictionModel;
 use std::{
     collections::HashMap,
     io::{Read, Write},

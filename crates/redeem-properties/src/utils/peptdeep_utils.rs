@@ -668,66 +668,6 @@ pub fn parse_instrument_index(instrument: &str) -> usize {
         .map_or(UNKNOWN_INSTRUMENT_NUM, |&(_, index)| index)
 }
 
-// TODO: Derive from PeptDep constants yaml
-const IM_GAS_MASS: f64 = 28.0;
-const CCS_IM_COEF: f64 = 1059.62245;
-
-/// Calculates the reduced mass for CCS and mobility calculation.
-///
-/// This function computes the reduced mass using the formula:
-/// reduced_mass = (precursor_mz * charge * IM_GAS_MASS) / (precursor_mz * charge + IM_GAS_MASS)
-///
-/// # Arguments
-///
-/// * `precursor_mz` - The precursor mass-to-charge ratio (m/z)
-/// * `charge` - The charge of the ion
-///
-/// # Returns
-///
-/// The calculated reduced mass as a f64 value
-pub fn get_reduced_mass(precursor_mz: f64, charge: f64) -> f64 {
-    let reduced_mass = precursor_mz * charge;
-    reduced_mass * IM_GAS_MASS / (reduced_mass + IM_GAS_MASS)
-}
-
-/// Converts CCS (Collision Cross Section) to mobility for Bruker (timsTOF) instruments.
-///
-/// This function calculates the mobility using the formula:
-/// mobility = (ccs_value * sqrt(reduced_mass)) / (charge * CCS_IM_COEF)
-///
-/// # Arguments
-///
-/// * `ccs_value` - The Collision Cross Section value
-/// * `charge` - The charge of the ion
-/// * `precursor_mz` - The precursor mass-to-charge ratio (m/z)
-///
-/// # Returns
-///
-/// The calculated mobility as a f64 value
-pub fn ccs_to_mobility_bruker(ccs_value: f64, charge: f64, precursor_mz: f64) -> f64 {
-    let reduced_mass = get_reduced_mass(precursor_mz, charge);
-    ccs_value * f64::sqrt(reduced_mass) / (charge * CCS_IM_COEF)
-}
-
-/// Converts mobility to CCS (Collision Cross Section) for Bruker (timsTOF) instruments.
-///
-/// This function calculates the CCS using the formula:
-/// ccs_value = (mobility * charge * CCS_IM_COEF) / sqrt(reduced_mass)
-///
-/// # Arguments
-///
-/// * `mobility` - The mobility value
-/// * `charge` - The charge of the ion
-/// * `precursor_mz` - The precursor mass-to-charge ratio (m/z)
-///
-/// # Returns
-///
-/// The calculated CCS value as a f64
-pub fn ion_mobility_to_ccs_bruker(mobility: f64, charge: i32, precursor_mz: f64) -> f32 {
-    let reduced_mass = get_reduced_mass(precursor_mz, charge as f64);
-    ((mobility * (charge as f64) * CCS_IM_COEF) / f64::sqrt(reduced_mass)) as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,37 +862,5 @@ mod tests {
             );
             assert_eq!(result, expected, "Failed for peptide: {}", peptide);
         }
-    }
-
-    #[test]
-    fn test_ccs_to_mobility_bruker() {
-        let ccs_value = 0.032652;
-        let charge = 2.0;
-        let precursor_mz = 762.329553;
-
-        let result = ccs_to_mobility_bruker(ccs_value, charge, precursor_mz);
-
-        let expected = 8.078969627454307e-05;
-        println!("Rust result: {}", result);
-        println!("Python result: {}", expected);
-        println!("Difference: {}", (result - expected).abs());
-
-        assert_eq!(result, expected, "Failed for ccs_to_mobility_bruker");
-    }
-
-    #[test]
-    fn test_ion_mobility_to_ccs_bruker() {
-        let mobility = 8.078969627454307e-05;
-        let charge = 2;
-        let precursor_mz = 762.329553;
-
-        let result = ion_mobility_to_ccs_bruker(mobility, charge, precursor_mz);
-
-        let expected = 0.032652;
-        println!("Rust result: {}", result);
-        println!("Python result: {}", expected);
-        println!("Difference: {}", (result - expected).abs());
-
-        assert_eq!(result, expected, "Failed for ion_mobility_to_ccs_bruker");
     }
 }

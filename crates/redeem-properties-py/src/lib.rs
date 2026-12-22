@@ -2,6 +2,7 @@ use numpy::{PyArray1, PyArray2};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
+use redeem_core::mass::ccs_to_mobility_bruker;
 use redeem_properties::models::{
     ccs_model::CCSModelWrapper, model_interface::PredictionResult, ms2_model::MS2ModelWrapper,
     rt_model::RTModelWrapper,
@@ -9,8 +10,7 @@ use redeem_properties::models::{
 use redeem_properties::pretrained::{locate_pretrained_model, PretrainedModel};
 use redeem_properties::utils::mz_utils;
 use redeem_properties::utils::peptdeep_utils::{
-    ccs_to_mobility_bruker, get_modification_indices, get_modification_string, remove_mass_shift,
-    MODIFICATION_MAP,
+    get_modification_indices, get_modification_string, remove_mass_shift, MODIFICATION_MAP,
 };
 use std::io::Read;
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 //! Slim, model/export-independent Foundation chemistry and tensor featurization.
 //! This crate intentionally contains no model, ONNX, download, or training dependencies.
 
-pub mod chemistry;
+pub use redeem_core::chemistry;
 mod featurize;
 
 pub use chemistry::{

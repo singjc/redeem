@@ -99,9 +99,7 @@ pub use diffusion::{
     foundation_diffusion_open_ptm_mass_loss, foundation_diffusion_open_ptm_mass_mae_da,
     foundation_diffusion_residue_ptm_valid, foundation_diffusion_reverse_probabilities,
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    foundation_diffusion_x0_loss, foundation_peptidoform_neutral_mass,
-    foundation_precursor_mass_consistent, foundation_precursor_mass_error_da,
-    foundation_precursor_neutral_mass, foundation_spectrum_peptide_alignment_loss,
+    foundation_diffusion_x0_loss, foundation_spectrum_peptide_alignment_loss,
     FoundationDiffusionBatch, FoundationDiffusionCollator, FoundationDiffusionConfig,
     FoundationDiffusionOutput, FoundationDiffusionVocabulary, FoundationOpenPtmTokenRow,
     FoundationSpectrumEncoder, FoundationSpectrumEncoding, PeptideSpectrumDiffusionModel,
@@ -112,7 +110,6 @@ pub use diffusion::{
     FOUNDATION_DIFFUSION_OXIDATION, FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_PHOSPHO,
     FOUNDATION_DIFFUSION_RESIDUE_ACETYL, FOUNDATION_DIFFUSION_VOCAB_SIZE,
     FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
-    FOUNDATION_PEPTIDE_WATER_MASS_DA,
 };
 
 pub use experiment::{

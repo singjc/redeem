@@ -15,12 +15,10 @@ use super::data::{
 };
 use super::diffusion::{
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    foundation_peptidoform_neutral_mass, foundation_precursor_neutral_mass,
     FoundationDiffusionConfig, FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS,
     FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
     FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_PEPTIDE_WATER_MASS_DA, FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
-    FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
@@ -31,28 +29,28 @@ use super::export_onnx::{
     FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
     FoundationTensorTable,
 };
-use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
+use super::featurize::PeptidoformInput;
 use super::model::{
     FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
 };
 use super::normalization::FoundationTargetNormalizationConfig;
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
-use crate::models::model_interface::{
-    PredictionInput, PredictionModel, PredictionModificationSite, PredictionOutput,
-};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
 #[cfg(feature = "onnx-export")]
 use candle_onnx_export::ExportOptions;
+use redeem_core::mass::{
+    peptidoform_neutral_mass, precursor_neutral_mass, PROTON_MASS_DA, WATER_MASS_DA,
+};
+use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 const CHECKPOINT_SCHEMA: &str = "redeem.foundation.model";
-const PROTON_MASS_DA: f64 = 1.007_276_466_77;
 
 /// Production peptide representation used by the end-to-end foundation model.
 ///
@@ -1130,13 +1128,15 @@ impl FoundationModel {
             }
         }
         let flat: Vec<u32> = mixed.into_iter().flatten().collect();
-        let mixed_tokens = Tensor::from_vec(flat, (rows, width), &self.device)?.to_dtype(DType::U32)?;
+        let mixed_tokens =
+            Tensor::from_vec(flat, (rows, width), &self.device)?.to_dtype(DType::U32)?;
         let mixed_input = FoundationCausalInputBatch {
             input_tokens: mixed_tokens,
             token_mask: batch.input.token_mask.clone(),
             modification_features: batch.input.modification_features.clone(),
         };
-        self.inverse.forward_t(&mixed_input, spectrum, precursor, true)
+        self.inverse
+            .forward_t(&mixed_input, spectrum, precursor, true)
     }
 
     pub(crate) fn inverse_mass_loss(
@@ -1494,10 +1494,7 @@ impl FoundationModel {
     /// `enforce_precursor_mass` is set and the record carries a measured
     /// precursor, forbids EOS until the running neutral mass lands within
     /// tolerance of the observed precursor and prunes beams that overshoot it.
-    fn generate_peptide_beam(
-        &self,
-        record: &FoundationTrainingRecord,
-    ) -> Result<PeptidoformInput> {
+    fn generate_peptide_beam(&self, record: &FoundationTrainingRecord) -> Result<PeptidoformInput> {
         let decode = &self.inverse_decode;
         let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
@@ -1521,7 +1518,7 @@ impl FoundationModel {
         // The mass gate needs a measured precursor; without one it is silently off.
         let target_mass = match (record.context.precursor_mz, record.context.charge) {
             (Some(mz), Some(charge)) if decode.enforce_precursor_mass => {
-                foundation_precursor_neutral_mass(f64::from(mz), charge).ok()
+                precursor_neutral_mass(f64::from(mz), charge).ok()
             }
             _ => None,
         };
@@ -1545,7 +1542,7 @@ impl FoundationModel {
             tokens: Vec::new(),
             masses: Vec::new(),
             log_prob: 0.0,
-            neutral_mass: FOUNDATION_PEPTIDE_WATER_MASS_DA,
+            neutral_mass: WATER_MASS_DA,
             residues: 0,
             saw_residue: false,
             saw_cterm: false,
@@ -1560,7 +1557,9 @@ impl FoundationModel {
             let mut expansions: Vec<Beam> = Vec::new();
             for beam in &live {
                 let input = compact_open_prefix(&beam.tokens, &beam.masses, &self.device)?;
-                let output = self.inverse.forward_t_with_context(&input, &context, false)?;
+                let output = self
+                    .inverse
+                    .forward_t_with_context(&input, &context, false)?;
                 let (_, width, classes) = output.token_logits.dims3()?;
                 let logits = output
                     .token_logits
@@ -1656,15 +1655,16 @@ impl FoundationModel {
                 }
             }
             expansions.sort_by(|left, right| {
-                score(right.log_prob, right.residues).total_cmp(&score(left.log_prob, left.residues))
+                score(right.log_prob, right.residues)
+                    .total_cmp(&score(left.log_prob, left.residues))
             });
             expansions.truncate(beam_width);
             live = expansions;
         }
 
-        let best = finished.into_iter().max_by(|left, right| {
-            score(left.2, left.3).total_cmp(&score(right.2, right.3))
-        });
+        let best = finished
+            .into_iter()
+            .max_by(|left, right| score(left.2, left.3).total_cmp(&score(right.2, right.3)));
         match best {
             Some((tokens, masses, _, _)) => vocabulary
                 .decode_open_ptm(&tokens, &masses, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
@@ -1895,12 +1895,7 @@ fn no_corruption() -> FoundationCorruptionConfig {
 /// Monoisotopic [M+zH]z+ m/z of a peptidoform: what prediction fills in when a caller gives a
 /// charge but no measured precursor m/z.
 pub fn theoretical_precursor_mz(peptide: &PeptidoformInput, charge: i32) -> Result<f32> {
-    anyhow::ensure!(
-        charge > 0,
-        "precursor charge must be positive, got {charge}"
-    );
-    let neutral_mass = foundation_peptidoform_neutral_mass(peptide).map_err(anyhow::Error::msg)?;
-    Ok(((neutral_mass + f64::from(charge) * PROTON_MASS_DA) / f64::from(charge)) as f32)
+    Ok(redeem_core::mass::precursor_mz(peptide, charge).map_err(anyhow::Error::msg)? as f32)
 }
 
 /// The record as a caller that knows only the peptide and charge sends it: no instrument, no
@@ -1937,45 +1932,7 @@ pub(crate) fn prediction_record_with_charge_policy(
         None if allow_absent_charge => None,
         _ => anyhow::bail!("foundation RT/CCS/MS2 prediction requires positive charge"),
     };
-    let peptide_len = input.sequence.chars().count();
-    let modifications = input
-        .modifications
-        .iter()
-        .map(|modification| {
-            let (site, residue_index) = match modification.site {
-                PredictionModificationSite::Residue(index) => {
-                    if index >= peptide_len {
-                        anyhow::bail!(
-                            "foundation prediction modification residue index {index} is outside peptide length {peptide_len}"
-                        );
-                    }
-                    (FoundationModificationSite::Residue(index), index)
-                }
-                PredictionModificationSite::NTerm => (FoundationModificationSite::NTerm, 0),
-                PredictionModificationSite::CTerm => (
-                    FoundationModificationSite::CTerm,
-                    peptide_len.saturating_sub(1),
-                ),
-            };
-            Ok(match modification.unimod_id {
-                Some(unimod_id) => FoundationModification::unimod(
-                    site,
-                    residue_index,
-                    unimod_id,
-                    modification.mass_delta,
-                ),
-                None => FoundationModification::mass_delta_at_site(
-                    site,
-                    residue_index,
-                    modification.mass_delta,
-                ),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let peptidoform = PeptidoformInput {
-        sequence: input.sequence.clone(),
-        modifications,
-    };
+    let peptidoform = input.peptidoform()?;
 
     let precursor_mz = match (input.precursor_mz, charge) {
         (Some(mz), _) if mz.is_finite() && mz > 0.0 => Some(mz),
@@ -2508,13 +2465,13 @@ mod tests {
         let mut input = PredictionInput::unmodified("PEPTIDE");
         input.charge = Some(2);
         input.modifications = vec![
-            crate::models::model_interface::PredictionModification {
-                site: PredictionModificationSite::Residue(2),
+            redeem_core::PredictionModification {
+                site: redeem_core::FoundationModificationSite::Residue(2),
                 mass_delta: 15.994_915,
                 unimod_id: Some(35),
             },
-            crate::models::model_interface::PredictionModification {
-                site: PredictionModificationSite::NTerm,
+            redeem_core::PredictionModification {
+                site: redeem_core::FoundationModificationSite::NTerm,
                 mass_delta: 42.010_567,
                 unimod_id: Some(1),
             },
@@ -3313,7 +3270,7 @@ mod tests {
         let record = tiny_inverse_record();
         let charge = record.context.charge.unwrap();
         let precursor_mz = record.context.precursor_mz.unwrap();
-        let target = foundation_precursor_neutral_mass(f64::from(precursor_mz), charge).unwrap();
+        let target = precursor_neutral_mass(f64::from(precursor_mz), charge).unwrap();
 
         // A permissive mass window keeps the gate active while leaving EOS reachable
         // under random weights, so a candidate is produced; the gate then guarantees
@@ -3336,7 +3293,7 @@ mod tests {
             "beam decode must honor the minimum-residue floor, got {:?}",
             generated.sequence
         );
-        let mass = foundation_peptidoform_neutral_mass(&generated).unwrap();
+        let mass = peptidoform_neutral_mass(&generated).unwrap();
         assert!(
             inverse_eos_mass_consistent(mass, target, tolerance + 1e-6),
             "beam decode mass {mass} must fall inside the precursor window around {target}"
@@ -3370,9 +3327,21 @@ mod tests {
         // Zero substitution probability must reproduce teacher forcing exactly
         // (dropout is disabled), proving the prefix shift/reconstruction is faithful.
         let unchanged = model
-            .inverse_scheduled_sampling_forward(&causal, &spectrum, &peptide.context, &teacher, 0.0, 7)
+            .inverse_scheduled_sampling_forward(
+                &causal,
+                &spectrum,
+                &peptide.context,
+                &teacher,
+                0.0,
+                7,
+            )
             .unwrap();
-        let teacher_logits = teacher.token_logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let teacher_logits = teacher
+            .token_logits
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let unchanged_logits = unchanged
             .token_logits
             .flatten_all()
@@ -3392,7 +3361,14 @@ mod tests {
         // Full substitution must still run end-to-end, keep the logits shape, and
         // stay finite (grammar-safe residue swaps never corrupt the prefix).
         let perturbed = model
-            .inverse_scheduled_sampling_forward(&causal, &spectrum, &peptide.context, &teacher, 1.0, 11)
+            .inverse_scheduled_sampling_forward(
+                &causal,
+                &spectrum,
+                &peptide.context,
+                &teacher,
+                1.0,
+                11,
+            )
             .unwrap();
         assert_eq!(perturbed.token_logits.dims(), teacher.token_logits.dims());
         assert!(perturbed

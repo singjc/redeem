@@ -1,10 +1,10 @@
 //! Versioned YAML boundary for subprocess callers. No transport dependencies.
 use super::{runtime::prediction_record, FoundationModel, ObservedSpectrumPeak};
-use crate::models::model_interface::{
-    PredictionInput, PredictionModel, PredictionModification, PredictionModificationSite,
+use anyhow::{ensure, Context, Result};
+use redeem_core::{
+    FoundationModificationSite, PredictionInput, PredictionModel, PredictionModification,
     PredictionOutput,
 };
-use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -152,11 +152,11 @@ impl BatchPredictionRow {
                 }
                 Ok(PredictionModification {
                     site: if m.position == 0 {
-                        PredictionModificationSite::NTerm
+                        FoundationModificationSite::NTerm
                     } else if m.position == self.sequence.len() + 1 {
-                        PredictionModificationSite::CTerm
+                        FoundationModificationSite::CTerm
                     } else {
-                        PredictionModificationSite::Residue(m.position - 1)
+                        FoundationModificationSite::Residue(m.position - 1)
                     },
                     mass_delta: m.mass_delta,
                     unimod_id: m.unimod_id,
@@ -339,7 +339,7 @@ impl BatchPredictionRequest {
 mod tests {
     use super::*;
     use crate::foundation::{FoundationModelConfig, FoundationPeptideBackbone};
-    use crate::models::model_interface::PredictionOutput;
+    use redeem_core::PredictionOutput;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const REQUEST: &str = "schema_version: 1\nrows:\n- id: psm-1\n  sequence: PEPTIDE\n  charge: 2\n  precursor_mz: 400.2\n  rt: 123.4\n  peaks: []\n  modifications: [{position: 0, mass_delta: 42.010565}, {position: 3, mass_delta: 15.994915}, {position: 8, mass_delta: -0.984}]\n";
@@ -399,15 +399,15 @@ mod tests {
         let input = request().rows[0].input().unwrap();
         assert_eq!(
             input.modifications[0].site,
-            PredictionModificationSite::NTerm
+            FoundationModificationSite::NTerm
         );
         assert_eq!(
             input.modifications[1].site,
-            PredictionModificationSite::Residue(2)
+            FoundationModificationSite::Residue(2)
         );
         assert_eq!(
             input.modifications[2].site,
-            PredictionModificationSite::CTerm
+            FoundationModificationSite::CTerm
         );
     }
 

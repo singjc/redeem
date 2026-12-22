@@ -132,7 +132,7 @@ fn embed(model: &FoundationModel, records: &[FoundationTrainingRecord]) -> Resul
 fn predict(
     model: &FoundationModel,
     records: &[FoundationTrainingRecord],
-) -> Result<Vec<redeem_properties::models::model_interface::PredictionOutput>> {
+) -> Result<Vec<redeem_core::PredictionOutput>> {
     let mut out = Vec::with_capacity(records.len());
     for chunk in records.chunks(BATCH) {
         out.extend(model.predict_records(chunk)?);

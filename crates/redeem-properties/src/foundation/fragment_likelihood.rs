@@ -16,10 +16,10 @@
 use super::diffusion::{
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
     FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_PAD,
-    FOUNDATION_PEPTIDE_WATER_MASS_DA,
 };
 use super::featurize::PeptidoformInput;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
+use redeem_core::mass::{AMMONIA_MASS_DA, PROTON_MASS_DA, WATER_MASS_DA};
 
 /// Stable architecture identifier for the bounded v0.23 experiment.
 pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE_V0230: &str =
@@ -33,10 +33,6 @@ pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230: f64 = 20.0;
 pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230: f64 = 0.02;
 /// Historical inverse spectrum encoder retained at most this many peaks.
 pub const FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230: usize = 256;
-
-const PROTON_MASS_DA: f64 = 1.007_276_466_77;
-const WATER_MASS_DA: f64 = 18.010_564_684;
-const AMMONIA_MASS_DA: f64 = 17.026_549_101;
 
 /// One fixed candidate-to-spectrum biochemical likelihood summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -98,8 +94,8 @@ pub fn foundation_fragment_likelihood_score(
                 row.len()
             ));
         }
-        let suffix_with_water = total_residue_mass - prefix_mass + FOUNDATION_PEPTIDE_WATER_MASS_DA;
-        if !(prefix_mass > 0.0 && suffix_with_water > FOUNDATION_PEPTIDE_WATER_MASS_DA) {
+        let suffix_with_water = total_residue_mass - prefix_mass + WATER_MASS_DA;
+        if !(prefix_mass > 0.0 && suffix_with_water > WATER_MASS_DA) {
             continue;
         }
 

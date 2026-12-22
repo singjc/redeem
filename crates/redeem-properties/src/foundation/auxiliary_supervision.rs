@@ -4,10 +4,10 @@
 //! descriptors, NOT computed conformers or experimental peptide contacts.
 
 use super::data::FoundationTrainingRecord;
-use super::diffusion::foundation_peptidoform_neutral_mass;
 use super::featurize::FoundationModificationSite;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
+use redeem_core::mass::peptidoform_neutral_mass;
 
 const FOUNDATION_V0500_PAIR_CLASS_COUNT: usize = 6;
 const FOUNDATION_V0500_CHEMISTRY_SUMMARY_DIM: usize = 8;
@@ -22,8 +22,7 @@ pub(crate) fn chemistry_summary_targets(
     for record in records {
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
-        let mass =
-            foundation_peptidoform_neutral_mass(&record.peptidoform).map_err(anyhow::Error::msg)?;
+        let mass = peptidoform_neutral_mass(&record.peptidoform).map_err(anyhow::Error::msg)?;
         let acidic = sequence
             .chars()
             .filter(|aa| matches!(aa, 'D' | 'E'))
@@ -146,8 +145,7 @@ pub(crate) fn conformation_proxy_targets_v0520(
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
         let length_f = length as f64;
-        let mass =
-            foundation_peptidoform_neutral_mass(&record.peptidoform).map_err(anyhow::Error::msg)?;
+        let mass = peptidoform_neutral_mass(&record.peptidoform).map_err(anyhow::Error::msg)?;
         let charge = f64::from(record.context.charge.unwrap_or(0));
         let precursor_mz = f64::from(record.context.precursor_mz.unwrap_or(0.0));
         let acidic = sequence

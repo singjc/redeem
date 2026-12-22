@@ -1,9 +1,9 @@
+use redeem_core::mass::ion_mobility_to_ccs_bruker;
 use redeem_properties::foundation::{
     apply_source_metadata, split_foundation_records, FoundationCcsDerivationMode,
     FoundationDatasetLoader, FoundationMetadataMergePolicy, FoundationSourceMetadata,
     FoundationSplitConfig, FoundationSplitMode, FoundationTableLoaderConfig,
 };
-use redeem_properties::utils::peptdeep_utils::ion_mobility_to_ccs_bruker;
 
 fn inspection_table() -> &'static [u8] {
     concat!(

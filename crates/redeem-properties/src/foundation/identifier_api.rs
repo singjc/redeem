@@ -6,7 +6,6 @@
 //! The scientific candidate pool remains fixed at 256; `top_k` only truncates
 //! already-ranked output returned to the caller.
 
-use super::diffusion::foundation_precursor_neutral_mass;
 use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
 use super::identifier_core::{
     FoundationPracticalIdentifierBuildTimingsV0751, FoundationPracticalIdentifierCandidateV0751,
@@ -18,6 +17,7 @@ use super::identifier_core::{
 };
 use super::spectrum::FoundationSpectrum;
 use anyhow::{bail, Context, Result};
+use redeem_core::mass::precursor_neutral_mass;
 use serde::{Deserialize, Serialize};
 
 /// Public serialization/API contract version.
@@ -255,11 +255,9 @@ impl FoundationPracticalIdentifierServiceV0752 {
         let spectrum = FoundationSpectrum::from_pairs(
             request.peaks.iter().map(|peak| (peak.mz, peak.intensity)),
         );
-        let observed_neutral_mass = foundation_precursor_neutral_mass(
-            request.observed_precursor_mz,
-            request.observed_charge,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let observed_neutral_mass =
+            precursor_neutral_mass(request.observed_precursor_mz, request.observed_charge)
+                .map_err(anyhow::Error::msg)?;
 
         let mut core_hits = self.identifier.identify_precursor_mz(
             request.observed_charge,
@@ -460,9 +458,8 @@ fn catalog_fingerprint_v0752(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{
-        foundation_fragment_cleavage_geometry, foundation_peptidoform_neutral_mass,
-    };
+    use crate::foundation::foundation_fragment_cleavage_geometry;
+    use redeem_core::mass::peptidoform_neutral_mass;
 
     fn synthetic_catalog() -> FoundationPracticalIdentifierCatalogV0752 {
         FoundationPracticalIdentifierCatalogV0752::new(vec![
@@ -490,7 +487,7 @@ mod tests {
     fn synthetic_request(top_k: usize) -> FoundationPracticalIdentifierRequestV0752 {
         let peptidoform = PeptidoformInput::unmodified("PEPTIDE");
         let geometry = foundation_fragment_cleavage_geometry(&peptidoform).unwrap();
-        let neutral_mass = foundation_peptidoform_neutral_mass(&peptidoform).unwrap();
+        let neutral_mass = peptidoform_neutral_mass(&peptidoform).unwrap();
         let proton = 1.007_276_466_77f64;
         let precursor_mz = (neutral_mass + 2.0 * proton) / 2.0;
         FoundationPracticalIdentifierRequestV0752 {

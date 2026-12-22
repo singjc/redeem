@@ -9,7 +9,6 @@
 //! no forward-model checkpoint, no optimizer, no target forcing, and no tuning
 //! surface for the candidate-pool size or fragment score.
 
-use super::diffusion::{foundation_peptidoform_neutral_mass, foundation_precursor_neutral_mass};
 use super::featurize::PeptidoformInput;
 use super::fragment_likelihood::{
     FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230,
@@ -18,6 +17,7 @@ use super::fragment_likelihood::{
 use super::fragment_relation::foundation_fragment_cleavage_geometry;
 use super::spectrum::FoundationSpectrum;
 use anyhow::{bail, Result};
+use redeem_core::mass::{peptidoform_neutral_mass, precursor_neutral_mass};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -125,8 +125,8 @@ impl FoundationPracticalIdentifierV0751 {
         let mut masses = Vec::with_capacity(candidates.len());
         let mut mass_sorted_by_charge = BTreeMap::<i32, Vec<(f64, usize)>>::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            let neutral_mass = foundation_peptidoform_neutral_mass(&candidate.peptidoform)
-                .map_err(anyhow::Error::msg)?;
+            let neutral_mass =
+                peptidoform_neutral_mass(&candidate.peptidoform).map_err(anyhow::Error::msg)?;
             if !(neutral_mass.is_finite() && neutral_mass > 0.0) {
                 bail!("v0.75.1 candidate neutral mass must be positive and finite");
             }
@@ -191,9 +191,8 @@ impl FoundationPracticalIdentifierV0751 {
         observed_precursor_mz: f64,
         spectrum: &FoundationSpectrum,
     ) -> Result<Vec<FoundationPracticalIdentifierHitV0751>> {
-        let observed_neutral_mass =
-            foundation_precursor_neutral_mass(observed_precursor_mz, observed_charge)
-                .map_err(anyhow::Error::msg)?;
+        let observed_neutral_mass = precursor_neutral_mass(observed_precursor_mz, observed_charge)
+            .map_err(anyhow::Error::msg)?;
         self.identify_neutral_mass(observed_charge, observed_neutral_mass, spectrum)
     }
 
@@ -534,7 +533,7 @@ mod tests {
                 .map(|mz| (mz as f32, 1.0f32)),
         );
         let neutral_mass =
-            foundation_peptidoform_neutral_mass(&PeptidoformInput::unmodified("PEPTIDE")).unwrap();
+            peptidoform_neutral_mass(&PeptidoformInput::unmodified("PEPTIDE")).unwrap();
         let first = identifier
             .identify_neutral_mass(2, neutral_mass, &spectrum)
             .unwrap();
