@@ -32,8 +32,13 @@ use std::path::{Path, PathBuf};
 pub const TELEMETRY_SCHEMA: &str = "redeem.foundation.telemetry/v1";
 
 /// Forward MS2 channel labels, in head channel order (see `dataset::fragment_channel`).
-pub const MS2_CHANNEL_LABELS: [&str; 8] =
-    ["b+", "b++", "y+", "y++", "b-H2O", "y-H2O", "b-NH3", "y-NH3"];
+/// Channels 8-11 (c/z) are only populated when the model head is 12-wide
+/// (`ms2_fragment_channels=12`); they are harmless descriptive labels for narrower heads
+/// because the telemetry serialises this slice verbatim (no length coupling to the data).
+/// `z` is the ETD z-radical (`z·`).
+pub const MS2_CHANNEL_LABELS: [&str; 12] = [
+    "b+", "b++", "y+", "y++", "b-H2O", "y-H2O", "b-NH3", "y-NH3", "c+", "c++", "z+", "z++",
+];
 
 /// Sizes of the fixed telemetry samples. Every field has a default, so `telemetry: {}`
 /// enables telemetry with the defaults.
