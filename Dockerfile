@@ -57,7 +57,6 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=${CARGO_RELEASE_DEBUG}
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-COPY redeem-openms-ffi ./redeem-openms-ffi
 COPY redeem-classifiers ./redeem-classifiers
 COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
 COPY redeem-cli ./redeem-cli
