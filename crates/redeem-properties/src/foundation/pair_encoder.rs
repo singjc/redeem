@@ -2189,9 +2189,7 @@ fn relative_pair_features(sequence_len: usize, device: &candle_core::Device) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::featurize::{
-        FoundationModification, PeptideGraphFeaturizer, PeptidoformInput,
-    };
+    use super::super::featurize::{Modification, PeptideGraphFeaturizer, Peptidoform};
     use super::*;
     use candle_core::Device;
     use candle_nn::{VarBuilder, VarMap};
@@ -2286,7 +2284,7 @@ mod tests {
         config.ms2_output_activation =
             super::super::config::FoundationMs2OutputActivation::SoftplusV0138;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
-        let batch = featurizer.featurize(&[PeptidoformInput::unmodified("PEPTIDE")], &device)?;
+        let batch = featurizer.featurize(&[Peptidoform::unmodified("PEPTIDE")], &device)?;
         let context = PrecursorContextBatch::unknown(1, &device)?;
         // Share VarMap/variable names so the established head and encoder have
         // identical parameters across both model configurations.
@@ -2329,8 +2327,8 @@ mod tests {
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),
-                PeptidoformInput::unmodified("ACDK"),
+                Peptidoform::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("ACDK"),
             ],
             &device,
         )?;
@@ -2393,8 +2391,8 @@ mod tests {
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),
-                PeptidoformInput::unmodified("ACDKLMNPQR"),
+                Peptidoform::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("ACDKLMNPQR"),
             ],
             &device,
         )?;
@@ -2500,8 +2498,8 @@ mod tests {
         config.charge_invariant_rt = charge_invariant_rt;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let peptides = [
-            PeptidoformInput::unmodified("PEPTIDEK"),
-            PeptidoformInput::unmodified("ACDKLMNPQR"),
+            Peptidoform::unmodified("PEPTIDEK"),
+            Peptidoform::unmodified("ACDKLMNPQR"),
         ];
         let batch = featurizer.featurize(&peptides, &device)?;
         let absent = PrecursorContextBatch::unknown(2, &device)?;
@@ -2562,8 +2560,8 @@ mod tests {
         config.acquisition_invariant_ccs = acquisition_invariant_ccs;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let peptides = [
-            PeptidoformInput::unmodified("PEPTIDEK"),
-            PeptidoformInput::unmodified("ACDKLMNPQR"),
+            Peptidoform::unmodified("PEPTIDEK"),
+            Peptidoform::unmodified("ACDKLMNPQR"),
         ];
         let batch = featurizer.featurize(&peptides, &device)?;
         let mut blind = PrecursorContextBatch::unknown(2, &device)?;
@@ -2733,12 +2731,12 @@ mod tests {
 
     fn context_test_batch(config: &FoundationConfig) -> Result<FoundationBatch> {
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
-        let mut modified = PeptidoformInput::unmodified("PEPTMIDEK");
+        let mut modified = Peptidoform::unmodified("PEPTMIDEK");
         modified
             .modifications
-            .push(FoundationModification::mass_delta(4, 15.9949));
+            .push(Modification::mass_delta(4, 15.9949));
         featurizer.featurize(
-            &[modified, PeptidoformInput::unmodified("ACDKLMNPQR")],
+            &[modified, Peptidoform::unmodified("ACDKLMNPQR")],
             &Device::Cpu,
         )
     }
@@ -2878,12 +2876,11 @@ mod tests {
         let device = Device::Cpu;
         let config = smoke_config();
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
-        let mut modified = PeptidoformInput::unmodified("PEPTIDE");
+        let mut modified = Peptidoform::unmodified("PEPTIDE");
         modified
             .modifications
-            .push(FoundationModification::mass_delta(2, 15.9949));
-        let batch =
-            featurizer.featurize(&[modified, PeptidoformInput::unmodified("ACDK")], &device)?;
+            .push(Modification::mass_delta(2, 15.9949));
+        let batch = featurizer.featurize(&[modified, Peptidoform::unmodified("ACDK")], &device)?;
         let context = PrecursorContextBatch::unknown(2, &device)?;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);

@@ -4,30 +4,30 @@
 //! the isotope-aware atomic-mass feature.
 
 use redeem_foundation_featurizer::{
-    common_unimod_definition, FoundationFeaturizerConfig, FoundationModification,
-    FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
+    common_unimod_definition, FoundationFeaturizerConfig, FoundationTensorBatch, Modification,
+    ModificationSite, PeptideGraphFeaturizer, Peptidoform,
 };
 
 const A: usize = 24;
 const F: usize = 12;
 const L: usize = 64;
 
-fn unimod(site: FoundationModificationSite, index: usize, id: u32) -> FoundationModification {
+fn unimod(site: ModificationSite, index: usize, id: u32) -> Modification {
     let mass = common_unimod_definition(id).unwrap().mass_delta;
-    FoundationModification::unimod(site, index, id, mass)
+    Modification::unimod(site, index, id, mass)
 }
 
-fn residue(index: usize, id: u32) -> FoundationModification {
-    unimod(FoundationModificationSite::Residue(index), index, id)
+fn residue(index: usize, id: u32) -> Modification {
+    unimod(ModificationSite::Residue(index), index, id)
 }
 
 fn featurize(
     sequence: &str,
-    modifications: Vec<FoundationModification>,
+    modifications: Vec<Modification>,
 ) -> Result<FoundationTensorBatch, String> {
     let featurizer = PeptideGraphFeaturizer::new(FoundationFeaturizerConfig::default()).unwrap();
     featurizer
-        .featurize_data(&[PeptidoformInput {
+        .featurize_data(&[Peptidoform {
             sequence: sequence.into(),
             modifications,
         }])
@@ -54,7 +54,7 @@ fn pseudo_atoms(batch: &FoundationTensorBatch) -> usize {
 
 #[test]
 fn supported_corpus_ptms_featurize_as_exact_atoms() {
-    let cases: Vec<(&str, Vec<FoundationModification>, usize, usize)> = vec![
+    let cases: Vec<(&str, Vec<Modification>, usize, usize)> = vec![
         // (sequence, modifications, modified residue index, expected atom delta)
         ("AAVVKFHPIQGHR", vec![residue(4, 121)], 4, 8),
         ("AAAGAGSAALK", vec![residue(10, 34)], 10, 1),
@@ -68,7 +68,7 @@ fn supported_corpus_ptms_featurize_as_exact_atoms() {
         ),
         (
             "QPEPTIDEK",
-            vec![unimod(FoundationModificationSite::NTerm, 0, 28)],
+            vec![unimod(ModificationSite::NTerm, 0, 28)],
             0,
             usize::MAX,
         ),
@@ -110,11 +110,7 @@ fn supported_corpus_ptms_featurize_as_exact_atoms() {
 
 #[test]
 fn pyro_glu_annotations_on_terminus_or_residue_zero_are_identical() {
-    let n_term = featurize(
-        "QPEPTIDEK",
-        vec![unimod(FoundationModificationSite::NTerm, 0, 28)],
-    )
-    .unwrap();
+    let n_term = featurize("QPEPTIDEK", vec![unimod(ModificationSite::NTerm, 0, 28)]).unwrap();
     let residue_zero = featurize("QPEPTIDEK", vec![residue(0, 28)]).unwrap();
     assert_eq!(n_term, residue_zero);
 }
@@ -152,21 +148,15 @@ fn silac_heavy_residue_changes_only_atom_mass_features() {
 
 #[test]
 fn unsupported_or_ambiguous_corpus_sites_are_rejected() {
-    let rejected: Vec<(&str, Vec<FoundationModification>)> = vec![
+    let rejected: Vec<(&str, Vec<Modification>)> = vec![
         ("ATERRELLEK", vec![residue(3, 36)]), // ADMA vs SDMA
         ("ATERRELLEK", vec![residue(4, 34)]), // omega vs delta MMA
         ("AEVHQR", vec![residue(3, 34)]),     // tau vs pi methylhistidine
         ("ADKTNVKAAWG", vec![residue(3, 121)]),
         ("PEPCK", vec![residue(3, 121)]),
         ("AQPEPK", vec![residue(1, 28)]),
-        (
-            "EPEPK",
-            vec![unimod(FoundationModificationSite::NTerm, 0, 28)],
-        ),
-        (
-            "PEPTIDEK",
-            vec![unimod(FoundationModificationSite::NTerm, 0, 36)],
-        ),
+        ("EPEPK", vec![unimod(ModificationSite::NTerm, 0, 28)]),
+        ("PEPTIDEK", vec![unimod(ModificationSite::NTerm, 0, 36)]),
         ("PEPTIDEL", vec![residue(7, 188)]),
         ("PEPTIDER", vec![residue(7, 259)]),
         ("PEPTIDEK", vec![residue(7, 267)]),
@@ -174,14 +164,14 @@ fn unsupported_or_ambiguous_corpus_sites_are_rejected() {
         (
             "QPEPK",
             vec![
-                unimod(FoundationModificationSite::NTerm, 0, 28),
-                unimod(FoundationModificationSite::NTerm, 0, 1),
+                unimod(ModificationSite::NTerm, 0, 28),
+                unimod(ModificationSite::NTerm, 0, 1),
             ],
         ),
         (
             "PEPTIDEK",
-            vec![FoundationModification::unimod(
-                FoundationModificationSite::Residue(7),
+            vec![Modification::unimod(
+                ModificationSite::Residue(7),
                 7,
                 121,
                 0.0,

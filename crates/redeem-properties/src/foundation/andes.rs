@@ -7,7 +7,7 @@
 
 use super::{
     parse_modified_peptide, FoundationConfig, FoundationTensorBatch, PeptideGraphFeaturizer,
-    PeptidoformInput, PrecursorContext, TrainingContext,
+    Peptidoform, PrecursorContext, TrainingContext,
 };
 use anyhow::{bail, Context, Result};
 
@@ -42,7 +42,7 @@ impl std::error::Error for AndesFoundationBridgeError {}
 
 impl AndesPeptideForm {
     /// Convert a normal Andes peptide form at the canonical boundary.
-    pub fn into_foundation(self) -> Result<(PeptidoformInput, TrainingContext)> {
+    pub fn into_foundation(self) -> Result<(Peptidoform, TrainingContext)> {
         fn nonblank(value: Option<&str>) -> Option<&str> {
             value.map(str::trim).filter(|v| !v.is_empty())
         }
@@ -56,7 +56,7 @@ impl AndesPeptideForm {
             .is_some_and(|sequence| sequence.trim() == raw)
         {
             validate_plain_sequence(raw)?;
-            PeptidoformInput::unmodified(raw)
+            Peptidoform::unmodified(raw)
         } else {
             parse_modified_peptide(raw)
                 .with_context(|| format!("parse Andes modified peptide Form '{raw}'"))?
@@ -94,7 +94,7 @@ impl AndesPeptideForm {
 }
 
 /// Convert a normal Andes peptide/form string without silently dropping PTMs.
-pub fn foundation_peptidoform_from_andes_form(raw: &str) -> Result<PeptidoformInput> {
+pub fn foundation_peptidoform_from_andes_form(raw: &str) -> Result<Peptidoform> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Andes Form peptide is empty")
@@ -124,7 +124,7 @@ mod tests {
             ..Default::default()
         };
         let (peptide, context) = form.into_foundation().unwrap();
-        assert_eq!(peptide, PeptidoformInput::unmodified("PEPTIDE"));
+        assert_eq!(peptide, Peptidoform::unmodified("PEPTIDE"));
         assert_eq!(context.charge, Some(2));
     }
 

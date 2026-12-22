@@ -79,7 +79,7 @@ inline constexpr std::size_t residue_offset(const Shape& s,
   return batch * s.sequence_length + residue;
 }
 
-// FoundationModification.residue_index is zero-based. N-terminal
+// Modification.residue_index is zero-based. N-terminal
 // modifications attach to residue zero and C-terminal modifications attach to
 // the final residue until explicit terminal graph nodes are introduced.
 struct ModificationSite {

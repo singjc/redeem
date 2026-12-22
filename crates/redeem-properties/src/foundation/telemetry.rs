@@ -19,7 +19,7 @@
 
 use super::data::FoundationTrainingRecord;
 use super::dataset::canonical_peptidoform_label;
-use super::featurize::{FoundationModificationSite, PeptidoformInput};
+use super::featurize::{ModificationSite, Peptidoform};
 use super::runtime::FoundationModel;
 use super::spectrum::FoundationSpectrum;
 use anyhow::{Context, Result};
@@ -522,16 +522,16 @@ fn finite(value: Option<f32>) -> Option<f32> {
     value.filter(|value| value.is_finite())
 }
 
-fn modifications(peptidoform: &PeptidoformInput) -> Vec<Modification> {
+fn modifications(peptidoform: &Peptidoform) -> Vec<Modification> {
     peptidoform
         .modifications
         .iter()
         .map(|modification| Modification {
             residue_index: modification.residue_index,
             site: match modification.site {
-                FoundationModificationSite::NTerm => "n_term".to_string(),
-                FoundationModificationSite::CTerm => "c_term".to_string(),
-                FoundationModificationSite::Residue(_) => "residue".to_string(),
+                ModificationSite::NTerm => "n_term".to_string(),
+                ModificationSite::CTerm => "c_term".to_string(),
+                ModificationSite::Residue(_) => "residue".to_string(),
             },
             mass_delta: modification.mass_delta,
             unimod_id: modification.unimod_id,
@@ -817,7 +817,7 @@ mod tests {
     fn ms2_cosine_matches_validation_rule_for_zero_predictions() {
         use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
         let record = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: vec![FragmentTarget {

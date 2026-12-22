@@ -29,7 +29,7 @@ use super::export_onnx::{
     FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
     FoundationTensorTable,
 };
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use super::model::{
     FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
 };
@@ -345,7 +345,7 @@ pub struct FoundationRecordPrediction {
     /// Teacher-forced mean spectrum->peptide next-token NLL when a spectrum exists.
     pub inverse_mean_nll: Option<f32>,
     /// Greedy free generation from the observed spectrum when decoding succeeds.
-    pub generated_peptidoform: Option<PeptidoformInput>,
+    pub generated_peptidoform: Option<Peptidoform>,
 }
 
 /// Intermediate native representation used to diagnose ONNX parity for the production pair encoder.
@@ -1402,7 +1402,7 @@ impl FoundationModel {
     /// callers normally use teacher-forced candidate NLL; beam search should only
     /// be added if free-generation evaluation demonstrates that greedy decoding is
     /// the actual bottleneck.
-    pub fn generate_peptide(&self, record: &FoundationTrainingRecord) -> Result<PeptidoformInput> {
+    pub fn generate_peptide(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
         if self.inverse_decode.is_greedy() {
             self.generate_peptide_greedy(record)
         } else {
@@ -1412,10 +1412,7 @@ impl FoundationModel {
 
     /// Historical single-path greedy decoder: argmax over grammar-valid tokens,
     /// emitting EOS as soon as it is the highest-scoring valid token.
-    fn generate_peptide_greedy(
-        &self,
-        record: &FoundationTrainingRecord,
-    ) -> Result<PeptidoformInput> {
+    fn generate_peptide_greedy(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
         let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
         })?;
@@ -1494,7 +1491,7 @@ impl FoundationModel {
     /// `enforce_precursor_mass` is set and the record carries a measured
     /// precursor, forbids EOS until the running neutral mass lands within
     /// tolerance of the observed precursor and prunes beams that overshoot it.
-    fn generate_peptide_beam(&self, record: &FoundationTrainingRecord) -> Result<PeptidoformInput> {
+    fn generate_peptide_beam(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
         let decode = &self.inverse_decode;
         let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
@@ -1894,7 +1891,7 @@ fn no_corruption() -> FoundationCorruptionConfig {
 
 /// Monoisotopic [M+zH]z+ m/z of a peptidoform: what prediction fills in when a caller gives a
 /// charge but no measured precursor m/z.
-pub fn theoretical_precursor_mz(peptide: &PeptidoformInput, charge: i32) -> Result<f32> {
+pub fn theoretical_precursor_mz(peptide: &Peptidoform, charge: i32) -> Result<f32> {
     Ok(redeem_core::mass::precursor_mz(peptide, charge).map_err(anyhow::Error::msg)? as f32)
 }
 
@@ -2466,12 +2463,12 @@ mod tests {
         input.charge = Some(2);
         input.modifications = vec![
             redeem_core::PredictionModification {
-                site: redeem_core::FoundationModificationSite::Residue(2),
+                site: redeem_core::ModificationSite::Residue(2),
                 mass_delta: 15.994_915,
                 unimod_id: Some(35),
             },
             redeem_core::PredictionModification {
-                site: redeem_core::FoundationModificationSite::NTerm,
+                site: redeem_core::ModificationSite::NTerm,
                 mass_delta: 42.010_567,
                 unimod_id: Some(1),
             },
@@ -3017,7 +3014,7 @@ mod tests {
         use super::super::data::{
             FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
         };
-        use super::super::featurize::FoundationModification;
+        use super::super::featurize::Modification;
 
         let mut config = FoundationModelConfig::default();
         config.peptide = FoundationConfig {
@@ -3046,10 +3043,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut peptidoform = PeptidoformInput::unmodified("PEPMTIDEK");
+        let mut peptidoform = Peptidoform::unmodified("PEPMTIDEK");
         peptidoform
             .modifications
-            .push(FoundationModification::mass_delta(3, 15.9949));
+            .push(Modification::mass_delta(3, 15.9949));
         let record = FoundationTrainingRecord {
             peptidoform: peptidoform.clone(),
             retention_time: RetentionTimeLabels::default(),
@@ -3245,7 +3242,7 @@ mod tests {
     fn tiny_inverse_record() -> FoundationTrainingRecord {
         use super::super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext};
         FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: Vec::new(),

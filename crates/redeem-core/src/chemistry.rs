@@ -235,7 +235,7 @@ const EXACT_MASS_TOLERANCE_DA: f32 = 1.0e-3;
 /// This registry is intentionally small and explicit. It provides stable
 /// modification identity and elemental composition alongside graph templates.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FoundationModificationDefinition {
+pub struct ModificationDefinition {
     /// UniMod accession.
     pub unimod_id: u32,
     /// Canonical short name.
@@ -253,7 +253,7 @@ pub struct FoundationModificationDefinition {
 /// accessions.  TMT entries retain explicit heavy-isotope atom counts.
 // Literals are UniMod's published mono masses, kept verbatim for auditability.
 #[allow(clippy::excessive_precision)]
-pub fn common_unimod_definition(id: u32) -> Option<FoundationModificationDefinition> {
+pub fn common_unimod_definition(id: u32) -> Option<ModificationDefinition> {
     let (name, mass_delta, composition) = match id {
         1 => (
             "Acetyl",
@@ -412,7 +412,7 @@ pub fn common_unimod_definition(id: u32) -> Option<FoundationModificationDefinit
         ),
         _ => return None,
     };
-    Some(FoundationModificationDefinition {
+    Some(ModificationDefinition {
         unimod_id: id,
         name,
         mass_delta,

@@ -323,8 +323,7 @@ fn modification_family_split_rejects_numeric_only_open_modifications() {
 fn exact_graph_templates_cover_the_real_high_frequency_ptm_sites() {
     use redeem_properties::foundation::chemistry::{residue_graph, Element};
     use redeem_properties::foundation::{
-        exact_graph_modification_for, parse_modified_peptide, FoundationModification,
-        FoundationModificationSite,
+        exact_graph_modification_for, parse_modified_peptide, Modification, ModificationSite,
     };
 
     let cases = [
@@ -348,12 +347,10 @@ fn exact_graph_templates_cover_the_real_high_frequency_ptm_sites() {
     let n_term = parse_modified_peptide(".(UniMod:1)PEPTIDEK").unwrap();
     assert!(exact_graph_modification_for('P', &n_term.modifications[0]).is_some());
 
-    let lysine_acetyl =
-        FoundationModification::unimod(FoundationModificationSite::Residue(0), 0, 1, 42.010565);
+    let lysine_acetyl = Modification::unimod(ModificationSite::Residue(0), 0, 1, 42.010565);
     assert!(exact_graph_modification_for('K', &lysine_acetyl).is_some());
 
-    let unsupported_site =
-        FoundationModification::unimod(FoundationModificationSite::Residue(0), 0, 35, 15.994915);
+    let unsupported_site = Modification::unimod(ModificationSite::Residue(0), 0, 35, 15.994915);
     assert!(exact_graph_modification_for('W', &unsupported_site).is_none());
 }
 

@@ -1,7 +1,7 @@
 //! Monoisotopic masses, peptide/precursor mass arithmetic, and CCS <-> ion
 //! mobility conversion.
 
-use crate::peptide::PeptidoformInput;
+use crate::peptide::Peptidoform;
 
 pub const PROTON_MASS_DA: f64 = 1.007_276_466_77;
 pub const WATER_MASS_DA: f64 = 18.010_564_684;
@@ -34,7 +34,7 @@ pub fn residue_mass(residue: char) -> Option<f64> {
 }
 
 /// Neutral peptide mass including water and all modification deltas.
-pub fn peptidoform_neutral_mass(peptide: &PeptidoformInput) -> Result<f64, String> {
+pub fn peptidoform_neutral_mass(peptide: &Peptidoform) -> Result<f64, String> {
     let mut mass = WATER_MASS_DA;
     for residue in peptide.sequence.chars() {
         mass += residue_mass(residue)
@@ -53,7 +53,7 @@ pub fn peptidoform_neutral_mass(peptide: &PeptidoformInput) -> Result<f64, Strin
 }
 
 /// Theoretical precursor m/z of a peptidoform at a positive charge.
-pub fn precursor_mz(peptide: &PeptidoformInput, charge: i32) -> Result<f64, String> {
+pub fn precursor_mz(peptide: &Peptidoform, charge: i32) -> Result<f64, String> {
     if charge <= 0 {
         return Err(format!("precursor charge must be positive, got {charge}"));
     }
@@ -71,7 +71,7 @@ pub fn precursor_neutral_mass(precursor_mz: f64, charge: i32) -> Result<f64, Str
 
 /// Signed candidate-minus-observed neutral precursor mass error in Da.
 pub fn precursor_mass_error_da(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
     precursor_mz: f64,
     charge: i32,
 ) -> Result<f64, String> {
@@ -80,7 +80,7 @@ pub fn precursor_mass_error_da(
 
 /// Whether a candidate satisfies a hard precursor neutral-mass tolerance.
 pub fn precursor_mass_consistent(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
     precursor_mz: f64,
     charge: i32,
     tolerance_da: f64,
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn peptide_precursor_mz_matches_reference() {
         // PEPTIDE [M+2H]2+ = 400.6872
-        let mz = precursor_mz(&PeptidoformInput::unmodified("PEPTIDE"), 2).unwrap();
+        let mz = precursor_mz(&Peptidoform::unmodified("PEPTIDE"), 2).unwrap();
         assert!((mz - 400.687_258).abs() < 1e-4, "{mz}");
     }
 }

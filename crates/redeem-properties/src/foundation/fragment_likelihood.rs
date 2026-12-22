@@ -17,7 +17,7 @@ use super::diffusion::{
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
     FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_PAD,
 };
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
 use redeem_core::mass::{AMMONIA_MASS_DA, PROTON_MASS_DA, WATER_MASS_DA};
 
@@ -58,7 +58,7 @@ pub struct FoundationFragmentLikelihoodScore {
 /// order: b1, b2, y1, y2, b-H2O, y-H2O, b-NH3, y-NH3.  The first four channels
 /// define the frozen primary v0.23 score.
 pub fn foundation_fragment_likelihood_score(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
     spectrum: &FoundationSpectrum,
     predicted_ms2: &[Vec<f32>],
 ) -> std::result::Result<FoundationFragmentLikelihoodScore, String> {
@@ -162,7 +162,7 @@ pub fn foundation_fragment_likelihood_score(
     })
 }
 
-fn peptide_residue_mass(peptide: &PeptidoformInput) -> std::result::Result<f64, String> {
+fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, String> {
     let vocabulary = FoundationDiffusionVocabulary;
     let tokens = vocabulary.encode(peptide, 256)?;
     Ok(tokens
@@ -172,7 +172,7 @@ fn peptide_residue_mass(peptide: &PeptidoformInput) -> std::result::Result<f64, 
         .sum())
 }
 
-fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec<f64>, String> {
+fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>, String> {
     let vocabulary = FoundationDiffusionVocabulary;
     let tokens = vocabulary.encode(peptide, 256)?;
     let mut prefix_mass = 0.0f64;
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn missing_peaks_are_soft_zero_evidence_not_invalidity() {
-        let peptide = PeptidoformInput::unmodified("PEPTIDE");
+        let peptide = Peptidoform::unmodified("PEPTIDE");
         let spectrum = FoundationSpectrum::default();
         let predicted = vec![vec![1.0; 8]; 6];
         let score = foundation_fragment_likelihood_score(&peptide, &spectrum, &predicted).unwrap();
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn aligned_fragment_pattern_scores_above_empty_pattern() {
-        let peptide = PeptidoformInput::unmodified("AG");
+        let peptide = Peptidoform::unmodified("AG");
         // A b1 peak for alanine at ~72.0444 and complementary y1 for glycine at ~76.0393.
         let spectrum = FoundationSpectrum::from_pairs([(72.0444, 100.0), (76.0393, 80.0)]);
         let predicted = vec![vec![1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]];
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn candidate_ptm_mass_changes_fragment_alignment() {
-        let unmodified = PeptidoformInput::unmodified("MC");
+        let unmodified = Peptidoform::unmodified("MC");
         let oxidized = super::super::dataset::parse_modified_peptide("M[UniMod:35]C").unwrap();
         let predicted = vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         // Unmodified M b1 is ~132.0478; oxidation shifts it by ~15.9949 Da.

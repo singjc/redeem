@@ -5,7 +5,7 @@
 
 use super::corpus::FoundationRecordProvenance;
 use super::data::FoundationTrainingRecord;
-use super::featurize::FoundationModificationSite;
+use super::featurize::ModificationSite;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -535,9 +535,9 @@ pub(crate) fn peptidoform_charge_key(record: &FoundationTrainingRecord) -> Strin
         .iter()
         .map(|modification| {
             let site = match modification.site {
-                FoundationModificationSite::Residue(index) => format!("R{index}"),
-                FoundationModificationSite::NTerm => "N".to_string(),
-                FoundationModificationSite::CTerm => "C".to_string(),
+                ModificationSite::Residue(index) => format!("R{index}"),
+                ModificationSite::NTerm => "N".to_string(),
+                ModificationSite::CTerm => "C".to_string(),
             };
             format!(
                 "{site}:{}:{:+.4}",
@@ -645,12 +645,12 @@ fn consensus_fingerprint(examples: &[MobilityConsensusExample]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::super::data::{RetentionTimeLabels, TrainingContext};
-    use super::super::featurize::PeptidoformInput;
+    use super::super::featurize::Peptidoform;
     use super::*;
 
     fn example(sequence: &str, source_mobility: f32) -> FoundationTrainingRecord {
         FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: Some(350.0 * source_mobility),
             fragments: Vec::new(),

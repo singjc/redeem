@@ -6,7 +6,7 @@
 //! The scientific candidate pool remains fixed at 256; `top_k` only truncates
 //! already-ranked output returned to the caller.
 
-use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
+use super::featurize::{Modification, ModificationSite, Peptidoform};
 use super::identifier_core::{
     FoundationPracticalIdentifierBuildTimingsV0751, FoundationPracticalIdentifierCandidateV0751,
     FoundationPracticalIdentifierHitV0751, FoundationPracticalIdentifierV0751,
@@ -335,37 +335,27 @@ fn catalog_candidate_into_v0751(
                         residue_count
                     );
                 }
-                (
-                    FoundationModificationSite::Residue(residue_index),
-                    residue_index,
-                )
+                (ModificationSite::Residue(residue_index), residue_index)
             }
             FoundationPracticalIdentifierModificationSiteV0752::NTerm => {
-                (FoundationModificationSite::NTerm, 0)
+                (ModificationSite::NTerm, 0)
             }
             FoundationPracticalIdentifierModificationSiteV0752::CTerm => {
-                (FoundationModificationSite::CTerm, residue_count - 1)
+                (ModificationSite::CTerm, residue_count - 1)
             }
         };
         let internal = match modification.unimod_id {
-            Some(unimod_id) => FoundationModification::unimod(
-                site,
-                residue_index,
-                unimod_id,
-                modification.mass_delta,
-            ),
-            None => FoundationModification::mass_delta_at_site(
-                site,
-                residue_index,
-                modification.mass_delta,
-            ),
+            Some(unimod_id) => {
+                Modification::unimod(site, residue_index, unimod_id, modification.mass_delta)
+            }
+            None => Modification::mass_delta_at_site(site, residue_index, modification.mass_delta),
         };
         modifications.push(internal);
     }
 
     Ok(FoundationPracticalIdentifierCandidateV0751::new(
         candidate.key,
-        PeptidoformInput {
+        Peptidoform {
             sequence: candidate.sequence,
             modifications,
         },
@@ -485,7 +475,7 @@ mod tests {
     }
 
     fn synthetic_request(top_k: usize) -> FoundationPracticalIdentifierRequestV0752 {
-        let peptidoform = PeptidoformInput::unmodified("PEPTIDE");
+        let peptidoform = Peptidoform::unmodified("PEPTIDE");
         let geometry = foundation_fragment_cleavage_geometry(&peptidoform).unwrap();
         let neutral_mass = peptidoform_neutral_mass(&peptidoform).unwrap();
         let proton = 1.007_276_466_77f64;

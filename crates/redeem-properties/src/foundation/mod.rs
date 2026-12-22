@@ -63,7 +63,7 @@ pub use ccs_physics::{
 pub use chemistry::{
     common_unimod_definition, exact_graph_modification, exact_graph_modification_at,
     unimod_requires_exact_graph, AtomIsotope, ElementalComposition, ExactGraphModification,
-    FoundationModificationDefinition, ModificationAttachmentSite, ResidueModificationRequest,
+    ModificationAttachmentSite, ModificationDefinition, ResidueModificationRequest,
 };
 
 pub use config::{
@@ -143,8 +143,8 @@ pub use export_onnx::{
 };
 pub use featurize::{
     exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
-    FoundationModification, FoundationModificationSite, FoundationTensorBatch,
-    PeptideGraphFeaturizer, PeptidoformInput, PrecursorContext,
+    FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
+    PrecursorContext,
 };
 
 pub use fragment_likelihood::{

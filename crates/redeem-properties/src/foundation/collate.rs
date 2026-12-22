@@ -560,8 +560,7 @@ impl DeterministicRng {
 mod tests {
     use super::*;
     use crate::foundation::{
-        FoundationModification, FragmentTarget, PeptidoformInput, RetentionTimeLabels,
-        TrainingContext,
+        FragmentTarget, Modification, Peptidoform, RetentionTimeLabels, TrainingContext,
     };
 
     #[test]
@@ -585,7 +584,7 @@ mod tests {
         .unwrap();
         let records = vec![
             FoundationTrainingRecord {
-                peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+                peptidoform: Peptidoform::unmodified("PEPTIDEK"),
                 retention_time: RetentionTimeLabels {
                     normalized: Some(25.0),
                     harmonized: None,
@@ -607,9 +606,9 @@ mod tests {
                 run_id: None,
             },
             FoundationTrainingRecord {
-                peptidoform: PeptidoformInput {
+                peptidoform: Peptidoform {
                     sequence: "ACDMK".to_string(),
-                    modifications: vec![FoundationModification::mass_delta(3, 15.994915)],
+                    modifications: vec![Modification::mass_delta(3, 15.994915)],
                 },
                 retention_time: RetentionTimeLabels::default(),
                 ccs: Some(430.0),
@@ -662,7 +661,7 @@ mod tests {
         )
         .unwrap();
         let record = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels {
                 normalized: Some(125.0),
                 harmonized: Some(52.5),
@@ -741,7 +740,7 @@ mod tests {
         )
         .unwrap();
         let record = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: Vec::new(),

@@ -8,7 +8,7 @@ pub mod peptide;
 pub mod predict;
 
 pub use peptide::{
-    exact_graph_modification_for, parse_modified_peptide, FoundationModification,
-    FoundationModificationSite, PeptidoformInput,
+    exact_graph_modification_for, parse_modified_peptide, Modification, ModificationSite,
+    Peptidoform,
 };
 pub use predict::{PredictionInput, PredictionModel, PredictionModification, PredictionOutput};

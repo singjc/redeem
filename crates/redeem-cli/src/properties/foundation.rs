@@ -2,9 +2,9 @@ use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_properties::foundation::{
-    load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
     FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel, FoundationPartition,
     FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
+    load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
 };
 use redeem_properties::utils::utils::get_device;
 use serde::Deserialize;
@@ -249,7 +249,10 @@ pub fn run_prepare(options: &PrepareOptions<'_>) -> Result<()> {
     println!("foundation_prepare=PASS");
     println!("source_records={}", manifest.source_records);
     println!("selected_records={}", manifest.selected_records);
-    println!("fragment_channels={}", source.corpus.loader.fragment_channels);
+    println!(
+        "fragment_channels={}",
+        source.corpus.loader.fragment_channels
+    );
     println!("split_mode={:?}", options.split_mode);
     println!("seed={}", options.seed);
     println!("manifest={}", options.output);

@@ -9,7 +9,7 @@
 use super::config::FoundationCcsPhysicsBaselineConfig;
 use super::corpus::FoundationRecordProvenance;
 use super::data::{FoundationTrainingRecord, TrainingContext};
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -136,7 +136,7 @@ pub struct FoundationCcsPhysicsFitResult {
 /// matching the model-side context semantics.  Sequence length is the intrinsic
 /// peptide residue count and is independent of acquisition metadata.
 pub fn foundation_ccs_physics_features(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
     context: &TrainingContext,
 ) -> [f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT] {
     foundation_ccs_physics_features_from_values(

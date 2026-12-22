@@ -394,11 +394,11 @@ impl CcsSourceAlignment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::PeptidoformInput;
+    use crate::foundation::Peptidoform;
 
     fn record(sequence: &str, charge: i32, ccs: f32) -> FoundationTrainingRecord {
         let mut r = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: Default::default(),
             ccs: Some(ccs),
             fragments: Vec::new(),

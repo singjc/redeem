@@ -4,6 +4,6 @@
 
 pub use redeem_foundation_featurizer::{
     exact_graph_modification_for, residue_token_id, FeaturizerError, FoundationBatch,
-    FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
-    FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput, PrecursorContext,
+    FoundationFeaturizerConfig, FoundationTensorBatch, Modification, ModificationSite,
+    PeptideGraphFeaturizer, Peptidoform, PrecursorContext,
 };

@@ -3235,7 +3235,7 @@ mod tests {
     fn property_stage_terms_sum_to_total_value_and_gradient() {
         use super::super::config::FoundationConfig;
         use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
-        use super::super::featurize::PeptidoformInput;
+        use super::super::featurize::Peptidoform;
         use super::super::normalization::FoundationRegressionNormalization;
 
         let mut model_config = FoundationModelConfig::default();
@@ -3271,7 +3271,7 @@ mod tests {
         let model =
             FoundationModel::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap();
         let record = |sequence: &str, rt: f32| FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels {
                 normalized: Some(rt),
                 harmonized: None,
@@ -3626,10 +3626,10 @@ mod tests {
         use super::super::data::{
             FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
         };
-        use super::super::featurize::PeptidoformInput;
+        use super::super::featurize::Peptidoform;
 
         let record = |sequence: &str, rt: f32, shift: f32| FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels {
                 normalized: Some(rt),
                 harmonized: None,

@@ -3,8 +3,8 @@ use candle_nn::{Module, VarBuilder, VarMap};
 use redeem_properties::foundation::model::{apply_ms2_output_activation, gradient_scaled_identity};
 use redeem_properties::foundation::{
     FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationMs2OutputActivation,
-    PeptideFoundationEncoder, PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer,
-    PeptidoformInput, PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
+    PeptideFoundationEncoder, PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform,
+    PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
 };
 
 #[test]
@@ -17,7 +17,7 @@ fn foundation_encoder_returns_global_and_residue_embeddings() {
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
-        .featurize(&[PeptidoformInput::unmodified("PEPTIDEK")], &device)
+        .featurize(&[Peptidoform::unmodified("PEPTIDEK")], &device)
         .unwrap();
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
@@ -41,7 +41,7 @@ fn multi_task_heads_have_expected_shapes() {
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
-        .featurize(&[PeptidoformInput::unmodified("PEPTIDEK")], &device)
+        .featurize(&[Peptidoform::unmodified("PEPTIDEK")], &device)
         .unwrap();
     let context = PrecursorContextBatch {
         charge: Tensor::from_vec(vec![2.0f32], 1, &device).unwrap(),
@@ -130,8 +130,8 @@ fn normalized_regression_heads_start_from_zero_prediction() {
     let batch = featurizer
         .featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),
-                PeptidoformInput::unmodified("AGHCEWQMKYR"),
+                Peptidoform::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("AGHCEWQMKYR"),
             ],
             &device,
         )
@@ -176,8 +176,8 @@ fn batched_default_length_attention_handles_contiguous_qkv() {
     let batch = featurizer
         .featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),
-                PeptidoformInput::unmodified("AGHCEWQMKYR"),
+                Peptidoform::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("AGHCEWQMKYR"),
             ],
             &device,
         )
@@ -205,7 +205,7 @@ fn all_unknown_acquisition_context_is_a_valid_forward_path() {
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
-        .featurize(&[PeptidoformInput::unmodified("PEPTIDEK")], &device)
+        .featurize(&[Peptidoform::unmodified("PEPTIDEK")], &device)
         .unwrap();
     let context = PrecursorContextBatch::unknown(1, &device).unwrap();
     assert_eq!(context.charge_present.to_vec1::<f32>().unwrap(), vec![0.0]);
@@ -239,7 +239,7 @@ fn rt_encoder_gradient_gate_preserves_forward_values() {
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
-        .featurize(&[PeptidoformInput::unmodified("PEPTIDEK")], &device)
+        .featurize(&[Peptidoform::unmodified("PEPTIDEK")], &device)
         .unwrap();
     let context = PrecursorContextBatch::unknown(1, &device).unwrap();
     let varmap = VarMap::new();
@@ -366,7 +366,7 @@ fn ccs_encoder_gradient_gate_preserves_forward_values() {
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
-        .featurize(&[PeptidoformInput::unmodified("PEPTIDEK")], &device)
+        .featurize(&[Peptidoform::unmodified("PEPTIDEK")], &device)
         .unwrap();
     let context = PrecursorContextBatch::unknown(1, &device).unwrap();
     let varmap = VarMap::new();
@@ -415,8 +415,8 @@ fn ccs_physics_baseline_initializes_a_native_physics_prior_plus_zero_residual() 
     let batch = featurizer
         .featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),    // len = 8
-                PeptidoformInput::unmodified("AGHCEWQMKYR"), // len = 11
+                Peptidoform::unmodified("PEPTIDEK"),    // len = 8
+                Peptidoform::unmodified("AGHCEWQMKYR"), // len = 11
             ],
             &device,
         )
@@ -463,8 +463,8 @@ fn neutral_mass_charge_ccs_context_uses_precursor_mz_without_changing_head_width
     let batch = featurizer
         .featurize(
             &[
-                PeptidoformInput::unmodified("PEPTIDEK"),
-                PeptidoformInput::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("PEPTIDEK"),
+                Peptidoform::unmodified("PEPTIDEK"),
             ],
             &device,
         )

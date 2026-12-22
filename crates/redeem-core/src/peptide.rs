@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Chemical scope of a peptide modification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FoundationModificationSite {
+pub enum ModificationSite {
     /// Modification is attached to a specific zero-based residue index.
     Residue(usize),
     /// Modification is attached to the peptide N terminus.
@@ -25,7 +25,7 @@ pub enum FoundationModificationSite {
 /// provides it.  `mass_delta` is retained for numerical compatibility and as a
 /// fallback for open/unknown mass-shift annotations.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationModification {
+pub struct Modification {
     /// Zero-based residue index used by the current residue-local graph.
     ///
     /// Terminal modifications are provisionally anchored to residue 0 or the
@@ -36,14 +36,14 @@ pub struct FoundationModification {
     /// Canonical UniMod accession when known.
     pub unimod_id: Option<u32>,
     /// Chemical site/scope of the modification.
-    pub site: FoundationModificationSite,
+    pub site: ModificationSite,
 }
 
-impl FoundationModification {
+impl Modification {
     /// Construct an unresolved/open mass-shift modification on a residue.
     pub fn mass_delta(residue_index: usize, mass_delta: f32) -> Self {
         Self::mass_delta_at_site(
-            FoundationModificationSite::Residue(residue_index),
+            ModificationSite::Residue(residue_index),
             residue_index,
             mass_delta,
         )
@@ -52,7 +52,7 @@ impl FoundationModification {
     /// Construct an unresolved/open mass-shift modification at an explicit
     /// residue or terminal site.
     pub fn mass_delta_at_site(
-        site: FoundationModificationSite,
+        site: ModificationSite,
         residue_index: usize,
         mass_delta: f32,
     ) -> Self {
@@ -66,7 +66,7 @@ impl FoundationModification {
 
     /// Construct a canonical UniMod modification.
     pub fn unimod(
-        site: FoundationModificationSite,
+        site: ModificationSite,
         residue_index: usize,
         unimod_id: u32,
         mass_delta: f32,
@@ -84,9 +84,9 @@ impl FoundationModification {
         ResidueModificationRequest {
             unimod_id: self.unimod_id,
             site: match self.site {
-                FoundationModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
-                FoundationModificationSite::NTerm => ModificationAttachmentSite::NTerm,
-                FoundationModificationSite::CTerm => ModificationAttachmentSite::CTerm,
+                ModificationSite::Residue(_) => ModificationAttachmentSite::Residue,
+                ModificationSite::NTerm => ModificationAttachmentSite::NTerm,
+                ModificationSite::CTerm => ModificationAttachmentSite::CTerm,
             },
             residue_index: self.residue_index,
             mass_delta: self.mass_delta,
@@ -108,7 +108,7 @@ impl FoundationModification {
 /// open mass shifts retain the generic pseudo-mass representation.
 pub fn exact_graph_modification_for(
     residue: char,
-    modification: &FoundationModification,
+    modification: &Modification,
 ) -> Option<ExactGraphModification> {
     let request = modification.residue_request();
     exact_graph_modification_at(
@@ -121,14 +121,14 @@ pub fn exact_graph_modification_for(
 
 /// Input peptidoform consumed by the foundation featurizer.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PeptidoformInput {
+pub struct Peptidoform {
     /// Unmodified amino-acid sequence.
     pub sequence: String,
     /// Site-specific modifications.
-    pub modifications: Vec<FoundationModification>,
+    pub modifications: Vec<Modification>,
 }
 
-impl PeptidoformInput {
+impl Peptidoform {
     /// Construct an unmodified peptidoform.
     pub fn unmodified(sequence: impl Into<String>) -> Self {
         Self {
@@ -145,7 +145,7 @@ impl PeptidoformInput {
 /// `UniMod:<id>` annotations.  Flanking-residue notation such as
 /// `K.PEPTIDE.R` is also accepted.  Unknown named modifications return an
 /// explicit error rather than silently becoming zero-mass modifications.
-pub fn parse_modified_peptide(raw: &str) -> Result<PeptidoformInput> {
+pub fn parse_modified_peptide(raw: &str) -> Result<Peptidoform> {
     let raw = strip_flanking_residues(raw.trim());
     // Some OpenSWATH exports use a terminal sentinel dot before an N-terminal
     // modification, e.g. `.(UniMod:1)PEPTIDE`.  It is not a residue/flanking
@@ -182,24 +182,14 @@ pub fn parse_modified_peptide(raw: &str) -> Result<PeptidoformInput> {
             let token: String = chars[start..end].iter().collect();
             let parsed = parse_modification_annotation(&token)?;
             let (site, residue_index) = match last_residue {
-                Some(residue_index) => (
-                    FoundationModificationSite::Residue(residue_index),
-                    residue_index,
-                ),
-                None => (FoundationModificationSite::NTerm, 0),
+                Some(residue_index) => (ModificationSite::Residue(residue_index), residue_index),
+                None => (ModificationSite::NTerm, 0),
             };
             let modification = match parsed.unimod_id {
-                Some(unimod_id) => FoundationModification::unimod(
-                    site,
-                    residue_index,
-                    unimod_id,
-                    parsed.mass_delta,
-                ),
-                None => FoundationModification::mass_delta_at_site(
-                    site,
-                    residue_index,
-                    parsed.mass_delta,
-                ),
+                Some(unimod_id) => {
+                    Modification::unimod(site, residue_index, unimod_id, parsed.mass_delta)
+                }
+                None => Modification::mass_delta_at_site(site, residue_index, parsed.mass_delta),
             };
             modifications.push(modification);
             index = end + 1;
@@ -215,7 +205,7 @@ pub fn parse_modified_peptide(raw: &str) -> Result<PeptidoformInput> {
     if sequence.is_empty() {
         return Err(anyhow!("peptide '{raw}' contains no amino acids"));
     }
-    let peptide = PeptidoformInput {
+    let peptide = Peptidoform {
         sequence,
         modifications: canonicalize_exact_only_sites(modifications),
     };
@@ -225,14 +215,10 @@ pub fn parse_modified_peptide(raw: &str) -> Result<PeptidoformInput> {
 
 /// Gln->pyro-Glu (UniMod:28, position "Any N-term") is canonically an N-terminal
 /// modification; `Q[UniMod:28]...` and `[UniMod:28]-Q...` load identically.
-fn canonicalize_exact_only_sites(
-    mut modifications: Vec<FoundationModification>,
-) -> Vec<FoundationModification> {
+fn canonicalize_exact_only_sites(mut modifications: Vec<Modification>) -> Vec<Modification> {
     for modification in &mut modifications {
-        if modification.unimod_id == Some(28)
-            && modification.site == FoundationModificationSite::Residue(0)
-        {
-            modification.site = FoundationModificationSite::NTerm;
+        if modification.unimod_id == Some(28) && modification.site == ModificationSite::Residue(0) {
+            modification.site = ModificationSite::NTerm;
         }
     }
     modifications
@@ -242,9 +228,8 @@ fn canonicalize_exact_only_sites(
 /// sites (e.g. methyl-/dimethyl-arginine) and conflicting combinations, using
 /// the same chemistry the featurizer applies. Peptides carrying only legacy or
 /// open mass-shift modifications are not inspected.
-fn validate_exact_only_chemistry(peptide: &PeptidoformInput) -> Result<()> {
-    let exact_only =
-        |m: &FoundationModification| m.unimod_id.is_some_and(unimod_requires_exact_graph);
+fn validate_exact_only_chemistry(peptide: &Peptidoform) -> Result<()> {
+    let exact_only = |m: &Modification| m.unimod_id.is_some_and(unimod_requires_exact_graph);
     if !peptide.modifications.iter().any(exact_only) {
         return Ok(());
     }
@@ -253,7 +238,7 @@ fn validate_exact_only_chemistry(peptide: &PeptidoformInput) -> Result<()> {
             .modifications
             .iter()
             .filter(|m| m.residue_index == index)
-            .map(FoundationModification::residue_request)
+            .map(Modification::residue_request)
             .collect();
         if !requests
             .iter()
@@ -325,16 +310,10 @@ mod tests {
         assert_eq!(peptide.modifications.len(), 2);
         assert_eq!(peptide.modifications[0].residue_index, 5);
         assert_eq!(peptide.modifications[0].unimod_id, None);
-        assert_eq!(
-            peptide.modifications[0].site,
-            FoundationModificationSite::Residue(5)
-        );
+        assert_eq!(peptide.modifications[0].site, ModificationSite::Residue(5));
         assert!((peptide.modifications[0].mass_delta - 79.9663).abs() < 1e-4);
         assert_eq!(peptide.modifications[1].unimod_id, Some(35));
-        assert_eq!(
-            peptide.modifications[1].site,
-            FoundationModificationSite::Residue(9)
-        );
+        assert_eq!(peptide.modifications[1].site, ModificationSite::Residue(9));
         assert!((peptide.modifications[1].mass_delta - 15.994915).abs() < 1e-5);
     }
 
@@ -345,10 +324,7 @@ mod tests {
         assert_eq!(peptide.modifications.len(), 1);
         assert_eq!(peptide.modifications[0].residue_index, 0);
         assert_eq!(peptide.modifications[0].unimod_id, Some(1));
-        assert_eq!(
-            peptide.modifications[0].site,
-            FoundationModificationSite::NTerm
-        );
+        assert_eq!(peptide.modifications[0].site, ModificationSite::NTerm);
         assert!((peptide.modifications[0].mass_delta - 42.010565).abs() < 1e-5);
     }
 
@@ -358,63 +334,31 @@ mod tests {
             (
                 "AAVVK[UNIMOD:121]FHPIQGHR",
                 121,
-                FoundationModificationSite::Residue(4),
+                ModificationSite::Residue(4),
             ),
-            (
-                "AAAGAGSAALK[UNIMOD:34]",
-                34,
-                FoundationModificationSite::Residue(10),
-            ),
-            (
-                "AAGE[UNIMOD:34]QVSNM",
-                34,
-                FoundationModificationSite::Residue(3),
-            ),
+            ("AAAGAGSAALK[UNIMOD:34]", 34, ModificationSite::Residue(10)),
+            ("AAGE[UNIMOD:34]QVSNM", 34, ModificationSite::Residue(3)),
             (
                 "AEVSDVGNAILDGAK[UNIMOD:36]",
                 36,
-                FoundationModificationSite::Residue(14),
+                ModificationSite::Residue(14),
             ),
-            (
-                "AEVK[UNIMOD:37]QR",
-                37,
-                FoundationModificationSite::Residue(3),
-            ),
+            ("AEVK[UNIMOD:37]QR", 37, ModificationSite::Residue(3)),
             (
                 "AAAAAAALQAK[UNIMOD:259]",
                 259,
-                FoundationModificationSite::Residue(10),
+                ModificationSite::Residue(10),
             ),
             (
                 "AAAAAAAAGAFAGR[UNIMOD:267]",
                 267,
-                FoundationModificationSite::Residue(13),
+                ModificationSite::Residue(13),
             ),
-            (
-                "PEPTIDEK[UNIMOD:188]",
-                188,
-                FoundationModificationSite::Residue(7),
-            ),
-            (
-                "[UNIMOD:28]QPEPTIDEK",
-                28,
-                FoundationModificationSite::NTerm,
-            ),
-            (
-                "[UNIMOD:28]-QPEPTIDEK",
-                28,
-                FoundationModificationSite::NTerm,
-            ),
-            (
-                "Q[UNIMOD:28]PEPTIDEK",
-                28,
-                FoundationModificationSite::NTerm,
-            ),
-            (
-                ".(UniMod:28)QPEPTIDEK",
-                28,
-                FoundationModificationSite::NTerm,
-            ),
+            ("PEPTIDEK[UNIMOD:188]", 188, ModificationSite::Residue(7)),
+            ("[UNIMOD:28]QPEPTIDEK", 28, ModificationSite::NTerm),
+            ("[UNIMOD:28]-QPEPTIDEK", 28, ModificationSite::NTerm),
+            ("Q[UNIMOD:28]PEPTIDEK", 28, ModificationSite::NTerm),
+            (".(UniMod:28)QPEPTIDEK", 28, ModificationSite::NTerm),
         ];
         for (raw, id, site) in cases {
             let peptide = parse_modified_peptide(raw).unwrap_or_else(|e| panic!("{raw}: {e:#}"));

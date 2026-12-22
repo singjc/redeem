@@ -345,11 +345,11 @@ mod tests {
     #[test]
     fn training_record_spectrum_uses_only_explicit_product_mz() {
         use crate::foundation::{
-            FoundationTrainingRecord, FragmentTarget, PeptidoformInput, RetentionTimeLabels,
+            FoundationTrainingRecord, FragmentTarget, Peptidoform, RetentionTimeLabels,
             TrainingContext,
         };
         let record = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: vec![
@@ -378,11 +378,11 @@ mod tests {
     #[test]
     fn training_record_spectrum_prefers_raw_observed_msp_peaks() {
         use crate::foundation::{
-            FoundationTrainingRecord, FragmentTarget, ObservedSpectrumPeak, PeptidoformInput,
+            FoundationTrainingRecord, FragmentTarget, ObservedSpectrumPeak, Peptidoform,
             RetentionTimeLabels, TrainingContext,
         };
         let record = FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: vec![FragmentTarget {

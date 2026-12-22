@@ -1,13 +1,13 @@
 use redeem_properties::foundation::{
     build_foundation_benchmark_manifest, foundation_record_fingerprint, split_foundation_records,
-    FoundationBenchmarkManifest, FoundationModification, FoundationModificationSite,
-    FoundationPartition, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingRecord,
-    ObservedSpectrumPeak, PeptidoformInput, RetentionTimeLabels, TrainingContext,
+    FoundationBenchmarkManifest, FoundationPartition, FoundationSplitConfig, FoundationSplitMode,
+    FoundationTrainingRecord, Modification, ModificationSite, ObservedSpectrumPeak, Peptidoform,
+    RetentionTimeLabels, TrainingContext,
 };
 
 fn record(sequence: &str) -> FoundationTrainingRecord {
     FoundationTrainingRecord {
-        peptidoform: PeptidoformInput::unmodified(sequence),
+        peptidoform: Peptidoform::unmodified(sequence),
         retention_time: RetentionTimeLabels {
             normalized: Some(sequence.len() as f32),
             harmonized: None,
@@ -30,15 +30,12 @@ fn with_unimod(
     id: u32,
     mass: f32,
 ) -> FoundationTrainingRecord {
-    record
-        .peptidoform
-        .modifications
-        .push(FoundationModification::unimod(
-            FoundationModificationSite::Residue(residue),
-            residue,
-            id,
-            mass,
-        ));
+    record.peptidoform.modifications.push(Modification::unimod(
+        ModificationSite::Residue(residue),
+        residue,
+        id,
+        mass,
+    ));
     record
 }
 

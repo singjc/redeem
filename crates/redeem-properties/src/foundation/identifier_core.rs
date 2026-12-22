@@ -9,7 +9,7 @@
 //! no forward-model checkpoint, no optimizer, no target forcing, and no tuning
 //! surface for the candidate-pool size or fragment score.
 
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use super::fragment_likelihood::{
     FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA_V0230,
     FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS_V0230, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM_V0230,
@@ -42,14 +42,14 @@ pub struct FoundationPracticalIdentifierCandidateV0751 {
     /// Stable caller-provided key returned in ranked hits.
     pub key: String,
     /// Exact peptidoform chemistry used for neutral-mass and fragment calculations.
-    pub peptidoform: PeptidoformInput,
+    pub peptidoform: Peptidoform,
     /// Positive precursor charge associated with this candidate identity.
     pub charge: i32,
 }
 
 impl FoundationPracticalIdentifierCandidateV0751 {
     /// Construct one candidate. Validation occurs when the identifier is built.
-    pub fn new(key: impl Into<String>, peptidoform: PeptidoformInput, charge: i32) -> Self {
+    pub fn new(key: impl Into<String>, peptidoform: Peptidoform, charge: i32) -> Self {
         Self {
             key: key.into(),
             peptidoform,
@@ -508,32 +508,30 @@ mod tests {
         let candidates = vec![
             FoundationPracticalIdentifierCandidateV0751::new(
                 "PEPTIDE|z2",
-                PeptidoformInput::unmodified("PEPTIDE"),
+                Peptidoform::unmodified("PEPTIDE"),
                 2,
             ),
             FoundationPracticalIdentifierCandidateV0751::new(
                 "PEPTIDK|z2",
-                PeptidoformInput::unmodified("PEPTIDK"),
+                Peptidoform::unmodified("PEPTIDK"),
                 2,
             ),
             FoundationPracticalIdentifierCandidateV0751::new(
                 "PEPTIDE|z3",
-                PeptidoformInput::unmodified("PEPTIDE"),
+                Peptidoform::unmodified("PEPTIDE"),
                 3,
             ),
         ];
         let identifier = FoundationPracticalIdentifierV0751::new(candidates).unwrap();
         let query_geometry =
-            foundation_fragment_cleavage_geometry(&PeptidoformInput::unmodified("PEPTIDE"))
-                .unwrap();
+            foundation_fragment_cleavage_geometry(&Peptidoform::unmodified("PEPTIDE")).unwrap();
         let spectrum = FoundationSpectrum::from_pairs(
             query_geometry
                 .iter()
                 .flat_map(|row| row.core_mz)
                 .map(|mz| (mz as f32, 1.0f32)),
         );
-        let neutral_mass =
-            peptidoform_neutral_mass(&PeptidoformInput::unmodified("PEPTIDE")).unwrap();
+        let neutral_mass = peptidoform_neutral_mass(&Peptidoform::unmodified("PEPTIDE")).unwrap();
         let first = identifier
             .identify_neutral_mass(2, neutral_mass, &spectrum)
             .unwrap();
@@ -551,12 +549,12 @@ mod tests {
         let duplicate = vec![
             FoundationPracticalIdentifierCandidateV0751::new(
                 "same",
-                PeptidoformInput::unmodified("PEPTIDE"),
+                Peptidoform::unmodified("PEPTIDE"),
                 2,
             ),
             FoundationPracticalIdentifierCandidateV0751::new(
                 "same",
-                PeptidoformInput::unmodified("PEPTIDK"),
+                Peptidoform::unmodified("PEPTIDK"),
                 2,
             ),
         ];
@@ -564,7 +562,7 @@ mod tests {
 
         let bad_charge = vec![FoundationPracticalIdentifierCandidateV0751::new(
             "bad",
-            PeptidoformInput::unmodified("PEPTIDE"),
+            Peptidoform::unmodified("PEPTIDE"),
             0,
         )];
         assert!(FoundationPracticalIdentifierV0751::new(bad_charge).is_err());

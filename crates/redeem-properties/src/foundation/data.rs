@@ -6,7 +6,7 @@
 //! across heterogeneous libraries. Observed RT can coexist as an auxiliary
 //! context-conditioned target when LC metadata are available.
 
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use serde::{Deserialize, Serialize};
 
 /// Retention-time labels that may coexist for one peptide observation.
@@ -87,7 +87,7 @@ pub struct TrainingContext {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoundationTrainingRecord {
     /// Peptidoform identity and site-specific chemistry.
-    pub peptidoform: PeptidoformInput,
+    pub peptidoform: Peptidoform,
     /// Retention labels, if present.
     pub retention_time: RetentionTimeLabels,
     /// Collision cross section, if present.

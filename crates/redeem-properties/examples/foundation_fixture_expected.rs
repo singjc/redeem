@@ -5,13 +5,11 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_foundation_featurizer::{
-    FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
-    PeptideGraphFeaturizer, PeptidoformInput, PrecursorContext,
+    FoundationFeaturizerConfig, Modification, ModificationSite, PeptideGraphFeaturizer,
+    Peptidoform, PrecursorContext,
 };
 use redeem_properties::foundation::{self as rf, FoundationModel, FoundationTrainingRecord};
-use redeem_properties::foundation::{
-    FoundationModification as LocalMod, FoundationModificationSite as LocalSite,
-};
+use redeem_properties::foundation::{Modification as LocalMod, ModificationSite as LocalSite};
 use std::{fmt::Write as _, fs, path::PathBuf};
 
 macro_rules! parse_mod {
@@ -54,9 +52,9 @@ fn main() -> Result<()> {
         let f: Vec<_> = row.split('\t').collect();
         let split = || f[2].split(';').filter(|x| !x.is_empty());
         let mods = split()
-            .map(|e| parse_mod!(FoundationModification, FoundationModificationSite, e))
+            .map(|e| parse_mod!(Modification, ModificationSite, e))
             .collect::<Result<Vec<_>>>()?;
-        let mut b = featurizer.featurize_data(&[PeptidoformInput {
+        let mut b = featurizer.featurize_data(&[Peptidoform {
             sequence: f[1].into(),
             modifications: mods,
         }])?;
@@ -103,15 +101,15 @@ fn main() -> Result<()> {
             instrument_id: resolved_id.filter(|&id| id != 0),
             ..context.clone()
         };
-        let mut rb = featurizer.featurize_data(&[PeptidoformInput {
+        let mut rb = featurizer.featurize_data(&[Peptidoform {
             sequence: f[1].into(),
             modifications: split()
-                .map(|e| parse_mod!(FoundationModification, FoundationModificationSite, e))
+                .map(|e| parse_mod!(Modification, ModificationSite, e))
                 .collect::<Result<Vec<_>>>()?,
         }])?;
         rb.set_context(&[resolved.clone()])?;
         let record = FoundationTrainingRecord {
-            peptidoform: rf::PeptidoformInput {
+            peptidoform: rf::Peptidoform {
                 sequence: f[1].into(),
                 modifications: split()
                     .map(|e| parse_mod!(LocalMod, LocalSite, e))

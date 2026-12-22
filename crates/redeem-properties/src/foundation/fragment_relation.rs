@@ -14,7 +14,7 @@
 //! labels are used only by the same-spectrum listwise objective in the caller.
 //! Validation labels are consulted only after scores have been frozen.
 
-use super::featurize::{FoundationModificationSite, PeptidoformInput};
+use super::featurize::{ModificationSite, Peptidoform};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder};
@@ -279,7 +279,7 @@ struct PeakMatch {
 /// This function is target-label-free.  Candidate competition is computed only
 /// from theoretical ion claims made by the supplied hypothesis set.
 pub fn foundation_fragment_relation_features(
-    peptides: &[PeptidoformInput],
+    peptides: &[Peptidoform],
     spectrum: &FoundationSpectrum,
     predicted_ms2: &[Vec<Vec<f32>>],
     precursor_mass_errors_da: &[f64],
@@ -501,14 +501,14 @@ pub fn foundation_fragment_relation_features(
     })
 }
 
-fn residue_modification_state(peptide: &PeptidoformInput, residues: usize) -> (Vec<f32>, Vec<f32>) {
+fn residue_modification_state(peptide: &Peptidoform, residues: usize) -> (Vec<f32>, Vec<f32>) {
     let mut mass = vec![0.0f32; residues];
     let mut flag = vec![0.0f32; residues];
     for modification in &peptide.modifications {
         let index = match modification.site {
-            FoundationModificationSite::Residue(index) => index,
-            FoundationModificationSite::NTerm => 0,
-            FoundationModificationSite::CTerm => residues.saturating_sub(1),
+            ModificationSite::Residue(index) => index,
+            ModificationSite::NTerm => 0,
+            ModificationSite::CTerm => residues.saturating_sub(1),
         };
         if index < residues {
             mass[index] += modification.mass_delta;
@@ -651,7 +651,7 @@ pub struct FoundationFragmentCleavageGeometry {
 /// No PTM vocabulary lookup is involved: every finite signed mass delta already
 /// accepted by the open-PTM representation contributes directly to the masses.
 pub fn foundation_fragment_cleavage_geometry(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
 ) -> std::result::Result<Vec<FoundationFragmentCleavageGeometry>, String> {
     let prefixes = cleavage_prefix_masses(peptide)?;
     let total_residue_mass = peptide_residue_mass(peptide)?;
@@ -674,7 +674,7 @@ pub fn foundation_fragment_cleavage_geometry(
 /// vocabulary: every finite residue/N-term/C-term mass delta is represented
 /// directly in theoretical fragment masses.
 pub fn foundation_fragment_relation_validate_mass_geometry(
-    peptide: &PeptidoformInput,
+    peptide: &Peptidoform,
 ) -> std::result::Result<(), String> {
     let prefixes = cleavage_prefix_masses(peptide)?;
     let expected = peptide.sequence.chars().count().saturating_sub(1);
@@ -692,11 +692,11 @@ pub fn foundation_fragment_relation_validate_mass_geometry(
     Ok(())
 }
 
-fn peptide_residue_mass(peptide: &PeptidoformInput) -> std::result::Result<f64, String> {
+fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, String> {
     Ok(peptidoform_neutral_mass(peptide)? - WATER_MASS_DA)
 }
 
-fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec<f64>, String> {
+fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>, String> {
     let residues = peptide.sequence.chars().collect::<Vec<_>>();
     if residues.is_empty() {
         return Err("fragment relation cannot build cleavage masses for an empty peptide".into());
@@ -715,10 +715,10 @@ fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec
                 modification.identity_label()
             ));
         }
-        if modification.site == FoundationModificationSite::NTerm {
+        if modification.site == ModificationSite::NTerm {
             prefix_mass += f64::from(modification.mass_delta);
         }
-        if let FoundationModificationSite::Residue(index) = modification.site {
+        if let ModificationSite::Residue(index) = modification.site {
             if index >= residues.len() {
                 return Err(format!(
                     "modification {} references residue index {} outside peptide length {}",
@@ -734,9 +734,11 @@ fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec
     for (residue_index, &residue) in residues.iter().enumerate() {
         prefix_mass += residue_mass(residue)
             .ok_or_else(|| format!("unsupported residue '{residue}' for fragment relation mass"))?;
-        for modification in peptide.modifications.iter().filter(|modification| {
-            modification.site == FoundationModificationSite::Residue(residue_index)
-        }) {
+        for modification in peptide
+            .modifications
+            .iter()
+            .filter(|modification| modification.site == ModificationSite::Residue(residue_index))
+        {
             prefix_mass += f64::from(modification.mass_delta);
         }
         if residue_index + 1 < residues.len() {
@@ -748,7 +750,7 @@ fn cleavage_prefix_masses(peptide: &PeptidoformInput) -> std::result::Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::super::featurize::FoundationModification;
+    use super::super::featurize::Modification;
     use super::*;
     use candle_nn::{VarBuilder, VarMap};
 
@@ -763,7 +765,7 @@ mod tests {
 
     #[test]
     fn relation_feature_width_and_mask_are_stable() {
-        let peptides = vec![PeptidoformInput::unmodified("AG")];
+        let peptides = vec![Peptidoform::unmodified("AG")];
         let predicted = vec![vec![vec![1.0, 0.5, 0.8, 0.4, 0.0, 0.0, 0.0, 0.0]]];
         let rows = foundation_fragment_relation_features(
             &peptides,
@@ -783,7 +785,7 @@ mod tests {
 
     #[test]
     fn same_spectrum_candidate_competition_changes_peak_claim_feature() {
-        let peptide = PeptidoformInput::unmodified("AG");
+        let peptide = Peptidoform::unmodified("AG");
         let predicted_one = vec![vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]];
         let single = foundation_fragment_relation_features(
             &[peptide.clone()],
@@ -815,7 +817,7 @@ mod tests {
     #[test]
     fn relation_model_scores_grouped_candidates() {
         let device = Device::Cpu;
-        let peptide = PeptidoformInput::unmodified("AG");
+        let peptide = Peptidoform::unmodified("AG");
         let predicted = vec![vec![vec![1.0, 0.2, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0]]; 2];
         let rows = foundation_fragment_relation_features(
             &[peptide.clone(), peptide],
@@ -834,10 +836,10 @@ mod tests {
     }
     #[test]
     fn open_mass_ptms_are_supported_by_fragment_geometry_without_vocab_tokens() {
-        let unmodified = PeptidoformInput::unmodified("ACD");
-        let open_modified = PeptidoformInput {
+        let unmodified = Peptidoform::unmodified("ACD");
+        let open_modified = Peptidoform {
             sequence: "ACD".to_string(),
-            modifications: vec![FoundationModification::mass_delta(1, 299.1667)],
+            modifications: vec![Modification::mass_delta(1, 299.1667)],
         };
 
         let unmodified_total = peptide_residue_mass(&unmodified).unwrap();

@@ -2,13 +2,12 @@ use candle_core::{DType, Device};
 use candle_nn::{VarBuilder, VarMap};
 use redeem_properties::foundation::{
     foundation_fragment_likelihood_score, FoundationConfig, FoundationSpectrum,
-    PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, PeptidoformInput,
-    PrecursorContextBatch,
+    PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform, PrecursorContextBatch,
 };
 
 #[test]
 fn missing_fragment_peaks_are_soft_evidence_not_candidate_invalidity() {
-    let peptide = PeptidoformInput::unmodified("PEPTIDE");
+    let peptide = Peptidoform::unmodified("PEPTIDE");
     let score = foundation_fragment_likelihood_score(
         &peptide,
         &FoundationSpectrum::default(),
@@ -23,7 +22,7 @@ fn missing_fragment_peaks_are_soft_evidence_not_candidate_invalidity() {
 
 #[test]
 fn relative_fragment_intensity_pattern_changes_global_candidate_score() {
-    let peptide = PeptidoformInput::unmodified("AG");
+    let peptide = Peptidoform::unmodified("AG");
     // A b1 ~=72.0444, complementary G y1 ~=76.0393.  The observed b:y
     // intensity ratio is deliberately asymmetric so that merely matching the
     // same fragment masses is insufficient; the learned intensity pattern
@@ -46,7 +45,7 @@ fn relative_fragment_intensity_pattern_changes_global_candidate_score() {
 
 #[test]
 fn complete_candidate_score_is_deterministic() {
-    let peptide = PeptidoformInput::unmodified("AG");
+    let peptide = Peptidoform::unmodified("AG");
     let spectrum = FoundationSpectrum::from_pairs([(72.0444, 100.0), (76.0393, 80.0)]);
     let predicted = vec![vec![1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]];
 
@@ -72,7 +71,7 @@ fn v0230_batch128_ms2_only_forward_uses_cuda_safe_projection_shape() {
     assert_eq!(config.model_dim * 2 + 21, 213);
 
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
-    let peptides = vec![PeptidoformInput::unmodified("PEPTIDE"); 128];
+    let peptides = vec![Peptidoform::unmodified("PEPTIDE"); 128];
     let batch = featurizer.featurize(&peptides, &device).unwrap();
     let context = PrecursorContextBatch::unknown(128, &device).unwrap();
     let varmap = VarMap::new();

@@ -762,7 +762,7 @@ fn write_meta(
             .iter()
             .map(|m| {
                 let site = match m.site {
-                    redeem_properties::foundation::FoundationModificationSite::Residue(k) => {
+                    redeem_properties::foundation::ModificationSite::Residue(k) => {
                         let aa = r
                             .peptidoform
                             .sequence
@@ -771,12 +771,8 @@ fn write_meta(
                             .map_or('?', |&b| b as char);
                         format!("{aa}{}", k + 1)
                     }
-                    redeem_properties::foundation::FoundationModificationSite::NTerm => {
-                        "Nterm".to_string()
-                    }
-                    redeem_properties::foundation::FoundationModificationSite::CTerm => {
-                        "Cterm".to_string()
-                    }
+                    redeem_properties::foundation::ModificationSite::NTerm => "Nterm".to_string(),
+                    redeem_properties::foundation::ModificationSite::CTerm => "Cterm".to_string(),
                 };
                 match m.unimod_id {
                     Some(u) => format!("{site}:UniMod:{u}"),
@@ -891,7 +887,7 @@ fn self_test() {
         inference_ids: Vec::new(),
     };
     let mut base = FoundationTrainingRecord {
-        peptidoform: redeem_properties::foundation::PeptidoformInput::unmodified("PEPTIDEK"),
+        peptidoform: redeem_properties::foundation::Peptidoform::unmodified("PEPTIDEK"),
         retention_time: Default::default(),
         ccs: None,
         fragments: Vec::new(),

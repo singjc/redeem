@@ -11,7 +11,7 @@ use super::diffusion::{
     SpectrumConditionedDiffusionBlock, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK,
     FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
-use super::featurize::PeptidoformInput;
+use super::featurize::Peptidoform;
 use super::layers::FoundationLayerNorm;
 use super::model::PrecursorContextBatch;
 use super::spectrum::FoundationSpectrumBatch;
@@ -109,7 +109,7 @@ impl FoundationCausalCollator {
     /// Encode peptidoforms and create `START,c1,... -> c1,c2,...,EOS` batches.
     pub fn collate(
         &self,
-        peptides: &[PeptidoformInput],
+        peptides: &[Peptidoform],
         device: &Device,
     ) -> Result<FoundationCausalBatch> {
         if peptides.is_empty() {

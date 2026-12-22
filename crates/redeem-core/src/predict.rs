@@ -1,14 +1,14 @@
 //! Model-agnostic multi-property prediction API shared by all predictors.
 
-use crate::peptide::{FoundationModification, FoundationModificationSite, PeptidoformInput};
+use crate::peptide::{Modification, ModificationSite, Peptidoform};
 use anyhow::{bail, Result};
 
 /// One site-specific modification in a prediction request. Unlike
-/// [`FoundationModification`], terminal sites carry no residue anchor; it is
+/// [`Modification`], terminal sites carry no residue anchor; it is
 /// derived from the sequence when the request is resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PredictionModification {
-    pub site: FoundationModificationSite,
+    pub site: ModificationSite,
     pub mass_delta: f32,
     pub unimod_id: Option<u32>,
 }
@@ -42,28 +42,28 @@ impl PredictionInput {
     }
 
     /// Resolve the request's sequence and modifications into a peptidoform.
-    pub fn peptidoform(&self) -> Result<PeptidoformInput> {
+    pub fn peptidoform(&self) -> Result<Peptidoform> {
         let peptide_len = self.sequence.chars().count();
         let modifications = self
             .modifications
             .iter()
             .map(|modification| {
                 let residue_index = match modification.site {
-                    FoundationModificationSite::Residue(index) if index < peptide_len => index,
-                    FoundationModificationSite::Residue(index) => bail!(
+                    ModificationSite::Residue(index) if index < peptide_len => index,
+                    ModificationSite::Residue(index) => bail!(
                         "prediction modification residue index {index} is outside peptide length {peptide_len}"
                     ),
-                    FoundationModificationSite::NTerm => 0,
-                    FoundationModificationSite::CTerm => peptide_len.saturating_sub(1),
+                    ModificationSite::NTerm => 0,
+                    ModificationSite::CTerm => peptide_len.saturating_sub(1),
                 };
                 Ok(match modification.unimod_id {
-                    Some(unimod_id) => FoundationModification::unimod(
+                    Some(unimod_id) => Modification::unimod(
                         modification.site,
                         residue_index,
                         unimod_id,
                         modification.mass_delta,
                     ),
-                    None => FoundationModification::mass_delta_at_site(
+                    None => Modification::mass_delta_at_site(
                         modification.site,
                         residue_index,
                         modification.mass_delta,
@@ -71,7 +71,7 @@ impl PredictionInput {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(PeptidoformInput {
+        Ok(Peptidoform {
             sequence: self.sequence.clone(),
             modifications,
         })

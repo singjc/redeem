@@ -744,7 +744,7 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
         assert_eq!(hit(None, "source:x", None, Some("mystery")), None);
 
         let mut record = FoundationTrainingRecord {
-            peptidoform: crate::foundation::PeptidoformInput::unmodified("PEPTIDE"),
+            peptidoform: crate::foundation::Peptidoform::unmodified("PEPTIDE"),
             retention_time: Default::default(),
             ccs: None,
             fragments: Vec::new(),

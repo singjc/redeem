@@ -2,8 +2,7 @@
 use super::{runtime::prediction_record, FoundationModel, ObservedSpectrumPeak};
 use anyhow::{ensure, Context, Result};
 use redeem_core::{
-    FoundationModificationSite, PredictionInput, PredictionModel, PredictionModification,
-    PredictionOutput,
+    ModificationSite, PredictionInput, PredictionModel, PredictionModification, PredictionOutput,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -152,11 +151,11 @@ impl BatchPredictionRow {
                 }
                 Ok(PredictionModification {
                     site: if m.position == 0 {
-                        FoundationModificationSite::NTerm
+                        ModificationSite::NTerm
                     } else if m.position == self.sequence.len() + 1 {
-                        FoundationModificationSite::CTerm
+                        ModificationSite::CTerm
                     } else {
-                        FoundationModificationSite::Residue(m.position - 1)
+                        ModificationSite::Residue(m.position - 1)
                     },
                     mass_delta: m.mass_delta,
                     unimod_id: m.unimod_id,
@@ -397,18 +396,9 @@ mod tests {
         )
         .is_err());
         let input = request().rows[0].input().unwrap();
-        assert_eq!(
-            input.modifications[0].site,
-            FoundationModificationSite::NTerm
-        );
-        assert_eq!(
-            input.modifications[1].site,
-            FoundationModificationSite::Residue(2)
-        );
-        assert_eq!(
-            input.modifications[2].site,
-            FoundationModificationSite::CTerm
-        );
+        assert_eq!(input.modifications[0].site, ModificationSite::NTerm);
+        assert_eq!(input.modifications[1].site, ModificationSite::Residue(2));
+        assert_eq!(input.modifications[2].site, ModificationSite::CTerm);
     }
 
     #[test]

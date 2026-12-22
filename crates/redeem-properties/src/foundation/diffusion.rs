@@ -11,10 +11,7 @@
 //! cycle consistency, and forward-model rescoring are subsequent milestones.
 
 use super::chemistry::common_unimod_definition;
-use super::featurize::{
-    exact_graph_modification_for, FoundationModification, FoundationModificationSite,
-    PeptidoformInput,
-};
+use super::featurize::{exact_graph_modification_for, Modification, ModificationSite, Peptidoform};
 use super::layers::{
     FoundationLayerNorm, MultiHeadCrossAttention, MultiHeadSelfAttention, PeptideTransformerBlock,
 };
@@ -225,7 +222,7 @@ impl FoundationDiffusionVocabulary {
     /// Encode one peptidoform and append EOS/padding to `max_tokens`.
     pub fn encode(
         self,
-        peptide: &PeptidoformInput,
+        peptide: &Peptidoform,
         max_tokens: usize,
     ) -> std::result::Result<Vec<u32>, String> {
         let residues: Vec<char> = peptide.sequence.chars().collect();
@@ -234,10 +231,10 @@ impl FoundationDiffusionVocabulary {
         }
 
         let mut tokens = Vec::with_capacity(max_tokens);
-        let mut nterm_mods: Vec<&FoundationModification> = peptide
+        let mut nterm_mods: Vec<&Modification> = peptide
             .modifications
             .iter()
-            .filter(|modification| modification.site == FoundationModificationSite::NTerm)
+            .filter(|modification| modification.site == ModificationSite::NTerm)
             .collect();
         nterm_mods.sort_by_key(|modification| modification.unimod_id.unwrap_or(u32::MAX));
         for modification in nterm_mods {
@@ -256,11 +253,11 @@ impl FoundationDiffusionVocabulary {
             tokens.push(residue_diffusion_token(residue).ok_or_else(|| {
                 format!("diffusion vocabulary does not support residue '{residue}'")
             })?);
-            let mut modifications: Vec<&FoundationModification> = peptide
+            let mut modifications: Vec<&Modification> = peptide
                 .modifications
                 .iter()
                 .filter(|modification| {
-                    modification.site == FoundationModificationSite::Residue(residue_index)
+                    modification.site == ModificationSite::Residue(residue_index)
                 })
                 .collect();
             modifications.sort_by_key(|modification| modification.unimod_id.unwrap_or(u32::MAX));
@@ -282,7 +279,7 @@ impl FoundationDiffusionVocabulary {
         if let Some(modification) = peptide
             .modifications
             .iter()
-            .find(|modification| modification.site == FoundationModificationSite::CTerm)
+            .find(|modification| modification.site == ModificationSite::CTerm)
         {
             return Err(format!(
                 "diffusion vocabulary does not yet support C-terminal {}",
@@ -307,7 +304,7 @@ impl FoundationDiffusionVocabulary {
     /// continuous signed mass sidecar. No UniMod allow-list is consulted.
     pub fn encode_open_ptm(
         self,
-        peptide: &PeptidoformInput,
+        peptide: &Peptidoform,
         max_tokens: usize,
         mass_scale_da: f64,
     ) -> std::result::Result<FoundationOpenPtmTokenRow, String> {
@@ -336,10 +333,10 @@ impl FoundationDiffusionVocabulary {
             Ok(())
         };
 
-        let mut nterm: Vec<&FoundationModification> = peptide
+        let mut nterm: Vec<&Modification> = peptide
             .modifications
             .iter()
-            .filter(|m| m.site == FoundationModificationSite::NTerm)
+            .filter(|m| m.site == ModificationSite::NTerm)
             .collect();
         sort_open_modifications(&mut nterm);
         for modification in nterm {
@@ -356,10 +353,10 @@ impl FoundationDiffusionVocabulary {
                 })?,
                 None,
             )?;
-            let mut modifications: Vec<&FoundationModification> = peptide
+            let mut modifications: Vec<&Modification> = peptide
                 .modifications
                 .iter()
-                .filter(|m| m.site == FoundationModificationSite::Residue(residue_index))
+                .filter(|m| m.site == ModificationSite::Residue(residue_index))
                 .collect();
             sort_open_modifications(&mut modifications);
             for modification in modifications {
@@ -370,10 +367,10 @@ impl FoundationDiffusionVocabulary {
             }
         }
 
-        let mut cterm: Vec<&FoundationModification> = peptide
+        let mut cterm: Vec<&Modification> = peptide
             .modifications
             .iter()
-            .filter(|m| m.site == FoundationModificationSite::CTerm)
+            .filter(|m| m.site == ModificationSite::CTerm)
             .collect();
         sort_open_modifications(&mut cterm);
         for modification in cterm {
@@ -409,7 +406,7 @@ impl FoundationDiffusionVocabulary {
         tokens: &[u32],
         modification_mass_scaled: &[f32],
         mass_scale_da: f64,
-    ) -> std::result::Result<PeptidoformInput, String> {
+    ) -> std::result::Result<Peptidoform, String> {
         if tokens.len() != modification_mass_scaled.len() {
             return Err("open-PTM decode token/mass lengths differ".into());
         }
@@ -432,8 +429,8 @@ impl FoundationDiffusionVocabulary {
                     if !sequence.is_empty() {
                         return Err("open N-terminal modification must precede residues".into());
                     }
-                    modifications.push(FoundationModification::mass_delta_at_site(
-                        FoundationModificationSite::NTerm,
+                    modifications.push(Modification::mass_delta_at_site(
+                        ModificationSite::NTerm,
                         0,
                         (f64::from(scaled_mass) * mass_scale_da) as f32,
                     ));
@@ -443,7 +440,7 @@ impl FoundationDiffusionVocabulary {
                         sequence.chars().count().checked_sub(1).ok_or_else(|| {
                             "open residue modification appeared before a residue".to_string()
                         })?;
-                    modifications.push(FoundationModification::mass_delta(
+                    modifications.push(Modification::mass_delta(
                         residue_index,
                         (f64::from(scaled_mass) * mass_scale_da) as f32,
                     ));
@@ -453,8 +450,8 @@ impl FoundationDiffusionVocabulary {
                         sequence.chars().count().checked_sub(1).ok_or_else(|| {
                             "open C-terminal modification appeared before a residue".to_string()
                         })?;
-                    modifications.push(FoundationModification::mass_delta_at_site(
-                        FoundationModificationSite::CTerm,
+                    modifications.push(Modification::mass_delta_at_site(
+                        ModificationSite::CTerm,
                         residue_index,
                         (f64::from(scaled_mass) * mass_scale_da) as f32,
                     ));
@@ -473,14 +470,14 @@ impl FoundationDiffusionVocabulary {
         if sequence.is_empty() {
             return Err("open-PTM row decoded to an empty peptide".into());
         }
-        Ok(PeptidoformInput {
+        Ok(Peptidoform {
             sequence,
             modifications,
         })
     }
 
     /// Decode one token row into a chemistry-aware peptidoform.
-    pub fn decode(self, tokens: &[u32]) -> std::result::Result<PeptidoformInput, String> {
+    pub fn decode(self, tokens: &[u32]) -> std::result::Result<Peptidoform, String> {
         let mut sequence = String::new();
         let mut modifications = Vec::new();
         let mut saw_eos = false;
@@ -501,8 +498,8 @@ impl FoundationDiffusionVocabulary {
                     }
                     let definition = common_unimod_definition(1)
                         .ok_or_else(|| "UniMod:1 definition is unavailable".to_string())?;
-                    modifications.push(FoundationModification::unimod(
-                        FoundationModificationSite::NTerm,
+                    modifications.push(Modification::unimod(
+                        ModificationSite::NTerm,
                         0,
                         1,
                         definition.mass_delta,
@@ -531,8 +528,8 @@ impl FoundationDiffusionVocabulary {
                         .chars()
                         .nth(residue_index)
                         .ok_or_else(|| "diffusion PTM residue index is invalid".to_string())?;
-                    let modification = FoundationModification::unimod(
-                        FoundationModificationSite::Residue(residue_index),
+                    let modification = Modification::unimod(
+                        ModificationSite::Residue(residue_index),
                         residue_index,
                         unimod_id,
                         definition.mass_delta,
@@ -562,7 +559,7 @@ impl FoundationDiffusionVocabulary {
         if sequence.is_empty() {
             return Err("diffusion token sequence decoded to an empty peptide".into());
         }
-        Ok(PeptidoformInput {
+        Ok(Peptidoform {
             sequence,
             modifications,
         })
@@ -684,8 +681,8 @@ pub fn foundation_diffusion_residue_ptm_valid(token: u32, residue: char) -> bool
     let Some(definition) = common_unimod_definition(unimod_id) else {
         return false;
     };
-    let modification = FoundationModification::unimod(
-        FoundationModificationSite::Residue(0),
+    let modification = Modification::unimod(
+        ModificationSite::Residue(0),
         0,
         unimod_id,
         definition.mass_delta,
@@ -704,7 +701,7 @@ pub fn foundation_diffusion_is_open_modification_token(token: u32) -> bool {
     )
 }
 
-fn sort_open_modifications(modifications: &mut Vec<&FoundationModification>) {
+fn sort_open_modifications(modifications: &mut Vec<&Modification>) {
     modifications.sort_by(|left, right| {
         left.unimod_id
             .unwrap_or(u32::MAX)
@@ -713,9 +710,7 @@ fn sort_open_modifications(modifications: &mut Vec<&FoundationModification>) {
     });
 }
 
-fn residue_modification_token(
-    modification: &FoundationModification,
-) -> std::result::Result<u32, String> {
+fn residue_modification_token(modification: &Modification) -> std::result::Result<u32, String> {
     match modification.unimod_id {
         Some(1) => Ok(FOUNDATION_DIFFUSION_RESIDUE_ACETYL),
         Some(4) => Ok(FOUNDATION_DIFFUSION_CARBAMIDOMETHYL),
@@ -796,7 +791,7 @@ impl FoundationDiffusionCollator {
     /// Collate using deterministic random timesteps in `1..=diffusion_steps`.
     pub fn collate_random_timesteps(
         &self,
-        peptides: &[PeptidoformInput],
+        peptides: &[Peptidoform],
         seed: u64,
         device: &Device,
     ) -> Result<FoundationDiffusionBatch> {
@@ -811,7 +806,7 @@ impl FoundationDiffusionCollator {
     /// Collate with explicit timesteps, useful for deterministic tests/audits.
     pub fn collate(
         &self,
-        peptides: &[PeptidoformInput],
+        peptides: &[Peptidoform],
         timesteps: &[usize],
         seed: u64,
         device: &Device,
@@ -826,7 +821,7 @@ impl FoundationDiffusionCollator {
     /// spectrum/precursor path carries sequence information when x_t itself contains none.
     pub fn collate_all_masked(
         &self,
-        peptides: &[PeptidoformInput],
+        peptides: &[Peptidoform],
         timestep: usize,
         device: &Device,
     ) -> Result<FoundationDiffusionBatch> {
@@ -932,7 +927,7 @@ impl FoundationDiffusionCollator {
 
     fn collate_impl(
         &self,
-        peptides: &[PeptidoformInput],
+        peptides: &[Peptidoform],
         timesteps: &[usize],
         seed: u64,
         force_all_masked: bool,
@@ -1731,24 +1726,14 @@ mod tests {
         PROTON_MASS_DA, WATER_MASS_DA,
     };
 
-    fn modified_peptide() -> PeptidoformInput {
+    fn modified_peptide() -> Peptidoform {
         let oxidation = common_unimod_definition(35).unwrap();
         let acetyl = common_unimod_definition(1).unwrap();
-        PeptidoformInput {
+        Peptidoform {
             sequence: "PEPMIDEK".into(),
             modifications: vec![
-                FoundationModification::unimod(
-                    FoundationModificationSite::NTerm,
-                    0,
-                    1,
-                    acetyl.mass_delta,
-                ),
-                FoundationModification::unimod(
-                    FoundationModificationSite::Residue(3),
-                    3,
-                    35,
-                    oxidation.mass_delta,
-                ),
+                Modification::unimod(ModificationSite::NTerm, 0, 1, acetyl.mass_delta),
+                Modification::unimod(ModificationSite::Residue(3), 3, 35, oxidation.mass_delta),
             ],
         }
     }
@@ -1773,7 +1758,7 @@ mod tests {
         };
         assert!(config.alpha_bar(1).unwrap() > config.alpha_bar(20).unwrap());
         let collator = FoundationDiffusionCollator::new(config).unwrap();
-        let peptide = PeptidoformInput::unmodified("PEPTIDEK");
+        let peptide = Peptidoform::unmodified("PEPTIDEK");
         let early = collator
             .collate(&[peptide.clone()], &[1], 7, &device)
             .unwrap();
@@ -1894,8 +1879,8 @@ mod tests {
             crate::foundation::FoundationSpectrumCollator::new(config.spectrum.clone()).unwrap();
         let spectrum_batch = spectrum_collator.collate(&spectra, &device).unwrap();
         let peptides = vec![
-            PeptidoformInput::unmodified("PEPTIDEK"),
-            PeptidoformInput::unmodified("MELTQK"),
+            Peptidoform::unmodified("PEPTIDEK"),
+            Peptidoform::unmodified("MELTQK"),
         ];
         let diffusion_batch = FoundationDiffusionCollator::new(config.clone())
             .unwrap()
@@ -1941,21 +1926,12 @@ mod open_ptm_tests {
 
     #[test]
     fn open_ptm_encoding_accepts_unimod_and_arbitrary_mass_shifts_without_new_classes() {
-        let peptide = PeptidoformInput {
+        let peptide = Peptidoform {
             sequence: "ASK".into(),
             modifications: vec![
-                FoundationModification::unimod(
-                    FoundationModificationSite::Residue(1),
-                    1,
-                    21,
-                    79.96633,
-                ),
-                FoundationModification::mass_delta(2, 299.1667),
-                FoundationModification::mass_delta_at_site(
-                    FoundationModificationSite::NTerm,
-                    0,
-                    -17.0265,
-                ),
+                Modification::unimod(ModificationSite::Residue(1), 1, 21, 79.96633),
+                Modification::mass_delta(2, 299.1667),
+                Modification::mass_delta_at_site(ModificationSite::NTerm, 0, -17.0265),
             ],
         };
         let vocabulary = FoundationDiffusionVocabulary;

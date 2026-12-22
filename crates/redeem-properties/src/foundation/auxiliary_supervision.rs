@@ -4,7 +4,7 @@
 //! descriptors, NOT computed conformers or experimental peptide contacts.
 
 use super::data::FoundationTrainingRecord;
-use super::featurize::FoundationModificationSite;
+use super::featurize::ModificationSite;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
 use redeem_core::mass::peptidoform_neutral_mass;
@@ -47,7 +47,7 @@ pub(crate) fn chemistry_summary_targets(
             .filter(|modification| {
                 matches!(
                     modification.site,
-                    FoundationModificationSite::NTerm | FoundationModificationSite::CTerm
+                    ModificationSite::NTerm | ModificationSite::CTerm
                 )
             })
             .count();
@@ -172,7 +172,7 @@ pub(crate) fn conformation_proxy_targets_v0520(
             .filter(|modification| {
                 matches!(
                     modification.site,
-                    FoundationModificationSite::NTerm | FoundationModificationSite::CTerm
+                    ModificationSite::NTerm | ModificationSite::CTerm
                 )
             })
             .count();
@@ -245,12 +245,12 @@ pub(crate) fn masked_bce_with_logits(
 #[cfg(test)]
 mod tests {
     use super::super::data::{RetentionTimeLabels, TrainingContext};
-    use super::super::featurize::PeptidoformInput;
+    use super::super::featurize::Peptidoform;
     use super::*;
 
     fn sample(sequence: &str) -> FoundationTrainingRecord {
         FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: Vec::new(),

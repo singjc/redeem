@@ -478,13 +478,12 @@ fn stable_group_hash(value: &str, seed: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::foundation::{
-        FoundationModification, FoundationModificationSite, PeptidoformInput, RetentionTimeLabels,
-        TrainingContext,
+        Modification, ModificationSite, Peptidoform, RetentionTimeLabels, TrainingContext,
     };
 
     fn record(sequence: &str, run: &str, instrument: &str) -> FoundationTrainingRecord {
         FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified(sequence),
+            peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
             fragments: Vec::new(),
@@ -547,9 +546,9 @@ mod tests {
     #[test]
     fn modification_signature_is_sequence_independent() {
         let mut first = record("PEPMIDEK", "run-a", "A");
-        first.peptidoform.modifications = vec![FoundationModification::mass_delta(3, 15.994_915)];
+        first.peptidoform.modifications = vec![Modification::mass_delta(3, 15.994_915)];
         let mut second = record("AAAAAMK", "run-b", "B");
-        second.peptidoform.modifications = vec![FoundationModification::mass_delta(5, 15.994_915)];
+        second.peptidoform.modifications = vec![Modification::mass_delta(5, 15.994_915)];
         assert_eq!(
             modification_signature(&first),
             modification_signature(&second)
@@ -559,15 +558,15 @@ mod tests {
     #[test]
     fn modification_family_uses_unimod_identity_not_sequence_or_site() {
         let mut first = record("PEPMIDEK", "run-a", "A");
-        first.peptidoform.modifications = vec![FoundationModification::unimod(
-            FoundationModificationSite::Residue(3),
+        first.peptidoform.modifications = vec![Modification::unimod(
+            ModificationSite::Residue(3),
             3,
             35,
             15.994_915,
         )];
         let mut second = record("AAAAAMK", "run-b", "B");
-        second.peptidoform.modifications = vec![FoundationModification::unimod(
-            FoundationModificationSite::Residue(5),
+        second.peptidoform.modifications = vec![Modification::unimod(
+            ModificationSite::Residue(5),
             5,
             35,
             15.994_915,
@@ -582,7 +581,7 @@ mod tests {
     #[test]
     fn modification_family_rejects_open_mass_shifts() {
         let mut record = record("PEPMIDEK", "run-a", "A");
-        record.peptidoform.modifications = vec![FoundationModification::mass_delta(3, 15.994_915)];
+        record.peptidoform.modifications = vec![Modification::mass_delta(3, 15.994_915)];
         let error = modification_family(&record, 0).unwrap_err();
         assert!(error.to_string().contains("canonical UniMod identity"));
     }

@@ -16,7 +16,7 @@ use super::dataset::{
     finalize_load_stats, FoundationDatasetLoader, FoundationTableLoadStats,
     FoundationTableLoaderConfig,
 };
-use super::featurize::{FoundationModification, FoundationModificationSite, PeptidoformInput};
+use super::featurize::{Modification, ModificationSite, Peptidoform};
 use anyhow::{anyhow, Context, Result};
 use std::io::BufRead;
 
@@ -258,7 +258,7 @@ fn build_record(
     let instrument_id = loader.instrument_id_for(instrument_name.as_deref());
 
     Ok(FoundationTrainingRecord {
-        peptidoform: PeptidoformInput {
+        peptidoform: Peptidoform {
             sequence,
             modifications,
         },
@@ -314,7 +314,7 @@ fn parse_name(name: &str) -> Result<(String, i32, Option<String>)> {
     Ok((sequence, charge, name_mods))
 }
 
-fn parse_modifications(text: &str, sequence: &str) -> Result<Vec<FoundationModification>> {
+fn parse_modifications(text: &str, sequence: &str) -> Result<Vec<Modification>> {
     let text = text.trim();
     if text.is_empty() || text == "0" {
         return Ok(Vec::new());
@@ -337,7 +337,7 @@ fn parse_modifications(text: &str, sequence: &str) -> Result<Vec<FoundationModif
     }
 }
 
-fn parse_legacy_modifications(text: &str, sequence: &str) -> Result<Vec<FoundationModification>> {
+fn parse_legacy_modifications(text: &str, sequence: &str) -> Result<Vec<Modification>> {
     let mut fields = text.split('/');
     let count = fields
         .next()
@@ -364,10 +364,7 @@ fn parse_legacy_modifications(text: &str, sequence: &str) -> Result<Vec<Foundati
     Ok(modifications)
 }
 
-fn parse_parenthesized_modifications(
-    text: &str,
-    sequence: &str,
-) -> Result<Vec<FoundationModification>> {
+fn parse_parenthesized_modifications(text: &str, sequence: &str) -> Result<Vec<Modification>> {
     let count_end = text.find('(').unwrap_or(text.len());
     let count = text[..count_end]
         .trim()
@@ -415,7 +412,7 @@ fn build_modification(
     amino_acid_text: &str,
     tag: &str,
     sequence: &str,
-) -> Result<FoundationModification> {
+) -> Result<Modification> {
     let position = position_text
         .parse::<usize>()
         .with_context(|| format!("invalid MSP modification position '{position_text}'"))?;
@@ -425,12 +422,9 @@ fn build_modification(
 
     let (site, residue_index) =
         if matches!(aa_lower.as_str(), "n-term" | "nterm" | "n_term" | "_" | "-") {
-            (FoundationModificationSite::NTerm, 0)
+            (ModificationSite::NTerm, 0)
         } else if matches!(aa_lower.as_str(), "c-term" | "cterm" | "c_term") {
-            (
-                FoundationModificationSite::CTerm,
-                residues.len().saturating_sub(1),
-            )
+            (ModificationSite::CTerm, residues.len().saturating_sub(1))
         } else {
             let expected = aa_text.chars().next().map(|aa| aa.to_ascii_uppercase());
             let zero_based = residues.get(position).copied();
@@ -452,15 +446,12 @@ fn build_modification(
                     ))
                 }
             };
-            (
-                FoundationModificationSite::Residue(residue_index),
-                residue_index,
-            )
+            (ModificationSite::Residue(residue_index), residue_index)
         };
 
     let tag_normalized = tag.trim().trim_matches('"').to_ascii_lowercase();
     if let Ok(mass_delta) = tag_normalized.trim_start_matches('+').parse::<f32>() {
-        return Ok(FoundationModification::mass_delta_at_site(
+        return Ok(Modification::mass_delta_at_site(
             site,
             residue_index,
             mass_delta,
@@ -478,7 +469,7 @@ fn build_modification(
     };
     let definition = common_unimod_definition(unimod_id)
         .ok_or_else(|| anyhow!("UniMod:{unimod_id} is missing from the foundation registry"))?;
-    Ok(FoundationModification::unimod(
+    Ok(Modification::unimod(
         site,
         residue_index,
         unimod_id,

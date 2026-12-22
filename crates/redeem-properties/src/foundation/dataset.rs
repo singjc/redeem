@@ -14,9 +14,7 @@
 
 use super::chemistry::common_unimod_definition;
 use super::data::{FoundationTrainingRecord, FragmentTarget, RetentionTimeLabels, TrainingContext};
-use super::featurize::{
-    exact_graph_modification_for, FoundationModificationSite, PeptidoformInput,
-};
+use super::featurize::{exact_graph_modification_for, ModificationSite, Peptidoform};
 use anyhow::{anyhow, Context, Result};
 use csv::{ReaderBuilder, StringRecord};
 use redeem_core::mass::ion_mobility_to_ccs_bruker;
@@ -686,7 +684,7 @@ fn resolve_ccs(
 #[derive(Debug)]
 struct ParsedRow {
     group_key: String,
-    peptidoform: PeptidoformInput,
+    peptidoform: Peptidoform,
     retention_time: RetentionTimeLabels,
     ccs: Option<f32>,
     ccs_derived: bool,
@@ -1173,13 +1171,13 @@ pub(crate) fn finalize_load_stats(
                     }
                 }
                 match modification.site {
-                    FoundationModificationSite::NTerm => {
+                    ModificationSite::NTerm => {
                         stats.n_terminal_modification_occurrences += 1;
                     }
-                    FoundationModificationSite::CTerm => {
+                    ModificationSite::CTerm => {
                         stats.c_terminal_modification_occurrences += 1;
                     }
-                    FoundationModificationSite::Residue(_) => {}
+                    ModificationSite::Residue(_) => {}
                 }
             }
             if all_canonical {
@@ -1311,7 +1309,7 @@ pub(crate) fn finalize_load_stats(
         (finite_observed_rt_count > 0).then_some(observed_rt_sum / finite_observed_rt_count as f64);
 }
 
-pub(crate) fn canonical_peptidoform_label(peptidoform: &PeptidoformInput) -> String {
+pub(crate) fn canonical_peptidoform_label(peptidoform: &Peptidoform) -> String {
     let mut modifications = peptidoform.modifications.clone();
     modifications.sort_by(|left, right| {
         modification_site_sort_key(left.site)
@@ -1334,19 +1332,19 @@ pub(crate) fn canonical_peptidoform_label(peptidoform: &PeptidoformInput) -> Str
     label
 }
 
-fn modification_site_sort_key(site: FoundationModificationSite) -> (u8, usize) {
+fn modification_site_sort_key(site: ModificationSite) -> (u8, usize) {
     match site {
-        FoundationModificationSite::NTerm => (0, 0),
-        FoundationModificationSite::Residue(index) => (1, index),
-        FoundationModificationSite::CTerm => (2, usize::MAX),
+        ModificationSite::NTerm => (0, 0),
+        ModificationSite::Residue(index) => (1, index),
+        ModificationSite::CTerm => (2, usize::MAX),
     }
 }
 
-fn modification_site_label(site: FoundationModificationSite) -> String {
+fn modification_site_label(site: ModificationSite) -> String {
     match site {
-        FoundationModificationSite::NTerm => "N-term".to_string(),
-        FoundationModificationSite::Residue(index) => format!("R{index}"),
-        FoundationModificationSite::CTerm => "C-term".to_string(),
+        ModificationSite::NTerm => "N-term".to_string(),
+        ModificationSite::Residue(index) => format!("R{index}"),
+        ModificationSite::CTerm => "C-term".to_string(),
     }
 }
 

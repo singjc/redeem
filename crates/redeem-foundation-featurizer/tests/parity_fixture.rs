@@ -1,32 +1,32 @@
 use redeem_foundation_featurizer::{
-    FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
-    FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
+    FoundationFeaturizerConfig, FoundationTensorBatch, Modification, ModificationSite,
+    PeptideGraphFeaturizer, Peptidoform,
 };
 
 const CASES: &str = include_str!("../fixtures/cases.tsv");
 
-fn parse_modification(encoded: &str) -> FoundationModification {
+fn parse_modification(encoded: &str) -> Modification {
     let fields: Vec<_> = encoded.split(':').collect();
     match fields.as_slice() {
-        ["N-term", "UniMod", unimod_id, mass_delta] => FoundationModification::unimod(
-            FoundationModificationSite::NTerm,
+        ["N-term", "UniMod", unimod_id, mass_delta] => Modification::unimod(
+            ModificationSite::NTerm,
             0,
             unimod_id.parse().unwrap(),
             mass_delta.parse().unwrap(),
         ),
-        [index, "UniMod", unimod_id, mass_delta] => FoundationModification::unimod(
-            FoundationModificationSite::Residue(index.parse().unwrap()),
+        [index, "UniMod", unimod_id, mass_delta] => Modification::unimod(
+            ModificationSite::Residue(index.parse().unwrap()),
             index.parse().unwrap(),
             unimod_id.parse().unwrap(),
             mass_delta.parse().unwrap(),
         ),
-        ["C-term", "mass", mass_delta] => FoundationModification::mass_delta_at_site(
-            FoundationModificationSite::CTerm,
+        ["C-term", "mass", mass_delta] => Modification::mass_delta_at_site(
+            ModificationSite::CTerm,
             0,
             mass_delta.parse().unwrap(),
         ),
         [index, "mass", mass_delta] => {
-            FoundationModification::mass_delta(index.parse().unwrap(), mass_delta.parse().unwrap())
+            Modification::mass_delta(index.parse().unwrap(), mass_delta.parse().unwrap())
         }
         _ => panic!("invalid fixture modification: {encoded}"),
     }
@@ -57,7 +57,7 @@ fn foundation_v3_fixture_cases_preserve_the_shared_contract() {
         } else {
             fields[2].split(';').map(parse_modification).collect()
         };
-        let peptide = PeptidoformInput {
+        let peptide = Peptidoform {
             sequence: fields[1].to_owned(),
             modifications,
         };
@@ -101,7 +101,7 @@ fn fixture_batch(featurizer: &PeptideGraphFeaturizer, fields: &[&str]) -> Founda
     } else {
         fields[2].split(';').map(parse_modification).collect()
     };
-    let peptide = PeptidoformInput {
+    let peptide = Peptidoform {
         sequence: fields[1].to_owned(),
         modifications,
     };

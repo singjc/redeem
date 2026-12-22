@@ -245,12 +245,12 @@ impl FoundationEpochSampler {
 #[cfg(test)]
 mod tests {
     use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
-    use super::super::featurize::PeptidoformInput;
+    use super::super::featurize::Peptidoform;
     use super::*;
 
     fn record(kind: usize) -> FoundationTrainingRecord {
         FoundationTrainingRecord {
-            peptidoform: PeptidoformInput::unmodified("PEPTIDEK"),
+            peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels {
                 normalized: Some(10.0),
                 ..Default::default()

@@ -2,7 +2,7 @@ use redeem_properties::foundation::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
     fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
     FoundationCcsPhysicsFitConfig, FoundationRecordProvenance, FoundationTrainingRecord,
-    PeptidoformInput, RetentionTimeLabels, TrainingContext,
+    Peptidoform, RetentionTimeLabels, TrainingContext,
 };
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ fn record(
     ccs: f64,
 ) -> FoundationTrainingRecord {
     FoundationTrainingRecord {
-        peptidoform: PeptidoformInput::unmodified(sequence),
+        peptidoform: Peptidoform::unmodified(sequence),
         retention_time: RetentionTimeLabels::default(),
         ccs: Some(ccs as f32),
         fragments: Vec::new(),
@@ -29,7 +29,7 @@ fn record(
 
 #[test]
 fn ccs_physics_features_match_the_documented_scaling_and_missing_masks() {
-    let peptide = PeptidoformInput::unmodified("PEPTIDEK");
+    let peptide = Peptidoform::unmodified("PEPTIDEK");
     let context = TrainingContext {
         charge: Some(3),
         precursor_mz: Some(500.0),
