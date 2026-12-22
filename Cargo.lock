@@ -3015,6 +3015,7 @@ dependencies = [
  "predicates",
  "rand 0.8.8",
  "redeem-classifiers",
+ "redeem-io",
  "redeem-properties",
  "report-builder",
  "serde",
@@ -3046,6 +3047,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "csv",
+ "redeem-classifiers",
+ "tempfile",
 ]
 
 [[package]]

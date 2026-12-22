@@ -5,8 +5,8 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use csv::StringRecord;
 
-use crate::data_handling::{Experiment, PsmMetadata};
-use crate::math::{Array1, Array2};
+use redeem_classifiers::data_handling::{Experiment, PsmMetadata};
+use redeem_classifiers::math::{Array1, Array2};
 
 /// Parsed PIN data ready for model training or evaluation.
 #[derive(Debug)]

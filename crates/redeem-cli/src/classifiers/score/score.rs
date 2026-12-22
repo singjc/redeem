@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use redeem_classifiers::config::ModelConfig;
 use redeem_classifiers::data_handling::{PsmMetadata, RankGrouping};
-use redeem_classifiers::io::read_pin_tsv;
+use redeem_io::pin::read_pin_tsv;
 use redeem_classifiers::math::Array1;
 use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
 use redeem_classifiers::stats::tdc;
