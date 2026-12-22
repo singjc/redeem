@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
+use redeem_peptdeep::utils::data_handling::{PeptideData, TargetNormalization};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;

@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_core::mass::ion_mobility_to_ccs_bruker;
-use redeem_properties::{
+use redeem_peptdeep::{
     models::{
-        ccs_cnn_tf_model::CCSCNNTFModel,
+        ccs_cnn_lstm_model::CCSCNNLSTMModel,
         model_interface::{ModelInterface, PredictionResult},
     },
     utils::data_handling::PeptideData,
@@ -45,7 +45,7 @@ impl PredictionContext {
     }
 }
 
-fn run_prediction(model: &mut CCSCNNTFModel, ctx: &PredictionContext) -> Result<()> {
+fn run_prediction(model: &mut CCSCNNLSTMModel, ctx: &PredictionContext) -> Result<()> {
     match model.predict(
         &ctx.peptides,
         &ctx.mods,
@@ -68,7 +68,7 @@ fn run_prediction(model: &mut CCSCNNTFModel, ctx: &PredictionContext) -> Result<
                 .zip(&ctx.observed_ccs)
             {
                 println!(
-                    "Peptide: {}, Predicted CCS: {:.6}, Observed CCS: {:.6}",
+                    "Peptide: {}, Predicted CCS: {:.4}, Observed CCS: {:.4}",
                     std::str::from_utf8(pep).unwrap_or(""),
                     pred,
                     obs
@@ -86,16 +86,13 @@ fn run_prediction(model: &mut CCSCNNTFModel, ctx: &PredictionContext) -> Result<
 }
 
 fn main() -> Result<()> {
-    // Path to a redeem pretrained safetensors model (development: place under data/pretrained_models)
-    let model_path = PathBuf::from(
-        "data/pretrained_models/redeem/20251205_500_epochs_early_stopped_100_min_max_ccs_cnn_tf.safetensors",
-    );
-    // Redeem models currently ship without a sidecar constants yaml in the tree; pass None to use defaults
-    let constants_path: Option<PathBuf> = None;
+    let model_path = PathBuf::from("data/models/alphapeptdeep/generic/ccs.pth");
+    let constants_path =
+        PathBuf::from("data/models/alphapeptdeep/generic/ccs.pth.model_const.yaml");
     let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
 
     let mut model =
-        CCSCNNTFModel::new(&model_path, constants_path.as_ref(), 0, 8, 4, true, device)?;
+        CCSCNNLSTMModel::new(&model_path, Some(&constants_path), 0, 8, 4, true, device)?;
 
     let test_peptides = vec![
         (

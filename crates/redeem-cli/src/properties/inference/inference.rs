@@ -4,15 +4,15 @@ use crate::properties::train::plot::{
 use anyhow::{Context, Result};
 use maud::{PreEscaped, html};
 use redeem_nn::device::get_device;
-use redeem_properties::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
-use redeem_properties::models::ccs_cnn_tf_model::CCSCNNTFModel;
-use redeem_properties::models::model_interface::ModelInterface;
-use redeem_properties::models::ms2_bert_model::MS2BertModel;
-use redeem_properties::models::rt_cnn_lstm_model::RTCNNLSTMModel;
-use redeem_properties::models::rt_cnn_transformer_model::RTCNNTFModel;
-use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
-use redeem_properties::utils::peptdeep_utils::load_modifications;
-use redeem_properties::utils::stats::Metrics;
+use redeem_peptdeep::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
+use redeem_peptdeep::models::ccs_cnn_tf_model::CCSCNNTFModel;
+use redeem_peptdeep::models::model_interface::ModelInterface;
+use redeem_peptdeep::models::ms2_bert_model::MS2BertModel;
+use redeem_peptdeep::models::rt_cnn_lstm_model::RTCNNLSTMModel;
+use redeem_peptdeep::models::rt_cnn_transformer_model::RTCNNTFModel;
+use redeem_peptdeep::utils::data_handling::{PeptideData, TargetNormalization};
+use redeem_peptdeep::utils::peptdeep_utils::load_modifications;
+use redeem_peptdeep::utils::stats::Metrics;
 use report_builder::{Report, ReportSection, plots::plot_scatter};
 
 use crate::properties::inference::input::PropertyInferenceConfig;
@@ -176,7 +176,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     // the generated inference report when appropriate.
 
     // Dump tensors from the model for parity/debugging (match trainer behavior)
-    match redeem_properties::models::model_interface::load_tensors_from_model(
+    match redeem_peptdeep::models::model_interface::load_tensors_from_model(
         &config.model_path,
         &device,
     ) {

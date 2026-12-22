@@ -1598,7 +1598,7 @@ impl Parameters {
     /// # Example
     ///
     /// ```
-    /// use redeem_properties::models::model_interface::Parameters;
+    /// use redeem_peptdeep::models::model_interface::Parameters;
     /// let params = Parameters::new("QE", 20.0);
     /// ```
     pub fn new(instrument: &str, nce: f32) -> Self {
@@ -1638,7 +1638,7 @@ impl DLModels {
     /// # Example
     ///
     /// ```
-    /// use redeem_properties::models::model_interface::DLModels;
+    /// use redeem_peptdeep::models::model_interface::DLModels;
     /// let models = DLModels::new();
     /// ```
     pub fn new() -> Self {
@@ -1659,7 +1659,7 @@ impl DLModels {
     /// # Example
     ///
     /// ```
-    /// use redeem_properties::models::model_interface::DLModels;
+    /// use redeem_peptdeep::models::model_interface::DLModels;
     /// let models = DLModels::new();
     /// assert!(!models.is_not_empty());
     /// ```

@@ -1,6 +1,6 @@
 //! Integration tests for mz_utils: precursor/product m/z computation.
 
-use redeem_properties::utils::mz_utils::{
+use redeem_peptdeep::utils::mz_utils::{
     compute_peptide_mz_info, compute_precursor_mz, compute_product_mzs, match_product_mzs,
 };
 

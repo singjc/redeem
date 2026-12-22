@@ -4,10 +4,8 @@ use candle_core::Device;
 use std::sync::Arc;
 
 use redeem_core::mass::ccs_to_mobility_bruker;
-use redeem_properties::building_blocks::featurize::{
-    aa_indices_tensor, aa_indices_tensor_from_arc,
-};
-use redeem_properties::utils::peptdeep_utils::{
+use redeem_peptdeep::building_blocks::featurize::{aa_indices_tensor, aa_indices_tensor_from_arc};
+use redeem_peptdeep::utils::peptdeep_utils::{
     get_modification_indices, get_modification_string, remove_mass_shift, MODIFICATION_MAP,
 };
 

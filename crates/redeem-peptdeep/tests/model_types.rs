@@ -2,7 +2,7 @@
 
 use redeem_nn::schedule::CosineWithWarmup;
 use redeem_nn::schedule::LRScheduler;
-use redeem_properties::models::model_interface::PredictionResult;
+use redeem_peptdeep::models::model_interface::PredictionResult;
 
 // ---------------------------------------------------------------------------
 // PredictionResult

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
 use csv::Reader;
-use redeem_properties::{
+use redeem_peptdeep::{
     models::{
         model_interface::{ModelInterface, PredictionResult},
         ms2_bert_model::MS2BertModel,

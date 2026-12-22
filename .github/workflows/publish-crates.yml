@@ -1,15 +1,16 @@
 name: Publish Crates to crates.io
 
-# Not triggered on release: `redeem-properties` carries an optional `candle-onnx-export`
-# dependency pinned to a git fork (no crates.io version), which `cargo publish` rejects.
-# Publish manually via workflow_dispatch once that dependency is resolvable on crates.io.
+# Manual only. `redeem-properties` depends (by path) on redeem-core, redeem-nn,
+# redeem-foundation-featurizer, redeem-foundation and redeem-peptdeep, so publish them in that
+# order first. `redeem-foundation`'s optional `candle-onnx-export` dependency is a git fork,
+# which `cargo publish` rejects until it is available on crates.io.
 on:
   workflow_dispatch:
     inputs:
       crates:
-        description: 'Comma-separated crate names to publish (e.g., "redeem-properties,redeem-classifiers")'
+        description: 'Comma-separated crate names, in dependency order'
         required: false
-        default: 'redeem-properties'
+        default: 'redeem-core,redeem-nn,redeem-foundation-featurizer,redeem-foundation,redeem-peptdeep,redeem-properties'
 
 env:
   RUST_BACKTRACE: 1
@@ -22,52 +23,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
 
-      - name: Set crates to publish
-        id: crates
-        run: |
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            # On release, publish redeem-properties by default
-            CRATES="redeem-properties"
-          else
-            # On manual trigger, use the input or default
-            CRATES="${{ github.event.inputs.crates }}"
-          fi
-          echo "list=$CRATES" >> $GITHUB_OUTPUT
-          echo "Publishing crates: $CRATES"
-
-      - name: Publish crate to crates.io
+      - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          IFS=',' read -ra CRATE_ARRAY <<< "${{ steps.crates.outputs.list }}"
-          
-          for crate in "${CRATE_ARRAY[@]}"; do
-            crate=$(echo "$crate" | xargs)  # Trim whitespace
-            
-            if [ -d "$crate" ] && [ -f "$crate/Cargo.toml" ]; then
-              echo "Publishing $crate..."
-              cd "$crate"
-              cargo publish --token "${CARGO_REGISTRY_TOKEN}"
-              cd ..
-              
-              # Wait a bit between crates to ensure they're indexed
-              sleep 10
-            else
-              echo "⚠️  Crate directory $crate not found or missing Cargo.toml"
-              exit 1
-            fi
-          done
-
-      - name: Create GitHub release summary
-        if: github.event_name == 'release'
-        run: |
-          echo "## 📦 Published to crates.io" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          IFS=',' read -ra CRATE_ARRAY <<< "${{ steps.crates.outputs.list }}"
-          for crate in "${CRATE_ARRAY[@]}"; do
+          IFS=',' read -ra CRATES <<< "${{ github.event.inputs.crates }}"
+          for crate in "${CRATES[@]}"; do
             crate=$(echo "$crate" | xargs)
-            echo "- [$crate](https://crates.io/crates/$crate)" >> $GITHUB_STEP_SUMMARY
+            echo "Publishing $crate..."
+            cargo publish -p "$crate"
+            sleep 10  # let the index pick it up before dependents publish
           done

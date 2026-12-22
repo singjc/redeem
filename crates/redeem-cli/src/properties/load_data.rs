@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use csv::ReaderBuilder;
-use redeem_properties::utils::peptdeep_utils::{
+use redeem_peptdeep::utils::peptdeep_utils::{
     ModificationMap, get_modification_indices, get_modification_string,
 };
-use redeem_properties::utils::{
+use redeem_peptdeep::utils::{
     data_handling::{PeptideData, TargetNormalization},
     peptdeep_utils::remove_mass_shift,
 };

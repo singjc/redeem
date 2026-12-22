@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
-use redeem_properties::{
+use redeem_peptdeep::{
     models::{
         model_interface::{ModelInterface, PredictionResult},
         rt_cnn_lstm_model::RTCNNLSTMModel,
@@ -16,7 +16,7 @@ use redeem_properties::{
 use std::path::PathBuf;
 
 fn run_prediction(model: &mut RTCNNLSTMModel, batch_data: &[PeptideData]) -> Result<()> {
-    let batch = redeem_properties::utils::data_handling::PeptideBatchData::from(batch_data);
+    let batch = redeem_peptdeep::utils::data_handling::PeptideBatchData::from(batch_data);
 
     let predictions = model.predict(
         &batch.naked_sequence,

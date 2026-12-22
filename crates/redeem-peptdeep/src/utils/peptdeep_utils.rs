@@ -237,7 +237,7 @@ pub fn load_mod_to_feature_arc(
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::remove_mass_shift;
+/// use redeem_peptdeep::utils::peptdeep_utils::remove_mass_shift;
 ///
 /// let peptide = "MGC[+57.0215]AAR";
 /// assert_eq!(remove_mass_shift(peptide), "MGCAAR");
@@ -293,7 +293,7 @@ pub fn extract_masses_and_indices(peptide: &str) -> Vec<(f64, usize)> {
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::get_modification_indices;
+/// use redeem_peptdeep::utils::peptdeep_utils::get_modification_indices;
 /// let result = get_modification_indices("AC[+57.0215]DE");
 /// assert_eq!(result, "2");
 ///
@@ -333,7 +333,7 @@ pub fn get_modification_indices(peptide: &str) -> String {
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::extract_mass_annotations;
+/// use redeem_peptdeep::utils::peptdeep_utils::extract_mass_annotations;
 /// let result = extract_mass_annotations("AC[+57.0215]DE");
 /// assert_eq!(result, vec![("57.0215".to_string(), 2)]);
 /// ```
@@ -366,7 +366,7 @@ pub fn extract_mass_annotations(peptide: &str) -> Vec<(String, usize)> {
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::extract_unimod_annotations;
+/// use redeem_peptdeep::utils::peptdeep_utils::extract_unimod_annotations;
 /// let result = extract_unimod_annotations("AC(UniMod:4)DE");
 /// assert_eq!(result, vec![("UniMod:4".to_string(), 2)]);
 /// ```
@@ -409,7 +409,7 @@ pub fn extract_unimod_annotations(peptide: &str) -> Vec<(String, usize)> {
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::extract_mod_annotations;
+/// use redeem_peptdeep::utils::peptdeep_utils::extract_mod_annotations;
 /// let mass = extract_mod_annotations("AC[+57.0215]DE");
 /// assert_eq!(mass, vec![("57.0215".to_string(), 2)]);
 ///
@@ -431,7 +431,7 @@ pub fn extract_mod_annotations(peptide: &str) -> Vec<(String, usize)> {
 ///
 /// # Example
 /// ```
-/// use redeem_properties::utils::peptdeep_utils::{ModificationMap, lookup_modification};
+/// use redeem_peptdeep::utils::peptdeep_utils::{ModificationMap, lookup_modification};
 /// let mut map = std::collections::HashMap::new();
 /// map.insert(("57.0215".to_string(), Some('C')), ModificationMap { name: "Carbamidomethyl@C".to_string(), amino_acid: Some('C'), unimod_id: Some(4) });
 ///
@@ -468,7 +468,7 @@ pub fn lookup_modification(
 /// # Example
 /// ```
 /// use std::collections::HashMap;
-/// use redeem_properties::utils::peptdeep_utils::{load_modifications, get_modification_string};
+/// use redeem_peptdeep::utils::peptdeep_utils::{load_modifications, get_modification_string};
 ///
 /// let mod_map = load_modifications().unwrap();
 /// let peptide1 = "MGC[+57.0215]AAR";

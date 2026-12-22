@@ -21,9 +21,14 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | Crate | Description | Status | Docs |
 |-------|-------------|--------|------|
 | [`redeem-cli`](crates/redeem-cli/) | Command-line interface for ReDeeM | [Releases](https://github.com/singjc/redeem/releases) | [README](crates/redeem-cli/) |
-| [`redeem-classifiers`](crates/redeem-classifiers/) | Semi-supervised PSM rescoring (GBDT, XGBoost, SVM) | *Not published* | [README](crates/redeem-classifiers/) |
-| [`redeem-properties`](crates/redeem-properties/) | Peptide property prediction (RT, CCS, MS2) using candle | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](crates/redeem-properties/) |
+| [`redeem-properties`](crates/redeem-properties/) | Peptide property prediction (RT, CCS, MS2); re-exports `redeem-peptdeep` and `redeem-foundation` | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](crates/redeem-properties/) |
 | [`redeem-properties-py`](crates/redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](crates/redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
+| [`redeem-peptdeep`](crates/redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | |
+| [`redeem-foundation`](crates/redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [Model notes](crates/redeem-foundation/docs/) |
+| [`redeem-foundation-featurizer`](crates/redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | |
+| [`redeem-classifiers`](crates/redeem-classifiers/) | Semi-supervised PSM rescoring (linear SVM, Percolator-style) | *Not published* | [README](crates/redeem-classifiers/) |
+| [`redeem-nn`](crates/redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | |
+| [`redeem-core`](crates/redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | |
 
 ## Installation
 

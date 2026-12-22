@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use redeem_properties::pretrained::PretrainedModel;
+use redeem_peptdeep::pretrained::PretrainedModel;
 
 // ---------------------------------------------------------------------------
 // PretrainedModel parsing (FromStr)
