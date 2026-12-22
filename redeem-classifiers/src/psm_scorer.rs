@@ -439,12 +439,6 @@ impl SemiSupervisedLearner {
             let fold_scores =
                 self.score_with_cross_validation(&experiment, &folds, &labels, &current_scores);
 
-            let candidate_q = tdc(&fold_scores, &target_mask, true)?;
-            let current_q = tdc(&current_scores, &target_mask, true)?;
-            let candidate_hits = candidate_q.iter().filter(|q| **q <= self.train_fdr).count();
-            let current_hits = current_q.iter().filter(|q| **q <= self.train_fdr).count();
-            let fold_scores = if candidate_hits >= current_hits { fold_scores } else { current_scores.clone() };
-
             let updated_labels =
                 update_labels_from_scores(&fold_scores, &target_mask, self.train_fdr, true)?;
 

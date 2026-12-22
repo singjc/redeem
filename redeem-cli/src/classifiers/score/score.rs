@@ -39,7 +39,7 @@ impl Default for ScoreConfig {
             max_iterations: 10,
             seed: 0,
             class_pct: None,
-            scale_features: false,
+            scale_features: true,
             normalize_scores: false,
             rank_grouping: RankGrouping::Percolator,
             deduplicate: false,
