@@ -56,6 +56,8 @@ impl Default for PinReaderConfig {
                 "FileName".to_string(),
                 "FileId".to_string(),
                 "FileIdx".to_string(),
+                "d_score".to_string(),
+                "spectrum_q".to_string(),
             ],
         }
     }
