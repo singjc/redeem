@@ -1579,16 +1579,18 @@ fn parse_packed_fragment_annotation(
 /// Channel layout:
 /// * `0..=3` primary b/y (`b+`, `b2+`, `y+`, `y2+`),
 /// * `4..=7` b/y neutral losses (`b-H2O`, `y-H2O`, `b-NH3`, `y-NH3`),
-/// * `8..=11` ETD/EThcD c/z family (`c+`, `c2+`, `z+`, `z2+`).
+/// * `8..=11` ETD/EThcD c/z family charge 1-2 (`c+`, `c2+`, `z+`, `z2+`),
+/// * `12..=15` ETD/EThcD c/z family charge 3-4 (`c3+`, `c4+`, `z3+`, `z4+`).
 ///
 /// The c/z indices are appended after the historical b/y layout so that the
 /// 0..=7 semantics are unchanged. Both the loader (normalization) and the target
 /// builder model only channels `< ms2_fragment_channels`, so activation is
-/// incremental rather than all-or-nothing: the default of 8 leaves 8..=11 inert
+/// incremental rather than all-or-nothing: the default of 8 leaves 8..=15 inert
 /// (backward-compatible with b/y-only checkpoints), and raising the count turns
 /// on c/z one channel at a time (9 adds `c+`, 10 adds `c2+`, 11 adds `z+`, 12
-/// adds `z2+` for the full ETD/EThcD family). `Config::validate`
-/// accepts the intermediate counts 9..=11 for partial c/z supervision.
+/// adds `z2+`, 13 adds `c3+`, 14 adds `c4+`, 15 adds `z3+`, 16 adds `z4+` for the
+/// full charge 1-4 ETD/EThcD family). c/z precursors are 100% >=3+, so the 3+/4+
+/// product-ion channels (12..=15) capture fragments the charge 1-2 head discards.
 fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Option<usize>> {
     // ETD z-radical is annotated `z.` / `z\u{2022}`; it shares the z channel family.
     // Strip any trailing non-alphabetic decoration so `z.` normalizes to `z`.
@@ -1605,6 +1607,10 @@ fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Op
             ("c", 2) => Some(9),
             ("z", 1) => Some(10),
             ("z", 2) => Some(11),
+            ("c", 3) => Some(12),
+            ("c", 4) => Some(13),
+            ("z", 3) => Some(14),
+            ("z", 4) => Some(15),
             _ => None,
         });
     }
@@ -1720,11 +1726,18 @@ mod tests {
         // Neutral-loss strings arrive already lower-cased from the caller.
         assert_eq!(fragment_channel("b", 1, "h2o").unwrap(), Some(4));
         assert_eq!(fragment_channel("y", 1, "nh3").unwrap(), Some(7));
-        // ETD/EThcD c/z family appended at 8..=11.
+        // ETD/EThcD c/z family appended at 8..=11 (charge 1-2) and 12..=15 (charge 3-4).
         assert_eq!(fragment_channel("c", 1, "").unwrap(), Some(8));
         assert_eq!(fragment_channel("c", 2, "").unwrap(), Some(9));
         assert_eq!(fragment_channel("z", 1, "").unwrap(), Some(10));
         assert_eq!(fragment_channel("z", 2, "").unwrap(), Some(11));
+        assert_eq!(fragment_channel("c", 3, "").unwrap(), Some(12));
+        assert_eq!(fragment_channel("c", 4, "").unwrap(), Some(13));
+        assert_eq!(fragment_channel("z", 3, "").unwrap(), Some(14));
+        assert_eq!(fragment_channel("z", 4, "").unwrap(), Some(15));
+        // Charge 5+ c/z is still beyond the modeled head and drops to None.
+        assert_eq!(fragment_channel("c", 5, "").unwrap(), None);
+        assert_eq!(fragment_channel("z", 5, "").unwrap(), None);
         // z-radical annotations (`z.`, `z\u{2022}`) normalize onto the z family.
         assert_eq!(fragment_channel("z.", 1, "").unwrap(), Some(10));
         assert_eq!(fragment_channel("z\u{2022}", 2, "").unwrap(), Some(11));

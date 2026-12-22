@@ -8,10 +8,9 @@ loader:
   fragment_normalization: Max
 sources:
   # `id:` is canonical; `name:` is accepted as an alias.
-  - name: openswath
-    path: /path/to/openswath_results_finetuning.tsv
-    delimiter: tab
-    metadata: {}
+  # c/z (ETD/EThcD) sources are produced by `export_dda_observed.py --ion-series cz`,
+  # which now matches fragment charges up to 4; the model head carries c/z charge 1-4
+  # (`ms2_fragment_channels: 16`, channels 8..=15). b/y sources stay charge 1-2.
   - id: ip2-bruker
     path: /path/to/ip2_spectral_library.tsv.zst
     delimiter: tab

@@ -59,10 +59,9 @@ corpus:
     ccs_derivation: auto-bruker
     fragment_normalization: Max
   sources:
-    - id: openswath
-      path: /path/to/openswath_results_finetuning.tsv
-      delimiter: tab
-      metadata: {}
+    # c/z (ETD/EThcD) sources come from `export_dda_observed.py --ion-series cz`,
+    # matching fragment charges up to 4 (model head `ms2_fragment_channels: 16`,
+    # channels 8..=15 = c/z charge 1-4). b/y sources stay charge 1-2.
     - id: ip2-bruker
       path: /path/to/ip2_spectral_library.tsv.zst
       delimiter: tab
