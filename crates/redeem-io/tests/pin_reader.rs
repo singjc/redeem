@@ -1,6 +1,6 @@
+use redeem_io::pin::read_pin_tsv;
 use std::io::Write;
 use tempfile::NamedTempFile;
-use redeem_io::pin::read_pin_tsv;
 
 #[test]
 fn pin_reader_does_not_use_previous_scores_as_features_or_rows() {
