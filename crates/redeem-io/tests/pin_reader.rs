@@ -10,6 +10,6 @@ fn pin_reader_does_not_use_previous_scores_as_features_or_rows() {
     writeln!(file, "s1\t1\t2\t9\t0.001").unwrap();
     writeln!(file, "s2\t-1\t-1\t8\t0.5").unwrap();
     let data = read_pin_tsv(file.path()).unwrap();
-    assert_eq!(data.x.shape(), (2, 1));
-    assert_eq!(data.metadata.feature_names, vec!["Xcorr"]);
+    assert_eq!(data.features.len(), 2);
+    assert_eq!(data.feature_names, vec!["Xcorr"]);
 }
