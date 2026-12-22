@@ -20,8 +20,8 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::acquisition_context::FoundationInstrumentContextSpec;
-use redeem_properties::foundation::layers::trained_instrument_contexts;
+use redeem_foundation::acquisition_context::FoundationInstrumentContextSpec;
+use redeem_foundation::layers::trained_instrument_contexts;
 use serde_yaml::Value;
 use std::fmt::Write as _;
 use std::path::PathBuf;

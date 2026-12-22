@@ -14,7 +14,7 @@ use redeem_cli::properties::inference::inference;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
-use redeem_properties::foundation::FoundationSplitMode;
+use redeem_foundation::FoundationSplitMode;
 
 fn main() -> Result<()> {
     env_logger::Builder::default()
@@ -478,7 +478,9 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 other => unreachable!("clap restricts split-mode values: {other}"),
             };
             let options = PrepareOptions {
-                run_yaml: run_yaml.to_str().context("run_yaml path is not valid UTF-8")?,
+                run_yaml: run_yaml
+                    .to_str()
+                    .context("run_yaml path is not valid UTF-8")?,
                 output: output.to_str().context("output path is not valid UTF-8")?,
                 split_mode,
                 validation_fraction: *prepare_matches

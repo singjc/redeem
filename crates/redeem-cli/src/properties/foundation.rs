@@ -1,7 +1,7 @@
 use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
-use redeem_properties::foundation::{
+use redeem_foundation::{
     FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel, FoundationPartition,
     FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
     load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,

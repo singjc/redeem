@@ -90,7 +90,7 @@ pub struct FoundationCcsPhysicsBaselineConfig {
     pub target_std_native: f64,
 }
 
-/// Hyperparameters for [`crate::foundation::PeptideFoundationEncoder`].
+/// Hyperparameters for [`crate::PeptideFoundationEncoder`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FoundationConfig {

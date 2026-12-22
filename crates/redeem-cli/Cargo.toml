@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 redeem-nn = { path = "../redeem-nn" }
 redeem-properties = { path = "../redeem-properties" }
+redeem-foundation = { path = "../redeem-foundation" }
 redeem-classifiers = { path = "../redeem-classifiers" }
 env_logger = "0.11.8"
 log = "0.4"
@@ -38,7 +39,7 @@ features = []
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda", "redeem-foundation/cuda"]
 svm = ["redeem-classifiers/svm"]
 xgboost = ["redeem-classifiers/xgboost"]
 

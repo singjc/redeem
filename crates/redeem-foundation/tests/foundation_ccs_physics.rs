@@ -1,4 +1,4 @@
-use redeem_properties::foundation::{
+use redeem_foundation::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
     fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
     FoundationCcsPhysicsFitConfig, FoundationRecordProvenance, FoundationTrainingRecord,
@@ -235,7 +235,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
 #[test]
 fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normalization() {
     use candle_core::Device;
-    use redeem_properties::foundation::{
+    use redeem_foundation::{
         FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationModel,
         FoundationModelConfig, FoundationRegressionNormalization,
         FoundationRegressionNormalizationStrategy, FoundationTargetNormalizationConfig,

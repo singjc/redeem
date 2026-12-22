@@ -1,7 +1,7 @@
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Module, VarBuilder, VarMap};
-use redeem_properties::foundation::model::{apply_ms2_output_activation, gradient_scaled_identity};
-use redeem_properties::foundation::{
+use redeem_foundation::model::{apply_ms2_output_activation, gradient_scaled_identity};
+use redeem_foundation::{
     FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationMs2OutputActivation,
     PeptideFoundationEncoder, PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform,
     PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
@@ -449,7 +449,7 @@ fn ccs_physics_baseline_initializes_a_native_physics_prior_plus_zero_residual() 
 
 #[test]
 fn neutral_mass_charge_ccs_context_uses_precursor_mz_without_changing_head_width() {
-    use redeem_properties::foundation::FoundationCcsContextMode;
+    use redeem_foundation::FoundationCcsContextMode;
 
     let device = Device::Cpu;
     let config = FoundationConfig {

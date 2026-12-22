@@ -477,7 +477,7 @@ fn stable_group_hash(value: &str, seed: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{
+    use crate::{
         Modification, ModificationSite, Peptidoform, RetentionTimeLabels, TrainingContext,
     };
 

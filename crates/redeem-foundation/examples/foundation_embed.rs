@@ -24,8 +24,8 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::acquisition_context::pride_accession;
-use redeem_properties::foundation::{
+use redeem_foundation::acquisition_context::pride_accession;
+use redeem_foundation::{
     blind_prediction_record, load_foundation_corpus, FoundationCorpusConfig, FoundationModel,
     FoundationTrainingRecord,
 };

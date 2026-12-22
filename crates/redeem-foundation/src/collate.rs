@@ -559,9 +559,7 @@ impl DeterministicRng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{
-        FragmentTarget, Modification, Peptidoform, RetentionTimeLabels, TrainingContext,
-    };
+    use crate::{FragmentTarget, Modification, Peptidoform, RetentionTimeLabels, TrainingContext};
 
     #[test]
     fn heterogeneous_labels_create_masks_instead_of_dropping_batch() {
@@ -688,9 +686,9 @@ mod tests {
         );
     }
 
-    fn chain_spec() -> crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
+    fn chain_spec() -> crate::acquisition_context::FoundationInstrumentContextSpec {
         // unknown <- unknown|hcd <- vendor <- series <- model
-        crate::foundation::acquisition_context::FoundationInstrumentContextSpec {
+        crate::acquisition_context::FoundationInstrumentContextSpec {
             component_names: vec![
                 "instrument_model".into(),
                 "series".into(),

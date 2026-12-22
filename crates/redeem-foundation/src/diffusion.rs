@@ -1717,7 +1717,7 @@ impl DiffusionRng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::FoundationSpectrum;
+    use crate::FoundationSpectrum;
     use candle_nn::{VarBuilder, VarMap};
     use redeem_core::mass::{
         peptidoform_neutral_mass, precursor_mass_consistent, precursor_mass_error_da,
@@ -1874,7 +1874,7 @@ mod tests {
             FoundationSpectrum::from_pairs([(120.0, 15.0), (330.0, 25.0), (700.0, 5.0)]),
         ];
         let spectrum_collator =
-            crate::foundation::FoundationSpectrumCollator::new(config.spectrum.clone()).unwrap();
+            crate::FoundationSpectrumCollator::new(config.spectrum.clone()).unwrap();
         let spectrum_batch = spectrum_collator.collate(&spectra, &device).unwrap();
         let peptides = vec![
             Peptidoform::unmodified("PEPTIDEK"),

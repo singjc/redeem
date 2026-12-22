@@ -1,5 +1,5 @@
 use redeem_core::mass::ion_mobility_to_ccs_bruker;
-use redeem_properties::foundation::{
+use redeem_foundation::{
     apply_source_metadata, split_foundation_records, FoundationCcsDerivationMode,
     FoundationDatasetLoader, FoundationMetadataMergePolicy, FoundationSourceMetadata,
     FoundationSplitConfig, FoundationSplitMode, FoundationTableLoaderConfig,
@@ -321,8 +321,8 @@ fn modification_family_split_rejects_numeric_only_open_modifications() {
 
 #[test]
 fn exact_graph_templates_cover_the_real_high_frequency_ptm_sites() {
-    use redeem_properties::foundation::chemistry::{residue_graph, Element};
-    use redeem_properties::foundation::{
+    use redeem_foundation::chemistry::{residue_graph, Element};
+    use redeem_foundation::{
         exact_graph_modification_for, parse_modified_peptide, Modification, ModificationSite,
     };
 
@@ -467,7 +467,7 @@ fn source_metadata_is_optional_and_fill_missing_preserves_row_values() {
 
 #[test]
 fn loads_pan_human_library_packed_annotations_as_observed_fragments() {
-    use redeem_properties::foundation::{FoundationDatasetLoader, FoundationTableLoaderConfig};
+    use redeem_foundation::{FoundationDatasetLoader, FoundationTableLoaderConfig};
     use std::fs;
 
     // Real PHL/DPHL exports may carry a `.csv` suffix while using tabs, and the

@@ -23,7 +23,7 @@ dest=$out/$name
 
 for bin in foundation_export_onnx foundation_fixture_expected; do
   [[ -x $examples/$bin ]] || {
-    echo "missing $examples/$bin: cargo build --release -p redeem-properties --features onnx-export --example $bin" >&2
+    echo "missing $examples/$bin: cargo build --release -p redeem-foundation --features onnx-export --example $bin" >&2
     exit 1
   }
 done

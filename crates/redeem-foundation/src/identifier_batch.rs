@@ -280,7 +280,7 @@ fn validate_batch_v0760(batch: &FoundationPracticalIdentifierBatchRequestV0760) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{
+    use crate::{
         FoundationPracticalIdentifierPeakV0752, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA_V0752,
         FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL_V0751,
     };

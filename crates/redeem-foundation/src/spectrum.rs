@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn training_record_spectrum_uses_only_explicit_product_mz() {
-        use crate::foundation::{
+        use crate::{
             FoundationTrainingRecord, FragmentTarget, Peptidoform, RetentionTimeLabels,
             TrainingContext,
         };
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn training_record_spectrum_prefers_raw_observed_msp_peaks() {
-        use crate::foundation::{
+        use crate::{
             FoundationTrainingRecord, FragmentTarget, ObservedSpectrumPeak, Peptidoform,
             RetentionTimeLabels, TrainingContext,
         };

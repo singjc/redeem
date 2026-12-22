@@ -3,7 +3,7 @@
 //! ReDeeM already consumes several transition-list and spectral-library
 //! dialects.  This module provides the foundation model with a deliberately
 //! small, schema-tolerant loader that groups long-form fragment rows into one
-//! [`FoundationTrainingRecord`](crate::foundation::FoundationTrainingRecord)
+//! [`FoundationTrainingRecord`](crate::FoundationTrainingRecord)
 //! per precursor observation.  Header matching ignores case, spaces,
 //! underscores, and hyphens so OpenSWATH-style and generic TSV/CSV exports can
 //! share the same adapter.
@@ -1706,7 +1706,7 @@ mod tests {
     }
 
     /// Pseudo-mass nodes are the only atoms with atomic-number feature 0.
-    fn pseudo_atom_count(batch: &crate::foundation::FoundationTensorBatch) -> usize {
+    fn pseudo_atom_count(batch: &crate::FoundationTensorBatch) -> usize {
         let features = batch.atom_feature_dim;
         batch
             .atom_mask
@@ -1830,7 +1830,7 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
 
     #[test]
     fn loader_and_featurizer_carry_exact_corpus_ptms_end_to_end() {
-        use crate::foundation::{FoundationConfig, PeptideGraphFeaturizer};
+        use crate::{FoundationConfig, PeptideGraphFeaturizer};
 
         let supported = [
             "AAVVK[UNIMOD:121]FHPIQGHR",
@@ -1897,7 +1897,7 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
 
     #[test]
     fn exact_corpus_ptms_shift_precursor_and_fragment_masses_by_unimod_mass() {
-        use crate::foundation::foundation_fragment_cleavage_geometry;
+        use crate::foundation_fragment_cleavage_geometry;
         use redeem_core::mass::peptidoform_neutral_mass;
 
         let pairs = [
@@ -1936,12 +1936,10 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             &parse_modified_peptide("LGGK[UNIMOD:259]AAR[UNIMOD:267]").unwrap(),
         )
         .unwrap();
-        let b = |g: &[crate::foundation::FoundationFragmentCleavageGeometry], i: usize| {
-            g[i].prefix_mass_da
-        };
+        let b = |g: &[crate::FoundationFragmentCleavageGeometry], i: usize| g[i].prefix_mass_da;
         assert!((b(&heavy, 2) - b(&light, 2)).abs() < 1.0e-9);
         assert!((b(&heavy, 3) - b(&light, 3) - 8.014_199).abs() < 1.0e-4);
-        let y1 = |g: &[crate::foundation::FoundationFragmentCleavageGeometry]| {
+        let y1 = |g: &[crate::FoundationFragmentCleavageGeometry]| {
             g.last().unwrap().suffix_with_water_mass_da
         };
         assert!((y1(&heavy) - y1(&light) - 10.008_269).abs() < 1.0e-4);

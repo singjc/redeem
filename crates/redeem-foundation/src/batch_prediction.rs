@@ -337,7 +337,7 @@ impl BatchPredictionRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{FoundationModelConfig, FoundationPeptideBackbone};
+    use crate::{FoundationModelConfig, FoundationPeptideBackbone};
     use redeem_core::PredictionOutput;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -556,7 +556,7 @@ mod tests {
         let outcome = (|| -> Result<()> {
             let model = tiny_inverse_model();
             let checkpoint = root.join("checkpoint");
-            let metadata = crate::foundation::FoundationCheckpointMetadata::new(
+            let metadata = crate::FoundationCheckpointMetadata::new(
                 model.config().clone(),
                 Default::default(),
                 vec![],

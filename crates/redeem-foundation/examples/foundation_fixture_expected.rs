@@ -4,12 +4,12 @@
 //! `rt_norm`, `ccs_norm`, `ms2` (normalized graph outputs) and `expected.tsv` (denormalized).
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
+use redeem_foundation::{self as rf, FoundationModel, FoundationTrainingRecord};
+use redeem_foundation::{Modification as LocalMod, ModificationSite as LocalSite};
 use redeem_foundation_featurizer::{
     FoundationFeaturizerConfig, Modification, ModificationSite, PeptideGraphFeaturizer,
     Peptidoform, PrecursorContext,
 };
-use redeem_properties::foundation::{self as rf, FoundationModel, FoundationTrainingRecord};
-use redeem_properties::foundation::{Modification as LocalMod, ModificationSite as LocalSite};
 use std::{fmt::Write as _, fs, path::PathBuf};
 
 macro_rules! parse_mod {

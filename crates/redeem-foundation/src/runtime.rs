@@ -874,7 +874,7 @@ impl FoundationModel {
             .collect();
         drop(data);
         if let Some(spec) = &self.config.peptide.instrument_context {
-            crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec, false)?;
+            crate::layers::fold_instrument_context_tensors(&mut tensors, spec, false)?;
         }
         let mut tables = tensors
             .into_iter()
@@ -2864,7 +2864,7 @@ mod tests {
                 config.peptide.max_atoms_per_residue,
                 config.peptide.atom_feature_dim,
             ],
-            crate::foundation::FOUNDATION_V3_FIXTURE_SHAPE
+            crate::FOUNDATION_V3_FIXTURE_SHAPE
         );
     }
 

@@ -112,13 +112,13 @@ impl FoundationTensorTable {
     }
 
     /// Fold factorized structured instrument-context tables into the plain embedding tables the
-    /// graph builders read (see [`crate::foundation::layers::fold_instrument_context_tensors`]).
+    /// graph builders read (see [`crate::layers::fold_instrument_context_tensors`]).
     pub fn with_folded_instrument_context(
         &self,
-        spec: &crate::foundation::acquisition_context::FoundationInstrumentContextSpec,
+        spec: &crate::acquisition_context::FoundationInstrumentContextSpec,
     ) -> candle_core::Result<Self> {
         let mut tensors = self.tensors.clone();
-        crate::foundation::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
+        crate::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
         Ok(Self { tensors })
     }
 
@@ -7676,7 +7676,7 @@ fn add_named_squeeze_axes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use crate::{FoundationModelConfig, FoundationTargetNormalizationConfig};
     use std::collections::HashMap;
 
     fn metadata() -> FoundationCheckpointMetadata {
@@ -7697,7 +7697,7 @@ mod tests {
 
     #[test]
     fn instrument_present_is_masked_where_the_alias_is_unknown() {
-        use crate::foundation::acquisition_context::FoundationInstrumentContextSpec;
+        use crate::acquisition_context::FoundationInstrumentContextSpec;
         let mut metadata = metadata();
         metadata.model.peptide.instrument_vocab_size = 4;
         metadata.model.peptide.instrument_context = Some(FoundationInstrumentContextSpec {

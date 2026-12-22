@@ -222,7 +222,7 @@ pub fn prepare_foundation_forward_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::{FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use crate::{FoundationModelConfig, FoundationTargetNormalizationConfig};
 
     fn metadata() -> FoundationCheckpointMetadata {
         FoundationCheckpointMetadata::new(
@@ -276,7 +276,7 @@ mod tests {
             (&mut metadata.target_normalization.ccs, 458.4, 105.5),
         ] {
             target.strategy =
-                crate::foundation::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
+                crate::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
             target.mean = Some(mean);
             target.standard_deviation = Some(sd);
             target.label_count = 10;

@@ -94,5 +94,5 @@ does not change the visibility of an existing Space, so check that one yourself.
 ```bash
 venv/bin/python -m pip install pytest
 venv/bin/python -m pytest scripts/telemetry/test_foundation_trackio_sync.py
-cargo test -p redeem-properties --lib telemetry
+cargo test -p redeem-foundation --lib telemetry
 ```

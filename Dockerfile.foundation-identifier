@@ -34,13 +34,13 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN test -f crates/redeem-properties/examples/foundation_identify_stream.rs && \
+RUN test -f crates/redeem-foundation/examples/foundation_identify_stream.rs && \
     cargo test --locked \
-      -p redeem-properties \
+      -p redeem-foundation \
       --no-default-features \
       --example foundation_identify_stream && \
     cargo build --release --locked \
-      -p redeem-properties \
+      -p redeem-foundation \
       --no-default-features \
       --example foundation_identify_stream && \
     mkdir -p /opt/redeem/bin && \

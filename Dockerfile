@@ -70,10 +70,10 @@ RUN set -eux; \
     FOUNDATION_EXAMPLES="foundation_identify_stream"; \
     EXAMPLE_ARGS=""; \
     for example_name in ${FOUNDATION_EXAMPLES}; do \
-        test -f "crates/redeem-properties/examples/${example_name}.rs"; \
+        test -f "crates/redeem-foundation/examples/${example_name}.rs"; \
         EXAMPLE_ARGS="${EXAMPLE_ARGS} --example ${example_name}"; \
     done; \
-    cargo build --release --locked -p redeem-properties --features cuda ${EXAMPLE_ARGS}; \
+    cargo build --release --locked -p redeem-foundation --features cuda ${EXAMPLE_ARGS}; \
     mkdir -p /opt/redeem/bin; \
     cp target/release/redeem /opt/redeem/bin/redeem; \
     for example_name in ${FOUNDATION_EXAMPLES}; do \
@@ -129,7 +129,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 WORKDIR /work
 
-COPY crates/redeem-properties/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
+COPY crates/redeem-foundation/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
 
 ENV MAX_JOBS=${PYTHON_BUILD_THREADS}
 ENV CMAKE_BUILD_PARALLEL_LEVEL=${PYTHON_BUILD_THREADS}

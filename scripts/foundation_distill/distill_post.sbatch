@@ -31,7 +31,7 @@ if [ ! -x "$SCORE" ]; then
   S=$D/src_post_$SLURM_JOB_ID; mkdir -p "$S"; tar -xf "$VENDORED" -C "$S"
   module load rust/1.92.0
   export CARGO_HOME=$D/cargo_home_targets CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=$S/target CARGO_INCREMENTAL=0
-  (cd "$S" && cargo build --release --locked -p redeem-properties --example foundation_f2_scorecard) \
+  (cd "$S" && cargo build --release --locked -p redeem-foundation --example foundation_f2_scorecard) \
     > "$O/score_build.log" 2>&1 || { tail -40 "$O/score_build.log"; exit 3; }
   cp "$CARGO_TARGET_DIR/release/examples/foundation_f2_scorecard" "$SCORE.$SLURM_JOB_ID"
   chmod 0755 "$SCORE.$SLURM_JOB_ID"; mv -f "$SCORE.$SLURM_JOB_ID" "$SCORE"

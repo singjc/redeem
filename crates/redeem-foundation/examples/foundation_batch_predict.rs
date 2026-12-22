@@ -2,7 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_core::PredictionModel;
-use redeem_properties::foundation::{batch_prediction::BatchPredictionRequest, FoundationModel};
+use redeem_foundation::{batch_prediction::BatchPredictionRequest, FoundationModel};
 use std::{
     collections::HashMap,
     io::{Read, Write},

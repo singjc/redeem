@@ -1,4 +1,4 @@
-use redeem_properties::foundation::{
+use redeem_foundation::{
     build_foundation_benchmark_manifest, foundation_record_fingerprint, split_foundation_records,
     FoundationBenchmarkManifest, FoundationPartition, FoundationSplitConfig, FoundationSplitMode,
     FoundationTrainingRecord, Modification, ModificationSite, ObservedSpectrumPeak, Peptidoform,
@@ -47,9 +47,9 @@ fn partition_for(manifest: &FoundationBenchmarkManifest, index: usize) -> &'stat
         .unwrap()
         .partition
     {
-        redeem_properties::foundation::FoundationPartition::Train => "train",
-        redeem_properties::foundation::FoundationPartition::Validation => "validation",
-        redeem_properties::foundation::FoundationPartition::Test => "test",
+        redeem_foundation::FoundationPartition::Train => "train",
+        redeem_foundation::FoundationPartition::Validation => "validation",
+        redeem_foundation::FoundationPartition::Test => "test",
     }
 }
 

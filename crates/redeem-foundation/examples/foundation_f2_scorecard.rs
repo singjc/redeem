@@ -56,12 +56,12 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::acquisition_context::{
+use redeem_foundation::acquisition_context::{
     apply_acquisition_context, AcquisitionContextTable, FoundationInstrumentContextSpec,
     InstrumentContextVocabulary,
 };
-use redeem_properties::foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
-use redeem_properties::foundation::{
+use redeem_foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
+use redeem_foundation::{
     blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
     FoundationCorpusConfig, FoundationModel, FoundationPartition,
     FoundationRtHarmonizationTransform, FoundationTrainingRecord, RetentionTimeObjective,
@@ -326,7 +326,7 @@ fn sha256_file(path: &str) -> Result<String> {
 }
 
 struct Loaded {
-    corpus: redeem_properties::foundation::FoundationCorpus,
+    corpus: redeem_foundation::FoundationCorpus,
     benchmark: FoundationBenchmarkManifest,
     transforms: BTreeMap<String, FoundationRtHarmonizationTransform>,
     acquisition: Option<Acquisition>,
@@ -762,7 +762,7 @@ fn write_meta(
             .iter()
             .map(|m| {
                 let site = match m.site {
-                    redeem_properties::foundation::ModificationSite::Residue(k) => {
+                    redeem_foundation::ModificationSite::Residue(k) => {
                         let aa = r
                             .peptidoform
                             .sequence
@@ -771,8 +771,8 @@ fn write_meta(
                             .map_or('?', |&b| b as char);
                         format!("{aa}{}", k + 1)
                     }
-                    redeem_properties::foundation::ModificationSite::NTerm => "Nterm".to_string(),
-                    redeem_properties::foundation::ModificationSite::CTerm => "Cterm".to_string(),
+                    redeem_foundation::ModificationSite::NTerm => "Nterm".to_string(),
+                    redeem_foundation::ModificationSite::CTerm => "Cterm".to_string(),
                 };
                 match m.unimod_id {
                     Some(u) => format!("{site}:UniMod:{u}"),
@@ -887,7 +887,7 @@ fn self_test() {
         inference_ids: Vec::new(),
     };
     let mut base = FoundationTrainingRecord {
-        peptidoform: redeem_properties::foundation::Peptidoform::unmodified("PEPTIDEK"),
+        peptidoform: redeem_foundation::Peptidoform::unmodified("PEPTIDEK"),
         retention_time: Default::default(),
         ccs: None,
         fragments: Vec::new(),

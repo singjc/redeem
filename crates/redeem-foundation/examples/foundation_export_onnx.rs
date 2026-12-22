@@ -9,7 +9,7 @@
 //! aliased to their trained parent inside the graph when the checkpoint carries a fallback table.
 use anyhow::{bail, Context, Result};
 use candle_core::Device;
-use redeem_properties::foundation::FoundationModel;
+use redeem_foundation::FoundationModel;
 use std::{fs, path::PathBuf, time::Instant};
 
 fn main() -> Result<()> {

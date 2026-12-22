@@ -1,6 +1,6 @@
 use candle_core::{DType, Device};
 use candle_nn::{VarBuilder, VarMap};
-use redeem_properties::foundation::{
+use redeem_foundation::{
     foundation_fragment_likelihood_score, FoundationConfig, FoundationSpectrum,
     PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform, PrecursorContextBatch,
 };

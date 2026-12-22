@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use redeem_properties::foundation::{
+use redeem_foundation::{
     FoundationPracticalIdentifierBatchRequestV0760, FoundationPracticalIdentifierCatalogV0752,
     FoundationPracticalIdentifierPeakV0752, FoundationPracticalIdentifierRequestV0752,
     FoundationPracticalIdentifierSearchSpaceV0760, FoundationPracticalIdentifierServiceV0752,

@@ -51,7 +51,7 @@ COPY crates ./crates
 
 RUN cargo build --release --locked --bin redeem --features cuda && \
     cargo build --release --locked \
-      -p redeem-properties \
+      -p redeem-foundation \
       --features cuda \
       --example foundation_identify_stream && \
     mkdir -p /opt/redeem/bin && \

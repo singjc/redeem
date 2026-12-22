@@ -15,14 +15,14 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_core::PredictionOutput;
-use redeem_properties::foundation::batch_prediction::{
+use redeem_foundation::batch_prediction::{
     input_fingerprint, BatchPredictionRequest, BatchPredictionResponse,
 };
-use redeem_properties::foundation::distill::{
+use redeem_foundation::distill::{
     distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
     FoundationDistillConfig,
 };
-use redeem_properties::foundation::FoundationModel;
+use redeem_foundation::FoundationModel;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {

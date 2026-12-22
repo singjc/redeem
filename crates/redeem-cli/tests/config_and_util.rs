@@ -361,7 +361,7 @@ fn foundation_training_config_accepts_bounded_smoke_overrides() {
     assert!(foundation.cross_modal_alignment_weight > 0.0);
     assert_eq!(
         foundation.strategy,
-        redeem_properties::foundation::FoundationTrainingStrategy::ResearchCurriculum
+        redeem_foundation::FoundationTrainingStrategy::ResearchCurriculum
     );
     assert_eq!(foundation.warmup_steps, 500);
     assert_eq!(foundation.min_learning_rate_ratio, 0.10);
@@ -370,7 +370,7 @@ fn foundation_training_config_accepts_bounded_smoke_overrides() {
 
 #[test]
 fn foundation_training_config_legacy_json_defaults_to_joint() {
-    use redeem_properties::foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
+    use redeem_foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
 
     // Missing strategy/schedule fields must keep pre-curriculum runs reproducible.
     let config: FoundationTrainingConfig =
@@ -383,7 +383,7 @@ fn foundation_training_config_legacy_json_defaults_to_joint() {
 
 #[test]
 fn foundation_training_new_default_selects_research_curriculum() {
-    use redeem_properties::foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
+    use redeem_foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
 
     // New Rust defaults intentionally differ from legacy JSON missing-field defaults.
     let config = FoundationTrainingConfig::default();
@@ -495,7 +495,7 @@ fn foundation_training_config_null_block_keeps_default() {
 
 #[test]
 fn foundation_training_config_empty_block_uses_legacy_field_defaults() {
-    use redeem_properties::foundation::FoundationTrainingStrategy;
+    use redeem_foundation::FoundationTrainingStrategy;
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = write_train_config(&dir, Some("{}"));

@@ -3025,7 +3025,7 @@ mod tests {
 
     #[test]
     fn holdout_accessions_remove_whole_sources_and_reject_typos() {
-        use crate::foundation::corpus::FoundationCorpusSourceSpec;
+        use crate::corpus::FoundationCorpusSourceSpec;
         let dir = std::env::temp_dir().join(format!("redeem_holdout_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut sources = Vec::new();

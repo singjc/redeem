@@ -15,7 +15,7 @@
 //! filled from the same table when it knows the run's collision energy.
 //!
 //! The model consumes the components through a factorized embedding
-//! ([`crate::foundation::layers::InstrumentContextEmbedding`]), so contexts that were rare or unseen
+//! ([`crate::layers::InstrumentContextEmbedding`]), so contexts that were rare or unseen
 //! in training still share the series/vendor/analyzer/activation parameters of related contexts.
 
 use std::collections::HashMap;
@@ -160,7 +160,7 @@ impl FoundationInstrumentContextSpec {
     /// Inference ids that never embed a component any instrument table did not train.
     ///
     /// `tables[t][i]` says whether context `i` reached instrument table `t` in training (see
-    /// [`crate::foundation::layers::trained_instrument_contexts`]). Tables train separately (an
+    /// [`crate::layers::trained_instrument_contexts`]). Tables train separately (an
     /// RT-only context trains the encoder's table but not the MS2 specialist's), so coverage is
     /// kept per table: a component value is trained in table `t` when some context trained in
     /// `t` carries it. Context base rows start at zero, so a context whose components are all
@@ -744,7 +744,7 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
         assert_eq!(hit(None, "source:x", None, Some("mystery")), None);
 
         let mut record = FoundationTrainingRecord {
-            peptidoform: crate::foundation::Peptidoform::unmodified("PEPTIDE"),
+            peptidoform: crate::Peptidoform::unmodified("PEPTIDE"),
             retention_time: Default::default(),
             ccs: None,
             fragments: Vec::new(),
@@ -864,7 +864,7 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
 
     #[test]
     fn trained_contexts_are_non_zero_base_rows() {
-        use crate::foundation::layers::trained_instrument_contexts;
+        use crate::layers::trained_instrument_contexts;
         use candle_core::{DType, Device, Tensor};
         let spec = vocab().spec().clone();
         let dev = Device::Cpu;
@@ -941,7 +941,7 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
 
     #[test]
     fn fold_requires_factors_and_is_atomic() {
-        use crate::foundation::layers::fold_instrument_context_tensors;
+        use crate::layers::fold_instrument_context_tensors;
         use candle_core::{Device, Tensor};
         let spec = vocab().spec().clone();
         let dev = Device::Cpu;
@@ -989,9 +989,7 @@ pxd000002/run1\tvendor:thermo|hcd\t\n";
 
     #[test]
     fn factorized_embedding_matches_folded_table() {
-        use crate::foundation::layers::{
-            fold_instrument_context_tensors, InstrumentContextEmbedding,
-        };
+        use crate::layers::{fold_instrument_context_tensors, InstrumentContextEmbedding};
         use candle_core::{DType, Device, Module, Tensor};
         use candle_nn::{VarBuilder, VarMap};
 

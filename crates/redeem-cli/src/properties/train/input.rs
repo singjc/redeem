@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use redeem_properties::foundation::FoundationTrainingConfig;
+use redeem_foundation::FoundationTrainingConfig;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PropertyTrainConfig {

@@ -3155,6 +3155,7 @@ dependencies = [
  "predicates",
  "rand 0.8.8",
  "redeem-classifiers",
+ "redeem-foundation",
  "redeem-nn",
  "redeem-properties",
  "report-builder",
@@ -3170,6 +3171,26 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+]
+
+[[package]]
+name = "redeem-foundation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "candle-core 0.8.4",
+ "candle-nn 0.8.4",
+ "candle-onnx-export",
+ "csv",
+ "env_logger 0.11.11",
+ "log",
+ "rayon",
+ "redeem-core",
+ "redeem-foundation-featurizer",
+ "redeem-nn",
+ "serde",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]
@@ -3203,7 +3224,6 @@ dependencies = [
  "anyhow",
  "candle-core 0.8.4",
  "candle-nn 0.8.4",
- "candle-onnx-export",
  "candle-transformers",
  "csv",
  "env_logger 0.11.11",
@@ -3212,13 +3232,11 @@ dependencies = [
  "once_cell",
  "rayon",
  "redeem-core",
- "redeem-foundation-featurizer",
  "redeem-nn",
  "regex",
  "reqwest",
  "rustyms",
  "serde",
- "serde_json",
  "serde_yaml",
  "zip 2.4.2",
 ]

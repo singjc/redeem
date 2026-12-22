@@ -448,7 +448,7 @@ fn catalog_fingerprint_v0752(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation::foundation_fragment_cleavage_geometry;
+    use crate::foundation_fragment_cleavage_geometry;
     use redeem_core::mass::peptidoform_neutral_mass;
 
     fn synthetic_catalog() -> FoundationPracticalIdentifierCatalogV0752 {
