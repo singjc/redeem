@@ -5,7 +5,7 @@
 //! delegates to implementations of the `models::ClassifierModel` trait and
 //! centralizes preprocessing flags (scaling / score normalization) so the
 //! examples can pass flags through the CLI.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
