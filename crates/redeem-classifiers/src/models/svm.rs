@@ -154,4 +154,3 @@ impl ClassifierModel for SVMClassifier {
         Some(weights)
     }
 }
-

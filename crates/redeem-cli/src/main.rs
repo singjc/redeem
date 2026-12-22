@@ -476,7 +476,9 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 other => unreachable!("clap restricts split-mode values: {other}"),
             };
             let options = PrepareOptions {
-                run_yaml: run_yaml.to_str().context("run_yaml path is not valid UTF-8")?,
+                run_yaml: run_yaml
+                    .to_str()
+                    .context("run_yaml path is not valid UTF-8")?,
                 output: output.to_str().context("output path is not valid UTF-8")?,
                 split_mode,
                 validation_fraction: *prepare_matches
@@ -565,9 +567,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             let result = score_pin(pin_path, &config)?;
             write_score_output(pin_path, &result, output_path)?;
             if !score_matches.get_flag("no_report") {
-                let report_name = format!(
-                    "redeem_score_svm.html"
-                );
+                let report_name = format!("redeem_score_svm.html");
                 write_score_report(&result, &PathBuf::from(report_name))?;
             }
             eprintln!(
@@ -579,4 +579,3 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
         _ => unreachable!(),
     }
 }
-

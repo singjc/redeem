@@ -11,13 +11,22 @@ pub struct ModelConfig {
 
 impl Default for ModelConfig {
     fn default() -> Self {
-        Self { c_pos: 1.0, c_neg: 1.0, tol: 1e-4, max_epochs: 200 }
+        Self {
+            c_pos: 1.0,
+            c_neg: 1.0,
+            tol: 1e-4,
+            max_epochs: 200,
+        }
     }
 }
 
 impl FromStr for ModelConfig {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.eq_ignore_ascii_case("svm") { Ok(Self::default()) } else { Err(format!("unknown model: {value}")) }
+        if value.eq_ignore_ascii_case("svm") {
+            Ok(Self::default())
+        } else {
+            Err(format!("unknown model: {value}"))
+        }
     }
 }

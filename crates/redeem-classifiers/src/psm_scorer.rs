@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use rand::rngs::StdRng;
-use rand::SeedableRng;
 use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use rayon::prelude::*;
 
 use crate::data_handling::{Experiment, PsmMetadata, RankGrouping};
@@ -305,8 +305,9 @@ impl SemiSupervisedLearner {
                     return local_assignments;
                 }
 
-                    let mut fold_rng = StdRng::seed_from_u64(self.seed.wrapping_add(fold_idx as u64));
-                    let mut selected_train_indices = Self::sample_training_indices(labels, &train_indices, class_pct, &mut fold_rng);
+                let mut fold_rng = StdRng::seed_from_u64(self.seed.wrapping_add(fold_idx as u64));
+                let mut selected_train_indices =
+                    Self::sample_training_indices(labels, &train_indices, class_pct, &mut fold_rng);
                 if selected_train_indices.is_empty() {
                     log::warn!(
                         "Fold {} has no training samples after sampling; skipping.",
@@ -342,7 +343,12 @@ impl SemiSupervisedLearner {
                 let test_exp = experiment.filter(&test_mask);
                 let train_scores = fold_model.predict_proba(&train_exp.x);
                 let fold_scores = fold_model.predict_proba(&test_exp.x);
-                let fold_scores = calibrate_fold_scores(&train_scores, &train_exp.y, &fold_scores, self.train_fdr);
+                let fold_scores = calibrate_fold_scores(
+                    &train_scores,
+                    &train_exp.y,
+                    &fold_scores,
+                    self.train_fdr,
+                );
                 for (local_idx, &global_idx) in test_indices.iter().enumerate() {
                     local_assignments.push((global_idx, fold_scores[local_idx]));
                 }
@@ -552,7 +558,8 @@ impl SemiSupervisedLearner {
         }
 
         let candidates: Vec<usize> = (0..n_samples).collect();
-        let mut selected = Self::sample_training_indices(labels, &candidates, self.class_pct, &mut self.rng);
+        let mut selected =
+            Self::sample_training_indices(labels, &candidates, self.class_pct, &mut self.rng);
         if selected.is_empty() {
             return None;
         }
@@ -596,16 +603,43 @@ fn update_labels_from_scores(
     Ok(new_labels)
 }
 
-fn calibrate_fold_scores(train_scores: &[f32], labels: &Array1<i32>, test_scores: &[f32], train_fdr: f32) -> Vec<f32> {
+fn calibrate_fold_scores(
+    train_scores: &[f32],
+    labels: &Array1<i32>,
+    test_scores: &[f32],
+    train_fdr: f32,
+) -> Vec<f32> {
     let targets = Array1::from_vec(labels.iter().map(|&label| label == 1).collect());
     let scores = Array1::from_vec(train_scores.to_vec());
     let threshold = tdc(&scores, &targets, true)
         .ok()
-        .and_then(|q| train_scores.iter().zip(q.iter()).filter(|(_, q)| **q <= train_fdr).map(|(score, _)| *score).max_by(f32::total_cmp))
-        .unwrap_or_else(|| train_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    let mut decoys: Vec<f32> = train_scores.iter().zip(labels.iter()).filter_map(|(score, label)| (*label == -1).then_some(*score)).collect();
+        .and_then(|q| {
+            train_scores
+                .iter()
+                .zip(q.iter())
+                .filter(|(_, q)| **q <= train_fdr)
+                .map(|(score, _)| *score)
+                .max_by(f32::total_cmp)
+        })
+        .unwrap_or_else(|| {
+            train_scores
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max)
+        });
+    let mut decoys: Vec<f32> = train_scores
+        .iter()
+        .zip(labels.iter())
+        .filter_map(|(score, label)| (*label == -1).then_some(*score))
+        .collect();
     decoys.sort_by(f32::total_cmp);
-    let decoy_median = decoys.get(decoys.len() / 2).copied().unwrap_or(threshold - 1.0);
+    let decoy_median = decoys
+        .get(decoys.len() / 2)
+        .copied()
+        .unwrap_or(threshold - 1.0);
     let scale = (threshold - decoy_median).abs().max(f32::EPSILON);
-    test_scores.iter().map(|score| (score - threshold) / scale).collect()
+    test_scores
+        .iter()
+        .map(|score| (score - threshold) / scale)
+        .collect()
 }

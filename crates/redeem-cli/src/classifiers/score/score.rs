@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use redeem_classifiers::config::ModelConfig;
 use redeem_classifiers::data_handling::{PsmMetadata, RankGrouping};
-use redeem_io::pin::read_pin_tsv;
 use redeem_classifiers::math::Array1;
 use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
 use redeem_classifiers::stats::tdc;
+use redeem_io::pin::read_pin_tsv;
 
 /// Parameters for running the semi-supervised scorer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,8 +79,17 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
     let pin_data = read_pin_tsv(pin_path)?;
     let targets = Array1::from_vec(pin_data.labels.iter().map(|&v| v == 1).collect());
     let labels = Array1::from_vec(pin_data.labels.clone());
-    let metadata = PsmMetadata { spec_id: pin_data.spec_ids, file_id: pin_data.file_ids, feature_names: pin_data.feature_names, scan_nr: Some(pin_data.scan_nrs), exp_mass: Some(pin_data.exp_masses) };
-    let x = redeem_classifiers::math::Array2::from_shape_vec((labels.len(), pin_data.n_features), pin_data.features)?;
+    let metadata = PsmMetadata {
+        spec_id: pin_data.spec_ids,
+        file_id: pin_data.file_ids,
+        feature_names: pin_data.feature_names,
+        scan_nr: Some(pin_data.scan_nrs),
+        exp_mass: Some(pin_data.exp_masses),
+    };
+    let x = redeem_classifiers::math::Array2::from_shape_vec(
+        (labels.len(), pin_data.n_features),
+        pin_data.features,
+    )?;
     let mut learner = SemiSupervisedLearner::new(
         config.model.clone(),
         config.train_fdr,
