@@ -34,15 +34,15 @@ jobs:
         run: maturin develop --release --features pretrained
 
       - name: Install Sphinx dependencies
-        working-directory: redeem-properties-py/docs
+        working-directory: crates/redeem-properties-py/docs
         run: pip install -r requirements.txt
 
       - name: Build Sphinx documentation
-        working-directory: redeem-properties-py/docs
+        working-directory: crates/redeem-properties-py/docs
         run: make html
 
       - name: Upload documentation artifact
         uses: actions/upload-artifact@v4
         with:
           name: sphinx-docs
-          path: redeem-properties-py/docs/build/html/
+          path: crates/redeem-properties-py/docs/build/html/

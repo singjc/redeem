@@ -32,7 +32,7 @@ mkdir -p "$dest"
 
 "$examples/foundation_export_onnx" "$ckpt" "$dest"
 "$examples/foundation_fixture_expected" "$ckpt" \
-  "$repo/redeem-foundation-featurizer/fixtures/cases.tsv" "$dest/expected" >/dev/null
+  "$repo/crates/redeem-foundation-featurizer/fixtures/cases.tsv" "$dest/expected" >/dev/null
 # Stress cases (160 random peptides, lengths 2..max) stay outside the asset.
 stress=$(mktemp -d)
 trap 'rm -rf "$stress"' EXIT

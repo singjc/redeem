@@ -1,11 +1,5 @@
 [workspace]
-members = [
-    "redeem-classifiers",
-    "redeem-foundation-featurizer",
-    "redeem-cli",
-    "redeem-properties",
-    "redeem-properties-py",
-]
+members = ["crates/*"]
 
 resolver = "2"
 
