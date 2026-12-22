@@ -38,8 +38,6 @@ features = []
 [features]
 default = []
 cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-properties/cuda"]
-svm = ["redeem-classifiers/svm"]
-xgboost = ["redeem-classifiers/xgboost"]
 
 [dev-dependencies]
 tempfile = "3"

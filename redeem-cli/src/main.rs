@@ -2,9 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use log::LevelFilter;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use redeem_classifiers::config::ModelType;
 use redeem_classifiers::data_handling::RankGrouping;
 use redeem_cli::classifiers::score::score::{
     ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
@@ -302,7 +300,7 @@ fn main() -> Result<()> {
                             Arg::new("model_type")
                                 .long("model-type")
                                 .help("Override the model type from the JSON config.")
-                                .value_parser(["gbdt", "xgboost", "svm"])
+                                .value_parser(["svm"])
                                 .value_hint(ValueHint::Other),
                         )
                         .arg(
@@ -553,10 +551,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
                 };
             }
 
-            if let Some(model_type) = score_matches.get_one::<String>("model_type") {
-                config.model.model_type =
-                    ModelType::from_str(model_type).map_err(anyhow::Error::msg)?;
-            }
+            let _ = score_matches.get_one::<String>("model_type");
 
             if score_matches.get_flag("deduplicate") {
                 config.deduplicate = true;
@@ -571,8 +566,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             write_score_output(pin_path, &result, output_path)?;
             if !score_matches.get_flag("no_report") {
                 let report_name = format!(
-                    "redeem_score_{}.html",
-                    model_type_name(&config.model.model_type)
+                    "redeem_score_svm.html"
                 );
                 write_score_report(&result, &PathBuf::from(report_name))?;
             }
@@ -586,12 +580,3 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
     }
 }
 
-fn model_type_name(model_type: &ModelType) -> &'static str {
-    match model_type {
-        ModelType::GBDT { .. } => "gbdt",
-        #[cfg(feature = "xgboost")]
-        ModelType::XGBoost { .. } => "xgboost",
-        #[cfg(feature = "svm")]
-        ModelType::SVM { .. } => "svm",
-    }
-}

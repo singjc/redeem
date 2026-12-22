@@ -7,9 +7,9 @@
 //! examples can pass flags through the CLI.
 use std::collections::HashMap;
 
-use rand::rngs::ThreadRng;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use rand::seq::SliceRandom;
-use rand::thread_rng;
 use rayon::prelude::*;
 
 use crate::data_handling::{Experiment, PsmMetadata, RankGrouping};
@@ -17,7 +17,7 @@ use crate::math::{Array1, Array2};
 use crate::preprocessing;
 use crate::stats::tdc;
 
-use crate::config::{ModelConfig, ModelType};
+use crate::config::ModelConfig;
 use crate::models::classifier_trait::ClassifierModel;
 use crate::models::factory;
 
@@ -39,6 +39,8 @@ pub struct SemiSupervisedLearner {
     normalize_scores: bool,
     last_feature_weights: Option<Vec<f32>>,
     rank_grouping: RankGrouping,
+    rng: StdRng,
+    seed: u64,
 }
 
 impl SemiSupervisedLearner {
@@ -55,9 +57,9 @@ impl SemiSupervisedLearner {
     /// # Returns
     ///
     /// A new SemiSupervisedLearner
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        model_type: ModelType,
-        learning_rate: f32,
+        model: ModelConfig,
         train_fdr: f32,
         xeval_num_iter: usize,
         max_iterations: usize,
@@ -65,17 +67,12 @@ impl SemiSupervisedLearner {
         scale_features: bool,
         normalize_scores: bool,
         rank_grouping: RankGrouping,
+        seed: u64,
     ) -> Self {
-        // Centralize construction to the models factory which returns a
-        // `Box<dyn ClassifierModel>`.
-        let cfg = ModelConfig {
-            learning_rate,
-            model_type,
-        };
-        let model: Box<dyn ClassifierModel> = factory::build_model(cfg);
+        let model = factory::build_model(model);
 
         SemiSupervisedLearner {
-            model,
+            model: Box::new(model),
             train_fdr,
             xeval_num_iter,
             max_iterations,
@@ -84,6 +81,8 @@ impl SemiSupervisedLearner {
             normalize_scores,
             last_feature_weights: None,
             rank_grouping,
+            rng: StdRng::seed_from_u64(seed),
+            seed,
         }
     }
 
@@ -95,20 +94,21 @@ impl SemiSupervisedLearner {
     ///
     /// * `experiment` - The experiment to use
     /// * `eval_fdr` - The FDR threshold to use for evaluation
+    #[allow(clippy::type_complexity)]
     pub fn init_best_feature(
         &mut self,
         experiment: &Experiment,
         eval_fdr: f32,
-    ) -> (usize, usize, Array1<i32>, bool, Array1<f32>) {
+    ) -> anyhow::Result<(usize, usize, Array1<i32>, bool, Array1<f32>)> {
         // Helper function to count targets by feature
-        let targets_count_by_feature = |desc: bool| -> Vec<usize> {
+        let targets_count_by_feature = |desc: bool| -> anyhow::Result<Vec<usize>> {
             (0..experiment.x.ncols())
                 .map(|col| {
                     let scores = experiment.x.column(col).to_owned();
-                    let labels = experiment.update_labels(&scores, eval_fdr, desc);
-                    labels.iter().filter(|&&x| x == 1).count()
+                    let labels = experiment.update_labels(&scores, eval_fdr, desc)?;
+                    Ok(labels.iter().filter(|&&x| x == 1).count())
                 })
-                .collect()
+                .collect::<anyhow::Result<Vec<_>>>()
         };
 
         // Find the best feature
@@ -118,20 +118,20 @@ impl SemiSupervisedLearner {
         let mut best_desc = false;
 
         for desc in &[true, false] {
-            let num_passing = targets_count_by_feature(*desc);
+            let num_passing = targets_count_by_feature(*desc)?;
             let feat_idx = num_passing
                 .iter()
                 .enumerate()
                 .max_by_key(|&(_, count)| count)
                 .map(|(idx, _)| idx)
-                .unwrap();
+                .ok_or_else(|| anyhow::anyhow!("experiment has no features"))?;
             let num_passing = num_passing[feat_idx];
 
             if num_passing > best_positives {
                 best_positives = num_passing;
                 best_feat = feat_idx;
                 let scores = experiment.x.column(feat_idx).to_owned();
-                new_labels = experiment.update_labels(&scores, eval_fdr, *desc);
+                new_labels = experiment.update_labels(&scores, eval_fdr, *desc)?;
                 best_desc = *desc;
             }
         }
@@ -143,22 +143,21 @@ impl SemiSupervisedLearner {
         );
 
         if best_positives == 0 {
-            panic!("No PSMs found below the 'eval_fdr' {}", eval_fdr);
+            anyhow::bail!("no PSMs pass the initial FDR threshold {eval_fdr}");
         }
 
         let best_feature_scores = experiment.x.column(best_feat).to_owned();
 
-        (
+        Ok((
             best_feat,
             best_positives,
             new_labels,
             best_desc,
             best_feature_scores,
-        )
+        ))
     }
 
     /// Remove unlabeled PSMs
-    ///
     /// This function removes PSMs with a label of 0 from the experiment. These PSMs are not used for training.
     ///
     /// # Arguments
@@ -190,7 +189,7 @@ impl SemiSupervisedLearner {
     }
 
     fn build_spectrum_folds(
-        &self,
+        &mut self,
         experiment: &Experiment,
         requested_folds: usize,
     ) -> Vec<Vec<usize>> {
@@ -214,7 +213,7 @@ impl SemiSupervisedLearner {
         }
 
         let mut grouped: Vec<Vec<usize>> = spectra.into_values().collect();
-        grouped.shuffle(&mut thread_rng());
+        grouped.shuffle(&mut self.rng);
 
         let mut folds = vec![Vec::new(); n_folds];
         for (idx, group) in grouped.into_iter().enumerate() {
@@ -227,6 +226,7 @@ impl SemiSupervisedLearner {
         labels: &Array1<i32>,
         candidates: &[usize],
         class_pct: Option<(f64, f64)>,
+        rng: &mut StdRng,
     ) -> Vec<usize> {
         let Some((target_pct, decoy_pct)) = class_pct else {
             return candidates.to_vec();
@@ -242,9 +242,8 @@ impl SemiSupervisedLearner {
             }
         }
 
-        let mut rng = thread_rng();
-        let mut sampled_targets = Self::sample_class_subset(&target_indices, target_pct, &mut rng);
-        let mut sampled_decoys = Self::sample_class_subset(&decoy_indices, decoy_pct, &mut rng);
+        let mut sampled_targets = Self::sample_class_subset(&target_indices, target_pct, rng);
+        let mut sampled_decoys = Self::sample_class_subset(&decoy_indices, decoy_pct, rng);
 
         if sampled_targets.is_empty() || sampled_decoys.is_empty() {
             log::warn!(
@@ -257,7 +256,7 @@ impl SemiSupervisedLearner {
         sampled_targets
     }
 
-    fn sample_class_subset(indices: &[usize], pct: f64, rng: &mut ThreadRng) -> Vec<usize> {
+    fn sample_class_subset(indices: &[usize], pct: f64, rng: &mut StdRng) -> Vec<usize> {
         if indices.is_empty() || pct >= 0.999 {
             return indices.to_vec();
         }
@@ -306,8 +305,8 @@ impl SemiSupervisedLearner {
                     return local_assignments;
                 }
 
-                let mut selected_train_indices =
-                    Self::sample_training_indices(labels, &train_indices, class_pct);
+                    let mut fold_rng = StdRng::seed_from_u64(self.seed.wrapping_add(fold_idx as u64));
+                    let mut selected_train_indices = Self::sample_training_indices(labels, &train_indices, class_pct, &mut fold_rng);
                 if selected_train_indices.is_empty() {
                     log::warn!(
                         "Fold {} has no training samples after sampling; skipping.",
@@ -341,7 +340,9 @@ impl SemiSupervisedLearner {
                 fold_model.fit(&train_exp.x, train_exp.y.as_slice(), None, None);
 
                 let test_exp = experiment.filter(&test_mask);
+                let train_scores = fold_model.predict_proba(&train_exp.x);
                 let fold_scores = fold_model.predict_proba(&test_exp.x);
+                let fold_scores = calibrate_fold_scores(&train_scores, &train_exp.y, &fold_scores, self.train_fdr);
                 for (local_idx, &global_idx) in test_indices.iter().enumerate() {
                     local_assignments.push((global_idx, fold_scores[local_idx]));
                 }
@@ -409,7 +410,7 @@ impl SemiSupervisedLearner {
 
         // Get initial best feature to seed labels/scores.
         let (_, _, mut labels, _best_desc, mut current_scores) =
-            self.init_best_feature(&experiment, self.train_fdr);
+            self.init_best_feature(&experiment, self.train_fdr)?;
 
         let target_mask = experiment.y.mapv(|&v| v == 1);
         let folds = self.build_spectrum_folds(&experiment, self.xeval_num_iter.max(2));
@@ -439,7 +440,7 @@ impl SemiSupervisedLearner {
                 self.score_with_cross_validation(&experiment, &folds, &labels, &current_scores);
 
             let updated_labels =
-                update_labels_from_scores(&fold_scores, &target_mask, self.train_fdr, true);
+                update_labels_from_scores(&fold_scores, &target_mask, self.train_fdr, true)?;
 
             let changed = updated_labels
                 .iter()
@@ -551,7 +552,7 @@ impl SemiSupervisedLearner {
         }
 
         let candidates: Vec<usize> = (0..n_samples).collect();
-        let mut selected = Self::sample_training_indices(labels, &candidates, self.class_pct);
+        let mut selected = Self::sample_training_indices(labels, &candidates, self.class_pct, &mut self.rng);
         if selected.is_empty() {
             return None;
         }
@@ -580,8 +581,8 @@ fn update_labels_from_scores(
     targets: &Array1<bool>,
     eval_fdr: f32,
     desc: bool,
-) -> Array1<i32> {
-    let qvals = tdc(scores, targets, desc);
+) -> anyhow::Result<Array1<i32>> {
+    let qvals = tdc(scores, targets, desc)?;
     let unlabeled = (&qvals.mapv(|&v| v > eval_fdr)) & targets;
 
     let mut new_labels = Array1::ones(qvals.len());
@@ -592,173 +593,19 @@ fn update_labels_from_scores(
             new_labels[i] = 0;
         }
     }
-    new_labels
+    Ok(new_labels)
 }
 
-#[cfg(test)]
-mod tests {
-    use csv::ReaderBuilder;
-    use std::error::Error;
-    use std::fs::File;
-    use std::io::Write;
-
-    use super::SemiSupervisedLearner;
-    use crate::config::ModelType;
-    use crate::data_handling::RankGrouping;
-    use crate::math::{Array1, Array2};
-
-    #[allow(dead_code)]
-    fn read_features_tsv(path: &str) -> Result<Array2<f32>, Box<dyn Error>> {
-        let mut reader = ReaderBuilder::new()
-            .has_headers(false)
-            .delimiter(b',')
-            .from_path(path)?;
-
-        let mut data = Vec::new();
-
-        for result in reader.records() {
-            let record = result?;
-            let row: Vec<f32> = record
-                .iter()
-                .map(|field| field.parse::<f32>())
-                .collect::<Result<_, _>>()?;
-            data.push(row);
-        }
-
-        let n_samples = data.len();
-        let n_features = data[0].len();
-
-        Array2::from_shape_vec(
-            (n_samples, n_features),
-            data.into_iter().flatten().collect(),
-        )
-        .map_err(|e| e.into())
-    }
-
-    #[allow(dead_code)]
-    fn read_labels_tsv(path: &str) -> Result<Array1<i32>, Box<dyn Error>> {
-        let mut reader = ReaderBuilder::new()
-            .has_headers(false)
-            .delimiter(b'\t')
-            .from_path(path)?;
-
-        let labels: Vec<i32> = reader
-            .records()
-            .map(|r| {
-                let record = r?;
-                let value = record.get(0).ok_or_else(|| "Empty row".to_string())?;
-                value.parse::<i32>().map_err(|e| e.into())
-            })
-            .collect::<Result<_, Box<dyn Error>>>()?;
-
-        Ok(Array1::from_vec(labels))
-    }
-
-    #[allow(dead_code)]
-    fn save_predictions_to_csv(
-        predictions: &Array1<f32>,
-        file_path: &str,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut file = File::create(file_path)?;
-
-        for &pred in predictions.iter() {
-            writeln!(file, "{}", pred)?;
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(feature = "xgboost")]
-    #[ignore]
-    fn test_xgb_semi_supervised_learner() {
-        // Load the test data from the TSV files
-        let x = read_features_tsv("/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/sage_scores_for_testing.csv").unwrap();
-        let y = read_labels_tsv("/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/sage_labels_for_testing.csv").unwrap();
-
-        println!("Loaded features shape: {:?}", x.shape());
-        println!("Loaded labels shape: {:?}", y.shape());
-
-        // Create and train your SemiSupervisedLearner
-        let xgb_params = ModelType::XGBoost {
-            max_depth: 8,
-            num_boost_round: 100,
-            early_stopping_rounds: 10,
-            verbose_eval: false,
-        };
-        let mut learner = SemiSupervisedLearner::new(
-            xgb_params,
-            0.001,
-            1.0,
-            2,
-            10,
-            Some((0.2, 0.5)),
-            false,
-            false,
-            RankGrouping::SpecId,
-        );
-        let metadata = crate::data_handling::PsmMetadata {
-            file_id: vec![0usize; x.nrows()],
-            spec_id: vec!["spec".to_string(); x.nrows()],
-            feature_names: (0..x.ncols()).map(|i| format!("f{}", i)).collect(),
-            scan_nr: None,
-            exp_mass: None,
-        };
-
-        let (predictions, _ranks) = learner.fit(x, y.clone(), metadata).unwrap();
-
-        println!("Labels: {:?}", y);
-
-        // Evaluate the predictions
-        println!("Predictions: {:?}", predictions);
-        // save_predictions_to_csv(&predictions, "/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/predictions.csv").unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "svm")]
-    #[ignore]
-    fn test_svm_semi_supervised_learner() {
-        // Load the test data from the TSV files
-        let x = read_features_tsv("/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/sage_scores_for_testing.csv").unwrap();
-        let y = read_labels_tsv("/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/sage_labels_for_testing.csv").unwrap();
-
-        println!("Loaded features shape: {:?}", x.shape());
-        println!("Loaded labels shape: {:?}", y.shape());
-
-        // Create and train your SemiSupervisedLearner
-        let params = ModelType::SVM {
-            eps: 0.1,
-            c: (1.0, 1.0),
-            kernel: "linear".to_string(),
-            gaussian_kernel_eps: 0.1,
-            polynomial_kernel_constant: 1.0,
-            polynomial_kernel_degree: 3.0,
-        };
-        let mut learner = SemiSupervisedLearner::new(
-            params,
-            0.001,
-            1.0,
-            1000,
-            10,
-            Some((0.2, 0.5)),
-            false,
-            false,
-            RankGrouping::SpecId,
-        );
-        let metadata = crate::data_handling::PsmMetadata {
-            file_id: vec![0usize; x.nrows()],
-            spec_id: vec!["spec".to_string(); x.nrows()],
-            feature_names: (0..x.ncols()).map(|i| format!("f{}", i)).collect(),
-            scan_nr: None,
-            exp_mass: None,
-        };
-
-        let (predictions, _ranks) = learner.fit(x, y.clone(), metadata).unwrap();
-
-        println!("Labels: {:?}", y);
-
-        // Evaluate the predictions
-        println!("Predictions: {:?}", predictions);
-        // save_predictions_to_csv(&predictions, "/home/singjc/Documents/github/sage_bruker/20241115_single_file_redeem/predictions.csv").unwrap();
-    }
+fn calibrate_fold_scores(train_scores: &[f32], labels: &Array1<i32>, test_scores: &[f32], train_fdr: f32) -> Vec<f32> {
+    let targets = Array1::from_vec(labels.iter().map(|&label| label == 1).collect());
+    let scores = Array1::from_vec(train_scores.to_vec());
+    let threshold = tdc(&scores, &targets, true)
+        .ok()
+        .and_then(|q| train_scores.iter().zip(q.iter()).filter(|(_, q)| **q <= train_fdr).map(|(score, _)| *score).max_by(f32::total_cmp))
+        .unwrap_or_else(|| train_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let mut decoys: Vec<f32> = train_scores.iter().zip(labels.iter()).filter_map(|(score, label)| (*label == -1).then_some(*score)).collect();
+    decoys.sort_by(f32::total_cmp);
+    let decoy_median = decoys.get(decoys.len() / 2).copied().unwrap_or(threshold - 1.0);
+    let scale = (threshold - decoy_median).abs().max(f32::EPSILON);
+    test_scores.iter().map(|score| (score - threshold) / scale).collect()
 }

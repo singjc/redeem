@@ -20,8 +20,9 @@ use redeem_classifiers::stats::tdc;
 pub struct ScoreConfig {
     pub model: ModelConfig,
     pub train_fdr: f32,
-    pub xeval_num_iter: usize,
+    pub folds: usize,
     pub max_iterations: usize,
+    pub seed: u64,
     pub class_pct: Option<(f64, f64)>,
     pub scale_features: bool,
     pub normalize_scores: bool,
@@ -34,8 +35,9 @@ impl Default for ScoreConfig {
         Self {
             model: ModelConfig::default(),
             train_fdr: 0.01,
-            xeval_num_iter: 5,
+            folds: 5,
             max_iterations: 10,
+            seed: 0,
             class_pct: None,
             scale_features: false,
             normalize_scores: false,
@@ -78,15 +80,15 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
     let targets = pin_data.y.mapv(|&v| v == 1);
     let labels = pin_data.y.clone();
     let mut learner = SemiSupervisedLearner::new(
-        config.model.model_type.clone(),
-        config.model.learning_rate,
+        config.model.clone(),
         config.train_fdr,
-        config.xeval_num_iter,
+        config.folds,
         config.max_iterations,
         config.class_pct,
         config.scale_features,
         config.normalize_scores,
         config.rank_grouping,
+        config.seed,
     );
 
     let (predictions, ranks) = learner.fit(pin_data.x, pin_data.y, pin_data.metadata.clone())?;
@@ -111,7 +113,7 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
 
     Ok(ScoreResult {
         predictions,
-        qvalues,
+        qvalues: qvalues?,
         ranks,
         metadata,
         default_direction,
