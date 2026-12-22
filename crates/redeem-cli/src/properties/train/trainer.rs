@@ -8,7 +8,7 @@ use redeem_properties::models::{
 };
 use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
 use redeem_properties::utils::peptdeep_utils::load_modifications;
-use redeem_properties::utils::utils::get_device;
+use redeem_nn::device::get_device;
 use report_builder::{Report, ReportSection, plots::plot_scatter};
 
 use crate::properties::load_data;

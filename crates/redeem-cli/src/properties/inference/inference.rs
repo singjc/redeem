@@ -12,7 +12,7 @@ use redeem_properties::models::rt_cnn_transformer_model::RTCNNTFModel;
 use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
 use redeem_properties::utils::peptdeep_utils::load_modifications;
 use redeem_properties::utils::stats::Metrics;
-use redeem_properties::utils::utils::get_device;
+use redeem_nn::device::get_device;
 use report_builder::{Report, ReportSection, plots::plot_scatter};
 
 use crate::properties::inference::input::PropertyInferenceConfig;

@@ -18,7 +18,6 @@ use super::normalization::{
     FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
     FoundationTargetNormalizationConfig,
 };
-use super::optimizer::{FoundationAdamW, FoundationAdamWConfig};
 use super::runtime::{
     prediction_record, FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
     FoundationPeptideBackbone, FoundationSpecialistConfig,
@@ -26,6 +25,7 @@ use super::runtime::{
 use anyhow::{ensure, Context, Result};
 use candle_core::Device;
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
+use redeem_nn::optim::{AdamW, AdamWConfig};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -296,12 +296,12 @@ pub fn distill_from_records(
             },
         },
     )?;
-    let mut optimizer = FoundationAdamW::new(
+    let mut optimizer = AdamW::new(
         student.varmap(),
-        FoundationAdamWConfig {
+        AdamWConfig {
             learning_rate: config.learning_rate,
             weight_decay: config.weight_decay,
-            ..FoundationAdamWConfig::default()
+            ..AdamWConfig::default()
         },
     )?;
     // Supervised distillation only: self-supervised reconstruction terms off.

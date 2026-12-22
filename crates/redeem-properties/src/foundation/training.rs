@@ -32,7 +32,6 @@ use super::normalization::{
     FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
     FoundationTargetNormalizationConfig,
 };
-use super::optimizer::{FoundationAdamW, FoundationAdamWConfig};
 use super::runtime::{
     FoundationCheckpointMetadata, FoundationInverseDecodeConfig, FoundationModel,
     FoundationModelConfig,
@@ -43,6 +42,7 @@ use super::telemetry::{
 };
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
+use redeem_nn::optim::{AdamW, AdamWConfig};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -915,25 +915,24 @@ pub fn train_foundation_model(
             corruption: training.corruption.instrument_only(),
         },
     )?;
-    let optimizer_config = FoundationAdamWConfig {
+    let optimizer_config = AdamWConfig {
         learning_rate: training.learning_rate,
-        ..FoundationAdamWConfig::default()
+        ..AdamWConfig::default()
     };
     let mut joint_optimizer = match training.strategy {
-        FoundationTrainingStrategy::Joint => {
-            Some(FoundationAdamW::new(model.varmap(), optimizer_config)?)
-        }
+        FoundationTrainingStrategy::Joint => Some(AdamW::new(model.varmap(), optimizer_config)?),
         FoundationTrainingStrategy::ResearchCurriculum => None,
     };
-    let mut peptide_optimizer =
-        match training.strategy {
-            FoundationTrainingStrategy::ResearchCurriculum => Some(
-                FoundationAdamW::new_for_prefixes(model.varmap(), optimizer_config, &["peptide."])?,
-            ),
-            FoundationTrainingStrategy::Joint => None,
-        };
+    let mut peptide_optimizer = match training.strategy {
+        FoundationTrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
+            model.varmap(),
+            optimizer_config,
+            &["peptide."],
+        )?),
+        FoundationTrainingStrategy::Joint => None,
+    };
     let mut inverse_optimizer = match training.strategy {
-        FoundationTrainingStrategy::ResearchCurriculum => Some(FoundationAdamW::new_for_prefixes(
+        FoundationTrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
             model.varmap(),
             optimizer_config,
             &["inverse.", "alignment."],
@@ -1383,7 +1382,7 @@ fn run_epoch_joint(
     indices: &[usize],
     collator: &FoundationCollator,
     config: &FoundationTrainingConfig,
-    mut optimizer: Option<&mut FoundationAdamW>,
+    mut optimizer: Option<&mut AdamW>,
     max_batches: Option<usize>,
     seed: u64,
     global_update: &mut usize,
@@ -1563,8 +1562,8 @@ fn run_epoch_research_curriculum(
     property_collator: &FoundationCollator,
     config: &FoundationTrainingConfig,
     mobility_consensus: Option<&MobilityConsensusSupervision>,
-    peptide_optimizer: &mut FoundationAdamW,
-    inverse_optimizer: &mut FoundationAdamW,
+    peptide_optimizer: &mut AdamW,
+    inverse_optimizer: &mut AdamW,
     max_batches: Option<usize>,
     seed: u64,
     global_update: &mut usize,
@@ -1673,7 +1672,7 @@ fn run_epoch_research_curriculum(
                 .is_some_and(|every| batch_index % every == 0)
                 && loss.terms.len() > 1
             {
-                let opt: &FoundationAdamW = match stage {
+                let opt: &AdamW = match stage {
                     FoundationCurriculumStage::Inverse => inverse_optimizer,
                     _ => peptide_optimizer,
                 };
@@ -1735,7 +1734,7 @@ fn run_epoch_research_curriculum(
 /// optimizer state are not changed. The norms are over the stage optimizer's variables,
 /// before clipping. The cosine is with the gradient of the stage total.
 fn probe_term_gradients(
-    optimizer: &FoundationAdamW,
+    optimizer: &AdamW,
     loss: &BatchLoss,
     stage_index: usize,
     cycle: usize,
@@ -3328,12 +3327,8 @@ mod tests {
         );
 
         // Gradients are linear: sum of per-term gradients equals the total gradient.
-        let opt = FoundationAdamW::new_for_prefixes(
-            model.varmap(),
-            FoundationAdamWConfig::default(),
-            &["peptide."],
-        )
-        .unwrap();
+        let opt =
+            AdamW::new_for_prefixes(model.varmap(), AdamWConfig::default(), &["peptide."]).unwrap();
         let total_grads = loss.total.backward().unwrap();
         let mut dot_sum = 0.0;
         for (_, term) in &loss.terms {

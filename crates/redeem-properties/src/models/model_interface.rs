@@ -3,10 +3,8 @@ use crate::{
     models::{ccs_model::CCSModelWrapper, ms2_model::MS2ModelWrapper, rt_model::RTModelWrapper},
     utils::{
         data_handling::{PeptideBatchData, PeptideData, TargetNormalization},
-        logging::Progress,
         peptdeep_utils::parse_instrument_index,
         stats::{compute_loss_stats, Metrics, TrainingPhase, TrainingStepMetrics},
-        utils::{get_tensor_stats, CosineWithWarmup, LRScheduler},
     },
 };
 use anyhow::{Context, Result};
@@ -14,6 +12,11 @@ use candle_core::{DType, Device, Tensor, Var};
 use candle_nn::{Optimizer, VarMap};
 use log::info;
 use rayon::prelude::*;
+use redeem_nn::{
+    device::get_tensor_stats,
+    progress::Progress,
+    schedule::{CosineWithWarmup, LRScheduler},
+};
 use std::path::Path;
 use std::{collections::HashMap, path::PathBuf};
 use std::{ops::Index, sync::Arc};

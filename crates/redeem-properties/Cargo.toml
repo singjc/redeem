@@ -21,22 +21,19 @@ include = [
 ]
 
 [dependencies]
+redeem-nn = { path = "../redeem-nn" }
 redeem-core = { path = "../redeem-core" }
 anyhow = "1.0"
-env_logger = "0.8.4"
 log = "0.4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1.0"
 once_cell = "1.8"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
-itertools = "0.14.0"
 zip = { version = "2.2.2", optional = true }
 csv = "1.1"
 regex = "1.6"
-tqdm = "0.8.0"
 rayon = "1.5"
-sysinfo = "0.33.1"
 rustyms = { version = "0.11", default-features = false }
 
 # Optional embedding of pretrained model files into the crate binary.
@@ -67,7 +64,7 @@ optional = true
 
 [features]
 default = ["legacy-peptdeep-models", "pretrained-download"]
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda", "redeem-nn/cuda"]
 embed-pretrained = ["include_dir"]
 legacy-peptdeep-models = []
 pretrained-download = ["dep:reqwest", "dep:zip"]
@@ -84,3 +81,6 @@ path = "src/lib.rs"
 
 [dependencies.redeem-foundation-featurizer]
 path = "../redeem-foundation-featurizer"
+
+[dev-dependencies]
+env_logger = "0.11"

@@ -3155,6 +3155,7 @@ dependencies = [
  "predicates",
  "rand 0.8.8",
  "redeem-classifiers",
+ "redeem-nn",
  "redeem-properties",
  "report-builder",
  "serde",
@@ -3181,6 +3182,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "redeem-nn"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "candle-core 0.8.4",
+ "candle-nn 0.8.4",
+ "candle-transformers",
+ "log",
+ "rayon",
+ "serde",
+ "sysinfo",
+ "tqdm",
+]
+
+[[package]]
 name = "redeem-properties"
 version = "0.1.3"
 dependencies = [
@@ -3190,22 +3206,20 @@ dependencies = [
  "candle-onnx-export",
  "candle-transformers",
  "csv",
- "env_logger 0.8.4",
+ "env_logger 0.11.11",
  "include_dir",
- "itertools 0.14.0",
  "log",
  "once_cell",
  "rayon",
  "redeem-core",
  "redeem-foundation-featurizer",
+ "redeem-nn",
  "regex",
  "reqwest",
  "rustyms",
  "serde",
  "serde_json",
  "serde_yaml",
- "sysinfo",
- "tqdm",
  "zip 2.4.2",
 ]
 
@@ -3218,6 +3232,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "redeem-core",
+ "redeem-nn",
  "redeem-properties",
 ]
 

@@ -9,6 +9,7 @@ name = "redeem_properties"
 crate-type = ["cdylib"]
 
 [dependencies]
+redeem-nn = { path = "../redeem-nn" }
 redeem-core = { path = "../redeem-core" }
 redeem-properties = { path = "../redeem-properties" }
 pyo3 = { version = "0.27", features = ["extension-module"] }

@@ -12,15 +12,14 @@
 
 use super::chemistry::common_unimod_definition;
 use super::featurize::{exact_graph_modification_for, Modification, ModificationSite, Peptidoform};
-use super::layers::{
-    FoundationLayerNorm, MultiHeadCrossAttention, MultiHeadSelfAttention, PeptideTransformerBlock,
-};
+use super::layers::PeptideTransformerBlock;
 use super::loss::contrastive_info_nce_loss;
 use super::model::PrecursorContextBatch;
 use super::spectrum::{FoundationSpectrumBatch, FoundationSpectrumConfig};
 use candle_core::{DType, Device, Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, loss, Dropout, Embedding, Linear, VarBuilder};
 use redeem_core::mass::residue_mass;
+use redeem_nn::layers::{LayerNorm, MultiHeadCrossAttention, MultiHeadSelfAttention};
 use serde::{Deserialize, Serialize};
 
 /// Padding token; never diffused or scored.
@@ -1177,7 +1176,7 @@ pub struct FoundationSpectrumEncoding {
 pub struct FoundationSpectrumEncoder {
     input_projection: Linear,
     layers: Vec<PeptideTransformerBlock>,
-    output_norm: FoundationLayerNorm,
+    output_norm: LayerNorm,
 }
 
 impl FoundationSpectrumEncoder {
@@ -1200,7 +1199,7 @@ impl FoundationSpectrumEncoder {
                 vb.pp("input_projection"),
             )?,
             layers,
-            output_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("output_norm"))?,
+            output_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("output_norm"))?,
         })
     }
 
@@ -1235,11 +1234,11 @@ impl FoundationSpectrumEncoder {
 /// One pre-norm spectrum-conditioned denoising block.
 #[derive(Clone)]
 pub(crate) struct SpectrumConditionedDiffusionBlock {
-    self_norm: FoundationLayerNorm,
+    self_norm: LayerNorm,
     self_attention: MultiHeadSelfAttention,
-    cross_norm: FoundationLayerNorm,
+    cross_norm: LayerNorm,
     cross_attention: MultiHeadCrossAttention,
-    ff_norm: FoundationLayerNorm,
+    ff_norm: LayerNorm,
     ff_in: Linear,
     ff_out: Linear,
     dropout: Dropout,
@@ -1248,19 +1247,19 @@ pub(crate) struct SpectrumConditionedDiffusionBlock {
 impl SpectrumConditionedDiffusionBlock {
     pub(crate) fn new(config: &FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
-            self_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("self_norm"))?,
+            self_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("self_norm"))?,
             self_attention: MultiHeadSelfAttention::new(
                 config.model_dim,
                 config.num_attention_heads,
                 vb.pp("self_attention"),
             )?,
-            cross_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("cross_norm"))?,
+            cross_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("cross_norm"))?,
             cross_attention: MultiHeadCrossAttention::new(
                 config.model_dim,
                 config.num_attention_heads,
                 vb.pp("cross_attention"),
             )?,
-            ff_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("ff_norm"))?,
+            ff_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("ff_norm"))?,
             ff_in: nn::linear(config.model_dim, config.feed_forward_dim, vb.pp("ff_in"))?,
             ff_out: nn::linear(config.feed_forward_dim, config.model_dim, vb.pp("ff_out"))?,
             dropout: Dropout::new(config.dropout),
@@ -1367,7 +1366,7 @@ pub struct PeptideSpectrumDiffusionModel {
     timestep_projection: Linear,
     modification_projection: Option<Linear>,
     layers: Vec<SpectrumConditionedDiffusionBlock>,
-    output_norm: FoundationLayerNorm,
+    output_norm: LayerNorm,
     token_head: Linear,
     length_head: Linear,
     modification_mass_head: Option<Linear>,
@@ -1425,8 +1424,7 @@ impl PeptideSpectrumDiffusionModel {
                 vb.pp(format!("decoder.layers.{index}")),
             )?);
         }
-        let output_norm =
-            FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("decoder.output_norm"))?;
+        let output_norm = LayerNorm::new(config.model_dim, 1e-5, vb.pp("decoder.output_norm"))?;
         let token_head = nn::linear(config.model_dim, vocab_size, vb.pp("decoder.token_head"))?;
         let length_head = nn::linear(
             config.model_dim,

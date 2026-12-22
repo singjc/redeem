@@ -6,7 +6,7 @@ use redeem_properties::foundation::{
     FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
     load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
 };
-use redeem_properties::utils::utils::get_device;
+use redeem_nn::device::get_device;
 use serde::Deserialize;
 use std::fs;
 use std::fs::File;

@@ -25,7 +25,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         if key == "--fast-math" {
-            redeem_properties::foundation::layers::set_fused_layer_norm(true);
+            redeem_nn::layers::set_fused_layer_norm(true);
             continue;
         }
         ensure!(

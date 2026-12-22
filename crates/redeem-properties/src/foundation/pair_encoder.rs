@@ -10,9 +10,7 @@
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{FoundationCcsContextMode, FoundationConfig};
 use super::featurize::FoundationBatch;
-use super::layers::{
-    FoundationLayerNorm, GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock,
-};
+use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
 use super::model::{
     apply_ms2_output_activation, standardized_ccs_physics_baseline, FoundationMultiTaskOutput,
     FoundationOutput, PrecursorContextBatch,
@@ -20,6 +18,7 @@ use super::model::{
 use super::runtime::FoundationSpecialistConfig;
 use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
+use redeem_nn::layers::LayerNorm;
 
 #[cfg(feature = "onnx-export")]
 use super::export_onnx::{
@@ -189,17 +188,17 @@ impl PairConditionedSelfAttention {
 
 #[derive(Clone)]
 struct ResiduePairInteractionBlock {
-    residue_attention_norm: FoundationLayerNorm,
-    pair_attention_norm: FoundationLayerNorm,
+    residue_attention_norm: LayerNorm,
+    pair_attention_norm: LayerNorm,
     attention: PairConditionedSelfAttention,
-    residue_to_pair_norm: FoundationLayerNorm,
+    residue_to_pair_norm: LayerNorm,
     pair_update_left: Linear,
     pair_update_right: Linear,
     pair_update_out: Linear,
-    pair_transition_norm: FoundationLayerNorm,
+    pair_transition_norm: LayerNorm,
     pair_transition_in: Linear,
     pair_transition_out: Linear,
-    residue_transition_norm: FoundationLayerNorm,
+    residue_transition_norm: LayerNorm,
     residue_transition_in: Linear,
     residue_transition_out: Linear,
     dropout: Dropout,
@@ -210,12 +209,12 @@ struct ResiduePairInteractionBlock {
 impl ResiduePairInteractionBlock {
     fn new(config: &FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
-            residue_attention_norm: FoundationLayerNorm::new(
+            residue_attention_norm: LayerNorm::new(
                 config.model_dim,
                 1e-5,
                 vb.pp("residue_attention_norm"),
             )?,
-            pair_attention_norm: FoundationLayerNorm::new(
+            pair_attention_norm: LayerNorm::new(
                 config.pair_dim(),
                 1e-5,
                 vb.pp("pair_attention_norm"),
@@ -226,7 +225,7 @@ impl ResiduePairInteractionBlock {
                 config.pair_dim(),
                 vb.pp("attention"),
             )?,
-            residue_to_pair_norm: FoundationLayerNorm::new(
+            residue_to_pair_norm: LayerNorm::new(
                 config.model_dim,
                 1e-5,
                 vb.pp("residue_to_pair_norm"),
@@ -246,7 +245,7 @@ impl ResiduePairInteractionBlock {
                 config.pair_dim(),
                 vb.pp("pair_update_out"),
             )?,
-            pair_transition_norm: FoundationLayerNorm::new(
+            pair_transition_norm: LayerNorm::new(
                 config.pair_dim(),
                 1e-5,
                 vb.pp("pair_transition_norm"),
@@ -261,7 +260,7 @@ impl ResiduePairInteractionBlock {
                 config.pair_dim(),
                 vb.pp("pair_transition_out"),
             )?,
-            residue_transition_norm: FoundationLayerNorm::new(
+            residue_transition_norm: LayerNorm::new(
                 config.model_dim,
                 1e-5,
                 vb.pp("residue_transition_norm"),
@@ -466,7 +465,7 @@ struct ProductionPairEncoder {
     chemistry_to_residue: Linear,
     residue_embedding: Embedding,
     position_embedding: Embedding,
-    residue_input_norm: FoundationLayerNorm,
+    residue_input_norm: LayerNorm,
     task_embedding: Embedding,
     ccs_context_projection: Linear,
     task_instrument_embedding: InstrumentContextEmbedding,
@@ -476,9 +475,9 @@ struct ProductionPairEncoder {
     pair_chemistry_left: Linear,
     pair_chemistry_right: Linear,
     pair_relative_projection: Linear,
-    pair_input_norm: FoundationLayerNorm,
+    pair_input_norm: LayerNorm,
     interaction_blocks: Vec<ResiduePairInteractionBlock>,
-    residue_output_norm: FoundationLayerNorm,
+    residue_output_norm: LayerNorm,
 }
 
 impl ProductionPairEncoder {
@@ -515,7 +514,7 @@ impl ProductionPairEncoder {
             vb.pp("sequence.position_embedding"),
         )?;
         let residue_input_norm =
-            FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("sequence.input_norm"))?;
+            LayerNorm::new(config.model_dim, 1e-5, vb.pp("sequence.input_norm"))?;
         let task_embedding = nn::embedding(TASK_COUNT, config.model_dim, vb.pp("task.embedding"))?;
         let ccs_context_projection = nn::linear(
             CCS_TASK_CONTEXT_DIM,
@@ -554,15 +553,14 @@ impl ProductionPairEncoder {
             config.pair_dim(),
             vb.pp("pair.relative_projection"),
         )?;
-        let pair_input_norm =
-            FoundationLayerNorm::new(config.pair_dim(), 1e-5, vb.pp("pair.input_norm"))?;
+        let pair_input_norm = LayerNorm::new(config.pair_dim(), 1e-5, vb.pp("pair.input_norm"))?;
         let interaction_blocks = (0..config.transformer_layers)
             .map(|block| {
                 ResiduePairInteractionBlock::new(&config, vb.pp(format!("interaction.{block}")))
             })
             .collect::<Result<Vec<_>>>()?;
         let residue_output_norm =
-            FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("output.residue_norm"))?;
+            LayerNorm::new(config.model_dim, 1e-5, vb.pp("output.residue_norm"))?;
 
         Ok(Self {
             config,
@@ -897,7 +895,7 @@ impl NativeRtSpecialist {
 struct NativeMs2Specialist {
     instrument_embedding: InstrumentContextEmbedding,
     context_projection: Linear,
-    input_norm: FoundationLayerNorm,
+    input_norm: LayerNorm,
     context_blocks: Vec<PeptideTransformerBlock>,
     fragment_blocks: Vec<PeptideTransformerBlock>,
     fragment_projection: Linear,
@@ -924,7 +922,7 @@ struct NativeMs2Specialist {
 struct Ms2FragmentTokenHead {
     channel_embedding: Embedding,
     precursor_charge_embedding: Embedding,
-    norm: FoundationLayerNorm,
+    norm: LayerNorm,
     block: PeptideTransformerBlock,
     presence_head: Linear,
     intensity_head: Linear,
@@ -948,7 +946,7 @@ impl Ms2FragmentTokenHead {
                 d,
                 vb.pp("precursor_charge_embedding"),
             )?,
-            norm: FoundationLayerNorm::new(d, 1e-5, vb.pp("norm"))?,
+            norm: LayerNorm::new(d, 1e-5, vb.pp("norm"))?,
             block: PeptideTransformerBlock::new(
                 d,
                 config.num_attention_heads,
@@ -1066,7 +1064,7 @@ impl NativeMs2Specialist {
                 vb.pp("instrument_embedding"),
             )?,
             context_projection: nn::linear(38, config.model_dim, vb.pp("context_projection"))?,
-            input_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
+            input_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
             context_blocks,
             fragment_blocks,
             fragment_projection: nn::linear(
@@ -1241,7 +1239,7 @@ struct PairAwareMobilitySpecialist {
     residue_to_mobility_projection: Linear,
     residue_pair_projection: Linear,
     pair_global_projection: Linear,
-    input_norm: FoundationLayerNorm,
+    input_norm: LayerNorm,
     blocks: Vec<PeptideTransformerBlock>,
     hidden: Linear,
     bottleneck: Linear,
@@ -1299,7 +1297,7 @@ impl PairAwareMobilitySpecialist {
                 config.model_dim,
                 vb.pp("pair_global"),
             )?,
-            input_norm: FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
+            input_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?,
             blocks,
             hidden: nn::linear(4 * config.model_dim + 6, hidden, vb.pp("hidden"))?,
             bottleneck: nn::linear(hidden, bottleneck, vb.pp("bottleneck"))?,

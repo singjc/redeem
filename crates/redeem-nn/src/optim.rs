@@ -1,4 +1,4 @@
-//! Serializable AdamW optimizer for foundation-model training.
+//! Serializable AdamW optimizer with checkpointable state.
 //!
 //! Candle's built-in `AdamW` intentionally keeps its moment tensors and step
 //! counter private. That is fine for ordinary training, but it prevents an
@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// AdamW hyperparameters used by [`FoundationAdamW`].
+/// AdamW hyperparameters used by [`AdamW`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationAdamWConfig {
+pub struct AdamWConfig {
     /// Learning rate. A scheduler may update this value between steps.
     pub learning_rate: f64,
     /// Exponential decay for the first moment.
@@ -28,7 +28,7 @@ pub struct FoundationAdamWConfig {
     pub weight_decay: f64,
 }
 
-impl Default for FoundationAdamWConfig {
+impl Default for AdamWConfig {
     fn default() -> Self {
         Self {
             learning_rate: 1e-4,
@@ -40,26 +40,26 @@ impl Default for FoundationAdamWConfig {
     }
 }
 
-impl FoundationAdamWConfig {
-    pub(crate) fn validate(self) -> Result<Self> {
+impl AdamWConfig {
+    pub fn validate(self) -> Result<Self> {
         if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
-            candle_core::bail!("foundation AdamW learning_rate must be positive and finite");
+            candle_core::bail!("AdamW learning_rate must be positive and finite");
         }
         if !(0.0..1.0).contains(&self.beta1) || !(0.0..1.0).contains(&self.beta2) {
-            candle_core::bail!("foundation AdamW beta1/beta2 must be in [0, 1)");
+            candle_core::bail!("AdamW beta1/beta2 must be in [0, 1)");
         }
         if !(self.epsilon > 0.0 && self.epsilon.is_finite()) {
-            candle_core::bail!("foundation AdamW epsilon must be positive and finite");
+            candle_core::bail!("AdamW epsilon must be positive and finite");
         }
         if !(self.weight_decay >= 0.0 && self.weight_decay.is_finite()) {
-            candle_core::bail!("foundation AdamW weight_decay must be non-negative and finite");
+            candle_core::bail!("AdamW weight_decay must be non-negative and finite");
         }
         Ok(self)
     }
 }
 
 #[derive(Debug)]
-struct FoundationAdamWVariable {
+struct AdamWVariable {
     name: String,
     variable: Var,
     first_moment: Var,
@@ -81,15 +81,15 @@ pub struct FoundationOptimizerStep {
 
 /// AdamW optimizer with named, serializable moment state.
 #[derive(Debug)]
-pub struct FoundationAdamW {
-    variables: Vec<FoundationAdamWVariable>,
+pub struct AdamW {
+    variables: Vec<AdamWVariable>,
     step: u64,
-    config: FoundationAdamWConfig,
+    config: AdamWConfig,
 }
 
-impl FoundationAdamW {
+impl AdamW {
     /// Create zero-initialized AdamW moment state for all floating-point model variables.
-    pub fn new(varmap: &VarMap, config: FoundationAdamWConfig) -> Result<Self> {
+    pub fn new(varmap: &VarMap, config: AdamWConfig) -> Result<Self> {
         Self::new_matching(varmap, config, |_| true)
     }
 
@@ -102,22 +102,18 @@ impl FoundationAdamW {
     /// anchor tensors from being changed by decoupled weight decay.
     pub fn new_for_prefixes(
         varmap: &VarMap,
-        config: FoundationAdamWConfig,
+        config: AdamWConfig,
         prefixes: &[&str],
     ) -> Result<Self> {
         if prefixes.is_empty() {
-            candle_core::bail!("foundation AdamW prefix filter requires at least one prefix");
+            candle_core::bail!("AdamW prefix filter requires at least one prefix");
         }
         Self::new_matching(varmap, config, |name| {
             prefixes.iter().any(|prefix| name.starts_with(prefix))
         })
     }
 
-    fn new_matching<F>(
-        varmap: &VarMap,
-        config: FoundationAdamWConfig,
-        mut matches: F,
-    ) -> Result<Self>
+    fn new_matching<F>(varmap: &VarMap, config: AdamWConfig, mut matches: F) -> Result<Self>
     where
         F: FnMut(&str) -> bool,
     {
@@ -134,16 +130,14 @@ impl FoundationAdamW {
         drop(data);
         named.sort_by(|left, right| left.0.cmp(&right.0));
         if named.is_empty() {
-            candle_core::bail!(
-                "foundation AdamW variable filter selected no floating-point variables"
-            );
+            candle_core::bail!("AdamW variable filter selected no floating-point variables");
         }
 
         let mut variables = Vec::with_capacity(named.len());
         for (name, variable) in named {
             let first_moment = Var::zeros(variable.shape(), variable.dtype(), variable.device())?;
             let second_moment = Var::zeros(variable.shape(), variable.dtype(), variable.device())?;
-            variables.push(FoundationAdamWVariable {
+            variables.push(AdamWVariable {
                 name,
                 variable,
                 first_moment,
@@ -330,7 +324,7 @@ impl FoundationAdamW {
     }
 
     /// Current optimizer hyperparameters.
-    pub fn config(&self) -> FoundationAdamWConfig {
+    pub fn config(&self) -> AdamWConfig {
         self.config
     }
 

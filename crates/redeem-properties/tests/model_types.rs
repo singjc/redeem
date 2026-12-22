@@ -1,8 +1,8 @@
 //! Integration tests for model_interface types and the CosineWithWarmup scheduler.
 
+use redeem_nn::schedule::CosineWithWarmup;
+use redeem_nn::schedule::LRScheduler;
 use redeem_properties::models::model_interface::PredictionResult;
-use redeem_properties::utils::utils::CosineWithWarmup;
-use redeem_properties::utils::utils::LRScheduler;
 
 // ---------------------------------------------------------------------------
 // PredictionResult

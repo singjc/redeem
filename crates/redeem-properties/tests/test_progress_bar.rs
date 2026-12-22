@@ -1,4 +1,4 @@
-use redeem_properties::utils::logging::Progress;
+use redeem_nn::progress::Progress;
 use std::thread;
 use std::time::Duration;
 

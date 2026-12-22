@@ -7,12 +7,10 @@ use super::config::{
     FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA_V0138,
 };
 use super::featurize::FoundationBatch;
-use super::layers::{
-    linear, FoundationLayerNorm, GraphMessageLayer, InstrumentContextEmbedding, Linear,
-    PeptideTransformerBlock,
-};
+use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
 use candle_core::{DType, Module, Result, Tensor};
 use candle_nn::{self as nn, Embedding, VarBuilder};
+use redeem_nn::layers::{linear, LayerNorm, Linear};
 
 /// Foundation representation shared by all downstream peptide-property heads.
 #[derive(Debug, Clone)]
@@ -36,9 +34,9 @@ pub struct PeptideFoundationEncoder {
     graph_to_model: Linear,
     residue_embedding: Embedding,
     position_embedding: Embedding,
-    input_norm: FoundationLayerNorm,
+    input_norm: LayerNorm,
     transformer_layers: Vec<PeptideTransformerBlock>,
-    output_norm: FoundationLayerNorm,
+    output_norm: LayerNorm,
 }
 
 impl PeptideFoundationEncoder {
@@ -66,7 +64,7 @@ impl PeptideFoundationEncoder {
             config.model_dim,
             vb.pp("position_embedding"),
         )?;
-        let input_norm = FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?;
+        let input_norm = LayerNorm::new(config.model_dim, 1e-5, vb.pp("input_norm"))?;
         let transformer_layers = (0..config.transformer_layers)
             .map(|index| {
                 PeptideTransformerBlock::new(
@@ -78,7 +76,7 @@ impl PeptideFoundationEncoder {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let output_norm = FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("output_norm"))?;
+        let output_norm = LayerNorm::new(config.model_dim, 1e-5, vb.pp("output_norm"))?;
 
         Ok(Self {
             config,

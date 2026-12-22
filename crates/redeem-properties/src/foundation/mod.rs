@@ -37,7 +37,6 @@ mod mobility_consensus;
 pub mod model;
 pub mod msp;
 pub mod normalization;
-pub mod optimizer;
 mod pair_encoder;
 pub mod rt_harmonization;
 pub mod runtime;

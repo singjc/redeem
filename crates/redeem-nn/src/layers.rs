@@ -1,0 +1,427 @@
+//! General-purpose Candle layers: a fast inference `Linear`, a differentiable
+//! (optionally fused) `LayerNorm`, and masked multi-head self/cross attention.
+
+use candle_core::{DType, Module, Result, Tensor, D};
+use candle_nn::{self as nn, ops, Dropout, VarBuilder};
+
+/// Drop-in for `candle_nn::Linear` (same constructors, same `weight`/`bias` names).
+///
+/// candle's 3D/4D path broadcasts the weight per batch item and repacks it on every
+/// call. For inference weights (not trainable `Var`s) this flattens the input to 2D
+/// and multiplies by a weight transposed once at load: identical math, fewer copies.
+/// Trainable weights keep candle's path so autograd behaves exactly as before.
+#[derive(Clone, Debug)]
+pub struct Linear {
+    inner: candle_nn::Linear,
+    weight_t: Option<Tensor>,
+}
+
+impl Linear {
+    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+        let weight_t = (!weight.is_variable())
+            .then(|| weight.t().and_then(|w| w.contiguous()).ok())
+            .flatten();
+        Self {
+            inner: candle_nn::Linear::new(weight, bias),
+            weight_t,
+        }
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        self.inner.weight()
+    }
+
+    pub fn bias(&self) -> Option<&Tensor> {
+        self.inner.bias()
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let Some(weight_t) = &self.weight_t else {
+            return self.inner.forward(x);
+        };
+        let dims = x.dims();
+        let (in_dim, out_dim) = weight_t.dims2()?;
+        let rows = x.elem_count() / in_dim;
+        // 2D inputs already take candle's direct path. Single-row products pick a
+        // different gemm kernel for a contiguous weight (changes float summation order),
+        // so they stay on candle's path too, keeping outputs bit-identical.
+        if dims.len() < 3 || rows <= 1 {
+            return self.inner.forward(x);
+        }
+        let y = x.contiguous()?.reshape((rows, in_dim))?.matmul(weight_t)?;
+        let y = match self.inner.bias() {
+            Some(bias) => y.broadcast_add(bias)?,
+            None => y,
+        };
+        let mut out = dims.to_vec();
+        *out.last_mut().expect("rank >= 2") = out_dim;
+        y.reshape(out)
+    }
+}
+
+/// `candle_nn::linear` returning the fast [`Linear`].
+pub fn linear(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
+    let l = nn::linear(in_dim, out_dim, vb)?;
+    Ok(Linear::new(l.weight().clone(), l.bias().cloned()))
+}
+
+/// `candle_nn::linear_no_bias` returning the fast [`Linear`].
+pub fn linear_no_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
+    let l = nn::linear_no_bias(in_dim, out_dim, vb)?;
+    Ok(Linear::new(l.weight().clone(), None))
+}
+
+/// Opt-in for [`LayerNorm`]'s fused inference kernel. Off by default so
+/// outputs stay bit-identical; set once at process start (e.g. by a CLI flag).
+static FUSED_LAYER_NORM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable or disable the fused LayerNorm inference kernel process-wide.
+pub fn set_fused_layer_norm(enabled: bool) {
+    FUSED_LAYER_NORM.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fused_layer_norm_enabled() -> bool {
+    FUSED_LAYER_NORM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Differentiable LayerNorm for training on Candle 0.8.x.
+///
+/// Candle 0.8.x fused `LayerNorm` uses a forward-only custom op that can sever
+/// autograd upstream. This implementation uses ordinary tensor operations while
+/// retaining the exact historical `weight`/`bias` parameter names and shapes.
+#[derive(Clone)]
+pub struct LayerNorm {
+    weight: Tensor,
+    bias: Tensor,
+    eps: f64,
+}
+
+impl LayerNorm {
+    /// Construct a checkpoint-compatible differentiable LayerNorm.
+    pub fn new(size: usize, eps: f64, vb: VarBuilder<'_>) -> Result<Self> {
+        Ok(Self {
+            weight: vb.get_with_hints(size, "weight", nn::Init::Const(1.0))?,
+            bias: vb.get_with_hints(size, "bias", nn::Init::Const(0.0))?,
+            eps,
+        })
+    }
+}
+
+impl Module for LayerNorm {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        // Inference (non-Var weights, opt-in): candle's fused row kernel, ~6x faster on
+        // the pair grid. It has no autograd in candle 0.8 and reorders the float sum
+        // (~1e-6 relative), so training and the default path keep the op-by-op form.
+        if fused_layer_norm_enabled() && !self.weight.is_variable() && !xs.track_op() {
+            return ops::layer_norm(&xs.contiguous()?, &self.weight, &self.bias, self.eps as f32);
+        }
+        let mean = xs.mean_keepdim(D::Minus1)?;
+        let centered = xs.broadcast_sub(&mean)?;
+        let variance = centered.sqr()?.mean_keepdim(D::Minus1)?;
+        let denominator = (variance + self.eps)?.sqrt()?;
+        let normalized = centered.broadcast_div(&denominator)?;
+        normalized
+            .broadcast_mul(&self.weight)?
+            .broadcast_add(&self.bias)
+    }
+}
+
+/// Masked multi-head self-attention (optionally causal).
+#[derive(Clone)]
+pub struct MultiHeadSelfAttention {
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    num_heads: usize,
+    head_dim: usize,
+}
+
+impl MultiHeadSelfAttention {
+    /// Build a self-attention layer.
+    pub fn new(model_dim: usize, num_heads: usize, vb: VarBuilder<'_>) -> Result<Self> {
+        let head_dim = model_dim / num_heads;
+        Ok(Self {
+            query: linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
+            key: linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
+            value: linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
+            output: linear(model_dim, model_dim, vb.pp("output"))?,
+            num_heads,
+            head_dim,
+        })
+    }
+
+    /// Apply bidirectional masked self-attention to `[batch, sequence, model_dim]` states.
+    pub fn forward(&self, hidden: &Tensor, residue_mask: &Tensor) -> Result<Tensor> {
+        self.forward_with_causal_mask(hidden, residue_mask, false)
+    }
+
+    /// Apply strict left-to-right causal self-attention.
+    ///
+    /// Query position `i` may attend only to key positions `<= i`; padding keys are
+    /// still masked by `residue_mask`. This is used by the spectrum-conditioned
+    /// next-token lane and deliberately leaves the historical bidirectional path
+    /// unchanged.
+    pub fn forward_causal(&self, hidden: &Tensor, residue_mask: &Tensor) -> Result<Tensor> {
+        self.forward_with_causal_mask(hidden, residue_mask, true)
+    }
+
+    fn forward_with_causal_mask(
+        &self,
+        hidden: &Tensor,
+        residue_mask: &Tensor,
+        causal: bool,
+    ) -> Result<Tensor> {
+        let (batch, sequence, model_dim) = hidden.dims3()?;
+        let q = self
+            .query
+            .forward(hidden)?
+            .reshape((batch, sequence, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = self
+            .key
+            .forward(hidden)?
+            .reshape((batch, sequence, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = self
+            .value
+            .forward(hidden)?
+            .reshape((batch, sequence, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        // `transpose` creates a strided view. Candle's CPU batched matmul
+        // requires contiguous Q/K storage for this layout, so materialize the
+        // transposed key view before computing attention scores. This matters
+        // in particular for batch sizes greater than one.
+        let key_transposed = k.transpose(2, 3)?.contiguous()?;
+        let scores = q
+            .matmul(&key_transposed)?
+            .affine(1.0 / (self.head_dim as f64).sqrt(), 0.0)?;
+        // Candle's ordinary tensor addition requires equal shapes and does not
+        // implicitly broadcast. Expand the key mask explicitly from
+        // `[batch, 1, 1, sequence]` to the attention-score shape before
+        // applying it.
+        let key_mask = residue_mask
+            .affine(-1.0, 1.0)?
+            .affine(-10_000.0, 0.0)?
+            .unsqueeze(1)?
+            .unsqueeze(1)?
+            .broadcast_as((batch, self.num_heads, sequence, sequence))?;
+        let mut masked_scores = (scores + key_mask)?;
+        if causal {
+            let mut causal_values = vec![0.0f32; sequence * sequence];
+            for query in 0..sequence {
+                for key in (query + 1)..sequence {
+                    causal_values[query * sequence + key] = -10_000.0;
+                }
+            }
+            let causal_mask =
+                Tensor::from_vec(causal_values, (1, 1, sequence, sequence), hidden.device())?
+                    .broadcast_as((batch, self.num_heads, sequence, sequence))?;
+            masked_scores = (masked_scores + causal_mask)?;
+        }
+        let probabilities = ops::softmax(&masked_scores, D::Minus1)?;
+        let context = probabilities
+            .matmul(&v)?
+            .transpose(1, 2)?
+            .reshape((batch, sequence, model_dim))?;
+        self.output.forward(&context)
+    }
+}
+
+/// Multi-head cross-attention from a query sequence into an encoded memory.
+#[derive(Clone)]
+pub struct MultiHeadCrossAttention {
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    num_heads: usize,
+    head_dim: usize,
+}
+
+impl MultiHeadCrossAttention {
+    /// Build a cross-attention layer.
+    pub fn new(model_dim: usize, num_heads: usize, vb: VarBuilder<'_>) -> Result<Self> {
+        let head_dim = model_dim / num_heads;
+        Ok(Self {
+            query: linear_no_bias(model_dim, model_dim, vb.pp("query"))?,
+            key: linear_no_bias(model_dim, model_dim, vb.pp("key"))?,
+            value: linear_no_bias(model_dim, model_dim, vb.pp("value"))?,
+            output: linear(model_dim, model_dim, vb.pp("output"))?,
+            num_heads,
+            head_dim,
+        })
+    }
+
+    /// Attend from `[batch, query_len, model_dim]` into
+    /// `[batch, memory_len, model_dim]` using `memory_mask` as the key mask.
+    pub fn forward(
+        &self,
+        query_hidden: &Tensor,
+        memory: &Tensor,
+        memory_mask: &Tensor,
+    ) -> Result<Tensor> {
+        let (batch, query_len, model_dim) = query_hidden.dims3()?;
+        let (memory_batch, memory_len, memory_dim) = memory.dims3()?;
+        if batch != memory_batch || model_dim != memory_dim {
+            candle_core::bail!(
+                "cross-attention shape mismatch: query [{batch}, {query_len}, {model_dim}], memory [{memory_batch}, {memory_len}, {memory_dim}]"
+            );
+        }
+        let q = self
+            .query
+            .forward(query_hidden)?
+            .reshape((batch, query_len, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = self
+            .key
+            .forward(memory)?
+            .reshape((batch, memory_len, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = self
+            .value
+            .forward(memory)?
+            .reshape((batch, memory_len, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let key_transposed = k.transpose(2, 3)?.contiguous()?;
+        let scores = q
+            .matmul(&key_transposed)?
+            .affine(1.0 / (self.head_dim as f64).sqrt(), 0.0)?;
+        let key_mask = memory_mask
+            .affine(-1.0, 1.0)?
+            .affine(-10_000.0, 0.0)?
+            .unsqueeze(1)?
+            .unsqueeze(1)?
+            .broadcast_as((batch, self.num_heads, query_len, memory_len))?;
+        let probabilities = ops::softmax(&(scores + key_mask)?, D::Minus1)?;
+        let context = probabilities
+            .matmul(&v)?
+            .transpose(1, 2)?
+            .reshape((batch, query_len, model_dim))?;
+        self.output.forward(&context)
+    }
+}
+
+#[cfg(test)]
+mod gradient_tests {
+    use super::*;
+    use candle_core::{DType, Device};
+    use candle_nn::{linear, VarBuilder, VarMap};
+
+    #[test]
+    fn differentiable_layer_norm_propagates_to_upstream_linear() -> Result<()> {
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let upstream = linear(4, 4, vb.pp("upstream"))?;
+        let norm = LayerNorm::new(4, 1e-5, vb.pp("norm"))?;
+        let input = Tensor::new(&[[1.0f32, 2.0, 4.0, 8.0], [2.0, 3.0, 5.0, 7.0]], &device)?;
+        let hidden = upstream.forward(&input)?;
+        let normalized = norm.forward(&hidden)?;
+        let weights = Tensor::new(
+            &[[1.0f32, -0.5, 0.25, 2.0], [-1.0, 0.75, 1.5, -0.25]],
+            &device,
+        )?;
+        let loss = normalized.broadcast_mul(&weights)?.sum_all()?;
+        let gradients = loss.backward()?;
+        let data = varmap.data().lock().unwrap();
+        let upstream_weight = data.get("upstream.weight").unwrap();
+        let norm_weight = data.get("norm.weight").unwrap();
+        let upstream_grad = gradients.get(upstream_weight).expect("upstream gradient");
+        let norm_grad = gradients.get(norm_weight).expect("norm gradient");
+        assert!(upstream_grad.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0);
+        assert!(norm_grad.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn causal_self_attention_prevents_future_token_access() -> Result<()> {
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let attention = MultiHeadSelfAttention::new(4, 1, vb.pp("attention"))?;
+        let first = Tensor::new(
+            &[[
+                [1.0f32, 0.0, 0.5, -0.5],
+                [0.0, 1.0, -0.5, 0.5],
+                [0.5, 0.5, 1.0, 0.0],
+                [0.25, -0.25, 0.0, 1.0],
+            ]],
+            &device,
+        )?;
+        let changed_future = Tensor::new(
+            &[[
+                [1.0f32, 0.0, 0.5, -0.5],
+                [0.0, 1.0, -0.5, 0.5],
+                [50.0, -40.0, 30.0, -20.0],
+                [-70.0, 60.0, -50.0, 40.0],
+            ]],
+            &device,
+        )?;
+        let mask = Tensor::ones((1, 4), DType::F32, &device)?;
+
+        let first_causal = attention.forward_causal(&first, &mask)?.to_vec3::<f32>()?;
+        let changed_causal = attention
+            .forward_causal(&changed_future, &mask)?
+            .to_vec3::<f32>()?;
+        for position in 0..2 {
+            for dim in 0..4 {
+                assert!(
+                    (first_causal[0][position][dim] - changed_causal[0][position][dim]).abs()
+                        < 1e-5,
+                    "causal position {position} changed after future-token perturbation"
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fast_linear_tests {
+    use super::Linear;
+    use candle_core::{Device, Module, Tensor};
+
+    /// The inference fast path must be bit-identical to candle's Linear and leave
+    /// trainable (Var) weights on candle's autograd path.
+    #[test]
+    fn fast_linear_matches_candle_exactly() -> candle_core::Result<()> {
+        let d = Device::Cpu;
+        for (shape, i, o) in [
+            (vec![2usize, 17, 17, 128], 128usize, 512usize),
+            (vec![1, 17, 17, 512], 512, 128),
+            (vec![3, 17, 320], 320, 1280),
+            (vec![1, 1, 320], 320, 320),
+            (vec![4, 320], 320, 320),
+        ] {
+            let w = Tensor::randn(0f32, 1.0, (o, i), &d)?;
+            let b = Tensor::randn(0f32, 1.0, o, &d)?;
+            let x = Tensor::randn(0f32, 1.0, shape.as_slice(), &d)?;
+            let reference = candle_nn::Linear::new(w.clone(), Some(b.clone())).forward(&x)?;
+            let fast = Linear::new(w, Some(b)).forward(&x)?;
+            assert_eq!(fast.dims(), reference.dims());
+            let diff = (fast - reference)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            assert_eq!(diff, 0.0, "shape {shape:?}");
+        }
+        let var = candle_core::Var::randn(0f32, 1.0, (8, 4), &d)?;
+        assert!(Linear::new(var.as_tensor().clone(), None)
+            .weight_t
+            .is_none());
+        Ok(())
+    }
+}

@@ -3,13 +3,11 @@ use candle_nn as nn;
 use candle_transformers as transformers;
 use std::fmt;
 
-use crate::building_blocks::bilstm::BidirectionalLSTM;
 use crate::building_blocks::featurize::aa_one_hot;
-use crate::building_blocks::nn::{BertEncoderModule, ModuleList};
-use crate::building_blocks::sequential::{seq, Sequential};
-use crate::utils::utils::get_tensor_stats;
-
-use super::nn::TransformerEncoder;
+use redeem_nn::bilstm::BidirectionalLSTM;
+use redeem_nn::device::get_tensor_stats;
+use redeem_nn::sequential::{seq, Sequential};
+use redeem_nn::transformer::{BertEncoderModule, ModuleList, TransformerEncoder};
 
 /// constants used by PeptDeep Models
 pub const AA_EMBEDDING_SIZE: usize = 27; // TODO: derive from constants yaml

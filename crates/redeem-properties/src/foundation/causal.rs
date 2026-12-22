@@ -12,11 +12,11 @@ use super::diffusion::{
     FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
 use super::featurize::Peptidoform;
-use super::layers::FoundationLayerNorm;
 use super::model::PrecursorContextBatch;
 use super::spectrum::FoundationSpectrumBatch;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{self as nn, loss, Embedding, Linear, VarBuilder, VarMap};
+use redeem_nn::layers::LayerNorm;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -475,7 +475,7 @@ pub struct PeptideSpectrumCausalModel {
     precursor_projection: Linear,
     modification_projection: Option<Linear>,
     layers: Vec<SpectrumConditionedDiffusionBlock>,
-    output_norm: FoundationLayerNorm,
+    output_norm: LayerNorm,
     token_head: Linear,
     modification_mass_head: Option<Linear>,
 }
@@ -536,8 +536,7 @@ impl PeptideSpectrumCausalModel {
                 vb.pp(format!("decoder.layers.{index}")),
             )?);
         }
-        let output_norm =
-            FoundationLayerNorm::new(config.model_dim, 1e-5, vb.pp("decoder.output_norm"))?;
+        let output_norm = LayerNorm::new(config.model_dim, 1e-5, vb.pp("decoder.output_norm"))?;
         let token_head = nn::linear(config.model_dim, vocab_size, vb.pp("decoder.token_head"))?;
         let modification_mass_head = if open_ptm {
             Some(nn::linear(

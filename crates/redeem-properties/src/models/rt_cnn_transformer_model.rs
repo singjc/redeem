@@ -15,7 +15,7 @@ use crate::models::model_interface::{
 use crate::utils::peptdeep_utils::{
     load_mod_to_feature_arc, parse_model_constants, ModelConstants,
 };
-use crate::utils::utils::get_tensor_stats;
+use redeem_nn::device::get_tensor_stats;
 
 // Main Model Struct
 
