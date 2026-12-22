@@ -22,6 +22,7 @@ use super::runtime::{
     prediction_record, FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
     FoundationPeptideBackbone, FoundationSpecialistConfig,
 };
+use crate::rng::SplitMix64;
 use anyhow::{ensure, Context, Result};
 use candle_core::Device;
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
@@ -320,7 +321,7 @@ pub fn distill_from_records(
     for epoch in 0..config.epochs {
         // Shuffle, then sort within windows of 16 batches by length: batches stay random
         // across the epoch but hold near-equal lengths, so cropping removes most padding.
-        shuffle(&mut order, config.seed ^ epoch as u64);
+        SplitMix64(config.seed ^ epoch as u64).shuffle(&mut order);
         for window in order.chunks_mut(config.batch_size * 16) {
             window.sort_by_key(|&i| train[i].peptidoform.sequence.len());
         }
@@ -478,21 +479,6 @@ pub fn fidelity(
         ccs_mae: mean(&ccs_err),
         ms2_core_cosine: mean(&cosines),
     })
-}
-
-fn shuffle(values: &mut [usize], seed: u64) {
-    // SplitMix64 Fisher-Yates: deterministic without a new dependency.
-    let mut state = seed;
-    let mut next = || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    for i in (1..values.len()).rev() {
-        values.swap(i, (next() % (i as u64 + 1)) as usize);
-    }
 }
 
 #[cfg(test)]

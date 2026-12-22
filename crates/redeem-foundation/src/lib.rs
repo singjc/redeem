@@ -38,6 +38,7 @@ pub mod model;
 pub mod msp;
 pub mod normalization;
 mod pair_encoder;
+pub mod rng;
 pub mod rt_harmonization;
 pub mod runtime;
 pub mod spectrum;

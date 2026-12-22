@@ -20,6 +20,7 @@
 //! The order keeps the TRAIN partition's length, so the number of cycles per epoch is
 //! unchanged; only the consumed prefix differs. `None` keeps the historical order exactly.
 
+use crate::rng::SplitMix64;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -114,27 +115,6 @@ fn primary_bucket(record: &FoundationTrainingRecord) -> Option<usize> {
     (!record.observed_spectrum_peaks.is_empty()).then_some(0)
 }
 
-/// SplitMix64: small, dependency-free, deterministic.
-struct Rng(u64);
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    fn shuffle(&mut self, values: &mut [usize]) {
-        for i in (1..values.len()).rev() {
-            let j = (self.next_u64() % (i as u64 + 1)) as usize;
-            values.swap(i, j);
-        }
-    }
-}
-
 /// Index of the first cumulative weight above `u * total`.
 fn pick(cumulative: &[f64], u: f64) -> usize {
     let target = u * cumulative.last().copied().unwrap_or(0.0);
@@ -219,7 +199,7 @@ impl FoundationEpochSampler {
     /// Overwrite the first `needed` entries of `order` with balanced draws (seeded by `seed`).
     /// Entries past `needed` are left as they are; the trainer never consumes them.
     pub fn fill(&self, order: &mut [usize], needed: usize, seed: u64) {
-        let mut rng = Rng(seed);
+        let mut rng = SplitMix64(seed);
         // Per-family private shuffles, materialised lazily on first use.
         let mut queues: Vec<Vec<Option<(Vec<usize>, usize)>>> = self
             .buckets

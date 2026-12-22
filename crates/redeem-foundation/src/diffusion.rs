@@ -16,6 +16,7 @@ use super::layers::PeptideTransformerBlock;
 use super::loss::contrastive_info_nce_loss;
 use super::model::PrecursorContextBatch;
 use super::spectrum::{FoundationSpectrumBatch, FoundationSpectrumConfig};
+use crate::rng::XorShift64Star;
 use candle_core::{DType, Device, Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, loss, Dropout, Embedding, Linear, VarBuilder};
 use redeem_core::mass::residue_mass;
@@ -794,7 +795,7 @@ impl FoundationDiffusionCollator {
         seed: u64,
         device: &Device,
     ) -> Result<FoundationDiffusionBatch> {
-        let mut rng = DiffusionRng::new(seed);
+        let mut rng = XorShift64Star(seed ^ 0xa076_1d64_78bd_642f);
         let timesteps: Vec<usize> = peptides
             .iter()
             .map(|_| 1 + (rng.next_u64() as usize % self.config.diffusion_steps))
@@ -950,7 +951,7 @@ impl FoundationDiffusionCollator {
         let mut clean_mod_mass = vec![0.0f32; b * l];
         let mut clean_mod_mask = vec![0.0f32; b * l];
         let mut noisy_mod_features = vec![0.0f32; b * l * 2];
-        let mut rng = DiffusionRng::new(seed);
+        let mut rng = XorShift64Star(seed ^ 0xa076_1d64_78bd_642f);
 
         for (batch_idx, (peptide, &timestep)) in peptides.iter().zip(timesteps).enumerate() {
             let (tokens, modification_mass_scaled, modification_mask) = if self.open_ptm {
@@ -999,7 +1000,7 @@ impl FoundationDiffusionCollator {
                 clean_mod_mask[flat] = modification_mask[position];
                 let noisy_token = if force_all_masked {
                     FOUNDATION_DIFFUSION_MASK
-                } else if rng.next_f64() < alpha_bar {
+                } else if ((rng.next_u64() >> 11) as f64 / ((1u64 << 53) - 1) as f64) < alpha_bar {
                     token
                 } else {
                     // Multinomial replacement over all non-padding categories,
@@ -1685,33 +1686,6 @@ pub fn foundation_spectrum_peptide_alignment_loss(
     temperature: f64,
 ) -> Result<Tensor> {
     contrastive_info_nce_loss(spectrum_embedding, peptide_embedding, temperature)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DiffusionRng {
-    state: u64,
-}
-
-impl DiffusionRng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0xa076_1d64_78bd_642f,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        let value = self.next_u64() >> 11;
-        value as f64 / ((1u64 << 53) - 1) as f64
-    }
 }
 
 #[cfg(test)]

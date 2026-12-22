@@ -61,6 +61,7 @@ use redeem_foundation::acquisition_context::{
     InstrumentContextVocabulary,
 };
 use redeem_foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
+use redeem_foundation::rng::SplitMix64;
 use redeem_foundation::{
     blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
     FoundationCorpusConfig, FoundationModel, FoundationPartition,
@@ -93,23 +94,11 @@ struct Run {
     benchmark_manifest: PathBuf,
 }
 
-/// SplitMix64: small, dependency-free, deterministic.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-}
-
 /// Deterministic sample of up to `k` items (partial Fisher-Yates), returned sorted.
-fn sample(mut items: Vec<usize>, k: usize, rng: &mut Rng) -> Vec<usize> {
+fn sample(mut items: Vec<usize>, k: usize, rng: &mut SplitMix64) -> Vec<usize> {
     let k = k.min(items.len());
     for i in 0..k {
-        let j = i + (rng.next() % (items.len() - i) as u64) as usize;
+        let j = i + (rng.next_u64() % (items.len() - i) as u64) as usize;
         items.swap(i, j);
     }
     items.truncate(k);
@@ -476,7 +465,7 @@ fn select(args: &[String]) -> Result<()> {
             for b in s.bytes() {
                 h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
             }
-            for i in sample(p[t].clone(), per_task, &mut Rng(h)) {
+            for i in sample(p[t].clone(), per_task, &mut SplitMix64(h)) {
                 println!("{name}\t{}\t{i}", l.corpus.provenance[i].source_id);
             }
         }
@@ -831,12 +820,15 @@ fn self_test() {
     assert_eq!(model_instrument_id(&names, None), 0);
     assert_eq!(model_instrument_id(&names, Some(" Q Exactive ")), 1);
     assert_eq!(model_instrument_id(&names, Some("  ")), 0);
-    let a = sample((0..100).collect(), 10, &mut Rng(7));
-    let b = sample((0..100).collect(), 10, &mut Rng(7));
+    let a = sample((0..100).collect(), 10, &mut SplitMix64(7));
+    let b = sample((0..100).collect(), 10, &mut SplitMix64(7));
     assert_eq!(a, b);
     assert_eq!(a.len(), 10);
     assert!(a.windows(2).all(|w| w[0] < w[1]));
-    assert_eq!(sample((0..3).collect(), 10, &mut Rng(1)), vec![0, 1, 2]);
+    assert_eq!(
+        sample((0..3).collect(), 10, &mut SplitMix64(1)),
+        vec![0, 1, 2]
+    );
     let t = FoundationRtHarmonizationTransform {
         scale: 0.5,
         offset: 30.0,

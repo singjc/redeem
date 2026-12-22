@@ -1097,14 +1097,8 @@ impl FoundationModel {
         let width = true_tokens.first().map_or(0, Vec::len);
         let mut mixed = true_tokens.clone();
         // Deterministic xorshift64* stream so a given (seed, batch) is reproducible.
-        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut next_unit = || -> f64 {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let draw = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            ((draw >> 11) as f64) / ((1u64 << 53) as f64)
-        };
+        let mut rng = crate::rng::XorShift64Star(seed ^ 0x9E37_79B9_7F4A_7C15);
+        let mut next_unit = || ((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
         for row in 0..rows {
             // Prefix position 0 is the START placeholder; positions >=1 hold the
             // previous target, predicted by logits at the preceding step.

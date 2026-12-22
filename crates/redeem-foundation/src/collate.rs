@@ -11,6 +11,7 @@ use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::featurize::{residue_token_id, FoundationBatch, PeptideGraphFeaturizer};
 use super::loss::FoundationTargets;
 use super::model::PrecursorContextBatch;
+use crate::rng::XorShift64Star;
 use candle_core::{DType, Device, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
@@ -207,7 +208,7 @@ impl FoundationCollator {
         let l = self.model_config.max_sequence_len;
         let a = self.model_config.max_atoms_per_residue;
         let f = self.model_config.atom_feature_dim;
-        let mut rng = DeterministicRng::new(seed);
+        let mut rng = XorShift64Star(seed ^ 0xa076_1d64_78bd_642f);
 
         let mut residue_ids = vec![0u32; b * l];
         let mut chemistry_keep = vec![1.0f32; b * l];
@@ -225,12 +226,12 @@ impl FoundationCollator {
                 valid_positions.push(flat_index);
                 let token = residue_token_id(residue) as u32;
                 residue_ids[flat_index] = token;
-                if rng.next_f32() < self.config.corruption.residue_mask_probability {
+                if unit_f32(&mut rng) < self.config.corruption.residue_mask_probability {
                     masked_indices.push(flat_index as u32);
                     masked_classes.push(token);
                     residue_ids[flat_index] = 0;
                 }
-                if rng.next_f32() < self.config.corruption.chemistry_mask_probability {
+                if unit_f32(&mut rng) < self.config.corruption.chemistry_mask_probability {
                     chemistry_keep[flat_index] = 0.0;
                     chemistry_mask[flat_index] = 1.0;
                 }
@@ -375,18 +376,18 @@ impl FoundationCollator {
     ) -> (Vec<u32>, Vec<bool>) {
         let corruption = self.config.corruption;
         let mut ids = self.instrument_ids_with_dropout(records, seed);
-        let mut blind_rng = DeterministicRng::new(seed ^ 0x6a09_e667_f3bc_c908);
-        let mut nce_rng = DeterministicRng::new(seed ^ 0xbb67_ae85_84ca_a73b);
+        let mut blind_rng = XorShift64Star(seed ^ 0x6a09_e667_f3bc_c908 ^ 0xa076_1d64_78bd_642f);
+        let mut nce_rng = XorShift64Star(seed ^ 0xbb67_ae85_84ca_a73b ^ 0xa076_1d64_78bd_642f);
         let mut hidden = vec![false; records.len()];
         for (id, hide) in ids.iter_mut().zip(&mut hidden) {
             if corruption.blind_probability > 0.0
-                && draw_hits(blind_rng.next_f32(), corruption.blind_probability)
+                && draw_hits(unit_f32(&mut blind_rng), corruption.blind_probability)
             {
                 *id = 0;
                 *hide = true;
             }
             if corruption.nce_drop_probability > 0.0
-                && draw_hits(nce_rng.next_f32(), corruption.nce_drop_probability)
+                && draw_hits(unit_f32(&mut nce_rng), corruption.nce_drop_probability)
             {
                 *hide = true;
             }
@@ -412,16 +413,20 @@ impl FoundationCollator {
                 corruption.instrument_coarsen_probability > 0.0
                     || corruption.instrument_unknown_probability > 0.0
             });
-        let mut rng = DeterministicRng::new(seed ^ 0x1f83_d9ab_fb41_bd6b);
+        let mut rng = XorShift64Star(seed ^ 0x1f83_d9ab_fb41_bd6b ^ 0xa076_1d64_78bd_642f);
         records
             .iter()
             .map(|record| {
                 let mut id = record.context.instrument_id.unwrap_or(0).min(max_id);
                 if let Some(parents) = parents {
-                    if draw_hits(rng.next_f32(), corruption.instrument_unknown_probability) {
+                    if draw_hits(
+                        unit_f32(&mut rng),
+                        corruption.instrument_unknown_probability,
+                    ) {
                         id = 0;
                     }
-                    while id != 0 && rng.next_f32() < corruption.instrument_coarsen_probability {
+                    while id != 0 && unit_f32(&mut rng) < corruption.instrument_coarsen_probability
+                    {
                         id = parents[id as usize];
                     }
                 }
@@ -525,35 +530,10 @@ fn draw_hits(draw: f32, p: f32) -> bool {
     p >= 1.0 || draw < p
 }
 
-/// Tiny deterministic PRNG used to make corruption reproducible without adding
-/// another crate dependency to `redeem-properties`.
-#[derive(Debug, Clone, Copy)]
-struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0xa076_1d64_78bd_642f,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    /// Uniform in `[0, 1]` inclusive: compare with [`draw_hits`], not `<`, so probability 1
-    /// always hits.
-    fn next_f32(&mut self) -> f32 {
-        let value = (self.next_u64() >> 40) as u32;
-        value as f32 / ((1u32 << 24) - 1) as f32
-    }
+/// Uniform in `[0, 1]` inclusive: compare with [`draw_hits`], not `<`, so probability 1
+/// always hits.
+fn unit_f32(rng: &mut XorShift64Star) -> f32 {
+    (rng.next_u64() >> 40) as u32 as f32 / ((1u32 << 24) - 1) as f32
 }
 
 #[cfg(test)]
