@@ -3041,6 +3041,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "redeem-io"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "csv",
+]
+
+[[package]]
 name = "redeem-properties"
 version = "0.1.3"
 dependencies = [
