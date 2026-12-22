@@ -1,13 +1,23 @@
 use csv::StringRecord;
 
 pub fn find_header(headers: &StringRecord, aliases: &[&str]) -> Option<usize> {
-    aliases.iter().find_map(|alias| {
-        let wanted = normalize_header_name(alias);
-        headers.iter().position(|h| {
-            let actual = normalize_header_name(h);
-            actual == wanted || actual.contains(&wanted)
+    let normalized: Vec<String> = aliases
+        .iter()
+        .map(|alias| normalize_header_name(alias))
+        .collect();
+    headers
+        .iter()
+        .position(|header| {
+            let actual = normalize_header_name(header);
+            normalized.iter().any(|alias| actual == *alias)
         })
-    })
+        .or_else(|| {
+            normalized.iter().find_map(|alias| {
+                headers
+                    .iter()
+                    .position(|header| normalize_header_name(header).contains(alias))
+            })
+        })
 }
 
 pub fn normalize_header_name(value: &str) -> String {
@@ -21,9 +31,15 @@ pub fn normalize_header_name(value: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn aliases_match() {
-        let h = StringRecord::from(vec!["SpecId", "scan_nr"]);
-        assert_eq!(find_header(&h, &["spec_id"]), Some(0));
-        assert_eq!(find_header(&h, &["ScanNr"]), Some(1));
+    fn exact_matches_win_over_substrings() {
+        let headers = StringRecord::from(vec![
+            "SpecId", "Label", "ScanNr", "lnrSp", "deltLCn", "FileName",
+        ]);
+        assert_eq!(find_header(&headers, &["spec_id"]), Some(0));
+        assert_eq!(find_header(&headers, &["label"]), Some(1));
+        assert_eq!(find_header(&headers, &["scan"]), Some(2));
+        assert_eq!(find_header(&headers, &["file"]), Some(5));
+        assert_eq!(find_header(&headers, &["lnrsp"]), Some(3));
+        assert_eq!(find_header(&headers, &["deltLCn"]), Some(4));
     }
 }
