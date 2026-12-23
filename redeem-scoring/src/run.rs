@@ -40,8 +40,8 @@ fn concatenated_search(pin: &Pin) -> bool {
 #[derive(Clone, Debug)]
 pub struct PercolatorConfig {
     pub seed: u64,
-    pub target: std::path::PathBuf,
-    pub decoy: std::path::PathBuf,
+    pub target: Option<std::path::PathBuf>,
+    pub decoy: Option<std::path::PathBuf>,
     pub weights: Option<std::path::PathBuf>,
     pub tdc: bool,
     pub threads: usize,
@@ -52,15 +52,34 @@ pub struct PercolatorConfig {
     pub test_fdr: f64,
     pub selection_fdr: f64,
     pub initial_selection_fdr: f64,
-    pub pin: std::path::PathBuf,
+    pub pin: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct Percolated {
+    pub rows: Vec<usize>,
+    pub scores: Vec<f64>,
+    pub q: Vec<f64>,
+    pub pep: Vec<f64>,
+}
+
+impl Percolated {
+    pub fn results(&self) -> Results<'_> {
+        Results {
+            rows: &self.rows,
+            scores: &self.scores,
+            q: &self.q,
+            pep: &self.pep,
+        }
+    }
 }
 
 impl From<Args> for PercolatorConfig {
     fn from(a: Args) -> Self {
         Self {
             seed: a.seed,
-            target: a.target,
-            decoy: a.decoy,
+            target: Some(a.target),
+            decoy: Some(a.decoy),
             weights: a.weights,
             tdc: a.tdc,
             threads: a.threads,
@@ -71,7 +90,7 @@ impl From<Args> for PercolatorConfig {
             test_fdr: a.test_fdr,
             selection_fdr: a.selection_fdr,
             initial_selection_fdr: a.initial_selection_fdr,
-            pin: a.pin,
+            pin: Some(a.pin),
         }
     }
 }
@@ -82,17 +101,21 @@ pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
         .num_threads(cfg.threads)
         .build()
         .map_err(|e| format!("thread pool: {e}"))?;
-    let mut pin = pool.install(|| read_pin(&cfg.pin, limit))?;
+    let pin_path = cfg
+        .pin
+        .as_ref()
+        .ok_or_else(|| "run requires a PIN path".to_string())?;
+    let mut pin = pool.install(|| read_pin(pin_path, limit))?;
     if !cfg.static_model {
         make_room(&mut pin)?;
     }
     let result = pool.install(|| percolate_with_pool(&pin, &cfg, &pool))?;
-    write_results_for_config(&pin, &cfg, &result)
+    write_results_for_config(&pin, &cfg, &result.results())
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-pub fn percolate(pin: &Pin, cfg: &PercolatorConfig) -> Result<Results<'static>, String> {
+pub fn percolate(pin: &Pin, cfg: &PercolatorConfig) -> Result<Percolated, String> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.threads)
         .build()
@@ -104,7 +127,7 @@ fn percolate_with_pool(
     pin: &Pin,
     cfg: &PercolatorConfig,
     pool: &rayon::ThreadPool,
-) -> Result<Results<'static>, String> {
+) -> Result<Percolated, String> {
     if !cfg.static_model && !cfg.tdc {
         return Err("native training needs target-decoy competition: add -Y".to_string());
     }
@@ -143,9 +166,17 @@ fn write_results_for_config(
     let order = psm_order(&pin.meta, &result.rows, &result.scores, |i| {
         pin.text(i).map(|t| t.psm_id)
     })?;
+    let target = cfg
+        .target
+        .as_ref()
+        .ok_or_else(|| "target output path is required".to_string())?;
+    let decoy = cfg
+        .decoy
+        .as_ref()
+        .ok_or_else(|| "decoy output path is required".to_string())?;
     write_ordered(
-        &cfg.target,
-        &cfg.decoy,
+        target,
+        decoy,
         &pin.meta,
         &pin.texts,
         &pin.file_names,
@@ -320,12 +351,7 @@ fn static_scores(pin: &Pin, a: &PercolatorConfig, is_decoy: &[bool]) -> Result<V
     Ok(scores)
 }
 
-fn finish(
-    pin: &Pin,
-    is_decoy: &[bool],
-    scores: &[f64],
-    mode: Mode,
-) -> Result<Results<'static>, String> {
+fn finish(pin: &Pin, is_decoy: &[bool], scores: &[f64], mode: Mode) -> Result<Percolated, String> {
     let rows: Vec<usize> = if mode == Mode::Tdc {
         tdc_winners(&pin.meta, scores, |i| pin.text(i).map(|t| t.psm_id))?
     } else {
@@ -343,10 +369,10 @@ fn finish(
     };
     let order = psm_order(&pin.meta, &rows, &s, |i| pin.text(i).map(|t| t.psm_id))?;
     let pep = pep_from_q(&order, &s, &q, &d)?;
-    Ok(Results {
-        rows: Box::leak(rows.into_boxed_slice()),
-        scores: Box::leak(s.into_boxed_slice()),
-        q: Box::leak(q.into_boxed_slice()),
-        pep: Box::leak(pep.into_boxed_slice()),
+    Ok(Percolated {
+        rows,
+        scores: s,
+        q,
+        pep,
     })
 }
