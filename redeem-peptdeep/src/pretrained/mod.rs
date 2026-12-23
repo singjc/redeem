@@ -138,16 +138,33 @@ impl std::str::FromStr for PretrainedModel {
     }
 }
 
-/// Load a pretrained model as a `Box<dyn ModelInterface + Send + Sync>` using the crate's
-/// high-level loaders. This requires the `redeem-properties::models` types to be available.
+/// Load a pretrained property model using the crate's high-level loaders.
 pub fn load_pretrained_model(
     model: PretrainedModel,
     device: candle_core::Device,
-) -> Result<Box<dyn crate::models::model_interface::ModelInterface + Send + Sync>> {
+) -> Result<crate::models::property_model::PropertyModel> {
     // Copy to cache and get stable path
     let cached = cache_pretrained_model(model.clone())?;
 
     use crate::models::model_interface::ModelInterface as _ModelInterface;
+    use crate::models::peptide_encoder::PeptideEncoder;
+    use crate::models::property_model::{PropertyKind, PropertyModel};
+    fn wrap<A>(model: A, device: &candle_core::Device, kind: PropertyKind) -> PropertyModel
+    where
+        A: _ModelInterface + crate::models::architecture::Architecture + Send + Sync + 'static,
+    {
+        let encoder = PeptideEncoder::new(
+            device.clone(),
+            model.get_mod_element_count(),
+            model.get_mod_to_feature().clone(),
+        );
+        PropertyModel::new(
+            Box::new(model),
+            encoder,
+            kind,
+            crate::utils::data_handling::TargetNormalization::None,
+        )
+    }
     match model {
         #[cfg(feature = "legacy-peptdeep-models")]
         PretrainedModel::AlphapeptdeepRtCnnLstm => {
@@ -159,9 +176,9 @@ pub fn load_pretrained_model(
                     8,
                     4,
                     true,
-                    device,
+                    device.clone(),
                 )?;
-            Ok(Box::new(m))
+            Ok(wrap(m, &device, PropertyKind::RT))
         }
         #[cfg(feature = "legacy-peptdeep-models")]
         PretrainedModel::AlphapeptdeepCcsCnnLstm => {
@@ -172,9 +189,9 @@ pub fn load_pretrained_model(
                 8,
                 4,
                 true,
-                device,
+                device.clone(),
             )?;
-            Ok(Box::new(m))
+            Ok(wrap(m, &device, PropertyKind::CCS))
         }
         PretrainedModel::AlphapeptdeepMs2Bert => {
             let m = <crate::models::ms2_bert_model::MS2BertModel as _ModelInterface>::new(
@@ -184,9 +201,9 @@ pub fn load_pretrained_model(
                 0,
                 0,
                 true,
-                device,
+                device.clone(),
             )?;
-            Ok(Box::new(m))
+            Ok(wrap(m, &device, PropertyKind::MS2))
         }
         PretrainedModel::RedeemRtCnnTf => {
             let m =
@@ -197,9 +214,9 @@ pub fn load_pretrained_model(
                     8,
                     4,
                     true,
-                    device,
+                    device.clone(),
                 )?;
-            Ok(Box::new(m))
+            Ok(wrap(m, &device, PropertyKind::RT))
         }
         PretrainedModel::RedeemCcsCnnTf => {
             let m = <crate::models::ccs_cnn_tf_model::CCSCNNTFModel as _ModelInterface>::new(
@@ -209,9 +226,9 @@ pub fn load_pretrained_model(
                 8,
                 4,
                 true,
-                device,
+                device.clone(),
             )?;
-            Ok(Box::new(m))
+            Ok(wrap(m, &device, PropertyKind::CCS))
         }
     }
 }
