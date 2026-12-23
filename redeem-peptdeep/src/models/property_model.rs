@@ -59,6 +59,13 @@ impl<A: Architecture> PropertyModel<A> {
         Ok(self.forward_t(input, false)?)
     }
 
+    pub fn predict(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
+        self.predict_batch(inputs)
+    }
+
+    pub fn inference(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
+        self.predict_batch(inputs)
+    }
     fn denormalize(&self, value: f32) -> f32 {
         match self.normalization {
             TargetNormalization::None => value,
