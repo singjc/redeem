@@ -419,7 +419,7 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 config_path
             );
 
-            let mut params: PropertyTrainConfig =
+            let params: PropertyTrainConfig =
                 PropertyTrainConfig::from_arguments(config_path, train_matches)?;
             if !params.progress {
                 redeem_progress::set_enabled(false);
@@ -456,7 +456,7 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 config_path
             );
 
-            let mut params: PropertyInferenceConfig =
+            let params: PropertyInferenceConfig =
                 PropertyInferenceConfig::from_arguments(config_path, inference_matches)?;
             if !params.progress {
                 redeem_progress::set_enabled(false);
