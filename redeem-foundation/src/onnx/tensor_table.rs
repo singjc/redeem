@@ -143,6 +143,7 @@ impl FoundationTensorTable {
         checkpoint_name: &str,
         initializer_name: &str,
     ) -> candle_core::Result<TensorData> {
+        self.tensor(checkpoint_name)?;
         self.inner.initializer(checkpoint_name, initializer_name)
     }
 
