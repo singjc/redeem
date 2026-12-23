@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use csv::ReaderBuilder;
-use redeem_properties::utils::peptdeep_utils::{
-    get_modification_indices, get_modification_string, ModificationMap,
+use redeem_io::headers::find_header;
+use redeem_io::library::{
+    has_ms2_transition_columns, parse_ms2_matrix, read_ms2_transition_records,
 };
-use redeem_properties::utils::{
+use redeem_peptdeep::utils::peptdeep_utils::{
+    ModificationMap, get_modification_indices, get_modification_string,
+};
+use redeem_peptdeep::utils::{
     data_handling::{PeptideData, TargetNormalization},
     peptdeep_utils::remove_mass_shift,
 };
@@ -12,51 +16,12 @@ use std::io::BufReader;
 use std::path::Path;
 use std::{collections::HashMap, sync::Arc};
 
-fn find_header_idx(headers: &csv::StringRecord, aliases: &[&str]) -> Option<usize> {
-    let lower_aliases: Vec<String> = aliases.iter().map(|s| s.to_lowercase()).collect();
-    headers
-        .iter()
-        .position(|h| lower_aliases.contains(&h.to_lowercase()))
-}
-
-fn normalize_header_name(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-        .flat_map(|c| c.to_lowercase())
-        .collect()
-}
-
-fn find_header_idx_flexible(headers: &csv::StringRecord, aliases: &[&str]) -> Option<usize> {
-    let normalized_aliases: Vec<String> =
-        aliases.iter().map(|s| normalize_header_name(s)).collect();
-
-    for alias in &normalized_aliases {
-        if let Some(idx) = headers
-            .iter()
-            .position(|h| normalize_header_name(h) == *alias)
-        {
-            return Some(idx);
-        }
-    }
-
-    for alias in &normalized_aliases {
-        if let Some(idx) = headers
-            .iter()
-            .position(|h| normalize_header_name(h).contains(alias))
-        {
-            return Some(idx);
-        }
-    }
-
-    None
-}
-
 fn record_field<'a>(
     record: &'a csv::StringRecord,
     headers: &csv::StringRecord,
     aliases: &[&str],
 ) -> Option<&'a str> {
-    find_header_idx_flexible(headers, aliases).and_then(|idx| record.get(idx))
+    find_header(headers, aliases).and_then(|idx| record.get(idx))
 }
 
 fn arc_bytes(s: &str) -> Arc<[u8]> {
@@ -70,49 +35,6 @@ fn normalize_field_for_model(model_arch: &str) -> &'static str {
         "ccs"
     } else {
         "retention time"
-    }
-}
-
-fn parse_ms2_matrix(raw: &str) -> Option<Vec<Vec<f32>>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.starts_with('[') {
-        if let Ok(matrix) = serde_json::from_str::<Vec<Vec<f32>>>(trimmed) {
-            return Some(matrix);
-        }
-    }
-
-    let row_sep = if trimmed.contains('|') {
-        '|'
-    } else if trimmed.contains(';') {
-        ';'
-    } else {
-        '|'
-    };
-
-    let matrix: Vec<Vec<f32>> = trimmed
-        .split(row_sep)
-        .filter_map(|row| {
-            let values: Vec<f32> = row
-                .split(|c| c == ',' || c == ' ' || c == '\t')
-                .filter(|s| !s.trim().is_empty())
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect();
-            if values.is_empty() {
-                None
-            } else {
-                Some(values)
-            }
-        })
-        .collect();
-
-    if matrix.is_empty() {
-        None
-    } else {
-        Some(matrix)
     }
 }
 
@@ -218,188 +140,6 @@ fn finalize_peptide_data(
     Ok((peptides, norm))
 }
 
-fn has_ms2_transition_columns(headers: &csv::StringRecord) -> bool {
-    find_header_idx_flexible(
-        headers,
-        &[
-            "modifiedpeptide",
-            "fullpeptidename",
-            "modified_sequence",
-            "sequence",
-            "peptide_sequence",
-            "peptide",
-        ],
-    )
-    .is_some()
-        && find_header_idx_flexible(headers, &["precursorcharge", "precursor_charge", "charge"])
-            .is_some()
-        && find_header_idx_flexible(headers, &["fragmenttype", "fragment_type"]).is_some()
-        && find_header_idx_flexible(
-            headers,
-            &[
-                "fragmentseriesnumber",
-                "fragment_series_number",
-                "series_number",
-            ],
-        )
-        .is_some()
-        && find_header_idx_flexible(headers, &["libraryintensity", "intensity"]).is_some()
-}
-
-fn read_ms2_transition_records<R: std::io::Read>(
-    rdr: &mut csv::Reader<R>,
-    headers: &csv::StringRecord,
-    nce: Option<i32>,
-    instrument: Option<String>,
-    modifications: &HashMap<(String, Option<char>), ModificationMap>,
-) -> Result<Vec<PeptideData>> {
-    let mut peptide_map: HashMap<(String, i32), PeptideData> = HashMap::new();
-
-    for result in rdr.records() {
-        let record = result?;
-        let sequence = record_field(
-            &record,
-            headers,
-            &[
-                "modifiedpeptide",
-                "fullpeptidename",
-                "modified_sequence",
-                "sequence",
-                "peptide_sequence",
-                "peptide",
-            ],
-        )
-        .unwrap_or("")
-        .to_string();
-        if sequence.is_empty() {
-            continue;
-        }
-
-        let charge = record_field(
-            &record,
-            headers,
-            &[
-                "precursorcharge",
-                "precursor_charge",
-                "precursor charge",
-                "charge",
-            ],
-        )
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0);
-        if charge == 0 {
-            continue;
-        }
-
-        let fragment_type = record_field(&record, headers, &["fragmenttype", "fragment_type"])
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let series_number = record_field(
-            &record,
-            headers,
-            &[
-                "fragmentseriesnumber",
-                "fragment_series_number",
-                "series_number",
-            ],
-        )
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0);
-        if series_number <= 0 {
-            continue;
-        }
-
-        let product_charge = record_field(
-            &record,
-            headers,
-            &["productcharge", "product_charge", "fragment_charge"],
-        )
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(1);
-        let intensity = record_field(&record, headers, &["libraryintensity", "intensity"])
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0);
-
-        let precursor_mass = record_field(
-            &record,
-            headers,
-            &[
-                "precursor_mass",
-                "precursor mass",
-                "precursormz",
-                "precursor_mz",
-                "precursor mz",
-            ],
-        )
-        .and_then(|s| s.parse::<f32>().ok());
-        let retention_time = record_field(
-            &record,
-            headers,
-            &[
-                "normalizedretentiontime",
-                "retention_time",
-                "retention time",
-                "irt",
-                "rt",
-            ],
-        )
-        .and_then(|s| s.parse::<f32>().ok());
-        let ion_mobility = record_field(
-            &record,
-            headers,
-            &["precursorionmobility", "ion_mobility", "ion mobility", "im"],
-        )
-        .and_then(|s| s.parse::<f32>().ok());
-        let ccs = record_field(&record, headers, &["ccs"]).and_then(|s| s.parse::<f32>().ok());
-        let in_nce = nce.or_else(|| {
-            record_field(&record, headers, &["collisionenergy", "nce"])
-                .and_then(|s| s.parse::<i32>().ok())
-        });
-        let in_instrument = instrument
-            .as_ref()
-            .map(|s| arc_bytes(s))
-            .or_else(|| record_field(&record, headers, &["instrument"]).map(arc_bytes));
-
-        let entry = peptide_map
-            .entry((sequence.clone(), charge))
-            .or_insert_with(|| {
-                let naked = remove_mass_shift(&sequence);
-                let peptide_len = naked.len();
-                PeptideData {
-                    modified_sequence: arc_bytes(&sequence),
-                    naked_sequence: arc_bytes(&naked),
-                    mods: arc_bytes(&get_modification_string(&sequence, modifications)),
-                    mod_sites: arc_bytes(&get_modification_indices(&sequence)),
-                    charge: Some(charge),
-                    precursor_mass,
-                    nce: in_nce,
-                    instrument: in_instrument,
-                    retention_time,
-                    ion_mobility,
-                    ccs,
-                    ms2_intensities: Some(vec![vec![0.0; 8]; peptide_len.saturating_sub(1)]),
-                }
-            });
-
-        if let Some(intensities) = entry.ms2_intensities.as_mut() {
-            let col = match (fragment_type.as_str(), product_charge) {
-                ("b", 1) => 0,
-                ("b", 2) => 1,
-                ("y", 1) => 2,
-                ("y", 2) => 3,
-                _ => continue,
-            };
-            let row = (series_number - 1) as usize;
-            if row < intensities.len() && col < intensities[row].len() {
-                intensities[row][col] = intensity;
-            }
-        }
-    }
-
-    Ok(peptide_map.into_values().collect())
-}
-
 /// Load peptide training data from a CSV or TSV file and optionally normalize RT.
 ///
 /// Returns both the peptide vector and optionally (mean, std) of retention times.
@@ -433,8 +173,35 @@ pub fn load_peptide_data<P: AsRef<Path>>(
     let mut peptides = Vec::new();
 
     if model_arch == "ms2_bert" && has_ms2_transition_columns(&headers) {
-        let peptides =
-            read_ms2_transition_records(&mut rdr, &headers, nce, instrument, modifications)?;
+        let rows = read_ms2_transition_records(&mut rdr, &headers, nce, instrument)?;
+        let peptides = rows
+            .into_iter()
+            .map(|row| {
+                let naked = remove_mass_shift(&row.modified_sequence);
+                let peptide_len = naked.len();
+                PeptideData {
+                    modified_sequence: arc_bytes(&row.modified_sequence),
+                    naked_sequence: arc_bytes(&naked),
+                    mods: arc_bytes(&get_modification_string(
+                        &row.modified_sequence,
+                        modifications,
+                    )),
+                    mod_sites: arc_bytes(&get_modification_indices(&row.modified_sequence)),
+                    charge: Some(row.charge),
+                    precursor_mass: row.precursor_mass,
+                    nce: row.nce,
+                    instrument: row.instrument.as_deref().map(arc_bytes),
+                    retention_time: row.retention_time,
+                    ion_mobility: row.ion_mobility,
+                    ccs: row.ccs,
+                    ms2_intensities: Some(if row.ms2.is_empty() {
+                        vec![vec![0.0; 8]; peptide_len.saturating_sub(1)]
+                    } else {
+                        row.ms2
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
         return finalize_peptide_data(
             peptides,
             model_arch,
@@ -450,7 +217,7 @@ pub fn load_peptide_data<P: AsRef<Path>>(
         let sequence_bytes: Arc<[u8]> = Arc::from(
             record
                 .get(
-                    find_header_idx(
+                    find_header(
                         &headers,
                         &[
                             "sequence",
@@ -488,10 +255,7 @@ pub fn load_peptide_data<P: AsRef<Path>>(
         );
 
         let retention_time = record
-            .get(
-                find_header_idx_flexible(&headers, &["retention time", "retention_time", "rt"])
-                    .unwrap_or(3),
-            )
+            .get(find_header(&headers, &["retention time", "retention_time", "rt"]).unwrap_or(3))
             .and_then(|s| s.parse::<f32>().ok());
 
         let charge = match model_arch {

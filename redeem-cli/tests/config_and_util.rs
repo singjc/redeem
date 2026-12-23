@@ -83,7 +83,7 @@ fn score_config_default_values() {
     assert!(cfg.train_fdr > 0.0);
     assert!(cfg.max_iterations > 0);
     assert!(!cfg.deduplicate);
-    assert!(!cfg.scale_features);
+    assert!(cfg.scale_features);
     assert!(!cfg.normalize_scores);
 }
 
@@ -114,6 +114,17 @@ fn score_config_loads_from_file() {
     let loaded: ScoreConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(loaded.train_fdr > 0.0);
+}
+
+#[test]
+fn score_config_with_removed_gbdt_model_loads_as_default_svm() {
+    let json =
+        r#"{"model":{"model_type":{"GBDT":{"max_depth":6,"num_boost_round":3,"debug":false}}}}"#;
+    let cfg: ScoreConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        cfg.model.max_epochs,
+        ScoreConfig::default().model.max_epochs
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +158,6 @@ fn train_config_serializes() {
 #[test]
 fn inference_config_default_values() {
     use redeem_cli::properties::inference::input::PropertyInferenceConfig;
-    use redeem_cli::properties::train::input::PropertyTrainConfig;
     let cfg = PropertyInferenceConfig::default();
     assert_eq!(cfg.model_arch, "rt_cnn_tf");
     assert_eq!(cfg.device, "cpu");
@@ -361,7 +371,7 @@ fn foundation_training_config_accepts_bounded_smoke_overrides() {
     assert!(foundation.cross_modal_alignment_weight > 0.0);
     assert_eq!(
         foundation.strategy,
-        redeem_properties::foundation::FoundationTrainingStrategy::ResearchCurriculum
+        redeem_foundation::TrainingStrategy::ResearchCurriculum
     );
     assert_eq!(foundation.warmup_steps, 500);
     assert_eq!(foundation.min_learning_rate_ratio, 0.10);
@@ -370,12 +380,11 @@ fn foundation_training_config_accepts_bounded_smoke_overrides() {
 
 #[test]
 fn foundation_training_config_legacy_json_defaults_to_joint() {
-    use redeem_properties::foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
+    use redeem_foundation::{TrainingConfig, TrainingStrategy};
 
     // Missing strategy/schedule fields must keep pre-curriculum runs reproducible.
-    let config: FoundationTrainingConfig =
-        serde_json::from_str(r#"{"batch_size": 8, "epochs": 2}"#).unwrap();
-    assert_eq!(config.strategy, FoundationTrainingStrategy::Joint);
+    let config: TrainingConfig = serde_json::from_str(r#"{"batch_size": 8, "epochs": 2}"#).unwrap();
+    assert_eq!(config.strategy, TrainingStrategy::Joint);
     assert_eq!(config.warmup_steps, 0);
     assert_eq!(config.min_learning_rate_ratio, 1.0);
     assert_eq!(config.max_gradient_norm, None);
@@ -383,14 +392,11 @@ fn foundation_training_config_legacy_json_defaults_to_joint() {
 
 #[test]
 fn foundation_training_new_default_selects_research_curriculum() {
-    use redeem_properties::foundation::{FoundationTrainingConfig, FoundationTrainingStrategy};
+    use redeem_foundation::{TrainingConfig, TrainingStrategy};
 
     // New Rust defaults intentionally differ from legacy JSON missing-field defaults.
-    let config = FoundationTrainingConfig::default();
-    assert_eq!(
-        config.strategy,
-        FoundationTrainingStrategy::ResearchCurriculum
-    );
+    let config = TrainingConfig::default();
+    assert_eq!(config.strategy, TrainingStrategy::ResearchCurriculum);
     assert_eq!(config.warmup_steps, 500);
     assert_eq!(config.min_learning_rate_ratio, 0.10);
     assert_eq!(config.max_gradient_norm, Some(1.0));
@@ -495,14 +501,14 @@ fn foundation_training_config_null_block_keeps_default() {
 
 #[test]
 fn foundation_training_config_empty_block_uses_legacy_field_defaults() {
-    use redeem_properties::foundation::FoundationTrainingStrategy;
+    use redeem_foundation::TrainingStrategy;
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = write_train_config(&dir, Some("{}"));
     let matches = train_matches(&[]);
     let config = PropertyTrainConfig::from_arguments(&config_path, &matches).unwrap();
     let foundation = config.foundation.expect("explicit empty block is Some");
-    assert_eq!(foundation.strategy, FoundationTrainingStrategy::Joint);
+    assert_eq!(foundation.strategy, TrainingStrategy::Joint);
 }
 
 #[test]

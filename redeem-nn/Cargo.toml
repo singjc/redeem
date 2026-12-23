@@ -1,0 +1,28 @@
+[package]
+name = "redeem-nn"
+version.workspace = true
+edition = "2021"
+rust-version = "1.76"
+description = "Model-agnostic Candle building blocks and training utilities for ReDeeM"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+sysinfo = "0.33.1"
+tqdm = "0.8.0"
+
+[dependencies.candle-core]
+workspace = true
+
+[dependencies.candle-nn]
+workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]

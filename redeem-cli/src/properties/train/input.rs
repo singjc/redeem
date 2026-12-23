@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use redeem_properties::foundation::FoundationTrainingConfig;
+use redeem_foundation::TrainingConfig;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PropertyTrainConfig {
@@ -32,7 +32,7 @@ pub struct PropertyTrainConfig {
     pub warmup_fraction: Option<f32>,
     /// Optional full configuration for the joint foundation trainer. When omitted,
     /// the shared batch/LR/epoch fields above are applied to foundation defaults.
-    pub foundation: Option<FoundationTrainingConfig>,
+    pub foundation: Option<TrainingConfig>,
 }
 
 impl Default for PropertyTrainConfig {

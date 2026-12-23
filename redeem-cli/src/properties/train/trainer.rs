@@ -1,24 +1,84 @@
+use crate::properties::{load_data::load_peptide_data, train::input::PropertyTrainConfig};
 use anyhow::{Context, Result};
-use maud::{html, PreEscaped};
-use redeem_properties::models::model_interface::ModelInterface;
-use redeem_properties::models::{
-    ccs_cnn_lstm_model::CCSCNNLSTMModel, ccs_cnn_tf_model::CCSCNNTFModel,
-    ms2_bert_model::MS2BertModel, rt_cnn_lstm_model::RTCNNLSTMModel,
+use maud::{PreEscaped, html};
+use redeem_nn::{
+    device::get_device,
+    trainer::{TrainConfig, TrainReport, Trainable, train},
+};
+use redeem_peptdeep::models::{
+    architecture::Architecture,
+    ccs_cnn_lstm_model::CCSCNNLSTMModel,
+    ccs_cnn_tf_model::CCSCNNTFModel,
+    ms2_bert_model::MS2BertModel,
+    peptide_encoder::PeptideEncoder,
+    property_model::{PropertyBatch, PropertyKind, PropertyModel},
+    rt_cnn_lstm_model::RTCNNLSTMModel,
     rt_cnn_transformer_model::RTCNNTFModel,
 };
-use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
-use redeem_properties::utils::peptdeep_utils::load_modifications;
-use redeem_properties::utils::utils::get_device;
-use report_builder::{plots::plot_scatter, Report, ReportSection};
+use report_builder::{Report, ReportSection, plots::plot_scatter};
 
-use crate::properties::load_data;
 use crate::properties::train::plot::{plot_losses, plot_training_metric};
 use crate::properties::train::sample_peptides;
 use crate::properties::util::write_bytes_to_file;
-use input::PropertyTrainConfig;
-use load_data::load_peptide_data;
+use redeem_peptdeep::utils::{
+    data_handling::{PeptideData, TargetNormalization},
+    peptdeep_utils::load_modifications,
+    stats::{TrainingPhase, TrainingStepMetrics},
+};
 
-use super::input;
+fn wrap<A: Architecture + Send + Sync + 'static>(
+    model: A,
+    device: &candle_core::Device,
+    kind: PropertyKind,
+    norm: TargetNormalization,
+) -> PropertyModel {
+    let encoder = PeptideEncoder::from_constants(
+        device.clone(),
+        &redeem_peptdeep::utils::peptdeep_utils::ModelConstants::default(),
+    )
+    .expect("default model constants");
+    redeem_peptdeep::models::common::write_output_normalization_to_varmap(
+        model.varmap(),
+        device,
+        norm,
+    )
+    .expect("write output normalization");
+    PropertyModel::new(Box::new(model), encoder, kind, norm)
+}
+
+fn batches(
+    model: &PropertyModel,
+    peptides: &[PeptideData],
+    batch_size: usize,
+) -> Result<Vec<PropertyBatch>> {
+    peptides
+        .chunks(batch_size)
+        .map(|c| model.batch(c))
+        .collect()
+}
+
+fn step_metrics(report: &TrainReport) -> TrainingStepMetrics {
+    let s = &report.steps;
+    TrainingStepMetrics {
+        epochs: s.iter().map(|s| s.epoch).collect(),
+        steps: s.iter().map(|s| s.step).collect(),
+        learning_rates: s.iter().map(|s| s.learning_rate).collect(),
+        losses: s.iter().map(|s| s.loss).collect(),
+        phases: s
+            .iter()
+            .map(|s| match s.validation {
+                true => TrainingPhase::Validation,
+                false => TrainingPhase::Train,
+            })
+            .collect(),
+        precisions: vec![None; s.len()],
+        recalls: vec![None; s.len()],
+        accuracies: s.iter().map(|s| s.metrics.accuracy).collect(),
+        maes: s.iter().map(|s| s.metrics.mae).collect(),
+        rmses: s.iter().map(|s| s.metrics.rmse).collect(),
+        r2s: s.iter().map(|s| s.metrics.r2).collect(),
+    }
+}
 
 pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
     if config.model_arch == "foundation" {
@@ -42,21 +102,22 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
     log::info!("Loaded {} training peptides", train_peptides.len());
 
     // Load validation data if specified
-    let (val_peptides, _val_norm_factor) = if let Some(ref val_path) = config.validation_data {
-        let (peptides, norm) = load_peptide_data(
-            val_path,
-            &config.model_arch,
-            Some(config.nce),
-            Some(config.instrument.clone()),
-            Some(config.normalization.clone().unwrap()),
-            Some(norm_factor.clone()),
-            true,
-            &modifications,
-        )
-        .context("Failed to load validation data")?;
-        (Some(peptides), Some(norm))
-    } else {
-        (None, None)
+    let val_peptides = match config.validation_data {
+        Some(ref val_path) => Some(
+            load_peptide_data(
+                val_path,
+                &config.model_arch,
+                Some(config.nce),
+                Some(config.instrument.clone()),
+                Some(config.normalization.clone().unwrap()),
+                Some(norm_factor),
+                true,
+                &modifications,
+            )
+            .context("Failed to load validation data")?
+            .0,
+        ),
+        None => None,
     };
 
     if let Some(ref val_data) = val_peptides {
@@ -73,111 +134,122 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         model_arch,
         device
     );
-
-    let mut model: Box<dyn ModelInterface + Send + Sync> = match &config.checkpoint_file {
-        Some(checkpoint_path) => {
-            log::info!("Loading model from checkpoint: {}", checkpoint_path);
-            match config.model_arch.as_str() {
-                "rt_cnn_lstm" => Box::new(RTCNNLSTMModel::new(
-                    checkpoint_path,
-                    None,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?),
-                "rt_cnn_tf" => Box::new(RTCNNTFModel::new(
-                    checkpoint_path,
-                    None,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?),
-                "ccs_cnn_lstm" => Box::new(CCSCNNLSTMModel::new(
-                    checkpoint_path,
-                    None,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?),
-                "ccs_cnn_tf" => Box::new(CCSCNNTFModel::new(
-                    checkpoint_path,
-                    None,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?),
-                "ms2_bert" => Box::new(MS2BertModel::new(
-                    checkpoint_path,
-                    None,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?),
-                _ => {
-                    return Err(anyhow::anyhow!(
-                        "Unsupported model architecture: {}",
-                        config.model_arch
-                    ));
-                }
-            }
-        }
-        None => match config.model_arch.as_str() {
-            "rt_cnn_lstm" => Box::new(RTCNNLSTMModel::new_untrained(device.clone())?),
-            "rt_cnn_tf" => Box::new(RTCNNTFModel::new_untrained_with_options(
-                device.clone(),
-                &config.head_type,
-                config.head_learnable_scaler,
-            )?),
-            "ccs_cnn_lstm" => Box::new(CCSCNNLSTMModel::new_untrained(device.clone())?),
-            "ccs_cnn_tf" => Box::new(CCSCNNTFModel::new_untrained_with_options(
-                device.clone(),
-                &config.head_type,
-                config.head_learnable_scaler,
-            )?),
-            "ms2_bert" => Box::new(MS2BertModel::new_untrained(device.clone())?),
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported model architecture: {}",
-                    config.model_arch
-                ));
-            }
-        },
+    let kind = if model_arch.contains("ms2") {
+        PropertyKind::MS2
+    } else if model_arch.contains("ccs") {
+        PropertyKind::CCS
+    } else {
+        PropertyKind::RT
     };
-
+    if let Some(path) = &config.checkpoint_file {
+        log::info!("Loading model from checkpoint: {}", path);
+    }
+    let norm = norm_factor;
+    let model = match (&config.checkpoint_file, config.model_arch.as_str()) {
+        (Some(path), "rt_cnn_lstm") => wrap(
+            RTCNNLSTMModel::new(path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        (Some(path), "rt_cnn_tf") => wrap(
+            RTCNNTFModel::new(path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        (Some(path), "ccs_cnn_lstm") => wrap(
+            CCSCNNLSTMModel::new(path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        (Some(path), "ccs_cnn_tf") => wrap(
+            CCSCNNTFModel::new(path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        (Some(path), "ms2_bert") => wrap(
+            MS2BertModel::new(path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        (None, "rt_cnn_lstm") => anyhow::bail!("untrained rt_cnn_lstm is unsupported"),
+        (None, "rt_cnn_tf") => wrap(
+            RTCNNTFModel::new_untrained_with_options(
+                device.clone(),
+                &config.head_type,
+                config.head_learnable_scaler,
+            )?,
+            &device,
+            kind,
+            norm,
+        ),
+        (None, "ccs_cnn_lstm") => anyhow::bail!("untrained ccs_cnn_lstm is unsupported"),
+        (None, "ccs_cnn_tf") => wrap(
+            CCSCNNTFModel::new_untrained_with_options(
+                device.clone(),
+                &config.head_type,
+                config.head_learnable_scaler,
+            )?,
+            &device,
+            kind,
+            norm,
+        ),
+        (None, "ms2_bert") => wrap(
+            MS2BertModel::new_untrained(device.clone())?,
+            &device,
+            kind,
+            norm,
+        ),
+        _ => anyhow::bail!("Unsupported model architecture: {}", config.model_arch),
+    };
     log::trace!("Model loaded successfully");
 
     let start_time = std::time::Instant::now();
     log::trace!("Training started");
-    let train_step_metrics = model
-        .train(
-            &train_peptides,
-            val_peptides.as_ref(),
-            modifications.clone(),
-            config.batch_size,
-            config.validation_batch_size.unwrap_or(config.batch_size),
-            config.learning_rate as f64,
-            config.epochs,
-            config.early_stopping_patience,
-            "training",
-            true,
-            true,
-            norm_factor.clone(),
-            config.train_var_prefixes.clone(),
-            config.warmup_fraction.map(|v| v as f64),
-        )
-        .with_context(|| "Training failed: an error occurred during the model training process")?;
+    let batch_size = config.batch_size;
+    let val_batch_size = config.validation_batch_size.unwrap_or(batch_size);
+    let train_config = TrainConfig {
+        learning_rate: config.learning_rate as f64,
+        epochs: config.epochs,
+        early_stopping_patience: config.early_stopping_patience,
+        warmup_fraction: config.warmup_fraction.map(|v| v as f64),
+        // Legacy checkpoint names: redeem_{arch}[_best_val]_ckpt_model_epoch_{n}
+        // in the working directory.
+        checkpoint_dir: Some(".".into()),
+        checkpoint_prefix: format!("redeem_{}", model_arch),
+        trainable_prefixes: config.train_var_prefixes.clone(),
+    };
+    log::info!(
+        "training {} model on {} peptide features ({} batches) for {} epochs",
+        model_arch,
+        train_peptides.len(),
+        train_peptides.len().div_ceil(batch_size),
+        config.epochs
+    );
+    let train_batches = batches(&model, &train_peptides, batch_size)?;
+    let val_batches = val_peptides
+        .as_ref()
+        .map(|data| batches(&model, data, val_batch_size))
+        .transpose()?;
+    let train_report = train(
+        &model,
+        &train_config,
+        move |_| train_batches.clone(),
+        val_batches.map(|batches| move |_| batches.clone()),
+    )
+    .with_context(|| "Training failed: an error occurred during the model training process")?;
+    let train_step_metrics = step_metrics(&train_report);
     log::info!("Training completed in {:?}", start_time.elapsed());
-    model.save(&config.output_file)?;
+    log::info!(
+        "Saving {} model weights to: {:?}",
+        model_arch,
+        std::path::PathBuf::from(&config.output_file)
+    );
+    model.varmap().save(&config.output_file)?;
     log::info!("Model saved to: {}", config.output_file);
 
     // Generate report
@@ -285,7 +357,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         let mut validation_section = ReportSection::new("Validation");
 
         // Inference scatter plot
-        let val_peptides: Vec<PeptideData> = sample_peptides(&val_peptides.as_ref().unwrap(), 5000);
+        let val_peptides: Vec<PeptideData> = sample_peptides(val_peptides.as_ref().unwrap(), 5000);
         // (suppressed) Previously this wrote sampled peptide sequences to `analysis/`
         // for offline comparison with standalone inference. That diagnostic I/O has
         // been removed to keep runs clean; the sampled sequences are still available
@@ -297,10 +369,8 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         // intentionally disabled to avoid generating files during normal training runs.
         // If you need these diagnostics again, re-enable them manually.
 
-        // Ensure model is in evaluation mode for inference (disables dropout / training-specific layers)
-        model.set_evaluation_mode();
         let inference_results: Vec<PeptideData> =
-            model.inference(&val_peptides, config.batch_size, modifications, norm_factor)?;
+            model.inference_peptides(&val_peptides, config.batch_size)?;
 
         // (suppressed) Trainer raw predictions are no longer written to `analysis/`.
         // The predictions remain available in `inference_results` for report generation
@@ -343,7 +413,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
                         _ => None,
                     }
                 } else {
-                    return None;
+                    None
                 }
             })
             .unzip();
@@ -594,7 +664,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
 
     // Save the report to HTML file
     let path = "redeem_trainer_report.html";
-    report.save_to_file(&path.to_string())?;
+    report.save_to_file(path)?;
 
     // Save configuration to JSON file
     let path = "redeem_trainer_config.json";

@@ -8,7 +8,8 @@
 # <out_dir>/<asset_name>.tar.gz with its sha256. Fails if ORT parity against candle or the
 # dynamic-length invariance check fails.
 #
-# Env: CARGO_TARGET_DIR (release examples built with --features onnx-export),
+# Env: CARGO_TARGET_DIR (release examples: foundation_export_onnx from redeem-foundation-onnx,
+#      foundation_fixture_expected from redeem-foundation),
 #      PYTHON (onnxruntime + numpy).
 set -euo pipefail
 ckpt=${1:?checkpoint dir}
@@ -23,7 +24,8 @@ dest=$out/$name
 
 for bin in foundation_export_onnx foundation_fixture_expected; do
   [[ -x $examples/$bin ]] || {
-    echo "missing $examples/$bin: cargo build --release -p redeem-properties --features onnx-export --example $bin" >&2
+    pkg=redeem-foundation; [[ $bin == foundation_export_onnx ]] && pkg=redeem-foundation-onnx
+    echo "missing $examples/$bin: cargo build --release -p $pkg --example $bin" >&2
     exit 1
   }
 done

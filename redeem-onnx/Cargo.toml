@@ -1,0 +1,15 @@
+[package]
+name = "redeem-onnx"
+version.workspace = true
+edition = "2021"
+rust-version = "1.76"
+description = "Shared ONNX graph export primitives for ReDeeM models"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+# Depends on the git-only candle-onnx-export fork, so it cannot be published.
+publish = false
+
+[dependencies]
+candle-core = { version = "0.8.4", default-features = false }
+candle-onnx-export = { package = "candle-onnx-export", git = "https://github.com/singjc/candle.git", rev = "71a26fbf5a7eb1431c950c60fd75b27f2f138e4b" } # branch add/candle-onnx-export

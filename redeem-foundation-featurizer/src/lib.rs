@@ -1,20 +1,19 @@
 //! Slim, model/export-independent Foundation chemistry and tensor featurization.
 //! This crate intentionally contains no model, ONNX, download, or training dependencies.
 
-pub mod chemistry;
+pub use redeem_core::chemistry;
 mod featurize;
 
 pub use chemistry::{
     common_unimod_definition, exact_graph_modification, exact_graph_modification_at,
     unimod_requires_exact_graph, AtomIsotope, ElementalComposition, ExactGraphModification,
-    FoundationModificationDefinition, ModificationAttachmentSite, ResidueModificationRequest,
+    ModificationAttachmentSite, ModificationDefinition, ResidueModificationRequest,
 };
 #[cfg(feature = "candle")]
 pub use featurize::FoundationBatch;
 pub use featurize::{
-    exact_graph_modification_for, residue_token_id, FeaturizerError, FoundationModification,
-    FoundationModificationSite, FoundationTensorBatch, PeptideGraphFeaturizer, PeptidoformInput,
-    PrecursorContext,
+    exact_graph_modification_for, residue_token_id, FeaturizerError, FoundationTensorBatch,
+    Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform, PrecursorContext,
 };
 
 /// Shape-only configuration required by the graph featurizer.

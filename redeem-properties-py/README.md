@@ -1,16 +1,22 @@
 # redeem-properties-py
 
-Python bindings for the [redeem-properties](../redeem-properties) Rust crate, exposing peptide property prediction models (RT, CCS, MS2) via [PyO3](https://pyo3.rs).
+Python bindings, via [PyO3](https://pyo3.rs), for the ReDeeM peptide property models (RT, CCS, MS2).
+They wrap `PropertyModel` from [`redeem-peptdeep`](../redeem-peptdeep), the crate that
+[`redeem-properties`](../redeem-properties) re-exports.
 
 ## Installation
 
 ### From PyPI
 
-By default, installing from PyPI provides a CPU-only build with embedded pretrained weights:
+Installing from PyPI provides a CPU-only build:
 
 ```bash
 pip install redeem_properties
 ```
+
+The wheels do not embed the pretrained weights. Fetch them once with
+`redeem_properties.download_pretrained_models()` (or point `REDEEM_PRETRAINED_MODELS_DIR`
+at an existing copy) before calling `from_pretrained`.
 
 To install with CUDA support, you can compile the package from the source distribution (sdist) provided on PyPI. This requires the Rust toolchain to be installed on your system:
 
@@ -47,8 +53,8 @@ maturin build --release --features cuda
 
 ## Usage
 
-Peptides can be passed with inline modification annotations — the binding handles
-parsing automatically. Both mass-shift (`[+X.X]`) and UniMod (`(UniMod:N)`) notation
+Peptides can be passed with inline modification annotations. The binding parses them
+automatically. Both mass-shift (`[+X.X]`) and UniMod (`(UniMod:N)`) notation
 are supported.
 
 ### Retention Time (RT) Prediction
@@ -68,7 +74,7 @@ model = redeem_properties.RTModel(
     constants_path="path/to/rt.pth.model_const.yaml",
 )
 
-# Peptides with inline modifications — no separate mod/site strings needed
+# Peptides with inline modifications, no separate mod/site strings needed
 rt_values = model.predict([
     "AGHCEWQMKYR",
     "SEQU[+42.0106]ENCE",        # mass-shift notation
@@ -108,7 +114,7 @@ for res in ccs_values:
     print(res["ccs"])     # predicted CCS value (Å²)
     print(res["charge"])  # charge state used for this prediction
 
-# DataFrame output — columns: peptide, ccs, charge
+# DataFrame output with columns: peptide, ccs, charge
 ccs_df = model.predict_df(["AGHCEWQMKYR", "SEQU[+42.0106]ENCE"], charges=[2, 3])
 ccs_df_polars = model.predict_df(["AGHCEWQMKYR"], charges=2, framework="polars")
 ```
@@ -143,7 +149,7 @@ for res in results:
     print(res["b_ordinals"])         # [1, 2, ..., n_positions]
     print(res["y_ordinals"])         # [n_positions, ..., 1]
 
-# Long-format DataFrame — one row per (peptide, ion_type, fragment_charge, ordinal):
+# Long-format DataFrame, one row per (peptide, ion_type, fragment_charge, ordinal):
 ms2_df = model.predict_df(
     ["AGHCEWQMKYR", "SEQU[+42.0106]ENCE"],
     charges=[2, 3],
@@ -201,7 +207,7 @@ print(df.head())
 ```
 
 If you only need scalar predictions (RT/CCS) and not MS2, construct
-`PropertyPrediction(predict_ms2=False)` and call `predict_df` — it will
+`PropertyPrediction(predict_ms2=False)` and call `predict_df`. It will
 return one row per peptide and will still include `precursor_mz` when
 `annotate_mz=True` and `charges` are provided.
 
@@ -215,25 +221,27 @@ print(df_scalar.head())
 
 The `from_pretrained` method accepts the following names (case-insensitive):
 
-| Short name | Full name | Model class |
-|------------|-----------|-------------|
-| `"alphapeptdeep-rt"` | `"alphapeptdeep-rt-cnn-lstm"` | `RTModel` |
-| `"redeem-rt"` | `"redeem-rt-cnn-tf"` | `RTModel` |
-| `"alphapeptdeep-ccs"` | `"alphapeptdeep-ccs-cnn-lstm"` | `CCSModel` |
-| `"redeem-ccs"` | `"redeem-ccs-cnn-tf"` | `CCSModel` |
-| `"alphapeptdeep-ms2"` | `"alphapeptdeep-ms2-bert"` | `MS2Model` |
+| Short names | Full name | Model class |
+|-------------|-----------|-------------|
+| `"peptdeep-rt"`, `"alphapeptdeep-rt"` | `"alphapeptdeep-rt-cnn-lstm"` | `RTModel` |
+| `"rt"`, `"redeem-rt"`, `"redeem-rt-cnn"` | `"redeem-rt-cnn-tf"` | `RTModel` |
+| `"peptdeep-ccs"`, `"alphapeptdeep-ccs"` | `"alphapeptdeep-ccs-cnn-lstm"` | `CCSModel` |
+| `"ccs"`, `"redeem-ccs"`, `"redeem-ccs-cnn"` | `"redeem-ccs-cnn-tf"` | `CCSModel` |
+| `"ms2"`, `"peptdeep-ms2"`, `"alphapeptdeep-ms2"` | `"alphapeptdeep-ms2-bert"` | `MS2Model` |
 
 Model files are looked up in this order:
 1. `$REDEEM_PRETRAINED_MODELS_DIR/<path>`
-2. `data/pretrained_models/` relative to the working directory
-3. `$HOME/.local/share/redeem/models/<path>`
+2. the user data directory: `$XDG_DATA_HOME/redeem/pretrained_models`, else
+   `$HOME/.local/share/redeem/pretrained_models` on Linux (platform equivalents on macOS and Windows)
+3. `$CARGO_MANIFEST_DIR/data/pretrained_models/<path>`
+4. `./data/pretrained_models/<path>`
 
 ## Supported Architectures (manual loading)
 
 | Model | `arch` value |
 |-------|-------------|
 | AlphaPeptDeep RT CNN-LSTM | `rt_cnn_lstm` |
-| AlphaPeptDeep RT CNN-Transformer | `rt_cnn_tf` |
+| ReDeeM RT CNN-Transformer | `rt_cnn_tf` |
 | AlphaPeptDeep CCS CNN-LSTM | `ccs_cnn_lstm` |
-| AlphaPeptDeep CCS CNN-Transformer | `ccs_cnn_tf` |
+| ReDeeM CCS CNN-Transformer | `ccs_cnn_tf` |
 | AlphaPeptDeep MS2 BERT | `ms2_bert` |

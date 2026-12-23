@@ -3,8 +3,7 @@
 //! pre-change featurizer (develop fcd9a6d); any drift in legacy tensors fails.
 
 use redeem_foundation_featurizer::{
-    FoundationFeaturizerConfig, FoundationModification, FoundationModificationSite,
-    PeptideGraphFeaturizer, PeptidoformInput,
+    FoundationFeaturizerConfig, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
 };
 
 const LEGACY_DIGEST: u64 = 0xffe8_0d73_7cc1_69c0;

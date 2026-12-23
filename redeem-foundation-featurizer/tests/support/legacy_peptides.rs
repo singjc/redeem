@@ -1,6 +1,6 @@
 // Shared legacy-parity corpus, `include!`d by the slim featurizer and redeem-properties
-// tests. Callers must have `FoundationModification`, `FoundationModificationSite`, and
-// `PeptidoformInput` in scope (both crates expose identical constructors).
+// tests. Callers must have `Modification`, `ModificationSite`, and
+// `Peptidoform` in scope (both crates expose identical constructors).
 
 const RESIDUES: &str = "ACDEFGHIKLMNPQRSTVWY";
 const LEGACY_UNIMOD: [(u32, f32); 7] = [
@@ -18,36 +18,36 @@ const LEGACY_UNIMOD: [(u32, f32); 7] = [
 /// (including masses numerically equal to the new corpus PTMs), and stacked
 /// modifications.
 #[allow(clippy::excessive_precision)]
-fn legacy_peptides() -> Vec<PeptidoformInput> {
-    let mut peptides = vec![PeptidoformInput::unmodified(RESIDUES)];
+fn legacy_peptides() -> Vec<Peptidoform> {
+    let mut peptides = vec![Peptidoform::unmodified(RESIDUES)];
     for residue in RESIDUES.chars() {
         let sequence = format!("G{residue}A");
-        peptides.push(PeptidoformInput::unmodified(sequence.clone()));
+        peptides.push(Peptidoform::unmodified(sequence.clone()));
         for (id, mass) in LEGACY_UNIMOD {
-            peptides.push(PeptidoformInput {
+            peptides.push(Peptidoform {
                 sequence: sequence.clone(),
-                modifications: vec![FoundationModification::unimod(
-                    FoundationModificationSite::Residue(1),
+                modifications: vec![Modification::unimod(
+                    ModificationSite::Residue(1),
                     1,
                     id,
                     mass,
                 )],
             });
             let terminal = format!("{residue}GA");
-            peptides.push(PeptidoformInput {
+            peptides.push(Peptidoform {
                 sequence: terminal.clone(),
-                modifications: vec![FoundationModification::unimod(
-                    FoundationModificationSite::NTerm,
+                modifications: vec![Modification::unimod(
+                    ModificationSite::NTerm,
                     0,
                     id,
                     mass,
                 )],
             });
             let c_terminal = format!("GA{residue}");
-            peptides.push(PeptidoformInput {
+            peptides.push(Peptidoform {
                 sequence: c_terminal,
-                modifications: vec![FoundationModification::unimod(
-                    FoundationModificationSite::CTerm,
+                modifications: vec![Modification::unimod(
+                    ModificationSite::CTerm,
                     2,
                     id,
                     mass,
@@ -66,45 +66,45 @@ fn legacy_peptides() -> Vec<PeptidoformInput> {
             -500.0,
             500.0,
         ] {
-            peptides.push(PeptidoformInput {
+            peptides.push(Peptidoform {
                 sequence: sequence.clone(),
-                modifications: vec![FoundationModification::mass_delta(1, mass)],
+                modifications: vec![Modification::mass_delta(1, mass)],
             });
         }
     }
-    peptides.push(PeptidoformInput {
+    peptides.push(Peptidoform {
         sequence: "KCMNQK".into(),
         modifications: vec![
-            FoundationModification::unimod(FoundationModificationSite::NTerm, 0, 1, 42.010_565),
-            FoundationModification::unimod(
-                FoundationModificationSite::Residue(0),
+            Modification::unimod(ModificationSite::NTerm, 0, 1, 42.010_565),
+            Modification::unimod(
+                ModificationSite::Residue(0),
                 0,
                 1,
                 42.010_565,
             ),
-            FoundationModification::unimod(
-                FoundationModificationSite::Residue(1),
+            Modification::unimod(
+                ModificationSite::Residue(1),
                 1,
                 4,
                 57.021_465,
             ),
-            FoundationModification::unimod(
-                FoundationModificationSite::Residue(2),
+            Modification::unimod(
+                ModificationSite::Residue(2),
                 2,
                 35,
                 15.994_915,
             ),
-            FoundationModification::mass_delta(2, 1.0),
-            FoundationModification::unimod(FoundationModificationSite::Residue(3), 3, 7, 0.984_016),
-            FoundationModification::unimod(FoundationModificationSite::Residue(4), 4, 7, 0.984_016),
-            FoundationModification::unimod(
-                FoundationModificationSite::Residue(5),
+            Modification::mass_delta(2, 1.0),
+            Modification::unimod(ModificationSite::Residue(3), 3, 7, 0.984_016),
+            Modification::unimod(ModificationSite::Residue(4), 4, 7, 0.984_016),
+            Modification::unimod(
+                ModificationSite::Residue(5),
                 5,
                 737,
                 229.162_93,
             ),
-            FoundationModification::mass_delta_at_site(
-                FoundationModificationSite::CTerm,
+            Modification::mass_delta_at_site(
+                ModificationSite::CTerm,
                 5,
                 -0.984,
             ),

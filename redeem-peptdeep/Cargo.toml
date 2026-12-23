@@ -1,0 +1,65 @@
+[package]
+name = "redeem-peptdeep"
+version.workspace = true
+authors = ["Justin Sing <justincsing@gmail.com>"]
+edition = "2021"
+rust-version = "1.76"
+description = "AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) for ReDeeM"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+keywords = ["mass-spectrometry", "proteomics", "deep-learning"]
+categories = ["science", "algorithms"]
+include = [
+    "src/",
+    "examples/",
+    "tests/",
+    "assets/modification.tsv",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
+
+[dependencies]
+redeem-nn.workspace = true
+redeem-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+once_cell = "1.8"
+reqwest = { version = "0.11", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+zip = { version = "2.2.2", optional = true }
+csv.workspace = true
+regex = "1.6"
+rayon.workspace = true
+rustyms = { version = "0.11", default-features = false }
+
+# Optional embedding of pretrained model files into the crate binary.
+[dependencies.include_dir]
+version = "0.7"
+optional = true
+
+[dependencies.candle-core]
+workspace = true
+
+[dependencies.candle-nn]
+workspace = true
+
+[dependencies.candle-transformers]
+workspace = true
+
+[features]
+default = ["legacy-peptdeep-models", "pretrained-download"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda", "redeem-nn/cuda"]
+embed-pretrained = ["include_dir"]
+legacy-peptdeep-models = []
+pretrained-download = ["dep:reqwest", "dep:zip"]
+
+
+[lib]
+name = "redeem_peptdeep"
+path = "src/lib.rs"
+
+[dev-dependencies]
+env_logger.workspace = true

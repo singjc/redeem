@@ -1,0 +1,34 @@
+[package]
+name = "redeem-foundation"
+version.workspace = true
+authors = ["Justin Sing <justincsing@gmail.com>"]
+edition = "2021"
+rust-version = "1.76"
+description = "ReDeeM peptide foundation model: joint RT/CCS/MS2 forward model, inverse decoding, training, and identification"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+redeem-core.workspace = true
+redeem-nn.workspace = true
+redeem-foundation-featurizer.workspace = true
+anyhow.workspace = true
+csv.workspace = true
+log.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dependencies.candle-core]
+workspace = true
+
+[dependencies.candle-nn]
+workspace = true
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-nn/cuda"]
+
+[dev-dependencies]
+env_logger.workspace = true

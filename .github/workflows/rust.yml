@@ -12,7 +12,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  XGBOOST_LIB_DIR: /usr/lib/x86_64-linux-gnu
 
 jobs:
   # --------------------------------------------------------------------------
@@ -26,7 +25,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Install system dependencies
-      run: sudo apt-get install -y libgomp1 build-essential clang libstdc++-12-dev libxgboost-dev
+      run: sudo apt-get install -y libgomp1 build-essential clang libstdc++-12-dev
 
     - name: Set up Rust
       uses: actions-rs/toolchain@v1
@@ -38,23 +37,17 @@ jobs:
     - name: Verify Rust version
       run: rustc --version
 
-    - name: Update dependencies
-      run: cargo update
+    - name: Check formatting
+      run: cargo fmt --all -- --check
 
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
 
-    - name: Ensure xgboost output directory exists
-      run: mkdir -p target/debug/deps
-
-    - name: Build with xgboost features
-      run: cargo build --verbose --features xgboost
+    - name: Check without legacy models
+      run: cargo check --locked -p redeem-properties --no-default-features
 
     - name: Run tests
-      run: cargo test --verbose --workspace
-
-    - name: Run tests with xgboost features
-      run: cargo test --verbose --features xgboost
+      run: cargo test --locked --verbose --workspace
 
   # --------------------------------------------------------------------------
   # Python bindings test

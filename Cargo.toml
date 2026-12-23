@@ -1,27 +1,52 @@
 [workspace]
 members = [
-    "redeem-openms-ffi",
-    "redeem-classifiers",
-    "redeem-foundation-featurizer",
+    "redeem-scoring",
     "redeem-cli",
+    "redeem-core",
+    "redeem-dquartic",
+    "redeem-foundation",
+    "redeem-foundation-featurizer",
+    "redeem-foundation-onnx",
+    "redeem-io",
+    "redeem-nn",
+    "redeem-onnx",
+    "redeem-peptdeep",
     "redeem-properties",
     "redeem-properties-py",
 ]
 
 resolver = "2"
 
-[patch.crates-io]
-redeem-properties = { path = "redeem-properties" }
+[workspace.package]
+version = "0.1.3"
+
+[workspace.dependencies]
+redeem-core = { path = "redeem-core", version = "0.1.3" }
+redeem-dquartic = { path = "redeem-dquartic", version = "0.1.3" }
+redeem-nn = { path = "redeem-nn", version = "0.1.3" }
+redeem-onnx = { path = "redeem-onnx", version = "0.1.3" }
+redeem-io = { path = "redeem-io", version = "0.1.3" }
+redeem-foundation-featurizer = { path = "redeem-foundation-featurizer", version = "0.1.3" }
+redeem-foundation-onnx = { path = "redeem-foundation-onnx", version = "0.1.3" }
+redeem-foundation = { path = "redeem-foundation", version = "0.1.3" }
+redeem-peptdeep = { path = "redeem-peptdeep", version = "0.1.3" }
+redeem-scoring = { path = "redeem-scoring", version = "0.1.3" }
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+csv = "1.3"
+log = "0.4"
+rayon = "1.5"
+rand = "0.8"
+env_logger = "0.11"
+tempfile = "3"
+candle-core = { version = "0.8.4", default-features = false }
+candle-nn = { version = "0.8.4", default-features = false }
+candle-transformers = { version = "0.8.4", default-features = false }
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
-
-[profile.openms-ffi-release]
-inherits = "release"
-lto = false
-codegen-units = 16
-debug = false
-strip = "debuginfo"

@@ -1,6 +1,6 @@
 [package]
 name = "redeem-properties-py"
-version = "0.1.3"
+version.workspace = true
 edition = "2021"
 description = "Python bindings for redeem-properties peptide property prediction models"
 
@@ -9,16 +9,16 @@ name = "redeem_properties"
 crate-type = ["cdylib"]
 
 [dependencies]
-redeem-properties = { path = "../redeem-properties" }
+redeem-nn.workspace = true
+redeem-core.workspace = true
+redeem-peptdeep.workspace = true
 pyo3 = { version = "0.27", features = ["extension-module"] }
 numpy = "0.27"
-anyhow = "1.0"
 
 [dependencies.candle-core]
-version = "0.8.4"
-default-features = false
+workspace = true
 
 [features]
 default = []
-cuda = ["redeem-properties/cuda"]
-pretrained = ["redeem-properties/embed-pretrained"]
+cuda = ["redeem-peptdeep/cuda"]
+pretrained = ["redeem-peptdeep/embed-pretrained"]

@@ -1,0 +1,13 @@
+[package]
+name = "redeem-core"
+version.workspace = true
+edition = "2021"
+rust-version = "1.76"
+description = "Peptidoform types, chemistry, masses, notation parsing, and the shared prediction API for ReDeeM"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true

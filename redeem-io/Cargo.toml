@@ -1,0 +1,16 @@
+[package]
+name = "redeem-io"
+version.workspace = true
+edition = "2021"
+description = "Shared PIN, library TSV and transition-table IO for ReDeeM"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+anyhow.workspace = true
+csv.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

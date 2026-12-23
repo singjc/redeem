@@ -57,10 +57,17 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=${CARGO_RELEASE_DEBUG}
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-COPY redeem-openms-ffi ./redeem-openms-ffi
-COPY redeem-classifiers ./redeem-classifiers
-COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
+COPY redeem-scoring ./redeem-scoring
 COPY redeem-cli ./redeem-cli
+COPY redeem-core ./redeem-core
+COPY redeem-foundation ./redeem-foundation
+COPY redeem-dquartic ./redeem-dquartic
+COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
+COPY redeem-foundation-onnx ./redeem-foundation-onnx
+COPY redeem-io ./redeem-io
+COPY redeem-nn ./redeem-nn
+COPY redeem-onnx ./redeem-onnx
+COPY redeem-peptdeep ./redeem-peptdeep
 COPY redeem-properties ./redeem-properties
 COPY redeem-properties-py ./redeem-properties-py
 COPY scripts ./scripts
@@ -75,10 +82,10 @@ RUN set -eux; \
     FOUNDATION_EXAMPLES="foundation_identify_stream"; \
     EXAMPLE_ARGS=""; \
     for example_name in ${FOUNDATION_EXAMPLES}; do \
-        test -f "redeem-properties/examples/${example_name}.rs"; \
+        test -f "redeem-foundation/examples/${example_name}.rs"; \
         EXAMPLE_ARGS="${EXAMPLE_ARGS} --example ${example_name}"; \
     done; \
-    cargo build --release --locked -p redeem-properties --features cuda ${EXAMPLE_ARGS}; \
+    cargo build --release --locked -p redeem-foundation --features cuda ${EXAMPLE_ARGS}; \
     mkdir -p /opt/redeem/bin; \
     cp target/release/redeem /opt/redeem/bin/redeem; \
     for example_name in ${FOUNDATION_EXAMPLES}; do \
@@ -134,7 +141,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 WORKDIR /work
 
-COPY redeem-properties/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
+COPY redeem-foundation/nbs/redeem_foundation_validation_report.ipynb /opt/redeem/notebooks/redeem_foundation_validation_report.ipynb
 
 ENV MAX_JOBS=${PYTHON_BUILD_THREADS}
 ENV CMAKE_BUILD_PARALLEL_LEVEL=${PYTHON_BUILD_THREADS}

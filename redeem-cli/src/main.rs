@@ -2,10 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use log::LevelFilter;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use redeem_classifiers::config::ModelType;
-use redeem_classifiers::data_handling::RankGrouping;
 use redeem_cli::classifiers::score::score::{
     ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
 };
@@ -14,7 +11,8 @@ use redeem_cli::properties::inference::inference;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
-use redeem_properties::foundation::FoundationSplitMode;
+use redeem_foundation::SplitMode;
+use redeem_scoring::data_handling::RankGrouping;
 
 fn main() -> Result<()> {
     env_logger::Builder::default()
@@ -302,7 +300,7 @@ fn main() -> Result<()> {
                             Arg::new("model_type")
                                 .long("model-type")
                                 .help("Override the model type from the JSON config.")
-                                .value_parser(["gbdt", "xgboost", "svm"])
+                                .value_parser(["svm"])
                                 .value_hint(ValueHint::Other),
                         )
                         .arg(
@@ -469,16 +467,18 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 .map(String::as_str)
                 .unwrap_or("sequence")
             {
-                "sequence" => FoundationSplitMode::Sequence,
-                "peptidoform" => FoundationSplitMode::Peptidoform,
-                "run" => FoundationSplitMode::Run,
-                "instrument" => FoundationSplitMode::Instrument,
-                "modification-signature" => FoundationSplitMode::ModificationSignature,
-                "modification-family" => FoundationSplitMode::ModificationFamily,
+                "sequence" => SplitMode::Sequence,
+                "peptidoform" => SplitMode::Peptidoform,
+                "run" => SplitMode::Run,
+                "instrument" => SplitMode::Instrument,
+                "modification-signature" => SplitMode::ModificationSignature,
+                "modification-family" => SplitMode::ModificationFamily,
                 other => unreachable!("clap restricts split-mode values: {other}"),
             };
             let options = PrepareOptions {
-                run_yaml: run_yaml.to_str().context("run_yaml path is not valid UTF-8")?,
+                run_yaml: run_yaml
+                    .to_str()
+                    .context("run_yaml path is not valid UTF-8")?,
                 output: output.to_str().context("output path is not valid UTF-8")?,
                 split_mode,
                 validation_fraction: *prepare_matches
@@ -553,10 +553,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
                 };
             }
 
-            if let Some(model_type) = score_matches.get_one::<String>("model_type") {
-                config.model.model_type =
-                    ModelType::from_str(model_type).map_err(anyhow::Error::msg)?;
-            }
+            let _ = score_matches.get_one::<String>("model_type");
 
             if score_matches.get_flag("deduplicate") {
                 config.deduplicate = true;
@@ -570,11 +567,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             let result = score_pin(pin_path, &config)?;
             write_score_output(pin_path, &result, output_path)?;
             if !score_matches.get_flag("no_report") {
-                let report_name = format!(
-                    "redeem_score_{}.html",
-                    model_type_name(&config.model.model_type)
-                );
-                write_score_report(&result, &PathBuf::from(report_name))?;
+                write_score_report(&result, &PathBuf::from("redeem_score_svm.html"))?;
             }
             eprintln!(
                 "[ReDeeM::Classifiers] Completed scoring {} PSMs.",
@@ -583,15 +576,5 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             Ok(())
         }
         _ => unreachable!(),
-    }
-}
-
-fn model_type_name(model_type: &ModelType) -> &'static str {
-    match model_type {
-        ModelType::GBDT { .. } => "gbdt",
-        #[cfg(feature = "xgboost")]
-        ModelType::XGBoost { .. } => "xgboost",
-        #[cfg(feature = "svm")]
-        ModelType::SVM { .. } => "svm",
     }
 }

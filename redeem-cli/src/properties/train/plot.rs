@@ -1,6 +1,6 @@
 use plotly::common::{Fill, Mode};
 use plotly::{Histogram, Layout, Plot, Scatter};
-use redeem_properties::utils::stats::{TrainingPhase, TrainingStepMetrics};
+use redeem_peptdeep::utils::stats::{TrainingPhase, TrainingStepMetrics};
 
 pub fn plot_losses(epoch_losses: &[(usize, f32, Option<f32>, f32, Option<f32>)]) -> Plot {
     let epochs: Vec<_> = epoch_losses

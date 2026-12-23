@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::properties::util::validate_tsv_or_csv_file;
-use redeem_properties::pretrained::PretrainedModel;
+use redeem_peptdeep::pretrained::PretrainedModel;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PropertyInferenceConfig {
@@ -140,7 +140,7 @@ impl PropertyInferenceConfig {
                         );
                         config.model_arch = pretrained_arch;
                     }
-                    match redeem_properties::pretrained::cache_pretrained_model(pm) {
+                    match redeem_peptdeep::pretrained::cache_pretrained_model(pm) {
                         Ok(p) => config.model_path = p.to_string_lossy().into_owned(),
                         Err(e) => {
                             return Err(anyhow::anyhow!(

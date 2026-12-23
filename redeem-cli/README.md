@@ -1,34 +1,23 @@
 # redeem-cli
 
-Command-line interface for [ReDeeM](../README.md), providing peptide property prediction and PSM scoring from the terminal.
+Command-line interface for [ReDeeM](../README.md): peptide property training and
+inference, foundation benchmark preparation, spectrum identification and PSM scoring.
 
-The `redeem` binary wraps the [`redeem-properties`](../redeem-properties/) and [`redeem-classifiers`](../redeem-classifiers/) libraries into a single CLI with two top-level subcommands: **`properties`** and **`classifiers`**.
+The `redeem` binary uses [`redeem-peptdeep`](../redeem-peptdeep/) and
+[`redeem-foundation`](../redeem-foundation/) for property models,
+[`redeem-scoring`](../redeem-scoring/) for PSM scoring, [`redeem-io`](../redeem-io/) for
+PIN and library input, and [`redeem-nn`](../redeem-nn/) for device selection and the
+peptdeep training loop.
 
 > [!NOTE]
-> The CLI is still under development
+> The CLI is still under development.
 
 ## Installation
 
-### From source
-
 ```bash
 cargo install --path .
-```
-
-### With optional features
-
-| Feature | Description | Extra requirements |
-|---------|-------------|-------------------|
-| `cuda` | GPU acceleration via candle CUDA backend | CUDA toolkit |
-| `svm` | Enable SVM classifier backend | None |
-| `xgboost` | Enable XGBoost classifier backend | `clang`, `libstdc++-dev` |
-
-```bash
-# Build with XGBoost support
-cargo install --path . --features xgboost
-
-# Build with all optional classifiers
-cargo install --path . --features "xgboost,svm"
+# with GPU support (requires the CUDA toolkit)
+cargo install --path . --features cuda
 ```
 
 ## Usage
@@ -38,110 +27,98 @@ redeem <COMMAND>
 
 Commands:
   properties   Train or run peptide property prediction models
-  classifiers  Run classification tools such as scoring PSMs
+  identify     Identify grouped MS2 spectra using the frozen practical identifier
+  classifiers  Run classification tools such as rescoring
 ```
 
-### Properties — Train
+Configuration files are JSON. `properties train` and `properties inference` print a
+JSON template when run without `CONFIG`. `classifiers score` falls back to default
+settings.
 
-Train a new peptide property prediction model (RT, CCS, or MS2) from scratch or fine-tune from a checkpoint.
+### Properties: train
 
 ```bash
-redeem properties train <CONFIG> \
-    [-d <TRAIN_DATA>] \
-    [-v <VALIDATION_DATA>] \
-    [-o <OUTPUT_FILE>] \
-    [-m <MODEL_ARCH>] \
-    [-c <CHECKPOINT_FILE>]
+redeem properties train [CONFIG] [-d <TRAIN_DATA>] [-v <VALIDATION_DATA>] \
+    [-o <OUTPUT_FILE>] [-m <MODEL_ARCH>] [-c <CHECKPOINT_FILE>]
 ```
 
 | Argument | Description |
 |----------|-------------|
-| `CONFIG` | Path to a JSON training configuration file (required) |
-| `-d`, `--train_data` | Override the training data path from the config |
-| `-v`, `--validation_data` | Override the validation data path from the config |
-| `-o`, `--output_file` | Override the output path for the trained `.safetensors` model |
-| `-m`, `--model_arch` | Override the model architecture (`rt_cnn_lstm`, `rt_cnn_tf`, `ms2_bert`, `ccs_cnn_lstm`) |
-| `-c`, `--checkpoint_file` | Path to a `.safetensors` checkpoint to resume from |
+| `-d`, `--train_data` | Training data. Peptdeep models take TSV/CSV, `foundation` takes a prepared run YAML |
+| `-v`, `--validation_data` | Validation data (peptdeep models only) |
+| `-o`, `--output_file` | Output `.safetensors` model (or foundation output directory) |
+| `-m`, `--model_arch` | `rt_cnn_lstm`, `rt_cnn_tf`, `ccs_cnn_lstm`, `ccs_cnn_tf`, `ms2_bert` or `foundation` |
+| `-c`, `--checkpoint_file` | Initialization checkpoint (a checkpoint directory for `foundation`) |
 
-**Example:**
+Peptdeep models are trained as a `PropertyModel` with `redeem_nn::trainer::train`.
+`rt_cnn_lstm` and `ccs_cnn_lstm` need a checkpoint. The other architectures can also
+start untrained.
 
 ```bash
-redeem properties train config.json \
-    -d train.tsv \
-    -v val.tsv \
-    -o model.safetensors \
-    -m rt_cnn_tf
+redeem properties train config.json -d train.tsv -v val.tsv -o model.safetensors -m rt_cnn_tf
 ```
 
-### Properties — Inference
-
-Predict peptide properties using a trained model or a built-in pretrained model.
+### Properties: inference
 
 ```bash
-redeem properties inference <CONFIG> \
-    [--pretrained <NAME>] \
-    [-m <MODEL_PATH>] \
-    [-d <INFERENCE_DATA>] \
-    [-o <OUTPUT_FILE>]
+redeem properties inference [CONFIG] [--pretrained <NAME>] [-m <MODEL_PATH>] \
+    [--model_arch <ARCH>] [-d <INFERENCE_DATA>] [-o <OUTPUT_FILE>] [--partition <train|validation>]
 ```
 
 | Argument | Description |
 |----------|-------------|
-| `CONFIG` | Path to a JSON inference configuration file (required) |
-| `--pretrained` | Use a pretrained model by name (e.g. `redeem-rt`, `redeem-ccs`, `alphapeptdeep-ccs`). This also overrides `model_arch` to the matching architecture. |
-| `-m`, `--model` | Path to a custom trained `.safetensors` model |
-| `-d`, `--inference_data` | Override the input data path from the config |
-| `-o`, `--output_file` | Override the output prediction file path (`.tsv` or `.csv`) |
-
-**Example:**
-
-```bash
-redeem properties inference inference_config.json \
-    --pretrained redeem-rt \
-    -d peptides.tsv \
-    -o predictions.tsv
-```
-
-### Classifiers — Score
-
-Score a Percolator `.pin` file using the semi-supervised classifier.
+| `--pretrained` | Pretrained model name (for example `redeem-rt`, `redeem-ccs`, `alphapeptdeep-ccs`). Also sets the architecture |
+| `-m`, `--model` | Trained model file, or a foundation checkpoint directory |
+| `--model_arch` | Same values as for `train` |
+| `-d`, `--inference_data` | TSV/CSV for peptdeep models, prepared run YAML for `foundation` |
+| `-o`, `--output_file` | Output predictions (`.tsv` or `.csv`) |
+| `--partition` | Foundation benchmark partition to predict. The test partition stays closed |
 
 ```bash
-redeem classifiers score <PIN> [CONFIG] \
-    [-o <OUTPUT>] \
-    [--rank-grouping <STRATEGY>] \
-    [--model-type <TYPE>] \
-    [--dedup] \
-    [--no-report]
+redeem properties inference inference_config.json --pretrained redeem-rt -d peptides.tsv -o predictions.tsv
 ```
 
-| Argument | Description |
-|----------|-------------|
-| `PIN` | Path to a Percolator `.pin` input file (required) |
-| `CONFIG` | Optional path to a JSON classifier configuration file |
-| `-o`, `--output` | Output path for the scored TSV (defaults to stdout) |
-| `--rank-grouping` | Grouping strategy: `percolator` or `spec-id` |
-| `--model-type` | Override classifier type: `gbdt`, `xgboost`, or `svm` |
-| `--dedup` | Deduplicate PSMs in the final output |
-| `--no-report` | Disable HTML report generation |
+### Properties: prepare
 
-**Example:**
+Builds a foundation benchmark manifest (train/validation/test split) from a prepared run YAML.
 
 ```bash
-redeem classifiers score results.pin \
-    -o scored.tsv \
-    --model-type gbdt \
-    --rank-grouping spec-id
+redeem properties prepare <RUN_YAML> -o manifest.tsv [--split-mode sequence] \
+    [--validation-fraction 0.1] [--test-fraction 0.1] [--seed 20260831] [--modified-only]
 ```
 
-## Environment Variables
+`--split-mode` is one of `sequence`, `peptidoform`, `run`, `instrument`,
+`modification-signature` or `modification-family`.
+
+### Identify
+
+```bash
+redeem identify --catalog catalog.yaml --spectra peaks.tsv \
+    --output-hits hits.tsv --output-summary summary.tsv
+```
+
+This runs the `foundation_identify_stream` executable, which must be installed next to
+`redeem` (it is the `redeem-foundation` example of the same name).
+
+### Classifiers: score
+
+Scores a Percolator `.pin` file with the semi-supervised linear SVM from `redeem-scoring`.
+
+```bash
+redeem classifiers score <PIN> [CONFIG] [-o <OUTPUT>] [--rank-grouping <percolator|spec-id>] \
+    [--model-type svm] [--dedup] [--no-report]
+```
+
+`-o` defaults to stdout. `--no-report` disables the HTML report. `--dedup` deduplicates
+PSMs by the rank grouping.
+
+## Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDEEM_LOG` | `error,redeem=info` | Controls log verbosity via `env_logger` filter syntax |
+| `REDEEM_LOG` | `error,redeem=info` | Log filter in `env_logger` syntax |
 
 ```bash
-# Enable debug logging for all redeem modules
 REDEEM_LOG=debug redeem properties inference config.json
 ```
 
