@@ -5,7 +5,7 @@
 //! names inspectable in tests and downstream exporters.
 
 use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use super::helpers::*;
+use redeem_onnx::graph::*;
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,

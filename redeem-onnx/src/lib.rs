@@ -7,3 +7,6 @@ pub use candle_onnx_export::{
     ops, Attribute, Dim, Error, ExportOptions, Node, OnnxGraph, Result, Shape, TensorData,
     TensorElementType, Value,
 };
+
+pub mod graph;
+pub use graph::*;

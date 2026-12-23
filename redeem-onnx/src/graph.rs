@@ -1,6 +1,6 @@
-use redeem_onnx::{Attribute, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
+use crate::{Attribute, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 
-pub(super) fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize], values: &[f32]) {
+pub fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize], values: &[f32]) {
     let dims = dims.iter().map(|dim| *dim as i64).collect::<Vec<_>>();
     if let Ok(tensor) = TensorData::from_f32(name, &dims, values) {
         graph.add_initializer(tensor);
@@ -9,19 +9,19 @@ pub(super) fn add_initializer(graph: &mut OnnxGraph, name: &str, dims: &[usize],
 
 /// Emit the numerically stable v0138 Softplus used natively:
 /// `relu(x) + log(1 + exp(-beta * |x|)) / beta`, so large logits cannot overflow `exp`.
-pub(super) fn add_stable_softplus(
+pub fn add_stable_softplus(
     graph: &mut OnnxGraph,
     prefix: &str,
     input: &str,
     output: &str,
-) -> redeem_onnx::Result<()> {
+) -> crate::Result<()> {
     let beta = format!("{prefix}_softplus_beta");
     let neg_beta = format!("{prefix}_softplus_neg_beta");
     let one = format!("{prefix}_softplus_one");
     for (name, value) in [(&beta, 5.0f32), (&neg_beta, -5.0), (&one, 1.0)] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| crate::Error::InvalidGraph(e.to_string()))?,
         );
     }
     let positive = format!("{prefix}_softplus_positive");
@@ -43,7 +43,7 @@ pub(super) fn add_stable_softplus(
 }
 
 /// Rank-preserving `x @ W^T + b` for inputs of any rank >= 2 (Gemm only accepts rank 2).
-pub(super) fn add_batched_linear(
+pub fn add_batched_linear(
     graph: &mut OnnxGraph,
     input: &str,
     weight: &str,
@@ -70,7 +70,7 @@ pub(super) fn add_batched_linear(
     output.to_owned()
 }
 
-pub(super) fn add_raw_node(
+pub fn add_raw_node(
     graph: &mut OnnxGraph,
     op_type: &str,
     output_name: &str,
@@ -85,7 +85,7 @@ pub(super) fn add_raw_node(
     graph.add_node(node);
 }
 
-pub(super) fn add_named_slice_i64(
+pub fn add_named_slice_i64(
     graph: &mut OnnxGraph,
     input: &Value,
     starts: &[i64],
@@ -117,7 +117,7 @@ pub(super) fn add_named_slice_i64(
 }
 
 /// Add a one-axis Slice whose end is read from a runtime input dimension.
-pub(super) fn add_runtime_end_slice(
+pub fn add_runtime_end_slice(
     graph: &mut OnnxGraph,
     input: &Value,
     start: i64,
@@ -204,7 +204,7 @@ pub(super) fn add_runtime_end_slice(
     Value::new(output, TensorElementType::Float32, shape)
 }
 
-pub(super) fn add_named_squeeze_axes(
+pub fn add_named_squeeze_axes(
     graph: &mut OnnxGraph,
     input: &Value,
     axes: &[i64],
