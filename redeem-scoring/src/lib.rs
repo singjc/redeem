@@ -9,6 +9,7 @@ pub mod cv;
 pub mod direction;
 pub mod folds;
 pub mod hash;
+pub mod lda;
 pub mod learn;
 pub mod learner;
 pub mod merge;
