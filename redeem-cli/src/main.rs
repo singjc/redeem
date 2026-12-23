@@ -307,7 +307,7 @@ fn main() -> Result<()> {
                             Arg::new("model_type")
                                 .long("model-type")
                                 .help("Override the model type from the JSON config.")
-                                .value_parser(["svm", "lda"])
+                                .value_parser(["svm", "lda", "gbdt"])
                                 .value_hint(ValueHint::Other),
                         )
                         .arg(

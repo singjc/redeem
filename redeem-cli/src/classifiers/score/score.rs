@@ -108,22 +108,36 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         labels: pin.meta.iter().map(|m| m.label).collect(),
         warnings,
     };
-    if config.model_type.eq_ignore_ascii_case("lda") {
-        let result = redeem_scoring::rescore(
-            &pin,
-            &redeem_scoring::Lda,
-            &redeem_scoring::RescoreConfig {
-                selection_fdr: config.train_fdr as f64,
-                iterations: config.max_iterations,
-                seed: config.seed,
-            },
-        )
-        .map_err(anyhow::Error::msg)?;
-        for row in 0..n {
-            out.predictions[row] = result.score.get(row).copied();
-            out.qvalues[row] = result.q.get(row).copied();
-            out.peps[row] = result.pep.get(row).copied();
-        }
+    if config.model_type.eq_ignore_ascii_case("lda")
+        || config.model_type.eq_ignore_ascii_case("gbdt")
+    {
+        let learner = if config.model_type.eq_ignore_ascii_case("gbdt") {
+            let get = |key: &str| config.model.get(key);
+            redeem_scoring::Gbdt {
+                trees: get("trees")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(100, |v| v as usize),
+                learning_rate: get("learning_rate")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.1),
+                max_leaves: get("max_leaves")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(31, |v| v as usize),
+                max_depth: get("max_depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(8, |v| v as usize),
+                min_leaf: get("min_leaf")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(20, |v| v as usize),
+                l2: get("l2").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
+                max_bins: get("max_bins")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(255, |v| v as usize),
+            }
+        } else {
+            redeem_scoring::Gbdt::default()
+        };
+        score_native(&pin, &config, &mut out, n, learner).map_err(anyhow::Error::msg)?;
         return Ok(out);
     }
     let cfg = PercolatorConfig {
@@ -151,6 +165,29 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
     Ok(out)
 }
 
+fn score_native<L: redeem_scoring::Learner>(
+    pin: &redeem_scoring::Pin,
+    config: &ScoreConfig,
+    out: &mut ScoreResult,
+    n: usize,
+    learner: L,
+) -> Result<(), String> {
+    let result = redeem_scoring::rescore(
+        pin,
+        &learner,
+        &redeem_scoring::RescoreConfig {
+            selection_fdr: config.train_fdr as f64,
+            iterations: config.max_iterations,
+            seed: config.seed,
+        },
+    )?;
+    for row in 0..n {
+        out.predictions[row] = result.score.get(row).copied();
+        out.qvalues[row] = result.q.get(row).copied();
+        out.peps[row] = result.pep.get(row).copied();
+    }
+    Ok(())
+}
 pub fn write_score_output<P: AsRef<Path>>(
     pin_path: P,
     results: &ScoreResult,
