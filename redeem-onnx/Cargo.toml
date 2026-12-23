@@ -10,4 +10,4 @@ repository = "https://github.com/singjc/redeem"
 
 [dependencies]
 candle-core = { version = "0.8.4", default-features = false }
-candle-onnx-export = { package = "candle-onnx-export", git = "https://github.com/singjc/candle.git", branch = "add/candle-onnx-export" }
+candle-onnx-export = { package = "candle-onnx-export", git = "https://github.com/singjc/candle.git", rev = "71a26fbf5a7eb1431c950c60fd75b27f2f138e4b" } # branch add/candle-onnx-export

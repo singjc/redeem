@@ -37,14 +37,11 @@ jobs:
     - name: Verify Rust version
       run: rustc --version
 
-    - name: Update dependencies
-      run: cargo update
-
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
 
     - name: Run tests
-      run: cargo test --verbose --workspace
+      run: cargo test --locked --verbose --workspace
 
   # --------------------------------------------------------------------------
   # Python bindings test
