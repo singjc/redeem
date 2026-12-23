@@ -69,6 +69,15 @@ pub struct DeconvolveJointArgs {
     /// Diffusion noise scale (defaults to the model config's noise).
     #[arg(long)]
     pub noise: Option<f32>,
+    /// Drop candidates whose intensity-weighted mean peak CV exceeds this value.
+    #[arg(long)]
+    pub max_peak_cv: Option<f32>,
+    /// Drop candidates whose chains exceed the total-share floor less often than this fraction.
+    #[arg(long, default_value_t = 0.0)]
+    pub min_agreement: f32,
+    /// Fraction of stochastic chains in which the intensity-weighted candidate share exceeds --min-share.
+    #[arg(long, default_value_t = 0.05)]
+    pub agreement_floor: f32,
     #[arg(long, default_value = "0")]
     pub device: String,
 }
@@ -127,6 +136,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     eprintln!("{} candidates in {} blocks ({:.1}s)", n_cand, blocks.len(), t0.elapsed().as_secs_f64());
 
     let mut rows = Rows::default();
+    let mut uncertainty_rows: Vec<(String, f32, f32)> = Vec::new();
     for chunk in blocks.chunks(a.batch) {
         let samples: Vec<JointSample> = chunk.par_iter().filter_map(|(wi, rt, c)| joint_extract(&run, *wi, *rt, c.clone(), &p)).collect();
         if samples.is_empty() {
@@ -134,6 +144,11 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
         }
         let b = collate_joint(&samples, a.max_tracks, a.max_ms1, &Device::Cpu)?.to_device(&dev)?;
         let (out, uncertainty) = model.infer(&b, steps, a.samples, 0)?;
+        let chains = if a.samples > 1 {
+            Some(model.infer_chains(&b, steps, a.samples, 0)?)
+        } else {
+            None
+        };
         let variance: Option<Vec<Vec<Vec<f32>>>> = uncertainty.map(|u| u.to_vec3()).transpose()?;
         let share: Vec<Vec<Vec<Vec<f32>>>> = {
             let s = out.log_shares.exp()?;
@@ -151,23 +166,43 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 if presence[i][ci] < a.min_presence {
                     continue;
                 }
-                let (mut out_mz, mut out_int, mut out_share, mut out_sd) = (vec![], vec![], vec![], vec![]);
+                let (mut out_mz, mut out_int, mut out_share, mut out_sd, mut out_cv) = (vec![], vec![], vec![], vec![], vec![]);
+                let mut total_pred = 0.0f64;
+                let mut total_raw = 0.0f64;
                 for k in 0..n {
-                    let (mut pred, mut raw) = (0.0f64, 0.0f64);
                     for cy in 0..t {
                         let v = x[i][k][cy].exp_m1() as f64;
-                        pred += v * share[i][k][cy][ci] as f64;
-                        raw += v;
-                    }
-                    let mean = (pred / raw.max(f64::MIN_POSITIVE)) as f32;
-                    if mean >= a.min_share && pred > 0.0 {
-                        out_mz.push(mz2[i][k]);
-                        out_int.push(pred as f32);
-                        out_share.push(mean);
-                        let v = variance.as_ref().and_then(|vv| vv.get(i)).and_then(|v| v.get(k)).and_then(|v| v.get(ci)).copied().unwrap_or(0.0);
-                        out_sd.push(v.max(0.0).sqrt());
+                        total_raw += v;
+                        total_pred += v * share[i][k][cy][ci] as f64;
                     }
                 }
+                let total_mean = (total_pred / total_raw.max(f64::MIN_POSITIVE)) as f32;
+                let (agreement, _chain_shares) = if let Some(chains) = &chains {
+                    let mut vals = Vec::with_capacity(chains.len());
+                    for chain in chains {
+                        let cs = chain.log_shares.exp()?.to_vec4()?;
+                        let mut p = 0.0f64;
+                        for k in 0..n { for cy in 0..t { p += x[i][k][cy].exp_m1() as f64 * cs[i][k][cy][ci] as f64; } }
+                        vals.push((p / total_raw.max(f64::MIN_POSITIVE)) as f32);
+                    }
+                    let agree = vals.iter().filter(|&&v| v >= a.agreement_floor).count() as f32 / vals.len().max(1) as f32;
+                    (agree, vals)
+                } else { (if total_mean >= a.agreement_floor { 1.0 } else { 0.0 }, vec![total_mean]) };
+                let mut weighted_cv = 0.0f64;
+                let mut weight_sum = 0.0f64;
+                for k in 0..n {
+                    let (mut pred, mut raw) = (0.0f64, 0.0f64);
+                    for cy in 0..t { let v = x[i][k][cy].exp_m1() as f64; pred += v * share[i][k][cy][ci] as f64; raw += v; }
+                    let mean = (pred / raw.max(f64::MIN_POSITIVE)) as f32;
+                    if mean >= a.min_share && pred > 0.0 {
+                        out_mz.push(mz2[i][k]); out_int.push(pred as f32); out_share.push(mean);
+                        let sd = variance.as_ref().and_then(|vv| vv.get(i)).and_then(|v| v.get(k)).and_then(|v| v.get(ci)).copied().unwrap_or(0.0).max(0.0).sqrt();
+                        out_sd.push(sd); out_cv.push(sd / mean.max(f32::MIN_POSITIVE));
+                        let w = pred / total_pred.max(f64::MIN_POSITIVE); weighted_cv += w * (sd / mean.max(f32::MIN_POSITIVE)) as f64; weight_sum += w;
+                    }
+                }
+                let spectrum_cv = (weighted_cv / weight_sum.max(f64::MIN_POSITIVE)) as f32;
+                if a.max_peak_cv.is_some_and(|limit| out_cv.iter().any(|&v| v > limit)) || agreement < a.min_agreement { continue; }
                 let iso: Vec<usize> = (0..s.ms1.mz.len()).filter(|&m| is_isotope(c, s.ms1.mz[m])).collect();
                 rows.id.push(c.id.clone());
                 rows.mz.push(c.mz);
@@ -181,10 +216,14 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 rows.ms1_mz.push(iso.iter().map(|&m| s.ms1.mz[m]).collect());
                 rows.ms1_int.push(iso.iter().map(|&m| s.ms1.int[m * t..(m + 1) * t].iter().sum()).collect());
                 rows.presence.push(presence[i][ci]);
+                uncertainty_rows.push((c.id.clone(), spectrum_cv, agreement));
             }
         }
     }
     write_outputs(&rows, &a.out, a.mgf.as_deref(), a.mzml.as_deref())?;
+    let mut metrics = String::from("precursor_id\tspectrum_cv\tagreement\n");
+    for (id, cv, agreement) in uncertainty_rows { metrics.push_str(&format!("{id}\t{cv:.8}\t{agreement:.8}\n")); }
+    std::fs::write(a.out.with_extension("uncertainty.tsv"), metrics)?;
     eprintln!("deconvoluted {} of {} candidates in {:.1}s (steps={}, samples={}, noise={:.4}) -> {}", rows.mz.len(), queries.len(), t0.elapsed().as_secs_f64(), steps, a.samples, cfg.noise, a.out.display());
     Ok(())
 }
