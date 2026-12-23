@@ -3038,6 +3038,7 @@ dependencies = [
 name = "redeem-onnx"
 version = "0.1.0"
 dependencies = [
+ "candle-core 0.8.4",
  "candle-onnx-export",
 ]
 
