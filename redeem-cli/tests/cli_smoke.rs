@@ -135,5 +135,3 @@ fn score_nonexistent_pin_errors() {
         .assert()
         .failure();
 }
-
-#[test]
