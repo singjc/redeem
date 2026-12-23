@@ -218,13 +218,13 @@ pub use split::{
 
 // Stable production names; historical schema and provenance values remain unchanged.
 pub use identifier_api::{
-    PracticalIdentifierCatalog as FoundationIdentifierCatalog,
-    PracticalIdentifierRequest as FoundationIdentifierRequest,
-    PracticalIdentifierResponse as FoundationIdentifierResponse,
-    PracticalIdentifierService as FoundationIdentifierService,
+    PracticalIdentifierCatalog as IdentifierCatalog,
+    PracticalIdentifierRequest as IdentifierRequest,
+    PracticalIdentifierResponse as IdentifierResponse,
+    PracticalIdentifierService as IdentifierService,
 };
 pub use identifier_batch::{
-    PracticalIdentifierBatchRequest as FoundationIdentifierBatchRequest,
-    PracticalIdentifierBatchResponse as FoundationIdentifierBatchResponse,
-    PracticalIdentifierBatchService as FoundationIdentifierBatchService,
+    PracticalIdentifierBatchRequest as IdentifierBatchRequest,
+    PracticalIdentifierBatchResponse as IdentifierBatchResponse,
+    PracticalIdentifierBatchService as IdentifierBatchService,
 };
