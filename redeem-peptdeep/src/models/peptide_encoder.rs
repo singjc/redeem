@@ -20,6 +20,14 @@ pub struct PeptideEncoder {
 }
 
 impl PeptideEncoder {
+    pub fn from_constants(
+        device: Device,
+        constants: &crate::utils::peptdeep_utils::ModelConstants,
+    ) -> Result<Self> {
+        let mapping = crate::utils::peptdeep_utils::load_mod_to_feature_arc(constants)?;
+        Ok(Self::new(device, constants.mod_elements.len(), mapping))
+    }
+
     pub fn new(
         device: Device,
         mod_feature_size: usize,

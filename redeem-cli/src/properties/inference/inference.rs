@@ -7,7 +7,6 @@ use redeem_nn::device::get_device;
 use redeem_peptdeep::models::architecture::Architecture;
 use redeem_peptdeep::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
 use redeem_peptdeep::models::ccs_cnn_tf_model::CCSCNNTFModel;
-use redeem_peptdeep::models::model_interface::ModelInterface;
 use redeem_peptdeep::models::ms2_bert_model::MS2BertModel;
 use redeem_peptdeep::models::property_model::{PropertyKind, PropertyModel};
 use redeem_peptdeep::models::rt_cnn_lstm_model::RTCNNLSTMModel;
@@ -119,17 +118,17 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     let model_arch = config.model_arch.as_str();
     let device = get_device(&config.device)?;
 
-    fn wrap<A: ModelInterface + Architecture + Send + Sync + 'static>(
+    fn wrap<A: Architecture + Send + Sync + 'static>(
         model: A,
         device: &candle_core::Device,
         kind: PropertyKind,
         normalization: TargetNormalization,
     ) -> PropertyModel {
-        let encoder = redeem_peptdeep::models::peptide_encoder::PeptideEncoder::new(
+        let encoder = redeem_peptdeep::models::peptide_encoder::PeptideEncoder::from_constants(
             device.clone(),
-            model.get_mod_element_count(),
-            model.get_mod_to_feature().clone(),
-        );
+            &redeem_peptdeep::utils::peptdeep_utils::ModelConstants::default(),
+        )
+        .expect("default model constants");
         PropertyModel::new(Box::new(model), encoder, kind, normalization)
     }
 
@@ -177,10 +176,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     // the generated inference report when appropriate.
 
     // Dump tensors from the model for parity/debugging (match trainer behavior)
-    match redeem_peptdeep::models::model_interface::load_tensors_from_model(
-        &config.model_path,
-        &device,
-    ) {
+    match redeem_peptdeep::models::common::load_tensors_from_model(&config.model_path, &device) {
         Ok(tensors) => {
             let mut list_lines: Vec<String> = Vec::new();
             for (name, tensor) in tensors.iter() {

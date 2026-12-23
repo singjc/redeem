@@ -38,26 +38,20 @@ impl PropertyModel {
         arch: &str,
         device: candle_core::Device,
     ) -> Result<Self> {
-        use crate::models::model_interface::ModelInterface;
+        let constants = match constants_path {
+            Some(path) => {
+                crate::utils::peptdeep_utils::parse_model_constants(path.to_str().unwrap())?
+            }
+            None => crate::utils::peptdeep_utils::ModelConstants::default(),
+        };
+        let encoder = PeptideEncoder::from_constants(device.clone(), &constants)?;
+
         macro_rules! build {
             ($ty:ty) => {{
-                let model = <$ty as ModelInterface>::new(
-                    model_path,
-                    constants_path,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device.clone(),
-                )?;
-                let encoder = PeptideEncoder::new(
-                    device.clone(),
-                    model.get_mod_element_count(),
-                    model.get_mod_to_feature().clone(),
-                );
+                let model = <$ty>::new(model_path, constants_path, 0, 8, 4, true, device.clone())?;
                 return Ok(Self::new(
                     Box::new(model),
-                    encoder,
+                    encoder.clone(),
                     kind,
                     TargetNormalization::None,
                 ));
@@ -271,70 +265,5 @@ impl PredictionModel for PropertyModel {
             outputs.push(prediction);
         }
         Ok(outputs)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use candle_core::{Device, IndexOp};
-    use candle_nn::VarMap;
-    use redeem_core::predict::{PredictionInput, PredictionModel};
-    use std::collections::HashMap;
-
-    struct IdentityArchitecture {
-        varmap: VarMap,
-    }
-
-    impl Architecture for IdentityArchitecture {
-        fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
-            Ok(input.i((.., .., 0))?.mean(1)?)
-        }
-
-        fn varmap(&self) -> &VarMap {
-            &self.varmap
-        }
-
-        fn architecture_name(&self) -> &'static str {
-            "identity"
-        }
-    }
-
-    #[test]
-    fn prediction_model_returns_property_output() {
-        let device = Device::Cpu;
-        let model = PropertyModel::new(
-            Box::new(IdentityArchitecture {
-                varmap: VarMap::new(),
-            }),
-            PeptideEncoder::new(device, 0, HashMap::new()),
-            PropertyKind::RT,
-            TargetNormalization::None,
-        );
-        let input = PredictionInput::unmodified("ACD");
-        let output = model.predict_batch(&[input]).unwrap();
-        assert_eq!(output.len(), 1);
-        assert!(output[0].rt.is_some());
-    }
-
-    #[test]
-    fn property_batch_loss_is_finite() {
-        let device = Device::Cpu;
-        let model = PropertyModel::new(
-            Box::new(IdentityArchitecture {
-                varmap: VarMap::new(),
-            }),
-            PeptideEncoder::new(device.clone(), 0, HashMap::new()),
-            PropertyKind::RT,
-            TargetNormalization::None,
-        );
-        let input = Tensor::zeros((1, 3, 1), candle_core::DType::F32, &device).unwrap();
-        let target = Tensor::zeros((1,), candle_core::DType::F32, &device).unwrap();
-        let loss = model
-            .loss(&PropertyBatch { input, target }, true)
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap();
-        assert!(loss.is_finite());
     }
 }

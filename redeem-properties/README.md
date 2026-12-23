@@ -156,7 +156,7 @@ All model wrappers expose a `train()` method for fine-tuning on your own data:
 
 ```rust
 use redeem_properties::models::rt_model::RTModelWrapper;
-use redeem_properties::models::model_interface::ModelInterface;
+use redeem_properties::models::architecture::Architecture;
 use redeem_properties::utils::data_handling::{PeptideData, TargetNormalization};
 use candle_core::Device;
 
@@ -229,7 +229,7 @@ redeem-properties/
 │   │   ├── nn.rs                 #   Linear layers, activations
 │   │   └── sequential.rs         #   Sequential container
 │   ├── models/                   # Model implementations
-│   │   ├── model_interface.rs    #   ModelInterface trait + training loop
+│   │   ├── property_model.rs    #   PropertyModel prediction and training API
 │   │   ├── rt_model.rs           #   RTModelWrapper (arch dispatcher)
 │   │   ├── rt_cnn_lstm_model.rs  #   RT CNN-LSTM implementation
 │   │   ├── rt_cnn_transformer_model.rs  # RT CNN-Transformer

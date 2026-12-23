@@ -9,7 +9,6 @@ use redeem_peptdeep::models::{
     architecture::Architecture,
     ccs_cnn_lstm_model::CCSCNNLSTMModel,
     ccs_cnn_tf_model::CCSCNNTFModel,
-    model_interface::ModelInterface,
     ms2_bert_model::MS2BertModel,
     peptide_encoder::PeptideEncoder,
     property_model::{PropertyBatch, PropertyKind, PropertyModel},
@@ -21,17 +20,17 @@ use redeem_peptdeep::utils::{
     peptdeep_utils::load_modifications,
 };
 
-fn wrap<A: ModelInterface + Architecture + Send + Sync + 'static>(
+fn wrap<A: Architecture + Send + Sync + 'static>(
     model: A,
     device: &candle_core::Device,
     kind: PropertyKind,
     norm: TargetNormalization,
 ) -> PropertyModel {
-    let encoder = PeptideEncoder::new(
+    let encoder = PeptideEncoder::from_constants(
         device.clone(),
-        model.get_mod_element_count(),
-        model.get_mod_to_feature().clone(),
-    );
+        &redeem_peptdeep::utils::peptdeep_utils::ModelConstants::default(),
+    )
+    .expect("default model constants");
     PropertyModel::new(Box::new(model), encoder, kind, norm)
 }
 
@@ -196,12 +195,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             kind,
             norm,
         ),
-        (None, "rt_cnn_lstm") => wrap(
-            RTCNNLSTMModel::new_untrained(device.clone())?,
-            &device,
-            kind,
-            norm,
-        ),
+        (None, "rt_cnn_lstm") => anyhow::bail!("untrained rt_cnn_lstm is unsupported"),
         (None, "rt_cnn_tf") => wrap(
             RTCNNTFModel::new_untrained_with_options(
                 device.clone(),
@@ -212,12 +206,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             kind,
             norm,
         ),
-        (None, "ccs_cnn_lstm") => wrap(
-            CCSCNNLSTMModel::new_untrained(device.clone())?,
-            &device,
-            kind,
-            norm,
-        ),
+        (None, "ccs_cnn_lstm") => anyhow::bail!("untrained ccs_cnn_lstm is unsupported"),
         (None, "ccs_cnn_tf") => wrap(
             CCSCNNTFModel::new_untrained_with_options(
                 device.clone(),
@@ -228,12 +217,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             kind,
             norm,
         ),
-        (None, "ms2_bert") => wrap(
-            MS2BertModel::new_untrained(device.clone())?,
-            &device,
-            kind,
-            norm,
-        ),
+        (None, "ms2_bert") => anyhow::bail!("untrained ms2_bert is unsupported"),
         _ => anyhow::bail!("Unsupported model architecture: {}", config.model_arch),
     };
     let batch_size = config.batch_size;

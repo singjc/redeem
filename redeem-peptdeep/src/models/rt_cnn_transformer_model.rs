@@ -9,9 +9,7 @@ use crate::building_blocks::building_blocks::DecoderSmall;
 use crate::building_blocks::building_blocks::{
     DecoderHead, DecoderLinear, DecoderMLP, Encoder26aaModCnnTransformerAttnSum, MOD_FEATURE_SIZE,
 };
-use crate::models::model_interface::{
-    create_var_map, load_tensors_from_model, ModelInterface, PropertyType,
-};
+use crate::models::common::{create_var_map, load_tensors_from_model};
 use crate::utils::peptdeep_utils::{
     load_mod_to_feature_arc, parse_model_constants, ModelConstants,
 };
@@ -29,7 +27,6 @@ pub struct RTCNNTFModel {
     dropout: Dropout,
     rt_encoder: Encoder26aaModCnnTransformerAttnSum,
     rt_decoder: DecoderHead,
-    is_training: bool,
 }
 
 impl RTCNNTFModel {
@@ -82,7 +79,6 @@ impl RTCNNTFModel {
             dropout: Dropout::new(0.1),
             rt_encoder,
             rt_decoder,
-            is_training: true,
         })
     }
 }
@@ -118,44 +114,10 @@ impl RTCNNTFModel {
 }
 
 impl RTCNNTFModel {
-    pub fn new<P: AsRef<std::path::Path>>(
-        model_path: P,
-        constants_path: Option<P>,
-        fixed_sequence_len: usize,
-        num_frag_types: usize,
-        num_modloss_types: usize,
-        mask_modloss: bool,
-        device: candle_core::Device,
-    ) -> anyhow::Result<Self> {
-        <Self as ModelInterface>::new(
-            model_path,
-            constants_path,
-            fixed_sequence_len,
-            num_frag_types,
-            num_modloss_types,
-            mask_modloss,
-            device,
-        )
-    }
-}
-
-impl ModelInterface for RTCNNTFModel {
-    fn property_type(&self) -> PropertyType {
-        PropertyType::RT
-    }
-
-    fn model_arch(&self) -> &'static str {
-        "rt_cnn_tf"
-    }
-
     /// Create a new RTCNNTFModel to train
-    fn new_untrained(device: Device) -> Result<Self> {
-        // Default behavior preserves previous behavior: use MLP head without learnable scaler.
-        Self::new_untrained_with_options(device, "mlp", false)
-    }
 
     /// Create a new RTCNNTFModel from the given pretrained model and constants files.
-    fn new<P: AsRef<Path>>(
+    pub fn new<P: AsRef<Path>>(
         model_path: P,
         constants_path: Option<P>,
         _fixed_sequence_len: usize,
@@ -338,83 +300,9 @@ impl ModelInterface for RTCNNTFModel {
             dropout,
             rt_encoder,
             rt_decoder,
-            is_training: false,
         };
         model.rt_encoder.set_training(false);
         Ok(model)
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        self.forward_t(xs, self.is_training)
-    }
-
-    /// Set model to evaluation mode for inference
-    /// This disables dropout and other training-specific layers.
-    fn set_evaluation_mode(&mut self) {
-        // println!("Setting evaluation mode");
-        self.is_training = false;
-        self.rt_encoder.set_training(false);
-    }
-
-    /// Set model to training mode for training
-    /// This enables dropout and other training-specific layers.
-    fn set_training_mode(&mut self) {
-        self.is_training = true;
-        self.rt_encoder.set_training(true);
-    }
-
-    fn get_property_type(&self) -> String {
-        self.property_type().clone().as_str().to_string()
-    }
-
-    fn get_model_arch(&self) -> String {
-        self.model_arch().to_string()
-    }
-
-    fn get_device(&self) -> &Device {
-        &self.device
-    }
-
-    fn get_mod_element_count(&self) -> usize {
-        self.constants.mod_elements.len()
-    }
-
-    fn get_mod_to_feature(&self) -> &HashMap<Arc<[u8]>, Vec<f32>> {
-        &self.mod_to_feature
-    }
-
-    fn get_min_pred_intensity(&self) -> f32 {
-        unimplemented!(
-            "Method not implemented for architecture: {}",
-            self.model_arch()
-        )
-    }
-
-    fn get_varmap(&self) -> &VarMap {
-        &self.varmap
-    }
-
-    fn get_mut_varmap(&mut self) -> &mut VarMap {
-        &mut self.varmap
-    }
-
-    /// Print a summary of the model's constants.
-    fn print_summary(&self) {
-        println!("RTModel Summary:");
-        println!(
-            "AA Embedding Size: {}",
-            self.constants.aa_embedding_size.unwrap()
-        );
-        println!("Charge Factor: {:?}", self.constants.charge_factor);
-        println!("Instruments: {:?}", self.constants.instruments);
-        println!("Max Instrument Num: {}", self.constants.max_instrument_num);
-        println!("Mod Elements: {:?}", self.constants.mod_elements);
-        println!("NCE Factor: {:?}", self.constants.nce_factor);
-    }
-
-    /// Print the model's weights.
-    fn print_weights(&self) {
-        todo!("Implement print_weights for RTCNNTFModel");
     }
 }
 
@@ -424,7 +312,7 @@ impl crate::models::architecture::Architecture for RTCNNTFModel {
     }
 
     fn varmap(&self) -> &VarMap {
-        <Self as ModelInterface>::get_varmap(self)
+        &self.varmap
     }
 
     fn architecture_name(&self) -> &'static str {
