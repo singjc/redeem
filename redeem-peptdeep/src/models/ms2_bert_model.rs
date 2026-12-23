@@ -552,6 +552,42 @@ mod tests {
         println!("{:?}", prediction);
         assert_eq!(prediction.len(), 2);
     }
+
+    #[test]
+    fn test_ms2_pretrained_parity_fixture() {
+        ensure_models();
+        let (model_path, constants_path) = resolved_model_and_constants();
+        let model = MS2BertModel::new(model_path, Some(constants_path), 0, 8, 4, true, Device::Cpu)
+            .unwrap();
+        let sequence: Arc<[u8]> = Arc::from(b"AGHCEWQMKYR".to_vec().into_boxed_slice());
+        let mods: Arc<[u8]> = Arc::from(
+            b"Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
+                .to_vec()
+                .into_boxed_slice(),
+        );
+        let sites: Arc<[u8]> = Arc::from(b"0;4;8".to_vec().into_boxed_slice());
+        let sequences = vec![sequence.clone(), sequence.clone(), sequence];
+        let modifications = vec![mods.clone(), mods.clone(), mods];
+        let modification_sites = vec![sites.clone(), sites.clone(), sites];
+        let input = model
+            .encode_peptides(
+                &sequences,
+                &modifications,
+                &modification_sites,
+                Some(vec![2, 2, 2]),
+                Some(vec![20, 20, 20]),
+                Some(vec![Some(Arc::from(b"QE".to_vec().into_boxed_slice())); 3]),
+            )
+            .unwrap();
+        let output = model.forward(&input).unwrap().to_vec3::<f32>().unwrap();
+        let expected = [1.1167767e-7_f32, 6.855988e-8, 2.5300037e-7];
+        assert_eq!(output.len(), 3);
+        for row in &output {
+            for (actual, expected) in row[0].iter().take(3).zip(expected) {
+                assert!((actual - expected).abs() <= 1e-5, "{actual} != {expected}");
+            }
+        }
+    }
 }
 
 impl crate::models::architecture::Architecture for MS2BertModel {
