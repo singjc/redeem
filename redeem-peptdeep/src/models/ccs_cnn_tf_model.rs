@@ -101,8 +101,12 @@ impl CCSCNNTFModel {
         let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
         log::debug!("[CCSCNNTFModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
         let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
-        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?.squeeze(2)?;
-        let x = self.ccs_encoder.forward(&aa_indices_out, &mod_x_out, &charge_out)?;
+        let charge_out = xs
+            .i((.., 0..1, start_charge..start_charge + 1))?
+            .squeeze(2)?;
+        let x = self
+            .ccs_encoder
+            .forward(&aa_indices_out, &mod_x_out, &charge_out)?;
         let x = self.dropout.forward(&x, train)?;
         let x = Tensor::cat(&[x, charge_out], 1)?;
         self.ccs_decoder.forward(&x)?.squeeze(1)
