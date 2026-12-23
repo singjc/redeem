@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.76"
 description = "Shared ONNX graph export primitives for ReDeeM models"
+readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
