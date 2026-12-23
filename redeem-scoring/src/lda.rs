@@ -80,3 +80,16 @@ impl Learner for Lda {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lda_model_scores_separated_rows() {
+        let rows = vec![&[2.0f32][..], &[-2.0f32][..]];
+        let view = RowsView::Refs { rows: &rows };
+        let mut out = [0.0; 2];
+        Lda.score(&LdaModel { w: vec![1.0, 0.0] }, &view, &mut out);
+        assert!(out[0] > out[1]);
+    }
+}
