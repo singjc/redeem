@@ -1,4 +1,7 @@
-//! The SVM learner and its solver.
+//! The rescorer's L2-SVM behind the `learn` interface: a fit normalises its own training rows
+//! with the rescorer's standard-deviation rule (the rescorer itself normalises over the whole
+//! PIN), trains the SVM on them, and keeps the weights in raw feature space, so a model scores
+//! unnormalised rows and warm-starts any later fit. The solver is in [`solver`].
 
 pub mod solver;
 
