@@ -1,6 +1,7 @@
 # dquartic v2 design: one model for targeted and discovery deconvolution
 
-Status: proposal, not implemented. No GPU runs until it is agreed.
+Status: implemented and benchmarked on Codon. Conclusion (see "1-step vs N-step conclusion"):
+iterative interference diffusion gives no gain over the one-shot model, so run with `sample_steps = 1`.
 
 ## What the current model can and cannot learn
 
@@ -401,3 +402,37 @@ this needs a different target), or make merged blocks indistinguishable from rea
 held-out wide-window search, not narrow validation, is the cheap guard meanwhile.
 The queued fine-tunes are still a matched test:
 plain and diffusion both start from this checkpoint with donor mixing.
+
+### Matched fine-tune results (60235673-684)
+
+Three arms fine-tuned one epoch (30,416 steps) from the long plain baseline with donor mixing,
+then each ran discovery evals and a 1 -> 1000 step sweep as `afterok` dependents:
+plain `60235673` (eval `60235676`), diffusion `60235674` (evals `60235677`-`60235679`, sweep
+`60235683`), self-cond 0.5 `60235675` (evals `60235680`-`60235682`, sweep `60235684`). All 12
+jobs COMPLETED (exit 0). Epoch-1 narrow-window validation, per-window cosine (raw 0.369):
+
+| arm | per-window cosine | cosine (unique) |
+|---|---|---|
+| plain `60235673` | 0.766 | 0.731 |
+| self-cond `60235675` | 0.704 | 0.647 |
+| diffusion `60235674` | 0.583 | 0.566 |
+
+Held-out PXD046285 8 Th Sage discovery (MS1-feature candidates, peptides at 1% q), self-cond
+evals `60235680`-`60235682`: pseudo-spectra 15,341-16,560 peptides at 0.009 entrapment share,
+vs direct Sage 33,269 at 0.030; plain eval `60235676` gave 16,708 at 0.009. No arm beats the
+direct wide-window search on count, but all hold entrapment ~3x below it.
+
+### 1-step vs N-step conclusion (real-data sweep, 20 val batches, per-window cosine)
+
+| steps | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| diffusion `60235683` | 0.7204 | 0.6954 | 0.6474 | 0.5995 | 0.5771 | 0.5684 | 0.5634 | 0.5599 | 0.5576 | 0.5563 | 0.5556 |
+| self-cond `60235684` | 0.7423 | 0.7472 | 0.7425 | 0.7320 | 0.7220 | 0.7149 | 0.7082 | 0.7000 | 0.7021 | 0.7069 | 0.7093 |
+
+**N steps do not beat 1 step on real data.** The diffusion arm is monotonically worse with more
+steps (0.7204 at 1 -> 0.5556 at 1000). The self-cond arm is essentially flat, peaking at 2 steps
+(0.7472) and never clearing its own 1-step value by more than ~0.005. This matches the toy sweep
+(flat by ~128 steps) and the pass criterion in experiment 3 (row 3 of the table above) is not met:
+iterative interference refinement gives no gain over the one-shot model, so the one-shot
+(`sample_steps = 1`) model is the one to use. Step cost roughly doubles per tier (512 ~ 9,000 s,
+1000 ~ 17,600 s of inference), so extra steps are pure overhead here.
