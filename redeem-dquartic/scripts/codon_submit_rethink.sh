@@ -13,12 +13,15 @@ ft=(--batch 16 --lr 3e-4 --mix-prob 0.5)
 sub() { local j; j=$(sbatch --parsable --mem=128G "$@"); echo "${j%%;*}"; }
 
 # D1: teacher-forced diffusion (state from the true shares at t) on the 20-batch sweep set.
+# SKIP_DIAG=1 resubmits only the A/B arms.
+if [ "${SKIP_DIAG:-0}" != 1 ]; then
 d1=$(sub --dependency="afterok:$build" --time=06:00:00 --job-name=dq-d1-teacher "$s/codon_train_joint.sbatch" \
   --epochs 0 "${ft[@]}" --init runs/train_joint_60235674/best.safetensors --diffusion --sweep-teacher 0.1,0.25,0.5,1)
 # D2: the plain arm on the same sweep set (the reference line the step sweeps lacked).
 d2=$(sub --dependency="afterok:$build" --time=06:00:00 --job-name=dq-d2-plain "$s/codon_train_joint.sbatch" \
   --epochs 0 "${ft[@]}" --init runs/train_joint_60235673/best.safetensors --sweep-steps 1)
 echo "D1 $d1  D2 $d2"
+fi
 
 for arm in A B; do
   flags=(--recycle 3); [ $arm = B ] && flags+=(--recycle-noise 1.0)

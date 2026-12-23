@@ -469,6 +469,23 @@ Note: epoch validation of the diffusion arms used `sample_steps = 8` (config.jso
 - D2 plain on the sweep set: the plain fine-tune on the same 20 validation batches, so 1-step
   diffusion, self-cond and plain are compared on one set.
 
+Results (D1 `60903446`, D2 `60903447`; 20 validation batches, 2,482 windows, per-window cosine;
+raw-window baseline 0.3785):
+
+| Model / state | Per-window cosine |
+|---|---|
+| Diffusion `60235674`, teacher state t = 0.1 | 0.9805 |
+| Diffusion, teacher state t = 0.25 | 0.9859 |
+| Diffusion, teacher state t = 0.5 | 0.9870 |
+| Diffusion, teacher state t = 1 (pure prior, = 1-step sampling) | 0.7204 |
+| Self-cond, best (2 steps; sweep `60235684`) | 0.7472 |
+| **Plain `60235673`, one shot** | **0.7881** |
+
+D1 confirms the copy shortcut: given a state built from the true shares, even half-way noised
+(t = 0.5), the model returns them almost exactly (0.987). Its own first prediction (0.72) is far
+from that, so at sampling time it copies its own errors. D2 settles the comparison on one set:
+the plain one-shot model beats the best diffusion (by 0.068) and self-cond (by 0.041) setting.
+
 ### A. Recycling (iterative refinement trained on its own outputs)
 
 AlphaFold-style recycling replaces the diffusion trajectory. No ground truth ever enters the
