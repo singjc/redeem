@@ -92,6 +92,23 @@ unsafe impl Sync for CCSCNNTFModel {}
 
 // Core Model Implementation
 
+impl CCSCNNTFModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
+        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
+        let start_mod_x = 1;
+        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
+        let aa_indices_out = xs.i((.., .., 0))?;
+        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
+        log::debug!("[CCSCNNTFModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
+        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
+        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?.squeeze(2)?;
+        let x = self.ccs_encoder.forward(&aa_indices_out, &mod_x_out, &charge_out)?;
+        let x = self.dropout.forward(&x, train)?;
+        let x = Tensor::cat(&[x, charge_out], 1)?;
+        self.ccs_decoder.forward(&x)?.squeeze(1)
+    }
+}
+
 impl ModelInterface for CCSCNNTFModel {
     fn property_type(&self) -> PropertyType {
         PropertyType::CCS
@@ -229,31 +246,7 @@ impl ModelInterface for CCSCNNTFModel {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
-
-        // Separate input into aa_indices, mod_x, charge
-        let start_mod_x = 1;
-        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
-
-        let aa_indices_out = xs.i((.., .., 0))?;
-        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
-        log::debug!("[CCSCNNTFModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
-
-        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
-        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?;
-        let charge_out = charge_out.squeeze(2)?;
-
-        let x = self
-            .ccs_encoder
-            .forward(&aa_indices_out, &mod_x_out, &charge_out)?;
-
-        let x = self.dropout.forward(&x, self.is_training)?;
-
-        let x = Tensor::cat(&[x, charge_out], 1)?;
-
-        let x = self.ccs_decoder.forward(&x)?;
-
-        x.squeeze(1)
+        self.forward_t(xs, self.is_training)
     }
 
     /// Set model to evaluation mode for inference
@@ -356,8 +349,8 @@ mod tests {
 }
 
 impl crate::models::architecture::Architecture for CCSCNNTFModel {
-    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
-        <Self as ModelInterface>::forward(self, input)
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        CCSCNNTFModel::forward_t(self, input, train)
     }
 
     fn varmap(&self) -> &VarMap {
