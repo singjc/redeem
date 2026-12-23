@@ -7,12 +7,12 @@ use plotly::{Histogram, Layout, Plot};
 use report_builder::{Report, ReportSection};
 use serde::{Deserialize, Serialize};
 
+use redeem_io::pin::read_pin_tsv;
 use redeem_scoring::config::ModelConfig;
 use redeem_scoring::data_handling::{PsmMetadata, RankGrouping};
 use redeem_scoring::math::Array1;
 use redeem_scoring::psm_scorer::SemiSupervisedLearner;
 use redeem_scoring::stats::tdc;
-use redeem_io::pin::read_pin_tsv;
 
 /// Parameters for running the semi-supervised scorer.
 #[derive(Debug, Clone, Serialize, Deserialize)]

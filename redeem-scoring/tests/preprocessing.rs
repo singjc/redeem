@@ -1,9 +1,7 @@
 //! Integration tests for the preprocessing module (Scaler, normalize_scores).
 
 use redeem_scoring::math::Array2;
-use redeem_scoring::preprocessing::{
-    fit_scaler, fit_transform, normalize_scores, transform_all,
-};
+use redeem_scoring::preprocessing::{fit_scaler, fit_transform, normalize_scores, transform_all};
 
 // ---------------------------------------------------------------------------
 // Scaler fit / transform
