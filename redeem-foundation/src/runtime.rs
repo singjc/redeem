@@ -23,7 +23,7 @@ use super::diffusion::{
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
-use super::export_onnx::{
+use super::onnx::{
     build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
     native_checkpoint_export_name, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs,
     FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
@@ -39,10 +39,10 @@ use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpe
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
-#[cfg(feature = "onnx-export")]
-use candle_onnx_export::ExportOptions;
 use redeem_core::mass::{precursor_neutral_mass, WATER_MASS_DA};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
+#[cfg(feature = "onnx-export")]
+use redeem_onnx::ExportOptions;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "onnx-export")]
 use std::collections::HashMap;
@@ -672,7 +672,7 @@ impl FoundationModel {
     pub fn export_forward_onnx(
         &self,
         initializers: &FoundationExportInitializers,
-    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let metadata = FoundationCheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
@@ -681,7 +681,7 @@ impl FoundationModel {
         let manifest = FoundationExportManifest::for_model(&self.config);
         manifest
             .validate_against(&metadata)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         self.export_forward(FoundationExportContext::new(&metadata, initializers))
     }
 
@@ -694,7 +694,7 @@ impl FoundationModel {
     pub fn export_forward_onnx_with_tensors(
         &self,
         tensors: &FoundationTensorTable,
-    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let metadata = FoundationCheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
@@ -702,11 +702,11 @@ impl FoundationModel {
         );
         self.export_manifest()
             .and_then(|manifest| manifest.validate_against(&metadata))
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if let Some(spec) = &self.config.peptide.instrument_context {
             let folded = tensors
                 .with_folded_instrument_context(spec)
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
             return build_foundation_forward_graph_from_tensors(&metadata, &folded);
         }
         build_foundation_forward_graph_from_tensors(&metadata, tensors)
@@ -718,11 +718,9 @@ impl FoundationModel {
     /// receives the same tensors under the checkpoint namespaces used by its graph builders,
     /// with no aliases or synthetic values introduced.
     #[cfg(feature = "onnx-export")]
-    pub fn export_forward_onnx_from_weights(
-        &self,
-    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+    pub fn export_forward_onnx_from_weights(&self) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let data = self.variables.data().lock().map_err(|_| {
-            candle_onnx_export::Error::InvalidGraph("foundation VarMap lock poisoned".into())
+            redeem_onnx::Error::InvalidGraph("foundation VarMap lock poisoned".into())
         })?;
         let tensors = data
             .iter()
@@ -741,7 +739,7 @@ impl FoundationModel {
     pub fn save_forward_onnx_from_weights<P: AsRef<Path>>(
         &self,
         path: P,
-    ) -> candle_onnx_export::Result<()> {
+    ) -> redeem_onnx::Result<()> {
         let graph = self.export_forward_onnx_from_weights()?;
         graph.save(path, ExportOptions::default())
     }
@@ -754,18 +752,18 @@ impl FoundationModel {
     pub fn encoder_export_boundary(
         &self,
         context: &FoundationExportContext<'_>,
-    ) -> candle_onnx_export::Result<FoundationEncoderExportBoundary> {
+    ) -> redeem_onnx::Result<FoundationEncoderExportBoundary> {
         let metadata = context.metadata;
         if metadata.model != self.config
             || metadata.target_normalization != self.normalization
             || metadata.instrument_names != self.instrument_names
         {
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation encoder export context does not match the model instance".into(),
             ));
         }
         let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation encoder export boundary requires the production pair/task-token backbone".into(),
             ));
         };
@@ -776,7 +774,7 @@ impl FoundationModel {
                 .input_names
                 .try_into()
                 .map_err(|names: Vec<String>| {
-                    candle_onnx_export::Error::InvalidGraph(format!(
+                    redeem_onnx::Error::InvalidGraph(format!(
                         "Foundation export manifest has {} inputs, expected 13",
                         names.len()
                     ))
@@ -803,13 +801,13 @@ impl FoundationModel {
     #[cfg(feature = "onnx-export")]
     pub fn emit_encoder_onnx(
         &self,
-        graph: &mut candle_onnx_export::OnnxGraph,
+        graph: &mut redeem_onnx::OnnxGraph,
         context: &FoundationExportContext<'_>,
         tensors: &FoundationTensorTable,
-    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
+    ) -> redeem_onnx::Result<FoundationEncoderExportOutputs> {
         let _ = self.encoder_export_boundary(context)?;
         let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
             ));
         };
@@ -1672,9 +1670,9 @@ impl FoundationModelExport for FoundationModel {
     fn export_forward(
         &self,
         context: FoundationExportContext<'_>,
-    ) -> candle_onnx_export::Result<candle_onnx_export::OnnxGraph> {
+    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         if self.config.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens {
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation ONNX export requires the pair-task-token peptide backbone".to_string(),
             ));
         }
@@ -1683,14 +1681,14 @@ impl FoundationModelExport for FoundationModel {
             || !self.config.specialists.ms2
             || !self.config.specialists.mobility_ccs
         {
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation ONNX export requires RT, CCS, and MS2 specialists".to_string(),
             ));
         }
         if self.config.peptide.acquisition_invariant_ccs {
             // The graph would need the MS2-key attention mask and the acquisition-free RT/CCS
             // specialist context; refuse rather than export a model with different semantics.
-            return Err(candle_onnx_export::Error::InvalidGraph(
+            return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation ONNX export does not implement peptide.acquisition_invariant_ccs yet"
                     .to_string(),
             ));
@@ -2518,6 +2516,44 @@ mod tests {
                 parsed.mlp_bottleneck_dim
             ),
             (3, 2, 2, 640, 320)
+        );
+    }
+
+    /// Regression gate for ONNX refactors: the serialized forward graph of a model with
+    /// deterministic weights must stay byte-identical. Update the constant only for an
+    /// intentional graph change.
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn forward_export_bytes_are_stable() {
+        let model = FoundationModel::new(
+            compact_v4_config(),
+            standardized_export_normalization(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        {
+            let data = model.varmap().data().lock().unwrap();
+            let mut names: Vec<_> = data.keys().cloned().collect();
+            names.sort();
+            let mut rng = crate::rng::SplitMix64(7);
+            for name in names {
+                let var = &data[&name];
+                let n = var.elem_count();
+                let values: Vec<f32> = (0..n).map(|_| (rng.unit() as f32 - 0.5) * 0.2).collect();
+                var.set(&Tensor::from_vec(values, var.shape(), &Device::Cpu).unwrap())
+                    .unwrap();
+            }
+        }
+        let graph = model.export_forward_onnx_from_weights().unwrap();
+        let bytes = graph.to_embedded_bytes(&redeem_onnx::ExportOptions::default());
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            (bytes.len(), format!("{hash:016x}")),
+            (41_474_329, String::from("c8d039c1d8b99b7d")),
+            "exported ONNX bytes changed"
         );
     }
 

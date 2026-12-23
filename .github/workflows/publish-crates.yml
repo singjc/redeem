@@ -2,8 +2,10 @@ name: Publish Crates to crates.io
 
 # Manual only. `redeem-properties` depends (by path) on redeem-core, redeem-nn,
 # redeem-foundation-featurizer, redeem-foundation and redeem-peptdeep, so publish them in that
-# order first. `redeem-foundation`'s optional `candle-onnx-export` dependency is a git fork,
-# which `cargo publish` rejects until it is available on crates.io.
+# order first. `redeem-onnx` is the sole crate that owns the optional git-only
+# candle-onnx-export dependency; redeem-foundation depends on redeem-onnx only when
+# its onnx-export feature is enabled.
+# This keeps the publishable crates free of the git-only dependency.
 on:
   workflow_dispatch:
     inputs:

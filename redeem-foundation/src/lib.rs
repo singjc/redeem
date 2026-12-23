@@ -22,8 +22,6 @@ pub mod distill;
 pub mod epoch_sampling;
 pub mod experiment;
 pub mod export;
-#[cfg(feature = "onnx-export")]
-pub mod export_onnx;
 pub mod featurize;
 pub mod fragment_likelihood;
 pub mod fragment_relation;
@@ -37,6 +35,8 @@ mod mobility_consensus;
 pub mod model;
 pub mod msp;
 pub mod normalization;
+#[cfg(feature = "onnx-export")]
+pub mod onnx;
 mod pair_encoder;
 pub mod rng;
 pub mod rt_harmonization;
@@ -121,7 +121,7 @@ pub use export::{
     FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE, FOUNDATION_EXPORT_SCHEMA_VERSION,
 };
 #[cfg(feature = "onnx-export")]
-pub use export_onnx::{
+pub use onnx::{
     build_foundation_atom_input_gemm_graph, build_foundation_atom_mask_graph,
     build_foundation_ccs_composed_graph, build_foundation_ccs_specialist_graph,
     build_foundation_contextual_task_tokens_graph, build_foundation_derived_pair_inputs_graph,
