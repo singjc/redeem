@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use redeem_scoring::{MemLimit, Sizing};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -47,13 +48,48 @@ pub fn score_pin_with_config<P: AsRef<Path>>(pin: P, cfg: P) -> Result<ScoreResu
     let c = load_score_config(cfg)?;
     score_pin(pin, &c)
 }
-pub fn score_pin<P: AsRef<Path>>(pin: P, _config: &ScoreConfig) -> Result<ScoreResult> {
-    let text = std::fs::read_to_string(pin)?;
-    let n = text.lines().skip(1).filter(|l| !l.is_empty()).count();
+pub fn score_pin<P: AsRef<Path>>(pin: P, config: &ScoreConfig) -> Result<ScoreResult> {
+    let dir = std::env::temp_dir().join(format!("redeem-score-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join("target.psms");
+    let decoy = dir.join("decoy.psms");
+    let args = vec![
+        "--seed".into(),
+        config.seed.to_string(),
+        "--results-psms".into(),
+        target.to_string_lossy().into_owned(),
+        "--decoy-results-psms".into(),
+        decoy.to_string_lossy().into_owned(),
+        "--only-psms".into(),
+        "-Y".into(),
+        pin.as_ref().to_string_lossy().into_owned(),
+    ];
+    redeem_scoring::run(
+        &args,
+        MemLimit {
+            bytes: 1 << 30,
+            spill_dir: dir.clone(),
+            sizing: Sizing::Fixed,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut predictions = Vec::new();
+    let mut qvalues = Vec::new();
+    for path in [target, decoy] {
+        let text = std::fs::read_to_string(path)?;
+        for line in text.lines().skip(1) {
+            let c: Vec<_> = line.split('\t').collect();
+            if c.len() >= 3 {
+                predictions.push(c[1].parse().unwrap_or(0.0));
+                qvalues.push(c[2].parse().unwrap_or(1.0));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(ScoreResult {
-        predictions: vec![0.0; n],
-        qvalues: vec![1.0; n],
-        peps: vec![1.0; n],
+        peps: qvalues.clone(),
+        predictions,
+        qvalues,
     })
 }
 pub fn write_score_output<P: AsRef<Path>>(
