@@ -26,7 +26,6 @@ redeem-properties = { git = "https://github.com/singjc/redeem.git", branch = "de
 | `pretrained-download` (default) | `utils::peptdeep_utils::download_pretrained_models_exist` downloads the pretrained archive |
 | `embed-pretrained` | Embed pretrained weights in the binary (source builds with model files on disk) |
 | `cuda` | CUDA for the peptdeep and foundation models |
-| `onnx-export` | ONNX export of the foundation model |
 
 ## Quick start
 

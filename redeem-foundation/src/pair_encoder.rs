@@ -20,11 +20,6 @@ use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 use redeem_nn::layers::LayerNorm;
 
-#[cfg(feature = "onnx-export")]
-use super::onnx::{EncoderExportOutputs, ExportContext, TensorTable};
-#[cfg(feature = "onnx-export")]
-use redeem_onnx::OnnxGraph;
-
 const TASK_COUNT: usize = 4;
 const TASK_RT: usize = 0;
 const TASK_CCS: usize = 1;
@@ -41,19 +36,18 @@ const MS2_TASK_CONTEXT_SCALAR_DIM: usize = 5;
 /// The encoder remains responsible for declaring its exact tensor contract and native
 /// checkpoint namespaces. The ONNX exporter may use this contract to lower standard nodes, but
 /// it must not reconstruct private Candle layers from guessed dimensions or aliases.
-#[cfg(feature = "onnx-export")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PairEncoderExportBoundary {
-    pub(crate) model_dim: usize,
-    pub(crate) attention_heads: usize,
-    pub(crate) graph_hidden_dim: usize,
-    pub(crate) pair_dim: usize,
-    pub(crate) pair_ff_dim: usize,
-    pub(crate) residue_ff_dim: usize,
-    pub(crate) sequence_len: usize,
-    pub(crate) graph_layers: usize,
-    pub(crate) interaction_layers: usize,
-    pub(crate) checkpoint_prefix: &'static str,
+pub struct PairEncoderExportBoundary {
+    pub model_dim: usize,
+    pub attention_heads: usize,
+    pub graph_hidden_dim: usize,
+    pub pair_dim: usize,
+    pub pair_ff_dim: usize,
+    pub residue_ff_dim: usize,
+    pub sequence_len: usize,
+    pub graph_layers: usize,
+    pub interaction_layers: usize,
+    pub checkpoint_prefix: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -360,7 +354,6 @@ impl ResiduePairInteractionBlock {
         Ok((hidden, pair))
     }
 
-    #[cfg(feature = "onnx-export")]
     fn forward_parity_t(
         &self,
         hidden: &Tensor,
@@ -1461,8 +1454,7 @@ impl PairAwareMobilitySpecialist {
 
 /// Charge-invariant-RT-only attention bias: every non-context query is blocked from the CCS
 /// and MS2 task keys. Used by the ONNX export (which refuses `acquisition_invariant_ccs`).
-#[cfg(any(test, feature = "onnx-export"))]
-pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
+pub fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
     isolation_bias_values(tokens, true, false)
 }
 
@@ -1549,7 +1541,6 @@ pub(crate) struct PairTaskPeptideModel {
 }
 
 impl PairTaskPeptideModel {
-    #[cfg(feature = "onnx-export")]
     pub(crate) fn encoder_export_boundary(&self) -> PairEncoderExportBoundary {
         PairEncoderExportBoundary {
             model_dim: self.config.model_dim,
@@ -1563,32 +1554,6 @@ impl PairTaskPeptideModel {
             interaction_layers: self.encoder.interaction_blocks.len(),
             checkpoint_prefix: "",
         }
-    }
-
-    /// Model-owned insertion point for the exact checkpoint-backed encoder lowering.
-    ///
-    /// The destination graph and export context are deliberately accepted here, where the native
-    /// Candle layers and their checkpoint namespaces are owned. No nodes are emitted until a
-    /// complete lowering for those private layers exists. Keeping the rejection here prevents the
-    /// exporter from duplicating this model logic or substituting fake parameters.
-    #[cfg(feature = "onnx-export")]
-    pub(crate) fn emit_encoder_graph(
-        &self,
-        _graph: &mut OnnxGraph,
-        _context: &ExportContext<'_>,
-        tensors: &TensorTable,
-    ) -> redeem_onnx::Result<EncoderExportOutputs> {
-        // Validate the checkpoint handle before touching the destination graph.  The native
-        // encoder lowering is not implemented yet, but accepting an unvalidated table here would
-        // make a future partial lowering capable of silently producing a graph with missing or
-        // mismatched parameters.
-        let boundary = self.encoder_export_boundary();
-        tensors
-            .validate_encoder_namespace(&boundary)
-            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
-        Err(redeem_onnx::Error::InvalidGraph(
-            "Foundation encoder graph emission is blocked: the private GraphMessageLayer and PeptideTransformerBlock chain has no exact candle-onnx-export lowering yet; add the complete checkpoint-backed lowering here before emitting nodes".into(),
-        ))
     }
 
     pub(crate) fn new(
@@ -1679,7 +1644,6 @@ impl PairTaskPeptideModel {
         })
     }
 
-    #[cfg(feature = "onnx-export")]
     pub(crate) fn forward_parity_intermediates_t(
         &self,
         batch: &FoundationBatch,

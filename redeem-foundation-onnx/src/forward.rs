@@ -5,7 +5,8 @@
 //! names inspectable in tests and downstream exporters.
 
 use super::{composed::*, lowering::*, tensor_table::*};
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
+use crate::{ExportContext, ExportInitializers};
+use redeem_foundation::CheckpointMetadata;
 
 use redeem_onnx::graph::*;
 use redeem_onnx::{
@@ -13,7 +14,7 @@ use redeem_onnx::{
 };
 use std::collections::HashMap;
 
-use crate::ExportManifest;
+use redeem_foundation::ExportManifest;
 
 pub fn export_foundation_forward_graph(
     context: ExportContext<'_>,
@@ -69,7 +70,6 @@ pub fn build_foundation_forward_graph(
 }
 
 /// Internal name of `instrument_present` after [`append_instrument_present_resolution`].
-#[cfg(feature = "onnx-export")]
 pub(crate) const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolved";
 
 /// Native inference resolves a caller's instrument id through the structured context's
@@ -78,7 +78,6 @@ pub(crate) const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolve
 /// tables already read the alias row; this masks the presence flag the same way:
 /// `instrument_present_resolved = instrument_present * known[instrument_ids]` with
 /// `known[i] = (alias(i) != 0)`.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_instrument_present_resolution(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -131,7 +130,6 @@ pub(crate) fn append_instrument_present_resolution(
 
 /// [`splice_encoder_graph`] with fragment `instrument_present` inputs read from
 /// [`INSTRUMENT_PRESENT_RESOLVED`].
-#[cfg(feature = "onnx-export")]
 pub(crate) fn splice_resolved_context(
     graph: &mut OnnxGraph,
     fragment: &OnnxGraph,
@@ -159,7 +157,6 @@ pub(crate) fn splice_resolved_context(
 /// initializer-only contract cannot carry the production checkpoint table. The composed graph
 /// uses real encoder and specialist tensors, derives all public-input masks and contexts, and
 /// emits only the three deployment outputs.
-#[cfg(feature = "onnx-export")]
 pub fn build_foundation_forward_graph_from_tensors(
     metadata: &CheckpointMetadata,
     tensors: &TensorTable,

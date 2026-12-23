@@ -4,12 +4,13 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportInitializers};
+use crate::ExportInitializers;
+use redeem_foundation::CheckpointMetadata;
 use redeem_onnx::graph::*;
 use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
 
-use crate::config::Ms2OutputActivation;
+use redeem_foundation::config::Ms2OutputActivation;
 
 use super::{composed::*, tensor_table::*, transformer::*};
 

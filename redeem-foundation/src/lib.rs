@@ -35,8 +35,6 @@ mod mobility_consensus;
 pub mod model;
 pub mod msp;
 pub mod normalization;
-#[cfg(feature = "onnx-export")]
-pub mod onnx;
 mod pair_encoder;
 pub mod rng;
 pub mod rt_harmonization;
@@ -110,28 +108,13 @@ pub use featurize::{
     FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
     PrecursorContext,
 };
-#[cfg(feature = "onnx-export")]
-pub use onnx::{
-    build_foundation_atom_input_gemm_graph, build_foundation_atom_mask_graph,
-    build_foundation_ccs_composed_graph, build_foundation_ccs_specialist_graph,
-    build_foundation_contextual_task_tokens_graph, build_foundation_derived_pair_inputs_graph,
-    build_foundation_forward_graph, build_foundation_forward_graph_from_tensors,
-    build_foundation_graph_message_graph, build_foundation_graph_to_residue_pooling_graph,
-    build_foundation_input_graph, build_foundation_masked_linear_residual_graph,
-    build_foundation_ms2_composed_graph, build_foundation_ms2_specialist_head_graph,
-    build_foundation_output_normalization_graph, build_foundation_pair_initialization_graph,
-    build_foundation_pair_interaction_chain_graph, build_foundation_post_encoder_graph,
-    build_foundation_residue_embedding_graph, build_foundation_rt_composed_graph,
-    build_foundation_rt_head_graph, build_foundation_rt_specialist_graph,
-    build_foundation_specialist_context_graph, export_foundation_atom_input_graph,
-    export_foundation_forward_graph, ExportContext, ExportInitializers, ModelExport, TensorTable,
-};
 
 pub use fragment_likelihood::{
     fragment_likelihood_score, FragmentLikelihoodScore, FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA,
     FRAGMENT_LIKELIHOOD_ARCHITECTURE, FRAGMENT_LIKELIHOOD_MAX_PEAKS, FRAGMENT_LIKELIHOOD_PPM,
     FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
 };
+pub use pair_encoder::{context_isolation_bias_values, PairEncoderExportBoundary};
 
 pub use fragment_relation::{
     fragment_cleavage_geometry, fragment_relation_features, fragment_relation_legacy_log_prior,

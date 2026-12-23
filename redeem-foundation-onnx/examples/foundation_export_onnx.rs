@@ -24,8 +24,7 @@ fn main() -> Result<()> {
     let model = Model::load(checkpoint, Device::Cpu)
         .with_context(|| format!("load Foundation checkpoint {checkpoint}"))?;
     let manifest = model.export_manifest()?;
-    model
-        .save_forward_onnx_from_weights(out.join("model.onnx"))
+    redeem_foundation_onnx::save_forward_onnx_from_weights(&model, out.join("model.onnx"))
         .map_err(|error| anyhow::anyhow!("export ONNX: {error}"))?;
     fs::write(
         out.join("manifest.json"),

@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::CheckpointMetadata;
+use redeem_foundation::CheckpointMetadata;
 use redeem_onnx::graph::*;
 use redeem_onnx::{Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
@@ -22,7 +22,6 @@ pub(crate) fn splice_encoder_graph(
 }
 
 /// Append one exact checkpoint-backed graph-message layer to an owning encoder graph.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_message_layer(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -49,7 +48,6 @@ pub(crate) fn append_graph_message_layer(
 }
 
 /// Append the exact masked graph-to-residue projection after graph-message layers.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_to_residue_pooling(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -174,7 +172,6 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
 }
 
 /// Append the checkpoint-backed atom feature projection at the start of the chemistry bridge.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_input_projection(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -197,7 +194,6 @@ pub(crate) fn append_atom_input_projection(
 }
 
 /// Append the native atom-mask broadcast over a four-dimensional atom-hidden tensor.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_mask(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -220,7 +216,6 @@ pub(crate) fn append_atom_mask(
 }
 
 /// Append every configured graph-message layer in order over shaped atom tensors.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_message_loop(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -252,7 +247,6 @@ pub(crate) fn append_graph_message_loop(
 }
 
 /// Reshape public `[B,L,A,*]` atom tensors to the native flattened graph contracts.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_tensor_reshapes(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -300,7 +294,6 @@ pub(crate) fn append_atom_tensor_reshapes(
 }
 
 /// Compose the exact atom chemistry path through graph-message pooling.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn build_foundation_atom_residue_graph(
     metadata: &CheckpointMetadata,
     tensors: &TensorTable,
@@ -407,7 +400,6 @@ pub(crate) fn build_foundation_atom_residue_graph(
 }
 
 /// Reshape flattened residue chemistry `[B*L,D]` into the sequence contract `[B,L,D]`.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_residue_sequence_reshape(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -503,7 +495,6 @@ pub(crate) fn append_residue_sequence_reshape(
 }
 
 /// Compose the atom-residue chemistry path with sequence identity and masking.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn build_foundation_public_residue_encoder_graph(
     metadata: &CheckpointMetadata,
     tensors: &TensorTable,
@@ -557,7 +548,6 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
 }
 
 /// Append the checkpoint-backed RT specialist to the normalized encoder task-token state.
-#[cfg(feature = "onnx-export")]
 pub(crate) fn append_rt_specialist_output(
     graph: &mut OnnxGraph,
     metadata: &CheckpointMetadata,
@@ -586,7 +576,6 @@ pub(crate) fn append_rt_specialist_output(
 /// fragment transformer stacks, base head, specialist blend gate, and final cleavage masking.
 /// Callers provide the complete public input map so this helper cannot silently invent or
 /// substitute an encoder boundary.
-#[cfg(feature = "onnx-export")]
 #[cfg(test)]
 pub(crate) fn append_ms2_specialist_output(
     graph: &mut OnnxGraph,

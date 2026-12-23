@@ -6,6 +6,7 @@ members = [
     "redeem-dquartic",
     "redeem-foundation",
     "redeem-foundation-featurizer",
+    "redeem-foundation-onnx",
     "redeem-io",
     "redeem-nn",
     "redeem-onnx",
@@ -23,6 +24,7 @@ redeem-nn = { path = "redeem-nn", version = "0.1.0" }
 redeem-onnx = { path = "redeem-onnx", version = "0.1.0" }
 redeem-io = { path = "redeem-io", version = "0.1.0" }
 redeem-foundation-featurizer = { path = "redeem-foundation-featurizer", version = "0.1.3" }
+redeem-foundation-onnx = { path = "redeem-foundation-onnx", version = "0.1.0" }
 redeem-foundation = { path = "redeem-foundation", version = "0.1.0" }
 redeem-peptdeep = { path = "redeem-peptdeep", version = "0.1.3" }
 redeem-scoring = { path = "redeem-scoring", version = "0.1.3" }

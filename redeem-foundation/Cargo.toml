@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
 rust-version = "1.76"
-description = "ReDeeM peptide foundation model: joint RT/CCS/MS2 forward model, inverse decoding, training, identification, and ONNX export"
+description = "ReDeeM peptide foundation model: joint RT/CCS/MS2 forward model, inverse decoding, training, and identification"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
@@ -12,7 +12,6 @@ repository = "https://github.com/singjc/redeem"
 [dependencies]
 redeem-core.workspace = true
 redeem-nn.workspace = true
-redeem-onnx = { workspace = true, optional = true }
 redeem-foundation-featurizer.workspace = true
 anyhow.workspace = true
 csv.workspace = true
@@ -30,11 +29,6 @@ workspace = true
 
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-nn/cuda"]
-onnx-export = ["dep:redeem-onnx"]
-
-[[example]]
-name = "foundation_export_onnx"
-required-features = ["onnx-export"]
 
 [dev-dependencies]
 env_logger.workspace = true

@@ -2995,7 +2995,6 @@ dependencies = [
  "redeem-core",
  "redeem-foundation-featurizer",
  "redeem-nn",
- "redeem-onnx",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3008,6 +3007,18 @@ dependencies = [
  "candle-core 0.8.4",
  "redeem-core",
  "serde",
+]
+
+[[package]]
+name = "redeem-foundation-onnx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "candle-core 0.8.4",
+ "candle-nn 0.8.4",
+ "redeem-foundation",
+ "redeem-onnx",
+ "serde_json",
 ]
 
 [[package]]

@@ -20,8 +20,8 @@ re-exports here so they never declare that dependency themselves.
 
 ## Features
 
-None. Consumers make this crate optional, for example `redeem-foundation`'s
-`onnx-export` feature.
+None. Only export crates depend on it (`redeem-foundation-onnx`), so model crates stay
+publishable.
 
 ## Usage
 
@@ -50,7 +50,7 @@ graph.save("tiny_linear.onnx", ExportOptions::default())?;
 
 ## Related crates
 
-- `redeem-foundation`: with the `onnx-export` feature, lowers the foundation model to
-  ONNX graphs (`src/onnx/`) using these helpers. Its own `TensorTable` wraps this one.
+- `redeem-foundation-onnx`: lowers trained foundation checkpoints to ONNX graphs using
+  these helpers. Its own `TensorTable` wraps this one.
 - `redeem-foundation-featurizer`: built with `default-features = false`, it produces the
   plain `Vec` inputs an ONNX host needs without Candle.

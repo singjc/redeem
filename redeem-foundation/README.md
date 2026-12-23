@@ -16,11 +16,12 @@ observed spectrum, and a fragment-geometry identifier.
 | Training (`training`, `loss`, `distill`) | `train_foundation_model`, `TrainingConfig`, `TrainingSummary`, `multi_task_loss`, teacher-to-student distillation |
 | Inverse decoding (`diffusion`, `causal`, `spectrum`) | `DiffusionConfig`, `DiffusionVocabulary`, `SpectrumEncoder`, `SpectrumConditionedDiffusionBlock`, `PeptideSpectrumCausalModel`, `Spectrum`, `SpectrumCollator` |
 | Identification (`identifier_core`, `identifier_api`, `identifier_batch`, `fragment_likelihood`) | `IdentifierService`, `IdentifierBatchService`, `fragment_likelihood_score` |
-| Export (`export`, `onnx`) | `ExportManifest`, `prepare_foundation_forward_export`, ONNX graph builders (feature `onnx-export`) |
+| Export contract (`export`) | `ExportManifest`, `prepare_foundation_forward_export`, `Model::export_manifest`. The ONNX lowering itself lives in [`redeem-foundation-onnx`](../redeem-foundation-onnx/) |
 
 Architecture and training notes are in [`docs/foundation_model.md`](docs/foundation_model.md).
 Runnable entry points live in `examples/` (`foundation_batch_predict`, `foundation_distill`,
-`foundation_export_onnx`, `foundation_identify_stream`, ...).
+`foundation_identify_stream`, ...). ONNX export: `cargo run -p redeem-foundation-onnx --example
+foundation_export_onnx -- <checkpoint_dir> <out_dir>`.
 
 ### `diffusion.rs` here vs `redeem-dquartic`
 
@@ -34,8 +35,6 @@ losses) lives in `redeem-dquartic`.
 ## Features
 
 - `cuda`: CUDA for Candle and `redeem-nn`.
-- `onnx-export`: enables the `onnx` module and `Model::export_forward_onnx*` through
-  `redeem-onnx`.
 
 ## Usage
 

@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::CheckpointMetadata;
+use redeem_foundation::CheckpointMetadata;
 use redeem_onnx::graph::*;
 use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
@@ -591,7 +591,7 @@ pub(crate) fn build_foundation_pair_interaction_graph_at(
             TensorData::from_f32(
                 "context_isolation_bias",
                 &[tokens as i64, tokens as i64],
-                &crate::pair_encoder::context_isolation_bias_values(tokens),
+                &redeem_foundation::context_isolation_bias_values(tokens),
             )
             .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );

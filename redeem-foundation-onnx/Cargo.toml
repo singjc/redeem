@@ -1,0 +1,19 @@
+[package]
+name = "redeem-foundation-onnx"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.76"
+description = "ONNX export of trained ReDeeM foundation checkpoints"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+# Depends on the git-only candle-onnx-export fork (through redeem-onnx), so it cannot be published.
+publish = false
+
+[dependencies]
+redeem-foundation.workspace = true
+redeem-onnx.workspace = true
+anyhow.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+serde_json.workspace = true

@@ -3,8 +3,10 @@
 
 Produce the artifacts first (writes `<dir>/invariant` and `<dir>/legacy`):
 
-    REDEEM_CHARGE_INVARIANT_ORT_DIR=<dir> cargo test -p redeem-foundation \
-        --features onnx-export --lib dump_charge_invariant_onnx_for_ort -- --ignored
+    REDEEM_CHARGE_INVARIANT_ORT_DIR=<dir> cargo test -p redeem-foundation --lib \
+        dump_charge_invariant_native_for_ort -- --ignored
+    REDEEM_CHARGE_INVARIANT_ORT_DIR=<dir> cargo test -p redeem-foundation-onnx \
+        --test model_export dump_charge_invariant_onnx_for_ort -- --ignored
 
 then run `python scripts/verify_foundation_charge_invariant_onnx.py <dir>` with
 `onnxruntime` and `numpy` installed. Each directory holds one exported graph and the same

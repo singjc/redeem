@@ -1,9 +1,11 @@
 #[cfg(test)]
 mod tests {
-    use crate::onnx::context::v3_pair_encoder_decomposition;
-    use crate::onnx::*;
-    use crate::{CheckpointMetadata, ExportManifest, ModelConfig, TargetNormalizationConfig};
+    use crate::context::v3_pair_encoder_decomposition;
+    use crate::*;
     use candle_core::{DType, Device, Tensor};
+    use redeem_foundation::{
+        CheckpointMetadata, ExportManifest, ModelConfig, TargetNormalizationConfig,
+    };
     use redeem_onnx::graph::*;
     use redeem_onnx::{Attribute, Dim, OnnxGraph, TensorElementType};
     use std::collections::HashMap;
@@ -23,7 +25,7 @@ mod tests {
 
     #[test]
     fn instrument_present_is_masked_where_the_alias_is_unknown() {
-        use crate::acquisition_context::InstrumentContextSpec;
+        use redeem_foundation::acquisition_context::InstrumentContextSpec;
         let mut metadata = metadata();
         metadata.model.peptide.instrument_vocab_size = 4;
         metadata.model.peptide.instrument_context = Some(InstrumentContextSpec {

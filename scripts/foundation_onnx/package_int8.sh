@@ -10,7 +10,7 @@
 # parity tests check integration exactly; fidelity to candle goes to PARITY.txt. Fails if more
 # than 2% of the stress peptides change (>1e-4) when padded (full length, bucketed, mixed).
 #
-# Env: CARGO_TARGET_DIR (release examples, --features onnx-export), PYTHON (onnxruntime).
+# Env: CARGO_TARGET_DIR (release examples, see package_release.sh), PYTHON (onnxruntime).
 set -euo pipefail
 fp32=${1:?fp32 release dir}
 ckpt=${2:?checkpoint dir}

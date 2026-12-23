@@ -1,4 +1,4 @@
-use crate::CheckpointMetadata;
+use redeem_foundation::CheckpointMetadata;
 use redeem_onnx::OnnxGraph;
 /// Checkpoint tensors needed by the export head contract.
 ///
@@ -79,7 +79,7 @@ pub fn v3_pair_encoder_decomposition() -> PairEncoderGraphDecomposition {
 }
 
 impl ExportInitializers {
-    pub fn with_zero_heads(config: &crate::ModelConfig) -> Self {
+    pub fn with_zero_heads(config: &redeem_foundation::ModelConfig) -> Self {
         let rt_inputs = config.peptide.model_dim;
         let ccs_inputs = rt_inputs + 2;
         let ms2_inputs = rt_inputs * 2 + 21;

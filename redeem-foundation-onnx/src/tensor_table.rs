@@ -52,7 +52,6 @@ pub struct EncoderExportBoundary {
 ///
 /// Keeping these handles explicit prevents callers from guessing intermediate names when the
 /// private encoder is spliced into the 13-input forward graph.
-#[cfg(feature = "onnx-export")]
 #[derive(Debug, Clone)]
 pub struct EncoderExportOutputs {
     pub normalized_hidden: Value,
@@ -111,13 +110,13 @@ impl TensorTable {
     }
 
     /// Fold factorized structured instrument-context tables into the plain embedding tables the
-    /// graph builders read (see [`crate::layers::fold_instrument_context_tensors`]).
+    /// graph builders read (see [`redeem_foundation::layers::fold_instrument_context_tensors`]).
     pub fn with_folded_instrument_context(
         &self,
-        spec: &crate::acquisition_context::InstrumentContextSpec,
+        spec: &redeem_foundation::acquisition_context::InstrumentContextSpec,
     ) -> candle_core::Result<Self> {
         let mut tensors = self.inner.cloned_tensors();
-        crate::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
+        redeem_foundation::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
         Ok(Self::from_tensors(tensors))
     }
 
@@ -148,7 +147,7 @@ impl TensorTable {
     /// graph mutation so unsupported or incomplete checkpoints fail closed.
     pub(crate) fn validate_encoder_namespace(
         &self,
-        boundary: &crate::pair_encoder::PairEncoderExportBoundary,
+        boundary: &redeem_foundation::PairEncoderExportBoundary,
     ) -> candle_core::Result<()> {
         let prefix = if boundary.checkpoint_prefix.is_empty() {
             "chemistry"

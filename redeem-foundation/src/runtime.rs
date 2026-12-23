@@ -16,29 +16,20 @@ use super::diffusion::{
     DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD,
     DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA, OPEN_PTM_VOCAB_SIZE,
 };
-#[cfg(feature = "onnx-export")]
 use super::export::ExportManifest;
 use super::featurize::Peptidoform;
 use super::model::{MultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch};
 use super::normalization::TargetNormalizationConfig;
-#[cfg(feature = "onnx-export")]
-use super::onnx::{
-    build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
-    native_checkpoint_export_name, EncoderExportBoundary, EncoderExportOutputs, ExportContext,
-    ExportInitializers, ModelExport, TensorTable,
+use super::pair_encoder::{
+    PairEncoderExportBoundary, PairTaskAuxiliaryPredictions, PairTaskPeptideModel,
 };
-use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
 use super::spectrum::{Spectrum, SpectrumBatch, SpectrumCollator};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
 use redeem_core::mass::{precursor_neutral_mass, WATER_MASS_DA};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
-#[cfg(feature = "onnx-export")]
-use redeem_onnx::ExportOptions;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "onnx-export")]
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -342,7 +333,6 @@ pub struct RecordPrediction {
 }
 
 /// Intermediate native representation used to diagnose ONNX parity for the production pair encoder.
-#[cfg(feature = "onnx-export")]
 #[doc(hidden)]
 pub struct EncoderParitySnapshot {
     /// Canonical v3 input tensors. Keeping these in the snapshot makes fixtures
@@ -635,169 +625,25 @@ impl Model {
         })
     }
 
+    /// Shape and checkpoint namespace of the production pair/task-token encoder, for exporters.
+    /// `None` for other peptide backbones.
+    pub fn pair_encoder_export_boundary(&self) -> Option<PairEncoderExportBoundary> {
+        match &self.peptide {
+            PeptideModel::ResiduePairTaskTokens(model) => Some(model.encoder_export_boundary()),
+            _ => None,
+        }
+    }
+
     /// Return the deployment manifest owned by this model instance.
     ///
     /// The manifest records that `rt`/`ccs` are emitted train-standardized and carries the
     /// checkpoint's RT/CCS mean and standard deviation. Fails closed when either is missing.
-    #[cfg(feature = "onnx-export")]
     pub fn export_manifest(&self) -> Result<ExportManifest> {
         ExportManifest::for_checkpoint(&CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
         ))
-    }
-
-    /// Export the model-owned forward boundary using the canonical model metadata.
-    ///
-    /// This method is intentionally feature-gated and does not alter native Candle inference.
-    /// It validates the model configuration before delegating to the explicit composition gate.
-    /// Until every checkpoint-backed encoder and specialist path is composable, that gate returns
-    /// a checked error rather than producing a graph with fake identities or placeholder weights.
-    #[cfg(feature = "onnx-export")]
-    pub fn export_forward_onnx(
-        &self,
-        initializers: &ExportInitializers,
-    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        let metadata = CheckpointMetadata::new(
-            self.config.clone(),
-            self.normalization,
-            self.instrument_names.clone(),
-        );
-        let manifest = ExportManifest::for_model(&self.config);
-        manifest
-            .validate_against(&metadata)
-            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
-        self.export_forward(ExportContext::new(&metadata, initializers))
-    }
-
-    /// Export RT, CCS, and MS2 from an explicit checkpoint tensor table.
-    ///
-    /// Unlike the legacy initializer-only hook, this path owns the complete checkpoint-backed
-    /// graph contract. It is the deployment entry point for callers that load safetensors
-    /// independently of the native VarMap.
-    #[cfg(feature = "onnx-export")]
-    pub fn export_forward_onnx_with_tensors(
-        &self,
-        tensors: &TensorTable,
-    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        let metadata = CheckpointMetadata::new(
-            self.config.clone(),
-            self.normalization,
-            self.instrument_names.clone(),
-        );
-        self.export_manifest()
-            .and_then(|manifest| manifest.validate_against(&metadata))
-            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
-        if let Some(spec) = &self.config.peptide.instrument_context {
-            let folded = tensors
-                .with_folded_instrument_context(spec)
-                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
-            return build_foundation_forward_graph_from_tensors(&metadata, &folded);
-        }
-        build_foundation_forward_graph_from_tensors(&metadata, tensors)
-    }
-
-    /// Export directly from the weights already owned by this model instance.
-    ///
-    /// Native VarMap names carry the model-owned `peptide` and `encoder` scopes. The exporter
-    /// receives the same tensors under the checkpoint namespaces used by its graph builders,
-    /// with no aliases or synthetic values introduced.
-    #[cfg(feature = "onnx-export")]
-    pub fn export_forward_onnx_from_weights(&self) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        let data = self.variables.data().lock().map_err(|_| {
-            redeem_onnx::Error::InvalidGraph("foundation VarMap lock poisoned".into())
-        })?;
-        let tensors = data
-            .iter()
-            .filter_map(|(name, variable)| {
-                Some((
-                    native_checkpoint_export_name(name)?,
-                    variable.as_tensor().clone(),
-                ))
-            })
-            .collect::<HashMap<_, _>>();
-        self.export_forward_onnx_with_tensors(&TensorTable::from_tensors(tensors))
-    }
-
-    /// Save the checkpoint-backed RT, CCS, and MS2 graph as an embedded-weight ONNX artifact.
-    #[cfg(feature = "onnx-export")]
-    pub fn save_forward_onnx_from_weights<P: AsRef<Path>>(
-        &self,
-        path: P,
-    ) -> redeem_onnx::Result<()> {
-        let graph = self.export_forward_onnx_from_weights()?;
-        graph.save(path, ExportOptions::default())
-    }
-
-    ///
-    /// This validates that the requested export context describes this exact model instance. The
-    /// full forward exporter still retains its explicit InvalidGraph gate until a graph-splice
-    /// implementation can consume this boundary and lower the checkpoint-backed encoder.
-    #[cfg(feature = "onnx-export")]
-    pub fn encoder_export_boundary(
-        &self,
-        context: &ExportContext<'_>,
-    ) -> redeem_onnx::Result<EncoderExportBoundary> {
-        let metadata = context.metadata;
-        if metadata.model != self.config
-            || metadata.target_normalization != self.normalization
-            || metadata.instrument_names != self.instrument_names
-        {
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation encoder export context does not match the model instance".into(),
-            ));
-        }
-        let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation encoder export boundary requires the production pair/task-token backbone".into(),
-            ));
-        };
-        let boundary = model.encoder_export_boundary();
-        let manifest = ExportManifest::for_model(&self.config);
-        let input_names: [String; 13] =
-            manifest
-                .input_names
-                .try_into()
-                .map_err(|names: Vec<String>| {
-                    redeem_onnx::Error::InvalidGraph(format!(
-                        "Foundation export manifest has {} inputs, expected 13",
-                        names.len()
-                    ))
-                })?;
-        Ok(EncoderExportBoundary {
-            input_names,
-            model_dim: boundary.model_dim,
-            graph_hidden_dim: boundary.graph_hidden_dim,
-            pair_dim: boundary.pair_dim,
-            pair_ff_dim: boundary.pair_ff_dim,
-            residue_ff_dim: boundary.residue_ff_dim,
-            sequence_len: boundary.sequence_len,
-            graph_layers: boundary.graph_layers,
-            interaction_layers: boundary.interaction_layers,
-            checkpoint_prefix: boundary.checkpoint_prefix.to_owned(),
-        })
-    }
-
-    /// Ask the native production encoder to append only exact checkpoint-backed nodes.
-    ///
-    /// The hook is intentionally model-owned. Until the private encoder layers have a complete
-    /// lowering, it returns a checked error without mutating the destination graph. The complete
-    /// forward exporter remains separately gated by `InvalidGraph`.
-    #[cfg(feature = "onnx-export")]
-    pub fn emit_encoder_onnx(
-        &self,
-        graph: &mut redeem_onnx::OnnxGraph,
-        context: &ExportContext<'_>,
-        tensors: &TensorTable,
-    ) -> redeem_onnx::Result<EncoderExportOutputs> {
-        let _ = self.encoder_export_boundary(context)?;
-        let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
-            ));
-        };
-        model.emit_encoder_graph(graph, context, tensors)
     }
 
     /// Pooled representations for embedding analysis, one row per record.
@@ -865,7 +711,7 @@ impl Model {
         Ok(tables)
     }
 
-    pub(crate) fn varmap(&self) -> &VarMap {
+    pub fn varmap(&self) -> &VarMap {
         &self.variables
     }
 
@@ -1112,7 +958,6 @@ impl Model {
     }
 
     /// Return the native production pair-encoder representation for parity diagnostics.
-    #[cfg(feature = "onnx-export")]
     #[doc(hidden)]
     pub fn encoder_parity_snapshot(
         &self,
@@ -1612,38 +1457,6 @@ impl Model {
     }
 }
 
-#[cfg(feature = "onnx-export")]
-impl ModelExport for Model {
-    fn export_forward(
-        &self,
-        context: ExportContext<'_>,
-    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        if self.config.peptide_backbone != PeptideBackbone::ResiduePairTaskTokens {
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation ONNX export requires the pair-task-token peptide backbone".to_string(),
-            ));
-        }
-        if !self.config.specialists.enabled
-            || !self.config.specialists.rt
-            || !self.config.specialists.ms2
-            || !self.config.specialists.mobility_ccs
-        {
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation ONNX export requires RT, CCS, and MS2 specialists".to_string(),
-            ));
-        }
-        if self.config.peptide.acquisition_invariant_ccs {
-            // The graph would need the MS2-key attention mask and the acquisition-free RT/CCS
-            // specialist context; refuse rather than export a model with different semantics.
-            return Err(redeem_onnx::Error::InvalidGraph(
-                "Foundation ONNX export does not implement peptide.acquisition_invariant_ccs yet"
-                    .to_string(),
-            ));
-        }
-        export_foundation_forward_graph(context)
-    }
-}
-
 impl PredictionModel for Model {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
         let rt_only_without_charge = self.config.peptide.charge_invariant_rt;
@@ -2084,6 +1897,111 @@ mod tests {
     }
 
     /// One peptide under several precursor contexts, including an absent charge.
+    /// Write native inputs/outputs for the external ONNX Runtime check
+    /// (`scripts/verify_foundation_charge_invariant_onnx.py`); the ONNX artifacts come from
+    /// `redeem-foundation-onnx`'s `dump_charge_invariant_onnx_for_ort` into the same directory.
+    #[test]
+    #[ignore = "set REDEEM_CHARGE_INVARIANT_ORT_DIR, then run the ORT verification script"]
+    fn dump_charge_invariant_native_for_ort() {
+        let root = std::path::PathBuf::from(
+            std::env::var("REDEEM_CHARGE_INVARIANT_ORT_DIR").expect("output directory"),
+        );
+        for (label, invariant) in [("invariant", true), ("legacy", false)] {
+            let dir = root.join(label);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut model = deterministic_pair_model(invariant);
+            model.normalization = standardized_export_normalization();
+            let mut index = String::new();
+            let mut write = |case: usize, name: &str, tensor: &Tensor| {
+                let (dtype, bytes) = match tensor.dtype() {
+                    DType::U32 => (
+                        "uint32",
+                        tensor
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<u32>()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => (
+                        "float32",
+                        tensor
+                            .to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                let file = format!("case{case}.{name}.bin");
+                std::fs::write(dir.join(&file), bytes).unwrap();
+                let dims = tensor
+                    .dims()
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                index.push_str(&format!("{case}\t{name}\t{dtype}\t{dims}\t{file}\n"));
+            };
+            for (case, input) in charge_variant_inputs().iter().enumerate() {
+                // The legacy model needs a charge; give its absent-charge case charge 1.
+                let mut input = input.clone();
+                if !invariant && input.charge.is_none() {
+                    input.charge = Some(1);
+                }
+                let record = prediction_record_with_charge_policy(&input, invariant).unwrap();
+                let batch = model
+                    .peptide_collator
+                    .collate(&[record], &model.device, 0)
+                    .unwrap();
+                let (i, c) = (&batch.input, &batch.context);
+                for (name, tensor) in [
+                    ("atom_features", &i.atom_features),
+                    ("adjacency", &i.adjacency),
+                    ("atom_mask", &i.atom_mask),
+                    ("residue_ids", &i.residue_ids),
+                    ("residue_mask", &i.residue_mask),
+                    ("charge", &c.charge),
+                    ("charge_present", &c.charge_present),
+                    ("precursor_mz", &c.precursor_mz),
+                    ("precursor_mz_present", &c.precursor_mz_present),
+                    ("nce", &c.nce),
+                    ("nce_present", &c.nce_present),
+                    ("instrument_ids", &c.instrument_ids),
+                    ("instrument_present", &c.instrument_present),
+                ] {
+                    write(case, name, tensor);
+                }
+                let output = model.forward_properties_t(i, c, false).unwrap();
+                write(case, "native_rt", &output.rt);
+                write(case, "native_ccs", &output.ccs);
+                write(case, "native_ms2", &output.ms2);
+            }
+            std::fs::write(dir.join("index.tsv"), index).unwrap();
+        }
+    }
+
+    fn standardized_export_normalization() -> TargetNormalizationConfig {
+        let mut normalization = TargetNormalizationConfig::default();
+        for (target, mean, sd) in [
+            (&mut normalization.rt, 50.0, 20.0),
+            (&mut normalization.ccs, 450.0, 100.0),
+        ] {
+            target.strategy =
+                super::super::normalization::RegressionNormalizationStrategy::TrainStandardize;
+            target.mean = Some(mean);
+            target.standard_deviation = Some(sd);
+            target.label_count = 1;
+        }
+        normalization
+    }
+
     fn charge_variant_inputs() -> Vec<PredictionInput> {
         let mut inputs = Vec::new();
         for (charge, nce, instrument) in [
@@ -2230,172 +2148,6 @@ mod tests {
         config.validate().unwrap();
     }
 
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn charge_invariant_export_isolates_rt_from_context_inputs() {
-        let mut legacy = deterministic_pair_model(false);
-        legacy.normalization = standardized_export_normalization();
-        assert!(
-            !legacy
-                .export_manifest()
-                .unwrap()
-                .rt_precursor_context_invariant
-        );
-        let legacy = legacy.export_forward_onnx_from_weights().unwrap();
-        assert!(!legacy.has_initializer("context_isolation_bias"));
-        assert!(!legacy
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "ConstantOfShape"));
-
-        let mut model = deterministic_pair_model(true);
-        model.normalization = standardized_export_normalization();
-        assert!(
-            model
-                .export_manifest()
-                .unwrap()
-                .rt_precursor_context_invariant
-        );
-        let graph = model.export_forward_onnx_from_weights().unwrap();
-        assert_eq!(graph.outputs().len(), 3);
-        assert!(graph.has_initializer("context_isolation_bias"));
-        let interaction_bias_uses = graph
-            .nodes()
-            .iter()
-            .filter(|node| {
-                node.inputs
-                    .iter()
-                    .any(|input| input == "context_isolation_bias")
-            })
-            .count();
-        // The composed export embeds the encoder once per output path (RT backbone, CCS, MS2);
-        // every interaction attention in every copy must apply the isolation bias.
-        let attention_logits = graph
-            .nodes()
-            .iter()
-            .filter(|node| node.name.contains(".masked_attention_logits"))
-            .count();
-        assert!(interaction_bias_uses > 0);
-        assert_eq!(
-            interaction_bias_uses, attention_logits,
-            "every interaction block must apply the isolation bias"
-        );
-        assert_eq!(
-            interaction_bias_uses % model.config.peptide.transformer_layers,
-            0
-        );
-        // The token axis is dynamic, so each block crops the max-length bias to the runtime
-        // token count before adding it (a fixed [T,T] bias cannot broadcast to short batches).
-        let cropped_bias_uses = graph
-            .nodes()
-            .iter()
-            .filter(|node| node.name.contains(".masked_attention_logits"))
-            .filter(|node| {
-                node.inputs
-                    .iter()
-                    .any(|input| input.ends_with("context_isolation_bias_runtime"))
-            })
-            .count();
-        assert_eq!(cropped_bias_uses, attention_logits);
-        assert!(graph
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "ConstantOfShape"));
-    }
-
-    /// Write a charge-invariant ONNX artifact plus native inputs/outputs for an external
-    /// ONNX Runtime check (`scripts/verify_foundation_charge_invariant_onnx.py`).
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    #[ignore = "set REDEEM_CHARGE_INVARIANT_ORT_DIR, then run the ORT verification script"]
-    fn dump_charge_invariant_onnx_for_ort() {
-        let root = std::path::PathBuf::from(
-            std::env::var("REDEEM_CHARGE_INVARIANT_ORT_DIR").expect("output directory"),
-        );
-        for (label, invariant) in [("invariant", true), ("legacy", false)] {
-            let dir = root.join(label);
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut model = deterministic_pair_model(invariant);
-            model.normalization = standardized_export_normalization();
-            model
-                .save_forward_onnx_from_weights(dir.join("model.onnx"))
-                .unwrap();
-            let mut index = String::new();
-            let mut write = |case: usize, name: &str, tensor: &Tensor| {
-                let (dtype, bytes) = match tensor.dtype() {
-                    DType::U32 => (
-                        "uint32",
-                        tensor
-                            .flatten_all()
-                            .unwrap()
-                            .to_vec1::<u32>()
-                            .unwrap()
-                            .iter()
-                            .flat_map(|v| v.to_le_bytes())
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => (
-                        "float32",
-                        tensor
-                            .to_dtype(DType::F32)
-                            .unwrap()
-                            .flatten_all()
-                            .unwrap()
-                            .to_vec1::<f32>()
-                            .unwrap()
-                            .iter()
-                            .flat_map(|v| v.to_le_bytes())
-                            .collect::<Vec<_>>(),
-                    ),
-                };
-                let file = format!("case{case}.{name}.bin");
-                std::fs::write(dir.join(&file), bytes).unwrap();
-                let dims = tensor
-                    .dims()
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                index.push_str(&format!("{case}\t{name}\t{dtype}\t{dims}\t{file}\n"));
-            };
-            for (case, input) in charge_variant_inputs().iter().enumerate() {
-                // The legacy model needs a charge; give its absent-charge case charge 1.
-                let mut input = input.clone();
-                if !invariant && input.charge.is_none() {
-                    input.charge = Some(1);
-                }
-                let record = prediction_record_with_charge_policy(&input, invariant).unwrap();
-                let batch = model
-                    .peptide_collator
-                    .collate(&[record], &model.device, 0)
-                    .unwrap();
-                let (i, c) = (&batch.input, &batch.context);
-                for (name, tensor) in [
-                    ("atom_features", &i.atom_features),
-                    ("adjacency", &i.adjacency),
-                    ("atom_mask", &i.atom_mask),
-                    ("residue_ids", &i.residue_ids),
-                    ("residue_mask", &i.residue_mask),
-                    ("charge", &c.charge),
-                    ("charge_present", &c.charge_present),
-                    ("precursor_mz", &c.precursor_mz),
-                    ("precursor_mz_present", &c.precursor_mz_present),
-                    ("nce", &c.nce),
-                    ("nce_present", &c.nce_present),
-                    ("instrument_ids", &c.instrument_ids),
-                    ("instrument_present", &c.instrument_present),
-                ] {
-                    write(case, name, tensor);
-                }
-                let output = model.forward_properties_t(i, c, false).unwrap();
-                write(case, "native_rt", &output.rt);
-                write(case, "native_ccs", &output.ccs);
-                write(case, "native_ms2", &output.ms2);
-            }
-            std::fs::write(dir.join("index.tsv"), index).unwrap();
-        }
-    }
-
     #[test]
     fn production_input_maps_terminal_and_residue_modifications() {
         let mut input = PredictionInput::unmodified("PEPTIDE");
@@ -2463,232 +2215,6 @@ mod tests {
             ),
             (3, 2, 2, 640, 320)
         );
-    }
-
-    /// Regression gate for ONNX refactors: the serialized forward graph of a model with
-    /// deterministic weights must stay byte-identical. Update the constant only for an
-    /// intentional graph change.
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn forward_export_bytes_are_stable() {
-        let model = Model::new(
-            compact_v4_config(),
-            standardized_export_normalization(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        {
-            let data = model.varmap().data().lock().unwrap();
-            let mut names: Vec<_> = data.keys().cloned().collect();
-            names.sort();
-            let mut rng = crate::rng::SplitMix64(7);
-            for name in names {
-                let var = &data[&name];
-                let n = var.elem_count();
-                let values: Vec<f32> = (0..n).map(|_| (rng.unit() as f32 - 0.5) * 0.2).collect();
-                var.set(&Tensor::from_vec(values, var.shape(), &Device::Cpu).unwrap())
-                    .unwrap();
-            }
-        }
-        let graph = model.export_forward_onnx_from_weights().unwrap();
-        let bytes = graph.to_embedded_bytes(&redeem_onnx::ExportOptions::default());
-        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        assert_eq!(
-            (bytes.len(), format!("{hash:016x}")),
-            (41_474_329, String::from("c8d039c1d8b99b7d")),
-            "exported ONNX bytes changed"
-        );
-    }
-
-    #[cfg(feature = "onnx-export")]
-    fn standardized_export_normalization() -> TargetNormalizationConfig {
-        let mut normalization = TargetNormalizationConfig::default();
-        for (target, mean, sd) in [
-            (&mut normalization.rt, 50.0, 20.0),
-            (&mut normalization.ccs, 450.0, 100.0),
-        ] {
-            target.strategy =
-                super::super::normalization::RegressionNormalizationStrategy::TrainStandardize;
-            target.mean = Some(mean);
-            target.standard_deviation = Some(sd);
-            target.label_count = 1;
-        }
-        normalization
-    }
-
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn model_owned_export_manifest_matches_model_configuration() {
-        let config = compact_v4_config();
-        let unresolved = Model::new(
-            config.clone(),
-            TargetNormalizationConfig::default(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        assert!(unresolved.export_manifest().is_err());
-        assert!(unresolved.export_forward_onnx_from_weights().is_err());
-        let model = Model::new(
-            config.clone(),
-            standardized_export_normalization(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        let manifest = model.export_manifest().unwrap();
-        let recorded = manifest.target_normalization.unwrap();
-        assert_eq!(recorded.rt.mean, 50.0);
-        assert_eq!(recorded.ccs.standard_deviation, 100.0);
-        assert_eq!(manifest.regression_output_space, "train-standardized");
-
-        assert_eq!(manifest.sequence_length, config.peptide.max_sequence_len);
-        assert_eq!(
-            manifest.instrument_vocabulary_size,
-            config.peptide.instrument_vocab_size
-        );
-        assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
-    }
-
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn model_owned_export_rejects_uncomposed_forward_graph_without_placeholders() {
-        let config = compact_v4_config();
-        let model = Model::new(
-            config.clone(),
-            TargetNormalizationConfig::default(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        let error = model
-            .export_forward_onnx(&ExportInitializers::with_zero_heads(&config))
-            .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("Foundation forward composition is blocked"));
-    }
-
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn model_owned_weight_export_builds_rt_ccs_ms2_graph() {
-        let config = compact_v4_config();
-        let model = Model::new(
-            config,
-            standardized_export_normalization(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        let graph = model
-            .export_forward_onnx_from_weights()
-            .expect("model-owned checkpoint tensors should build the full graph");
-
-        assert_eq!(
-            graph
-                .inputs()
-                .iter()
-                .map(|input| input.name.as_str())
-                .collect::<Vec<_>>(),
-            model
-                .export_manifest()
-                .unwrap()
-                .input_names
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            graph
-                .outputs()
-                .iter()
-                .map(|output| output.name.as_str())
-                .collect::<Vec<_>>(),
-            ["rt", "ccs", "ms2"]
-        );
-        assert!(graph.nodes().iter().any(|node| node.op_type == "Gemm"));
-        assert!(graph
-            .nodes()
-            .iter()
-            .any(|node| node.op_type == "LayerNormalization"));
-        assert!(graph.has_initializer("chemistry.atom_input.weight"));
-        assert!(graph.has_initializer("specialists.rt.output.weight"));
-        assert!(graph.has_initializer("specialists.mobility_ccs.output.weight"));
-        assert!(graph.has_initializer("specialists.ms2.presence.weight"));
-
-        let model_proto = graph.to_model_proto(&ExportOptions::default());
-        let graph_proto = model_proto
-            .graph
-            .expect("serialized ONNX model should contain a graph");
-        assert_eq!(graph_proto.input.len(), 13);
-        assert_eq!(graph_proto.output.len(), 3);
-        assert!(!graph_proto.node.is_empty());
-        assert!(!graph_proto.initializer.is_empty());
-
-        let artifact_path = std::env::temp_dir().join(format!(
-            "redeem-foundation-forward-{}.onnx",
-            std::process::id()
-        ));
-        model
-            .save_forward_onnx_from_weights(&artifact_path)
-            .expect("model-owned graph should save as an ONNX artifact");
-        let artifact_size = std::fs::metadata(&artifact_path)
-            .expect("saved ONNX artifact should exist")
-            .len();
-        assert!(artifact_size > 0);
-        std::fs::remove_file(artifact_path).expect("test artifact cleanup should succeed");
-    }
-
-    #[cfg(feature = "onnx-export")]
-    #[test]
-    fn encoder_graph_hook_is_model_owned_and_fails_closed_without_mutation() {
-        let config = compact_v4_config();
-        let model = Model::new(
-            config.clone(),
-            TargetNormalizationConfig::default(),
-            vec!["unknown".into()],
-            Device::Cpu,
-        )
-        .unwrap();
-        let metadata = CheckpointMetadata::new(
-            config.clone(),
-            TargetNormalizationConfig::default(),
-            vec!["unknown".into()],
-        );
-        let initializers = ExportInitializers::default();
-        let context = ExportContext::new(&metadata, &initializers);
-        let mut graph = context.build_atom_input_graph();
-        let expected_inputs = ExportManifest::for_model(model.config()).input_names;
-        assert_eq!(
-            graph
-                .inputs()
-                .iter()
-                .map(|input| input.name.as_str())
-                .collect::<Vec<_>>(),
-            expected_inputs
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(graph.inputs().len(), 13);
-        let input_count = graph.inputs().len();
-        let node_count = graph.nodes().len();
-
-        let tensors = TensorTable::from_tensors(HashMap::new());
-        let error = model
-            .emit_encoder_onnx(&mut graph, &context, &tensors)
-            .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("missing Foundation encoder checkpoint namespace"));
-        assert_eq!(graph.inputs().len(), input_count);
-        assert_eq!(graph.nodes().len(), node_count);
-        assert!(graph.initializers().is_empty());
     }
 
     fn parameter_breakdown(config: ModelConfig) -> BTreeMap<String, usize> {
