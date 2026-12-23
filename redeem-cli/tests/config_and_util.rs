@@ -116,6 +116,17 @@ fn score_config_loads_from_file() {
     assert!(loaded.train_fdr > 0.0);
 }
 
+#[test]
+fn score_config_with_removed_gbdt_model_loads_as_default_svm() {
+    let json =
+        r#"{"model":{"model_type":{"GBDT":{"max_depth":6,"num_boost_round":3,"debug":false}}}}"#;
+    let cfg: ScoreConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        cfg.model.max_epochs,
+        ScoreConfig::default().model.max_epochs
+    );
+}
+
 // ---------------------------------------------------------------------------
 // PropertyTrainConfig defaults & serialization
 // ---------------------------------------------------------------------------

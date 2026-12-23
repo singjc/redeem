@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+/// Linear SVM settings, the only scoring model. Missing fields take the defaults, so older
+/// configs (including ones that named GBDT/XGBoost under `model_type`) load as the default SVM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelConfig {
     pub c_pos: f32,
     pub c_neg: f32,
