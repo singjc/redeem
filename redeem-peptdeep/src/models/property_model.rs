@@ -5,6 +5,7 @@ use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
 use redeem_nn::trainer::Trainable;
 
 use crate::models::{architecture::Architecture, peptide_encoder::PeptideEncoder};
+use crate::utils::data_handling::PeptideData;
 use crate::utils::data_handling::TargetNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,36 @@ impl PropertyModel {
 
     pub fn inference(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
         self.predict_batch(inputs)
+    }
+
+    pub fn inference_peptides(&self, peptides: &[PeptideData]) -> Result<Vec<PeptideData>> {
+        let mut outputs = Vec::with_capacity(peptides.len());
+        for peptide in peptides {
+            let encoded = self.encoder.encode(
+                &peptide.naked_sequence,
+                &peptide.mods,
+                &peptide.mod_sites,
+                peptide.charge,
+                peptide.nce,
+                peptide.instrument.as_ref(),
+            )?;
+            let values = self
+                .forward_t(&encoded, false)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mut output = peptide.clone();
+            match self.kind {
+                PropertyKind::RT => {
+                    output.retention_time = values.first().copied().map(|v| self.denormalize(v))
+                }
+                PropertyKind::CCS => {
+                    output.ccs = values.first().copied().map(|v| self.denormalize(v))
+                }
+                PropertyKind::MS2 => output.ms2_intensities = Some(vec![values]),
+            }
+            outputs.push(output);
+        }
+        Ok(outputs)
     }
     fn denormalize(&self, value: f32) -> f32 {
         match self.normalization {
