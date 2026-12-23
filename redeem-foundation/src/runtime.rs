@@ -39,10 +39,10 @@ use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpe
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
-#[cfg(feature = "onnx-export")]
-use redeem_onnx::ExportOptions;
 use redeem_core::mass::{precursor_neutral_mass, WATER_MASS_DA};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
+#[cfg(feature = "onnx-export")]
+use redeem_onnx::ExportOptions;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "onnx-export")]
 use std::collections::HashMap;
@@ -718,9 +718,7 @@ impl FoundationModel {
     /// receives the same tensors under the checkpoint namespaces used by its graph builders,
     /// with no aliases or synthetic values introduced.
     #[cfg(feature = "onnx-export")]
-    pub fn export_forward_onnx_from_weights(
-        &self,
-    ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
+    pub fn export_forward_onnx_from_weights(&self) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let data = self.variables.data().lock().map_err(|_| {
             redeem_onnx::Error::InvalidGraph("foundation VarMap lock poisoned".into())
         })?;
@@ -2518,6 +2516,44 @@ mod tests {
                 parsed.mlp_bottleneck_dim
             ),
             (3, 2, 2, 640, 320)
+        );
+    }
+
+    /// Regression gate for ONNX refactors: the serialized forward graph of a model with
+    /// deterministic weights must stay byte-identical. Update the constant only for an
+    /// intentional graph change.
+    #[cfg(feature = "onnx-export")]
+    #[test]
+    fn forward_export_bytes_are_stable() {
+        let model = FoundationModel::new(
+            compact_v4_config(),
+            standardized_export_normalization(),
+            vec!["unknown".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        {
+            let data = model.varmap().data().lock().unwrap();
+            let mut names: Vec<_> = data.keys().cloned().collect();
+            names.sort();
+            let mut rng = crate::rng::SplitMix64(7);
+            for name in names {
+                let var = &data[&name];
+                let n = var.elem_count();
+                let values: Vec<f32> = (0..n).map(|_| (rng.unit() as f32 - 0.5) * 0.2).collect();
+                var.set(&Tensor::from_vec(values, var.shape(), &Device::Cpu).unwrap())
+                    .unwrap();
+            }
+        }
+        let graph = model.export_forward_onnx_from_weights().unwrap();
+        let bytes = graph.to_embedded_bytes(&redeem_onnx::ExportOptions::default());
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            (bytes.len(), format!("{hash:016x}")),
+            (41_474_329, String::from("c8d039c1d8b99b7d")),
+            "exported ONNX bytes changed"
         );
     }
 

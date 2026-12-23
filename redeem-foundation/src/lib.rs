@@ -23,8 +23,6 @@ pub mod epoch_sampling;
 pub mod experiment;
 pub mod export;
 #[cfg(feature = "onnx-export")]
-pub mod onnx;
-#[cfg(feature = "onnx-export")]
 pub mod export_onnx;
 pub mod featurize;
 pub mod fragment_likelihood;
@@ -39,6 +37,8 @@ mod mobility_consensus;
 pub mod model;
 pub mod msp;
 pub mod normalization;
+#[cfg(feature = "onnx-export")]
+pub mod onnx;
 mod pair_encoder;
 pub mod rng;
 pub mod rt_harmonization;
