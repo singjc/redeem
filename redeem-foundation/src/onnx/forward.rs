@@ -26,7 +26,7 @@ const FOUNDATION_EXPORT_INTERACTION_LAYERS: usize = 2;
 /// making the ONNX exporter enumerate or depend on `VarBuilder` internals.
 #[derive(Debug, Clone)]
 pub struct FoundationTensorTable {
-    tensors: HashMap<String, Tensor>,
+    pub(crate) tensors: HashMap<String, Tensor>,
 }
 
 /// Model-owned contract for the private production encoder.
@@ -1291,7 +1291,7 @@ pub fn build_foundation_ms2_transformer_graph(
 /// the production specialist applies `transformer.{index}` to `[B,L,D]` states after
 /// `ccs_input_norm`.  Every parameter is loaded from that exact checkpoint namespace and the
 /// graph preserves the masked `[B,L,D]` contract.
-fn build_foundation_transformer_graph_with_namespace(
+pub(crate) fn build_foundation_transformer_graph_with_namespace(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     namespace: &str,
@@ -1739,7 +1739,7 @@ pub fn build_foundation_atom_mask_graph(
     Ok(graph)
 }
 
-fn build_foundation_flat_atom_mask_graph(
+pub(crate) fn build_foundation_flat_atom_mask_graph(
     metadata: &FoundationCheckpointMetadata,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let atom_count = metadata.model.peptide.max_atoms_per_residue;
@@ -3984,7 +3984,7 @@ pub fn build_foundation_ccs_composed_graph(
     Ok(graph)
 }
 
-fn compose_fragment(
+pub(crate) fn compose_fragment(
     graph: &mut OnnxGraph,
     fragment: &OnnxGraph,
     prefix: &str,
@@ -4916,7 +4916,7 @@ pub(crate) fn append_ms2_specialist_output(
 /// Build a native residue-pair interaction block at the requested checkpoint index.
 ///
 /// Every parameter is loaded from the exact `interaction.{index}.*` namespace.
-fn build_foundation_pair_interaction_graph_at(
+pub(crate) fn build_foundation_pair_interaction_graph_at(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     index: usize,
@@ -6139,7 +6139,7 @@ const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolved";
 /// `instrument_present_resolved = instrument_present * known[instrument_ids]` with
 /// `known[i] = (alias(i) != 0)`.
 #[cfg(feature = "onnx-export")]
-fn append_instrument_present_resolution(
+pub(crate) fn append_instrument_present_resolution(
     graph: &mut OnnxGraph,
     metadata: &FoundationCheckpointMetadata,
 ) -> redeem_onnx::Result<()> {
@@ -6192,7 +6192,7 @@ fn append_instrument_present_resolution(
 /// [`splice_encoder_graph`] with fragment `instrument_present` inputs read from
 /// [`INSTRUMENT_PRESENT_RESOLVED`].
 #[cfg(feature = "onnx-export")]
-fn splice_resolved_context(
+pub(crate) fn splice_resolved_context(
     graph: &mut OnnxGraph,
     fragment: &OnnxGraph,
     prefix: &str,
