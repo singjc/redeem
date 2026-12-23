@@ -2009,16 +2009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "learn"
-version = "0.1.3"
-dependencies = [
- "log",
- "model",
- "rayon",
- "tempfile",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2039,16 +2029,6 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
-name = "light-svm"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63d78c69a0f55442114d567f833bea172b06eec304fe28dd869e0341615d885c"
-dependencies = [
- "rand 0.9.5",
- "rayon",
-]
 
 [[package]]
 name = "linux-raw-sys"
@@ -2224,17 +2204,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "model"
-version = "0.1.3"
-dependencies = [
- "rustc-hash",
- "serde",
- "serde_yaml",
- "tempfile",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3123,14 +3092,8 @@ dependencies = [
 name = "redeem-scoring"
 version = "0.1.3"
 dependencies = [
- "anyhow",
- "learn",
- "light-svm",
  "log",
- "num-traits",
- "rand 0.8.8",
  "rayon",
- "serde",
  "tempfile",
 ]
 

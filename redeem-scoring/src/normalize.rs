@@ -1,6 +1,6 @@
 use crate::pin::Pin;
 
-pub use learn::norm::{per_row_sorted, score, Norm};
+pub use crate::learn::norm::{per_row_sorted, score, Norm};
 
 pub fn stdv(pin: &Pin) -> Norm {
     norm_of(pin.rows.len(), pin.rows.nfeat(), |f| {

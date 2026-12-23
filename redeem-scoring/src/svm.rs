@@ -1,12 +1,12 @@
 use crate::RowId;
-use learn::codec::RowCodec;
-use learn::matrix::{decode_rows, read_rows, RowData, LANES};
+use crate::learn::codec::RowCodec;
+use crate::learn::matrix::{decode_rows, read_rows, RowData, LANES};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::fs::File;
 
-pub use learn::matrix::Rows;
-pub(crate) use learn::matrix::stride_for;
+pub use crate::learn::matrix::Rows;
+pub(crate) use crate::learn::matrix::stride_for;
 
 const CHUNK: usize = 4096;
 

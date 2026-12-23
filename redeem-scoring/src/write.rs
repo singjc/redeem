@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-pub use learn::format::{fmt_fixed, fmt_g};
+pub use crate::learn::format::{fmt_fixed, fmt_g};
 
 fn io_err(path: &Path, e: std::io::Error) -> String {
     format!("write {}: {e}", path.display())

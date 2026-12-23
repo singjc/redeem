@@ -4,30 +4,25 @@
 //! tracks upstream Percolator master (https://github.com/percolator/percolator, commit
 //! a9783ee8) and writes Percolator's result files.
 
+pub mod hash;
+pub mod learn;
 pub mod args;
-pub mod config;
 pub mod cv;
-pub mod data_handling;
 pub mod direction;
 pub mod folds;
 pub mod learner;
-pub mod math;
 pub mod merge;
-pub mod models;
 pub mod normalize;
 pub mod pin;
-pub mod preprocessing;
-pub mod psm_scorer;
 pub mod run;
 pub mod scores;
-pub mod stats;
 pub mod svm;
 pub mod text;
 pub mod write;
 
-use learn::{budget, codec, pep, pread, store};
+use crate::learn::{budget, codec, pep, pread, store};
 
-pub use learn::RowId;
+pub use crate::learn::RowId;
 
 pub use budget::{Budget, Reservation};
 pub use cv::{train, CvConfig, CvResult};

@@ -7,7 +7,7 @@ use crate::pin::Pin;
 use crate::scores::tdc_cut;
 use crate::svm::{mfn_from, warm_scores, Examples, MfnOpts, Rows, GRAM_BYTES};
 use crate::RowId;
-use learn::record::{log_summary, FitRecord};
+use crate::learn::record::{log_summary, FitRecord};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;

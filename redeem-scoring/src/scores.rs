@@ -1,9 +1,9 @@
 use crate::pin::RowMeta;
 use crate::RowId;
-use learn::tdc::order_key64;
+use crate::learn::tdc::order_key64;
 use rayon::prelude::*;
 
-pub use learn::tdc::{descending_order, mix_max_q, tdc_cut, tdc_q};
+pub use crate::learn::tdc::{descending_order, mix_max_q, tdc_cut, tdc_q};
 
 pub fn count_at(q: &[f64], is_decoy: &[bool], fdr: f64) -> usize {
     q.iter()

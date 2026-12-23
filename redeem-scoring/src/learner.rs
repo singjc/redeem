@@ -3,8 +3,8 @@
 //! PIN), trains the SVM on them, and keeps the weights in raw feature space, so a model scores
 //! unnormalised rows and warm-starts any later fit.
 
-use learn::learner::{FitError, Learner, RowsView, TrainView};
-use learn::train::Sample;
+use crate::learn::learner::{FitError, Learner, RowsView, TrainView};
+use crate::learn::train::Sample;
 
 use crate::cv::TASK_BYTES_PER_EXAMPLE;
 use crate::normalize::{norm_of, raw_weights, Norm};
