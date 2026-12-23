@@ -121,10 +121,8 @@ fn score_config_with_removed_gbdt_model_loads_as_default_svm() {
     let json =
         r#"{"model":{"model_type":{"GBDT":{"max_depth":6,"num_boost_round":3,"debug":false}}}}"#;
     let cfg: ScoreConfig = serde_json::from_str(json).unwrap();
-    assert_eq!(
-        cfg.model.max_epochs,
-        ScoreConfig::default().model.max_epochs
-    );
+    assert_eq!(cfg.model["model_type"]["GBDT"]["max_depth"], 6);
+    assert_eq!(cfg.model_type, ScoreConfig::default().model_type);
 }
 
 // ---------------------------------------------------------------------------

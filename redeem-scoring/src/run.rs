@@ -37,16 +37,77 @@ fn concatenated_search(pin: &Pin) -> bool {
     true
 }
 
-pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
-    let a = parse(args)?;
-    if !a.static_model && !a.tdc {
-        return Err("native training needs target-decoy competition: add -Y".to_string());
+#[derive(Clone, Debug)]
+pub struct PercolatorConfig {
+    pub seed: u64,
+    pub target: std::path::PathBuf,
+    pub decoy: std::path::PathBuf,
+    pub weights: Option<std::path::PathBuf>,
+    pub tdc: bool,
+    pub threads: usize,
+    pub static_model: bool,
+    pub init_weights: Option<std::path::PathBuf>,
+    pub overrule: bool,
+    pub verbose: u32,
+    pub test_fdr: f64,
+    pub selection_fdr: f64,
+    pub initial_selection_fdr: f64,
+    pub pin: std::path::PathBuf,
+}
+
+impl From<Args> for PercolatorConfig {
+    fn from(a: Args) -> Self {
+        Self {
+            seed: a.seed,
+            target: a.target,
+            decoy: a.decoy,
+            weights: a.weights,
+            tdc: a.tdc,
+            threads: a.threads,
+            static_model: a.static_model,
+            init_weights: a.init_weights,
+            overrule: a.overrule,
+            verbose: a.verbose,
+            test_fdr: a.test_fdr,
+            selection_fdr: a.selection_fdr,
+            initial_selection_fdr: a.initial_selection_fdr,
+            pin: a.pin,
+        }
     }
+}
+
+pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
+    let cfg = PercolatorConfig::from(parse(args)?);
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(a.threads)
+        .num_threads(cfg.threads)
         .build()
         .map_err(|e| format!("thread pool: {e}"))?;
-    let mut pin = pool.install(|| read_pin(&a.pin, limit))?;
+    let mut pin = pool.install(|| read_pin(&cfg.pin, limit))?;
+    if !cfg.static_model {
+        make_room(&mut pin)?;
+    }
+    let result = pool.install(|| percolate_with_pool(&pin, &cfg, &pool))?;
+    write_results_for_config(&pin, &cfg, &result)
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+pub fn percolate(pin: &Pin, cfg: &PercolatorConfig) -> Result<Results<'static>, String> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.threads)
+        .build()
+        .map_err(|e| format!("thread pool: {e}"))?;
+    percolate_with_pool(&pin, cfg, &pool)
+}
+
+fn percolate_with_pool(
+    pin: &Pin,
+    cfg: &PercolatorConfig,
+    pool: &rayon::ThreadPool,
+) -> Result<Results<'static>, String> {
+    if !cfg.static_model && !cfg.tdc {
+        return Err("native training needs target-decoy competition: add -Y".to_string());
+    }
     if pin.meta.is_empty() {
         return Err("ERROR: Reading tab file, could not find any PSMs.".to_string());
     }
@@ -57,38 +118,45 @@ pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
     if !is_decoy.iter().any(|&d| d) {
         return Err("Error: no decoy PSMs were provided.".to_string());
     }
-    let mode = if a.tdc {
+    let mode = if cfg.tdc {
         Mode::Tdc
-    } else if concatenated_search(&pin) {
+    } else if concatenated_search(pin) {
         Mode::Plain
     } else {
         Mode::MixMax
     };
-    let scores = if a.static_model {
-        pool.install(|| static_scores(&pin, &a, &is_decoy))?
+    let scores = if cfg.static_model {
+        pool.install(|| static_scores(pin, cfg, &is_decoy))?
     } else {
-        make_room(&mut pin)?;
-        pool.install(|| trained_scores(&pin, &a, &is_decoy, &pool))?
+        pool.install(|| trained_scores(pin, cfg, &is_decoy, pool))?
     };
-    pool.install(|| finish(&pin, &a, &is_decoy, &scores, mode))?;
-    log::debug!(
-        target: "rescore",
-        "storage budget {:.2} GiB, at most {:.2} GiB reserved at once; {} PSMs x {} features, features {}, texts {}",
-        pin.budget.total() as f64 / GIB,
-        pin.budget.peak() as f64 / GIB,
-        pin.meta.len(),
-        pin.rows.nfeat(),
-        if pin.rows.is_spilled() { "spilled" } else { "in memory" },
-        if pin.texts.is_spilled() { "spilled" } else { "in memory" }
-    );
-    Ok(())
+    let result = finish(pin, &is_decoy, &scores, mode)?;
+    log::debug!(target: "rescore", "storage budget {:.2} GiB, at most {:.2} GiB reserved at once; {} PSMs x {} features, features {}, texts {}", pin.budget.total() as f64 / GIB, pin.budget.peak() as f64 / GIB, pin.meta.len(), pin.rows.nfeat(), if pin.rows.is_spilled() { "spilled" } else { "in memory" }, if pin.texts.is_spilled() { "spilled" } else { "in memory" });
+    Ok(result)
 }
 
-const GIB: f64 = (1u64 << 30) as f64;
+fn write_results_for_config(
+    pin: &Pin,
+    cfg: &PercolatorConfig,
+    result: &Results,
+) -> Result<(), String> {
+    let order = psm_order(&pin.meta, &result.rows, &result.scores, |i| {
+        pin.text(i).map(|t| t.psm_id)
+    })?;
+    write_ordered(
+        &cfg.target,
+        &cfg.decoy,
+        &pin.meta,
+        &pin.texts,
+        &pin.file_names,
+        result,
+        &order,
+    )
+}
 
 fn trained_scores(
     pin: &Pin,
-    a: &Args,
+    a: &PercolatorConfig,
     is_decoy: &[bool],
     pool: &rayon::ThreadPool,
 ) -> Result<Vec<f64>, String> {
@@ -209,7 +277,7 @@ fn identity(nf: usize) -> Norm {
     }
 }
 
-fn static_scores(pin: &Pin, a: &Args, is_decoy: &[bool]) -> Result<Vec<f64>, String> {
+fn static_scores(pin: &Pin, a: &PercolatorConfig, is_decoy: &[bool]) -> Result<Vec<f64>, String> {
     let n = pin.meta.len();
     let nf = pin.rows.nfeat();
     let norm = identity(nf);
@@ -254,11 +322,10 @@ fn static_scores(pin: &Pin, a: &Args, is_decoy: &[bool]) -> Result<Vec<f64>, Str
 
 fn finish(
     pin: &Pin,
-    a: &Args,
     is_decoy: &[bool],
     scores: &[f64],
     mode: Mode,
-) -> Result<(), String> {
+) -> Result<Results<'static>, String> {
     let rows: Vec<usize> = if mode == Mode::Tdc {
         tdc_winners(&pin.meta, scores, |i| pin.text(i).map(|t| t.psm_id))?
     } else {
@@ -276,19 +343,10 @@ fn finish(
     };
     let order = psm_order(&pin.meta, &rows, &s, |i| pin.text(i).map(|t| t.psm_id))?;
     let pep = pep_from_q(&order, &s, &q, &d)?;
-    let res = Results {
-        rows: &rows,
-        scores: &s,
-        q: &q,
-        pep: &pep,
-    };
-    write_ordered(
-        &a.target,
-        &a.decoy,
-        &pin.meta,
-        &pin.texts,
-        &pin.file_names,
-        &res,
-        &order,
-    )
+    Ok(Results {
+        rows: Box::leak(rows.into_boxed_slice()),
+        scores: Box::leak(s.into_boxed_slice()),
+        q: Box::leak(q.into_boxed_slice()),
+        pep: Box::leak(pep.into_boxed_slice()),
+    })
 }
