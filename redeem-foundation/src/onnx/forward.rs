@@ -4,22 +4,15 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, heads::*, lowering::*, pair::*, tensor_table::*,
-    transformer::*,
-};
+use super::{composed::*, lowering::*, tensor_table::*};
 use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 
-use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
-use std::path::Path;
 
-use crate::config::Ms2OutputActivation;
 use crate::ExportManifest;
 
 pub fn export_foundation_forward_graph(
@@ -1237,7 +1230,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
         None,
         "global_task",
     )?;
-    let contextual_task_tokens = ops::concat(
+    let _contextual_task_tokens = ops::concat(
         &mut graph,
         &[rt, ccs, ms2, global],
         1,

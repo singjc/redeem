@@ -1,4 +1,4 @@
-use crate::{CheckpointMetadata, ModelConfig, TargetNormalizationConfig};
+use crate::CheckpointMetadata;
 use redeem_onnx::OnnxGraph;
 /// Checkpoint tensors needed by the export head contract.
 ///

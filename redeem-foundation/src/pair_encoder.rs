@@ -368,7 +368,7 @@ impl ResiduePairInteractionBlock {
         pair_mask: &Tensor,
         isolation_bias: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
-        let (batch, tokens, model_dim) = hidden.dims3()?;
+        let (batch, tokens, _model_dim) = hidden.dims3()?;
         let attention_norm_hidden = self.residue_attention_norm.forward(hidden)?;
         let attention_norm_pair = self.pair_attention_norm.forward(pair)?;
         let attention = self.attention.forward(

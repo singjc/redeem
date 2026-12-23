@@ -4,23 +4,12 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use redeem_onnx::{Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
-use std::path::Path;
 
-use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
-
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, forward::*, heads::*, pair::*, tensor_table::*,
-    transformer::*,
-};
+use super::{chemistry::*, composed::*, forward::*, heads::*, pair::*, tensor_table::*};
 
 pub(crate) fn splice_encoder_graph(
     graph: &mut OnnxGraph,

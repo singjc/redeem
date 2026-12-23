@@ -4,23 +4,11 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
-use std::collections::HashMap;
-use std::path::Path;
+use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 
-use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
-
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*,
-    tensor_table::*,
-};
+use super::tensor_table::*;
 
 pub fn build_foundation_transformer_feed_forward_graph(
     metadata: &CheckpointMetadata,
@@ -191,7 +179,7 @@ pub(crate) fn build_foundation_transformer_graph_with_namespace(
         ));
     }
     let h = d / heads;
-    let sequence = if namespace.contains("fragment_transformer") {
+    let _sequence = if namespace.contains("fragment_transformer") {
         metadata.model.peptide.max_sequence_len.saturating_sub(1)
     } else {
         metadata.model.peptide.max_sequence_len

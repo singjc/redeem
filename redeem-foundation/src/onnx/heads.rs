@@ -4,30 +4,21 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::{CheckpointMetadata, ExportInitializers};
 use redeem_onnx::graph::*;
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
-use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
 
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, forward::*, lowering::*, pair::*, tensor_table::*,
-    transformer::*,
-};
+use super::{composed::*, tensor_table::*, transformer::*};
 
 pub fn build_foundation_output_normalization_graph(
     metadata: &CheckpointMetadata,
     tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
-    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let _tokens = metadata.model.peptide.max_sequence_len + 4;
     for (name, expected) in [
         ("output.residue_norm.weight", vec![model_dim]),
         ("output.residue_norm.bias", vec![model_dim]),

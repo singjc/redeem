@@ -4,23 +4,16 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
-use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
 
-use super::*;
-use super::{
-    chemistry::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*,
-    transformer::*,
-};
+use super::{heads::*, pair::*, tensor_table::*, transformer::*};
 
 pub fn build_foundation_post_encoder_graph(
     metadata: &CheckpointMetadata,
@@ -28,7 +21,7 @@ pub fn build_foundation_post_encoder_graph(
 ) -> redeem_onnx::Result<OnnxGraph> {
     let pair_chain = build_foundation_pair_interaction_chain_graph(metadata, tensors)?;
     let normalization = build_foundation_output_normalization_graph(metadata, tensors)?;
-    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let _tokens = metadata.model.peptide.max_sequence_len + 4;
     let model_dim = metadata.model.peptide.model_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_post_encoder");
     for input in pair_chain.inputs() {
@@ -454,7 +447,7 @@ pub fn build_foundation_ms2_composed_graph(
         "base_task_slice",
     )?;
     let base_task = ops::squeeze_axes(&mut graph, base_task, &[1], "base_task")?;
-    let base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
+    let _base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
     graph.add_initializer(
         TensorData::from_i64("base_task_batch_index", &[], &[0])
             .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
@@ -693,7 +686,7 @@ pub fn build_foundation_ms2_composed_graph(
             Dim::from(channels),
         ]),
     );
-    let base = match metadata.model.peptide.ms2_output_activation {
+    let _base = match metadata.model.peptide.ms2_output_activation {
         Ms2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
         Ms2OutputActivation::Softplus => {
             add_stable_softplus(&mut graph, "base", "base_logits", "base_output")?;
@@ -840,7 +833,7 @@ pub fn build_foundation_rt_composed_graph(
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_rt_specialist_graph(metadata, tensors)?;
-    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let _tokens = metadata.model.peptide.max_sequence_len + 4;
     let model_dim = metadata.model.peptide.model_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_rt_composed");
 
@@ -1023,7 +1016,7 @@ pub fn build_foundation_ccs_composed_graph(
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
-    let residue_mask = add_named_slice_i64(
+    let _residue_mask = add_named_slice_i64(
         &mut graph,
         &token_mask,
         &[4],

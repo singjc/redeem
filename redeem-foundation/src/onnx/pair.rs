@@ -4,23 +4,12 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
-use std::path::Path;
 
-use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
-
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, tensor_table::*,
-    transformer::*,
-};
+use super::{composed::*, tensor_table::*};
 
 pub(crate) fn build_foundation_pair_interaction_graph_at(
     metadata: &CheckpointMetadata,
@@ -159,7 +148,7 @@ pub(crate) fn build_foundation_pair_interaction_graph_at(
         )
     }));
     let mut graph = OnnxGraph::new(&format!("redeem_foundation_pair_interaction_{index}"));
-    let hidden = graph.add_input(
+    let _hidden = graph.add_input(
         "residue_hidden",
         TensorElementType::Float32,
         Shape::from_dims([
@@ -168,7 +157,7 @@ pub(crate) fn build_foundation_pair_interaction_graph_at(
             Dim::from(model_dim),
         ]),
     );
-    let pair = graph.add_input(
+    let _pair = graph.add_input(
         "pair_state",
         TensorElementType::Float32,
         Shape::from_dims([
@@ -178,12 +167,12 @@ pub(crate) fn build_foundation_pair_interaction_graph_at(
             Dim::from(pair_dim),
         ]),
     );
-    let token_mask = graph.add_input(
+    let _token_mask = graph.add_input(
         "token_mask",
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("tokens")]),
     );
-    let pair_mask = graph.add_input(
+    let _pair_mask = graph.add_input(
         "pair_mask",
         TensorElementType::Float32,
         Shape::from_dims([Dim::from("batch"), Dim::from("tokens"), Dim::from("tokens")]),
@@ -1434,7 +1423,7 @@ pub fn build_foundation_pair_interaction_chain_graph(
     }
     let initialization = build_foundation_pair_initialization_graph(metadata, tensors)?;
     let model_dim = metadata.model.peptide.model_dim;
-    let tokens = metadata.model.peptide.max_sequence_len + 4;
+    let _tokens = metadata.model.peptide.max_sequence_len + 4;
     let atom_features = metadata.model.peptide.atom_feature_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_pair_interaction_chain");
     for (name, shape) in [

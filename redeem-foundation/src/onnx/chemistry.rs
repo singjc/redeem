@@ -4,23 +4,13 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
-use std::collections::HashMap;
-use std::path::Path;
 
-use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
-
-use super::*;
-use super::{
-    composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*,
-    transformer::*,
-};
+use super::tensor_table::*;
 
 pub fn build_foundation_atom_input_gemm_graph(
     metadata: &CheckpointMetadata,

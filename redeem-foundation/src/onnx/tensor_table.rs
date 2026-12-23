@@ -4,23 +4,12 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
-use candle_core::{DType, Device, Tensor};
-use redeem_onnx::graph::*;
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use candle_core::{Device, Tensor};
+use redeem_onnx::{TensorData, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::Ms2OutputActivation;
-use crate::ExportManifest;
-
-use super::*;
-use super::{
-    chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*,
-    transformer::*,
-};
+use super::context::*;
 
 pub(crate) const PAIR_FF_DIM: usize = 512;
 /// Number of pair interaction blocks the ONNX interaction chain composes.
