@@ -25,7 +25,7 @@ use super::export_onnx::{
     FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable,
 };
 #[cfg(feature = "onnx-export")]
-use candle_onnx_export::OnnxGraph;
+use redeem_onnx::OnnxGraph;
 
 const TASK_COUNT: usize = 4;
 const TASK_RT: usize = 0;
@@ -1576,7 +1576,7 @@ impl PairTaskPeptideModel {
         _graph: &mut OnnxGraph,
         _context: &FoundationExportContext<'_>,
         tensors: &FoundationTensorTable,
-    ) -> candle_onnx_export::Result<FoundationEncoderExportOutputs> {
+    ) -> redeem_onnx::Result<FoundationEncoderExportOutputs> {
         // Validate the checkpoint handle before touching the destination graph.  The native
         // encoder lowering is not implemented yet, but accepting an unvalidated table here would
         // make a future partial lowering capable of silently producing a graph with missing or
@@ -1584,8 +1584,8 @@ impl PairTaskPeptideModel {
         let boundary = self.encoder_export_boundary();
         tensors
             .validate_encoder_namespace(&boundary)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
-        Err(candle_onnx_export::Error::InvalidGraph(
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
+        Err(redeem_onnx::Error::InvalidGraph(
             "Foundation encoder graph emission is blocked: the private GraphMessageLayer and PeptideTransformerBlock chain has no exact candle-onnx-export lowering yet; add the complete checkpoint-backed lowering here before emitting nodes".into(),
         ))
     }
