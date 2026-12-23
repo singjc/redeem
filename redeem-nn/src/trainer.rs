@@ -126,7 +126,22 @@ where
 fn save_checkpoint(varmap: &VarMap, config: &TrainConfig, epoch: usize, kind: &str) -> Result<()> {
     let Some(dir) = &config.checkpoint_dir else { return Ok(()) };
     std::fs::create_dir_all(dir).with_context(|| format!("creating checkpoint directory {}", dir.display()))?;
-    let path = dir.join(format!("{}{}_ckpt_model_epoch_{}.safetensors", config.checkpoint_prefix, kind, epoch));
+    let context = match kind {
+        "train" => "",
+        "val" => "_best_val",
+        other => anyhow::bail!("invalid checkpoint context: {other}"),
+    };
+    if epoch > 0 {
+        let previous = dir.join(format!(
+            "{}{}_ckpt_model_epoch_{}.safetensors",
+            config.checkpoint_prefix, context, epoch - 1
+        ));
+        if previous.exists() { std::fs::remove_file(&previous)?; }
+    }
+    let path = dir.join(format!(
+        "{}{}_ckpt_model_epoch_{}.safetensors",
+        config.checkpoint_prefix, context, epoch
+    ));
     varmap.save(&path).with_context(|| format!("saving checkpoint {}", path.display()))?;
     Ok(())
 }
