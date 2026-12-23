@@ -10,13 +10,14 @@ license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
-anyhow.workspace = true
 log.workspace = true
+rayon.workspace = true
+anyhow.workspace = true
 rand.workspace = true
 serde.workspace = true
-rayon.workspace = true
 num-traits = "0.2"
 light-svm = "0.1.0"
+learn = { path = "learn" }
 
 [features]
 default = []
