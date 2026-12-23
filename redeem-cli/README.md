@@ -28,11 +28,11 @@ redeem <COMMAND>
 Commands:
   properties   Train or run peptide property prediction models
   identify     Identify grouped MS2 spectra using the frozen practical identifier
-  classifiers  Run classification tools such as rescoring
+  score        Score Percolator PIN files
 ```
 
 Configuration files are JSON. `properties train` and `properties inference` print a
-JSON template when run without `CONFIG`. `classifiers score` falls back to default
+JSON template when run without `CONFIG`. `score` falls back to default
 settings.
 
 ### Properties: train
@@ -105,7 +105,7 @@ This runs the `foundation_identify_stream` executable, which must be installed n
 Scores a Percolator `.pin` file with the semi-supervised linear SVM from `redeem-scoring`.
 
 ```bash
-redeem classifiers score <PIN> [CONFIG] [-o <OUTPUT>] [--rank-grouping <percolator|spec-id>] \
+redeem score <PIN> [CONFIG] [-o <OUTPUT>] [--rank-grouping <percolator|spec-id>] \
     [--model-type svm] [--dedup] [--no-report]
 ```
 

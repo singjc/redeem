@@ -33,7 +33,7 @@ fn score_svm_matches_golden_and_report_is_written() {
     let pin = data_path("svm_ref.pin");
     Command::cargo_bin("redeem")
         .unwrap()
-        .args(["classifiers", "score"])
+        .args(["score"])
         .arg(&pin)
         .arg(&cfg)
         .args(["-o"])
@@ -86,7 +86,7 @@ fn score_lda_writes_valid_output() {
     fs::write(&cfg, r#"{"seed":42,"model_type":"lda","max_iterations":1}"#).unwrap();
     Command::cargo_bin("redeem")
         .unwrap()
-        .args(["classifiers", "score"])
+        .args(["score"])
         .arg(data_path("svm_ref.pin"))
         .arg(&cfg)
         .args(["-o"])

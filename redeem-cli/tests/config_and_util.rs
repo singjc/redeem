@@ -5,10 +5,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use redeem_cli::classifiers::score::score::ScoreConfig;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::util::validate_tsv_or_csv_file;
+use redeem_cli::score::ScoreConfig;
 
 static PRETRAINED_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 

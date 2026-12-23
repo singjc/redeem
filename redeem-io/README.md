@@ -48,7 +48,7 @@ if has_ms2_transition_columns(&headers) {
 
 ## Related crates
 
-- `redeem-cli`: `redeem classifiers score` reads PIN files with `read_pin_tsv`, and
+- `redeem-cli`: `redeem score` reads PIN files with `read_pin_tsv`, and
   `redeem properties train` loads training libraries through the `library` and
   `headers` helpers.
 - `redeem-scoring`: consumes the feature matrix and labels read here, but does not

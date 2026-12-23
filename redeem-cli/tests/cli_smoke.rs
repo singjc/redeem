@@ -29,7 +29,7 @@ fn help_flag() {
         .assert()
         .success()
         .stdout(predicate::str::contains("properties"))
-        .stdout(predicate::str::contains("classifiers"));
+        .stdout(predicate::str::contains("score"));
 }
 
 #[test]
@@ -118,31 +118,22 @@ fn properties_inference_no_config_prints_template() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn classifiers_no_subcommand_errors() {
-    // The CLI hits unreachable!() when no subcommand is given to `classifiers`
-    cmd().arg("classifiers").assert().failure();
+fn score_no_subcommand_errors() {
+    // The CLI hits unreachable!() when no subcommand is given to `score`
+    cmd().arg("score").assert().failure();
 }
 
 #[test]
-fn classifiers_score_no_pin_errors() {
-    cmd().args(["classifiers", "score"]).assert().failure();
+fn score_no_pin_errors() {
+    cmd().args(["score"]).assert().failure();
 }
 
 #[test]
-fn classifiers_score_nonexistent_pin_errors() {
+fn score_nonexistent_pin_errors() {
     cmd()
-        .args(["classifiers", "score", "/nonexistent/results.pin"])
+        .args(["score", "/nonexistent/results.pin"])
         .assert()
         .failure();
 }
 
 #[test]
-fn classifiers_rescore_no_config_prints_template() {
-    cmd()
-        .args(["classifiers", "rescore"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"train_fdr\""))
-        .stdout(predicate::str::contains("\"model\""))
-        .stderr(predicate::str::contains("No config file provided"));
-}

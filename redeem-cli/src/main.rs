@@ -3,14 +3,14 @@ use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use log::LevelFilter;
 use std::path::PathBuf;
 
-use redeem_cli::classifiers::score::score::{
-    ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
-};
 use redeem_cli::properties::foundation::{self, PrepareOptions};
 use redeem_cli::properties::inference::inference;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
+use redeem_cli::score::{
+    ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
+};
 use redeem_foundation::SplitMode;
 fn main() -> Result<()> {
     let logger = env_logger::Builder::default()
@@ -265,22 +265,8 @@ fn main() -> Result<()> {
                 ),
         )
         .subcommand(
-            Command::new("classifiers")
-                .about("Run classification tools such as rescoring")
-                .subcommand(
-                    Command::new("rescore")
-                        .about("Run rescoring tool with specified configuration")
-                        .arg(
-                            Arg::new("config")
-                                .help("Path to classifier configuration file (omit to print a template)")
-                                .required(false)
-                                .value_parser(clap::value_parser!(PathBuf))
-                                .value_hint(ValueHint::FilePath),
-                        ),
-                )
-                .subcommand(
-                    Command::new("score")
-                        .about("Score a Percolator .pin file with the semi-supervised classifier")
+            Command::new("score")
+                .about("Score a Percolator .pin file with the semi-supervised classifier")
                         .arg(
                             Arg::new("pin")
                                 .help("Path to the Percolator .pin input file")
@@ -330,7 +316,6 @@ fn main() -> Result<()> {
                                 .value_hint(ValueHint::FilePath),
                         ),
                 )
-        )
         .help_template(
             "{usage-heading} {usage}\n\n\
              {about-with-newline}\n\
@@ -344,7 +329,7 @@ fn main() -> Result<()> {
     match matches.subcommand() {
         Some(("properties", sub_m)) => handle_properties(sub_m),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
-        Some(("classifiers", sub_m)) => handle_classifiers(sub_m),
+        Some(("score", sub_m)) => handle_score(sub_m),
         _ => unreachable!("Subcommand is required by CLI configuration"),
     }
 }
@@ -519,78 +504,37 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
     }
 }
 
-fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
-    match matches.subcommand() {
-        Some(("rescore", rescore_matches)) => {
-            let config_path: Option<&PathBuf> = rescore_matches.get_one("config");
-
-            if config_path.is_none() {
-                let default = ScoreConfig::default();
-                let json = serde_json::to_string_pretty(&default)
-                    .expect("failed to serialize default config");
-                eprintln!(
-                    "\n\u{2139}\u{fe0f}  No config file provided.\n\n\
-                     Save the following JSON template to a file (e.g. rescore_config.json),\n\
-                     fill in the fields, and re-run:\n\n\
-                       redeem classifiers rescore rescore_config.json\n"
-                );
-                println!("{}", json);
-                std::process::exit(0);
-            }
-
-            let config_path = config_path.unwrap();
-            println!(
-                "[ReDeeM::Classifiers] Rescoring using config: {:?}",
-                config_path
-            );
-            // Call your classifier logic using config_path
-            Ok(())
-        }
-        Some(("score", score_matches)) => {
-            let pin_path: &PathBuf = score_matches.get_one("pin").unwrap();
-            let output_path: Option<&PathBuf> = score_matches.get_one("output_file");
-            eprintln!("[ReDeeM::Classifiers] Scoring PIN file: {:?}", pin_path);
-
-            let mut config = if let Some(config_path) = score_matches.get_one::<PathBuf>("config") {
-                eprintln!("[ReDeeM::Classifiers] Using config: {:?}", config_path);
-                load_score_config(config_path)?
-            } else {
-                let default_config = ScoreConfig::default();
-                eprintln!("[ReDeeM::Classifiers] No config provided; using defaults.");
-                default_config
-            };
-
-            if let Some(grouping) = score_matches.get_one::<String>("rank_grouping") {
-                config.rank_grouping = grouping.clone();
-            }
-
-            if let Some(model_type) = score_matches.get_one::<String>("model_type") {
-                config.model_type = model_type.clone();
-            }
-
-            if score_matches.get_flag("deduplicate") {
-                config.deduplicate = true;
-            }
-
-            if score_matches.get_one::<PathBuf>("config").is_none() {
-                let default_json = serde_json::to_string_pretty(&config).unwrap_or_default();
-                eprintln!("[ReDeeM::Classifiers] Default config:\n{}", default_json);
-            }
-
-            let result = score_pin(pin_path, &config)?;
-            write_score_output(pin_path, &result, output_path)?;
-            if !score_matches.get_flag("no_report") {
-                write_score_report(
-                    &result,
-                    &PathBuf::from(format!("redeem_score_{}.html", config.model_type)),
-                )?;
-            }
-            eprintln!(
-                "[ReDeeM::Classifiers] Completed scoring {} PSMs.",
-                result.predictions.as_slice().len()
-            );
-            Ok(())
-        }
-        _ => unreachable!(),
+fn handle_score(matches: &ArgMatches) -> Result<()> {
+    let pin_path: &PathBuf = matches.get_one("pin").unwrap();
+    let output_path: Option<&PathBuf> = matches.get_one("output_file");
+    eprintln!("[ReDeeM::Score] Scoring PIN file: {:?}", pin_path);
+    let mut config = if let Some(path) = matches.get_one::<PathBuf>("config") {
+        eprintln!("[ReDeeM::Score] Using config: {:?}", path);
+        load_score_config(path)?
+    } else {
+        eprintln!("[ReDeeM::Score] No config provided; using defaults.");
+        ScoreConfig::default()
+    };
+    if let Some(grouping) = matches.get_one::<String>("rank_grouping") {
+        config.rank_grouping = grouping.clone();
     }
+    if let Some(model_type) = matches.get_one::<String>("model_type") {
+        config.model_type = model_type.clone();
+    }
+    if matches.get_flag("deduplicate") {
+        config.deduplicate = true;
+    }
+    let result = score_pin(pin_path, &config)?;
+    write_score_output(pin_path, &result, output_path)?;
+    if !matches.get_flag("no_report") {
+        write_score_report(
+            &result,
+            &PathBuf::from(format!("redeem_score_{}.html", config.model_type)),
+        )?;
+    }
+    eprintln!(
+        "[ReDeeM::Score] Completed scoring {} PSMs.",
+        result.predictions.len()
+    );
+    Ok(())
 }
