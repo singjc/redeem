@@ -23,7 +23,7 @@ use super::diffusion::{
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
 #[cfg(feature = "onnx-export")]
-use super::export_onnx::{
+use super::onnx::{
     build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
     native_checkpoint_export_name, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs,
     FoundationExportContext, FoundationExportInitializers, FoundationModelExport,

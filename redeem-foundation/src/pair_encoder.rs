@@ -21,7 +21,7 @@ use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 use redeem_nn::layers::LayerNorm;
 
 #[cfg(feature = "onnx-export")]
-use super::export_onnx::{
+use super::onnx::{
     FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable,
 };
 #[cfg(feature = "onnx-export")]
