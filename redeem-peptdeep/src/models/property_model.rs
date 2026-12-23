@@ -15,6 +15,7 @@ pub enum PropertyKind {
     MS2,
 }
 
+#[derive(Clone)]
 pub struct PropertyBatch {
     pub input: Tensor,
     pub target: Tensor,
