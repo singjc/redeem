@@ -5,6 +5,7 @@ authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
 rust-version = "1.76"
 description = "ReDeeM peptide foundation model: joint RT/CCS/MS2 forward model, inverse decoding, training, identification, and ONNX export"
+readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
