@@ -1,6 +1,6 @@
 name: Publish Crates to crates.io
 
-# Manual only. Publish in dependency order: redeem-core, redeem-nn, redeem-io,
+# Manual only. Publish in dependency order: redeem-core, redeem-progress, redeem-nn, redeem-io,
 # redeem-foundation-featurizer, redeem-peptdeep, redeem-foundation, redeem-properties,
 # redeem-scoring. `redeem-onnx` and `redeem-foundation-onnx` depend on the git-only
 # `candle-onnx-export` fork and are `publish = false`; nothing publishable depends on them.
@@ -10,7 +10,7 @@ on:
       crates:
         description: 'Comma-separated crate names, in dependency order'
         required: false
-        default: 'redeem-core,redeem-nn,redeem-foundation-featurizer,redeem-foundation,redeem-peptdeep,redeem-properties'
+        default: 'redeem-core,redeem-progress,redeem-nn,redeem-foundation-featurizer,redeem-foundation,redeem-peptdeep,redeem-properties'
 
 env:
   RUST_BACKTRACE: 1

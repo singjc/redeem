@@ -23,6 +23,7 @@ include = [
 [dependencies]
 redeem-nn.workspace = true
 redeem-core.workspace = true
+redeem-progress.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true

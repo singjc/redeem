@@ -26,6 +26,12 @@ fn main() -> Result<()> {
         .about("\u{1F9EA} ReDeeM CLI - Modular Deep Learning Tools for Proteomics")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        .arg(
+            Arg::new("no_progress")
+                .long("no-progress")
+                .help("Disable progress bars")
+                .action(ArgAction::SetTrue),
+        )
         .subcommand(
             Command::new("properties")
                 .about("Train or run peptide property prediction models")
@@ -332,8 +338,9 @@ fn main() -> Result<()> {
         )
         .get_matches();
 
+    let no_progress = matches.get_flag("no_progress");
     match matches.subcommand() {
-        Some(("properties", sub_m)) => handle_properties(sub_m),
+        Some(("properties", sub_m)) => handle_properties(sub_m, no_progress),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
         Some(("classifiers", sub_m)) => handle_classifiers(sub_m),
         _ => unreachable!("Subcommand is required by CLI configuration"),
@@ -385,7 +392,7 @@ fn handle_identifier(matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn handle_properties(matches: &ArgMatches) -> Result<()> {
+fn handle_properties(matches: &ArgMatches, no_progress: bool) -> Result<()> {
     match matches.subcommand() {
         Some(("train", train_matches)) => {
             let config_path: Option<&PathBuf> = train_matches.get_one("config");
@@ -410,8 +417,12 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 config_path
             );
 
-            let params: PropertyTrainConfig =
+            let mut params: PropertyTrainConfig =
                 PropertyTrainConfig::from_arguments(config_path, train_matches)?;
+            if no_progress {
+                params.progress = false;
+            }
+            redeem_progress::set_enabled(params.progress);
 
             match trainer::run_training(&params) {
                 Ok(_) => Ok(()),
@@ -444,8 +455,12 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 config_path
             );
 
-            let params: PropertyInferenceConfig =
+            let mut params: PropertyInferenceConfig =
                 PropertyInferenceConfig::from_arguments(config_path, inference_matches)?;
+            if no_progress {
+                params.progress = false;
+            }
+            redeem_progress::set_enabled(params.progress);
 
             match inference::run_inference(&params) {
                 Ok(_) => Ok(()),
