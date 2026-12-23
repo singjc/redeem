@@ -12,8 +12,6 @@ use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
 use redeem_foundation::SplitMode;
-use redeem_scoring::data_handling::RankGrouping;
-
 fn main() -> Result<()> {
     let logger = env_logger::Builder::default()
         .filter_level(LevelFilter::Error)
@@ -563,11 +561,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             };
 
             if let Some(grouping) = score_matches.get_one::<String>("rank_grouping") {
-                config.rank_grouping = match grouping.as_str() {
-                    "percolator" => RankGrouping::Percolator,
-                    "spec-id" => RankGrouping::SpecId,
-                    _ => config.rank_grouping,
-                };
+                config.rank_grouping = grouping.clone();
             }
 
             if let Some(model_type) = score_matches.get_one::<String>("model_type") {
