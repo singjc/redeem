@@ -59,8 +59,10 @@ impl PropertyModel {
             }};
         }
         match arch {
+            #[cfg(feature = "legacy-peptdeep-models")]
             "rt_cnn_lstm" => build!(crate::models::rt_cnn_lstm_model::RTCNNLSTMModel),
             "rt_cnn_tf" => build!(crate::models::rt_cnn_transformer_model::RTCNNTFModel),
+            #[cfg(feature = "legacy-peptdeep-models")]
             "ccs_cnn_lstm" => build!(crate::models::ccs_cnn_lstm_model::CCSCNNLSTMModel),
             "ccs_cnn_tf" => build!(crate::models::ccs_cnn_tf_model::CCSCNNTFModel),
             "ms2_bert" => build!(crate::models::ms2_bert_model::MS2BertModel),

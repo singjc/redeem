@@ -154,7 +154,6 @@ pub fn load_pretrained_model(
             "ccs_cnn_lstm",
             crate::models::property_model::PropertyKind::CCS,
         ),
-        #[cfg(feature = "legacy-peptdeep-models")]
         PretrainedModel::AlphapeptdeepMs2Bert => {
             ("ms2_bert", crate::models::property_model::PropertyKind::MS2)
         }

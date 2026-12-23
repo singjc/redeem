@@ -7,6 +7,8 @@ description = "Shared ONNX graph export primitives for ReDeeM models"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
+# Depends on the git-only candle-onnx-export fork, so it cannot be published.
+publish = false
 
 [dependencies]
 candle-core = { version = "0.8.4", default-features = false }

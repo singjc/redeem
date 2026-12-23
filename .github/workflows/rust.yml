@@ -43,6 +43,9 @@ jobs:
     - name: Build
       run: cargo build --locked --verbose
 
+    - name: Check without legacy models
+      run: cargo check --locked -p redeem-properties --no-default-features
+
     - name: Run tests
       run: cargo test --locked --verbose --workspace
 

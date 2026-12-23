@@ -32,7 +32,9 @@ jobs:
 
       - name: Set version
         id: version
-        run: echo "version=$(python3 scripts/set_version.py '${{ github.event.inputs.bump || github.ref_name }}')" >> "$GITHUB_OUTPUT"
+        env:
+          TARGET: ${{ github.event.inputs.bump || github.ref_name }}
+        run: echo "version=$(python3 scripts/set_version.py "$TARGET")" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push
         run: |
