@@ -28,3 +28,5 @@ venv/bin/python "$source_dir/redeem-dquartic/scripts/compare_discovery.py" \
   | tee "runs/search_$TAG/discovery.tsv"
 venv/bin/python "$source_dir/redeem-dquartic/scripts/summarize_joint_eval.py" \
   "runs/search_$TAG" | tee "runs/search_$TAG/summary.tsv"
+venv/bin/python "$source_dir/redeem-dquartic/scripts/b_uncertainty_eval.py" \
+  "runs/search_$TAG" | tee "runs/search_$TAG/b_uncertainty.tsv"
