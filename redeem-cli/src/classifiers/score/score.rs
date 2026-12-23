@@ -19,6 +19,7 @@ use redeem_scoring::stats::tdc;
 #[serde(default)]
 pub struct ScoreConfig {
     pub model: ModelConfig,
+    pub model_type: String,
     pub train_fdr: f32,
     pub folds: usize,
     pub max_iterations: usize,
@@ -34,6 +35,7 @@ impl Default for ScoreConfig {
     fn default() -> Self {
         Self {
             model: ModelConfig::default(),
+            model_type: "svm".to_string(),
             train_fdr: 0.01,
             folds: 5,
             max_iterations: 10,

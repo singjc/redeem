@@ -300,7 +300,7 @@ fn main() -> Result<()> {
                             Arg::new("model_type")
                                 .long("model-type")
                                 .help("Override the model type from the JSON config.")
-                                .value_parser(["svm"])
+                                .value_parser(["svm", "lda"])
                                 .value_hint(ValueHint::Other),
                         )
                         .arg(
@@ -553,7 +553,9 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
                 };
             }
 
-            let _ = score_matches.get_one::<String>("model_type");
+            if let Some(model_type) = score_matches.get_one::<String>("model_type") {
+                config.model_type = model_type.clone();
+            }
 
             if score_matches.get_flag("deduplicate") {
                 config.deduplicate = true;
@@ -567,7 +569,7 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             let result = score_pin(pin_path, &config)?;
             write_score_output(pin_path, &result, output_path)?;
             if !score_matches.get_flag("no_report") {
-                write_score_report(&result, &PathBuf::from("redeem_score_svm.html"))?;
+                write_score_report(&result, &PathBuf::from(format!("redeem_score_{}.html", config.model_type)))?;
             }
             eprintln!(
                 "[ReDeeM::Classifiers] Completed scoring {} PSMs.",
