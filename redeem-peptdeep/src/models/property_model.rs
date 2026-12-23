@@ -19,16 +19,16 @@ pub struct PropertyBatch {
     pub target: Tensor,
 }
 
-pub struct PropertyModel<A: Architecture> {
-    architecture: A,
+pub struct PropertyModel {
+    architecture: Box<dyn Architecture + Send + Sync>,
     encoder: PeptideEncoder,
     kind: PropertyKind,
     normalization: TargetNormalization,
 }
 
-impl<A: Architecture> PropertyModel<A> {
+impl PropertyModel {
     pub fn new(
-        architecture: A,
+        architecture: Box<dyn Architecture + Send + Sync>,
         encoder: PeptideEncoder,
         kind: PropertyKind,
         normalization: TargetNormalization,
@@ -41,8 +41,8 @@ impl<A: Architecture> PropertyModel<A> {
         }
     }
 
-    pub fn architecture(&self) -> &A {
-        &self.architecture
+    pub fn architecture(&self) -> &(dyn Architecture + Send + Sync) {
+        &*self.architecture
     }
     pub fn encoder(&self) -> &PeptideEncoder {
         &self.encoder
@@ -96,7 +96,7 @@ impl<A: Architecture> PropertyModel<A> {
     }
 }
 
-impl<A: Architecture> Trainable for PropertyModel<A> {
+impl Trainable for PropertyModel {
     type Batch = PropertyBatch;
 
     fn loss(&self, batch: &Self::Batch, train: bool) -> candle_core::Result<Tensor> {
@@ -138,7 +138,7 @@ impl<A: Architecture> Trainable for PropertyModel<A> {
     }
 }
 
-impl<A: Architecture> PredictionModel for PropertyModel<A> {
+impl PredictionModel for PropertyModel {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
         let mut outputs = Vec::with_capacity(inputs.len());
         for input in inputs {
@@ -212,9 +212,9 @@ mod tests {
     fn prediction_model_returns_property_output() {
         let device = Device::Cpu;
         let model = PropertyModel::new(
-            IdentityArchitecture {
+            Box::new(IdentityArchitecture {
                 varmap: VarMap::new(),
-            },
+            }),
             PeptideEncoder::new(device, 0, HashMap::new()),
             PropertyKind::RT,
             TargetNormalization::None,
@@ -229,9 +229,9 @@ mod tests {
     fn property_batch_loss_is_finite() {
         let device = Device::Cpu;
         let model = PropertyModel::new(
-            IdentityArchitecture {
+            Box::new(IdentityArchitecture {
                 varmap: VarMap::new(),
-            },
+            }),
             PeptideEncoder::new(device.clone(), 0, HashMap::new()),
             PropertyKind::RT,
             TargetNormalization::None,
