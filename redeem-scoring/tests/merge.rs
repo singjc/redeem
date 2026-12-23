@@ -1,4 +1,4 @@
-use rescore::{
+use redeem_scoring::{
     fmt_fixed, fmt_g, merge_folds, normalize_fold_scores, read_pin, write_results, write_weights,
     CvResult, MemLimit, Pin, Results, MIN_FOLD_DECOYS,
 };
@@ -134,7 +134,7 @@ fn svm_ref_rows() -> (tempfile::TempDir, Pin) {
         MemLimit {
             bytes: 1 << 30,
             spill_dir: dir.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();

@@ -1,4 +1,4 @@
-use rescore::{l2_svm_mfn, read_pin, stdv, MemLimit, MfnOpts, Rows};
+use redeem_scoring::{l2_svm_mfn, read_pin, stdv, MemLimit, MfnOpts, Rows};
 use std::path::PathBuf;
 
 fn data_path(name: &str) -> PathBuf {
@@ -91,7 +91,7 @@ fn rows_gather_normalises_and_appends_bias() {
         MemLimit {
             bytes: u64::MAX,
             spill_dir: dir.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
@@ -103,13 +103,13 @@ fn rows_gather_normalises_and_appends_bias() {
         ((3.109375 - norm.mean[0]) * norm.inv_sd[0]) as f32
     );
     assert_eq!(x.row(2)[5], 1.0);
-    let all: Vec<rescore::RowId> = (0..pin.meta.len() as rescore::RowId).collect();
+    let all: Vec<redeem_scoring::RowId> = (0..pin.meta.len() as redeem_scoring::RowId).collect();
     let full = Rows::gather(&pin.rows, &norm, &all);
     assert_eq!(full.row(5), x.row(0));
     assert_eq!(full.row(200), x.row(2));
 }
 
-fn split(pin: &rescore::Pin, skip: Option<u64>) -> (Vec<usize>, Vec<usize>) {
+fn split(pin: &redeem_scoring::Pin, skip: Option<u64>) -> (Vec<usize>, Vec<usize>) {
     let mut pos = Vec::new();
     let mut neg = Vec::new();
     for (i, m) in pin.meta.iter().enumerate() {
@@ -138,13 +138,13 @@ fn mfn_matches_reference_weights() {
         MemLimit {
             bytes: u64::MAX,
             spill_dir: dir.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
     assert_eq!(pin.meta.len(), 201);
     let norm = stdv(&pin);
-    let all: Vec<rescore::RowId> = (0..pin.meta.len() as rescore::RowId).collect();
+    let all: Vec<redeem_scoring::RowId> = (0..pin.meta.len() as redeem_scoring::RowId).collect();
     let x = Rows::gather(&pin.rows, &norm, &all);
     let opts = MfnOpts::default();
     let reference = std::fs::read_to_string(data_path("svm_ref_weights.tsv")).unwrap();
@@ -209,10 +209,10 @@ fn rows_gather_panics_on_unreached_index() {
         MemLimit {
             bytes: u64::MAX,
             spill_dir: dir.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
     let norm = stdv(&pin);
-    Rows::gather(&pin.rows, &norm, &[0, pin.meta.len() as rescore::RowId]);
+    Rows::gather(&pin.rows, &norm, &[0, pin.meta.len() as redeem_scoring::RowId]);
 }

@@ -1,4 +1,4 @@
-use rescore::{
+use redeem_scoring::{
     count_at, folds_by_spectrum, raw_weights, read_pin, score, stdv, tdc_q, tdc_winners,
     training_sets, MemLimit, Pin, RowMeta,
 };
@@ -21,7 +21,7 @@ fn pin_from(rows: &[(i8, u32, u64, f64, [f32; 3])]) -> (tempfile::TempDir, Pin) 
         MemLimit {
             bytes: u64::MAX,
             spill_dir: d.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();

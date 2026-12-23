@@ -19,6 +19,9 @@ num-traits = "0.2"
 light-svm = "0.1.0"
 learn = { path = "learn" }
 
+[dev-dependencies]
+tempfile = "3"
+
 [features]
 default = []
 simd = []

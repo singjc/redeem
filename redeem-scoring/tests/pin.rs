@@ -1,4 +1,4 @@
-use rescore::{read_pin, MemLimit};
+use redeem_scoring::{read_pin, MemLimit};
 use std::path::{Path, PathBuf};
 
 const PIN: &str =
@@ -21,11 +21,11 @@ fn ram(dir: &Path) -> MemLimit {
     MemLimit {
         bytes: u64::MAX,
         spill_dir: dir.to_path_buf(),
-        sizing: rescore::Sizing::Fixed,
+        sizing: redeem_scoring::Sizing::Fixed,
     }
 }
 
-fn blocks(s: &rescore::Store) -> Vec<(usize, Vec<f32>)> {
+fn blocks(s: &redeem_scoring::Store) -> Vec<(usize, Vec<f32>)> {
     let mut v = Vec::new();
     s.for_each_block(|start, b| v.push((start, b.to_vec())));
     v
@@ -124,7 +124,7 @@ fn spilled_store_equals_ram_store() {
         MemLimit {
             bytes: 1,
             spill_dir: spill.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
@@ -162,7 +162,7 @@ fn an_automatic_budget_is_what_the_pin_needs_within_the_allowance() {
     let auto = |bytes: u64| MemLimit {
         bytes,
         spill_dir: d.path().to_path_buf(),
-        sizing: rescore::Sizing::FitInput {
+        sizing: redeem_scoring::Sizing::FitInput {
             cap: u64::MAX,
             why: "test allowance".to_string(),
         },
@@ -186,7 +186,7 @@ fn an_automatic_budget_never_exceeds_its_cap() {
     let capped = |cap: u64| MemLimit {
         bytes: 1 << 40,
         spill_dir: d.path().to_path_buf(),
-        sizing: rescore::Sizing::FitInput {
+        sizing: redeem_scoring::Sizing::FitInput {
             cap,
             why: "test allowance".to_string(),
         },

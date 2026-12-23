@@ -1,4 +1,4 @@
-use rescore::{
+use redeem_scoring::{
     count_at, init_direction, l2_svm_mfn, read_pin, score, stdv, tdc_q, train, CvConfig, CvResult,
     MemLimit, MfnOpts, Pin, Rows,
 };
@@ -68,7 +68,7 @@ fn load_within(
         MemLimit {
             bytes,
             spill_dir: d.path().to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
@@ -96,13 +96,13 @@ fn pool(threads: usize) -> rayon::ThreadPool {
         .unwrap()
 }
 
-fn rows_of(res: &CvResult, f: usize, train_rows: bool) -> Vec<rescore::RowId> {
-    (0..res.fold.len() as rescore::RowId)
+fn rows_of(res: &CvResult, f: usize, train_rows: bool) -> Vec<redeem_scoring::RowId> {
+    (0..res.fold.len() as redeem_scoring::RowId)
         .filter(|&i| (res.fold[i as usize] as usize == f) != train_rows)
         .collect()
 }
 
-fn decoys(pin: &Pin, rows: &[rescore::RowId]) -> Vec<bool> {
+fn decoys(pin: &Pin, rows: &[redeem_scoring::RowId]) -> Vec<bool> {
     rows.iter().map(|&i| pin.meta[i as usize].label < 0).collect()
 }
 
@@ -202,8 +202,8 @@ fn twins(n: usize) -> Vec<(i8, u64, Vec<f64>)> {
     rows
 }
 
-fn all_rows(pin: &Pin) -> Vec<rescore::RowId> {
-    (0..pin.meta.len() as rescore::RowId).collect()
+fn all_rows(pin: &Pin) -> Vec<redeem_scoring::RowId> {
+    (0..pin.meta.len() as redeem_scoring::RowId).collect()
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn pin_direction_has_priority_and_overrule_keeps_each_fold_trained() {
     for i in 0..pin.meta.len() {
         let s = score(
             &pin.rows,
-            &[i as rescore::RowId],
+            &[i as redeem_scoring::RowId],
             &res.w_norm[res.fold[i] as usize],
             Some(&norm),
         )[0];
@@ -280,7 +280,7 @@ fn zero_decoys_or_targets_is_an_error() {
 fn init_direction_picks_best_feature_with_sign() {
     let (_d, pin) = load(&synthetic(600, &[0.0, -3.0, 1.0], 9), None);
     let norm = stdv(&pin);
-    let all: Vec<rescore::RowId> = (0..pin.meta.len() as rescore::RowId).collect();
+    let all: Vec<redeem_scoring::RowId> = (0..pin.meta.len() as redeem_scoring::RowId).collect();
     assert_eq!(
         init_direction(&pin, &norm, &all, 0.01, false).unwrap(),
         vec![0.0, -1.0, 0.0, 0.0]

@@ -4,7 +4,7 @@
 //! memory in the compact coded layout. Every arm must give the same bits and the same bytes,
 //! and the bytes are pinned, so a refactor that moves every arm alike is caught too.
 
-use rescore::{read_pin, run, stdv, train, CvConfig, MemLimit, Rows, Sizing};
+use redeem_scoring::{read_pin, run, stdv, train, CvConfig, MemLimit, Rows, Sizing};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 

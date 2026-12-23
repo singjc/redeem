@@ -1,4 +1,4 @@
-use rescore::{mix_max_q, run, tdc_q, MemLimit};
+use redeem_scoring::{mix_max_q, run, tdc_q, MemLimit};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ fn limit(dir: &Path) -> MemLimit {
     MemLimit {
         bytes: 1 << 30,
         spill_dir: dir.to_path_buf(),
-        sizing: rescore::Sizing::Fixed,
+        sizing: redeem_scoring::Sizing::Fixed,
     }
 }
 

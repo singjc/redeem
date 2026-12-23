@@ -1,4 +1,4 @@
-use rescore::{run, MemLimit};
+use redeem_scoring::{run, MemLimit};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -91,7 +91,7 @@ fn strs(v: &[String]) -> Vec<String> {
 }
 
 fn training(pin: &Path, dir: &Path, threads: usize, limit: u64) -> Outputs {
-    training_sized(pin, dir, threads, limit, rescore::Sizing::Fixed)
+    training_sized(pin, dir, threads, limit, redeem_scoring::Sizing::Fixed)
 }
 
 fn training_sized(
@@ -99,7 +99,7 @@ fn training_sized(
     dir: &Path,
     threads: usize,
     limit: u64,
-    sizing: rescore::Sizing,
+    sizing: redeem_scoring::Sizing,
 ) -> Outputs {
     let t = dir.join("t.psms");
     let d = dir.join("d.psms");
@@ -172,7 +172,7 @@ fn static_pass(
         MemLimit {
             bytes: limit,
             spill_dir: dir.to_path_buf(),
-            sizing: rescore::Sizing::Fixed,
+            sizing: redeem_scoring::Sizing::Fixed,
         },
     )
     .unwrap();
@@ -293,7 +293,7 @@ fn output_identical_when_the_budget_is_sized_to_the_input() {
             &sub,
             3,
             allowed,
-            rescore::Sizing::FitInput {
+            redeem_scoring::Sizing::FitInput {
             cap: u64::MAX,
             why: "test allowance".to_string(),
         },

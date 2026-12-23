@@ -3131,6 +3131,7 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
