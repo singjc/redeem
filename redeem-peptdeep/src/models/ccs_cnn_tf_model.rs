@@ -113,6 +113,28 @@ impl CCSCNNTFModel {
     }
 }
 
+impl CCSCNNTFModel {
+    pub fn new<P: AsRef<std::path::Path>>(
+        model_path: P,
+        constants_path: Option<P>,
+        fixed_sequence_len: usize,
+        num_frag_types: usize,
+        num_modloss_types: usize,
+        mask_modloss: bool,
+        device: candle_core::Device,
+    ) -> anyhow::Result<Self> {
+        <Self as ModelInterface>::new(
+            model_path,
+            constants_path,
+            fixed_sequence_len,
+            num_frag_types,
+            num_modloss_types,
+            mask_modloss,
+            device,
+        )
+    }
+}
+
 impl ModelInterface for CCSCNNTFModel {
     fn property_type(&self) -> PropertyType {
         PropertyType::CCS
