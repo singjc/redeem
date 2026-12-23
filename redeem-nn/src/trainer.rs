@@ -28,6 +28,7 @@ pub struct TrainConfig {
     pub warmup_fraction: Option<f64>,
     pub checkpoint_dir: Option<PathBuf>,
     pub checkpoint_prefix: String,
+    pub trainable_prefixes: Option<Vec<String>>,
 }
 
 /// Per-epoch losses returned by [`train`].
@@ -68,13 +69,25 @@ where
         .clamp(0.0, 1.0)
         .mul_add(total_steps as f64, 0.0)
         .ceil() as usize;
-    let mut optimizer = AdamW::new(
-        model.varmap(),
-        AdamWConfig {
-            learning_rate: config.learning_rate,
-            ..Default::default()
-        },
-    )?;
+    // Same selection as the legacy peptdeep trainer: never train metadata
+    // tensors, an empty prefix list trains everything, and prefixes that match
+    // nothing fall back to all variables.
+    let adamw = AdamWConfig {
+        learning_rate: config.learning_rate,
+        ..Default::default()
+    };
+    let prefixes = config.trainable_prefixes.as_deref().unwrap_or_default();
+    let selected = |name: &str| prefixes.iter().any(|p| name.starts_with(p.as_str()));
+    let any_selected = model
+        .varmap()
+        .data()
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|n| !is_metadata(n) && selected(n));
+    let mut optimizer = AdamW::new_matching(model.varmap(), adamw, |name| {
+        !is_metadata(name) && (!any_selected || selected(name))
+    })?;
     let mut scheduler = CosineWithWarmup::new(config.learning_rate, warmup_steps, total_steps, 0.5);
     let mut report = TrainReport::default();
     let mut best = f64::INFINITY;
@@ -135,6 +148,10 @@ where
     Ok(report)
 }
 
+fn is_metadata(name: &str) -> bool {
+    name.starts_with("__redeem_metadata.")
+}
+
 fn save_checkpoint(
     varmap: &VarMap,
     config: &TrainConfig,
@@ -166,4 +183,61 @@ fn save_checkpoint(
         .save(&path)
         .with_context(|| format!("saving checkpoint {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device};
+    use candle_nn::Init;
+
+    struct Toy(VarMap);
+    impl Trainable for Toy {
+        type Batch = ();
+        fn loss(&self, _: &(), _: bool) -> candle_core::Result<Tensor> {
+            let data = self.0.data().lock().unwrap();
+            data["head.w"].as_tensor().sum_all()? + data["body.w"].as_tensor().sum_all()?
+        }
+        fn varmap(&self) -> &VarMap {
+            &self.0
+        }
+    }
+
+    fn run(prefixes: Option<Vec<String>>) -> (f32, f32) {
+        let varmap = VarMap::new();
+        for name in ["head.w", "body.w"] {
+            varmap
+                .get((2,), name, Init::Const(1.0), DType::F32, &Device::Cpu)
+                .unwrap();
+        }
+        let model = Toy(varmap);
+        let config = TrainConfig {
+            learning_rate: 0.1,
+            epochs: 1,
+            early_stopping_patience: 1,
+            warmup_fraction: Some(0.0),
+            checkpoint_dir: None,
+            checkpoint_prefix: String::new(),
+            trainable_prefixes: prefixes,
+        };
+        train(&model, &config, |_| vec![()], None::<fn(usize) -> Vec<()>>).unwrap();
+        let data = model.0.data().lock().unwrap();
+        let first = |n: &str| data[n].as_tensor().to_vec1::<f32>().unwrap()[0];
+        (first("head.w"), first("body.w"))
+    }
+
+    #[test]
+    fn trainable_prefixes_freeze_other_variables() {
+        let (head, body) = run(Some(vec!["head.".into()]));
+        assert!(head < 1.0);
+        assert_eq!(body, 1.0);
+    }
+
+    #[test]
+    fn empty_or_unmatched_prefixes_train_everything() {
+        for prefixes in [None, Some(vec![]), Some(vec!["missing.".into()])] {
+            let (head, body) = run(prefixes);
+            assert!(head < 1.0 && body < 1.0);
+        }
+    }
 }

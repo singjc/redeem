@@ -235,6 +235,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("model")
             .to_string(),
+        trainable_prefixes: config.train_var_prefixes.clone(),
     };
     let train_batches = batches(&model, &train_peptides, batch_size, kind, &device)?;
     let val_batches = val_peptides
