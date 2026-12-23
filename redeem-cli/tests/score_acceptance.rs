@@ -60,7 +60,7 @@ fn score_svm_matches_golden_and_report_is_written() {
         let cells: Vec<_> = line.split('\t').collect();
         if cells.len() >= 14 && !cells[12].is_empty() && cells[12].parse::<f64>().unwrap() <= 0.01 {
             observed.push(cells[0].to_string());
-            let golden_score = golden[&cells[0]].0;
+            let golden_score = golden.get(cells[0]).unwrap().0;
             let score: f64 = cells[11].parse().unwrap();
             assert!((score - golden_score).abs() <= 1e-6 * golden_score.abs().max(1.0));
         }
