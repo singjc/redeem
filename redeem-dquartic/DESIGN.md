@@ -436,3 +436,86 @@ steps (0.7204 at 1 -> 0.5556 at 1000). The self-cond arm is essentially flat, pe
 iterative interference refinement gives no gain over the one-shot model, so the one-shot
 (`sample_steps = 1`) model is the one to use. Step cost roughly doubles per tier (512 ~ 9,000 s,
 1000 ~ 17,600 s of inference), so extra steps are pure overhead here.
+
+## Rethink: why iteration did not help, and two replacements
+
+### Diagnosis (from `src/joint.rs`)
+
+1. **No new information per step.** The network sees the full raw window at every step; only the
+   scalar state a[n,c,k] changes. At t = 1 the state is all ones (no information), so step 1 is
+   the one-shot model and later steps can only re-read its own guess. The interference lives in
+   the input (donor mixing), not in the trajectory.
+2. **Teacher leakage, then exposure bias.** Training builds the state from the true shares
+   (`interpolate(clean, t)`), and the state enters the logits directly
+   (`state*w1 + log(state)*w2`). At small t the input is nearly the answer, so the model learns to
+   copy it. At inference the state is its own prediction, so it copies its own errors; more steps
+   spend more time at small t, and the output is taken from the smallest t. Self-conditioning
+   (corrupt the model's own guess instead of the truth) turned the falling curve flat, which
+   supports this.
+3. **The objective never rewards refining.** Same x0 target at every t; 75% of samples have
+   t < 1 with the answer partly leaked, so only t = 1 trains deconvolution, and diffusion training
+   also weakens the one-shot model.
+4. **The metric favours the one-shot model.** Cosine to a soft target is maximised by the
+   posterior mean. Iteration or sampling can only show value on ambiguous assignments (shared
+   fragments of co-eluting precursors) and in identifications, not in mean cosine.
+
+Note: epoch validation of the diffusion arms used `sample_steps = 8` (config.json), so their
+0.583 / 0.704 are 8-step numbers; the plain model was never run on the sweep set.
+
+### Diagnostics before new GPU training
+
+- D1 teacher-forced state: evaluate the diffusion checkpoint with the true-share state at
+  t in {0.1, 0.25, 0.5}. Near-perfect cosine confirms the copy shortcut.
+- D2 plain on the sweep set: the plain fine-tune on the same 20 validation batches, so 1-step
+  diffusion, self-cond and plain are compared on one set.
+
+### A. Recycling (iterative refinement trained on its own outputs)
+
+AlphaFold-style recycling replaces the diffusion trajectory. No ground truth ever enters the
+input, so there is nothing to copy except the model's own estimate, which is harmless (the fixed
+point is at least the one-shot answer).
+
+- Pass 0 is the plain model (`forward`). Pass r > 0 adds features of the previous prediction
+  p = shares over K candidates + unassigned, all derived from the observation:
+  - per (n, c, k): p_k and the share claimed by other candidates (1 - p_k - p_unassigned),
+    projected into the logits;
+  - per track: the unexplained fraction (intensity-weighted mean of p_unassigned over cycles);
+  - per candidate: cosine of its reconstructed XIC (sum_n I p_k) with its MS1 XIC, cosine of its
+    reconstructed fragment spectrum (sum_c I p_k) with its hint (predicted) spectrum when present,
+    its share of block intensity, and the number of tracks it claims (> 0.1).
+- Training: r ~ U{0..R}; r passes without gradient (stop-gradient between passes), one pass with
+  gradient, loss `joint_loss` on that output. Cost about 1 + r/2 forwards, one backward.
+- Inference: R passes (`--recycle R`), optional early stop when shares change < 1e-3.
+- All recycle-only weights start at zero, so a model warm-started from the plain checkpoint
+  (`--init`) starts exactly as the plain model.
+- Pass criterion: per-window cosine rises from pass 0 to R on the sweep set, and held-out
+  PXD046285 8 Th peptides at 1% q increase at equal or lower entrapment vs the matched plain
+  fine-tune (same data, epochs, donor mixing).
+
+### B. Stochastic sampling for uncertainty (diffusion as a confidence signal)
+
+Use diffusion for what it is good at, sampling a posterior, and judge it by identifications.
+
+- Noised self-conditioning on top of A: the recycled input is the previous prediction perturbed
+  in logit space by Gaussian noise of level sigma, with sigma embedded like t was. Training draws
+  sigma ~ U(0, sigma_max) on the model's own detached prediction (never the truth), so the model
+  learns to denoise its own estimates and there is no leakage.
+- Sampling: K chains, each starts from the pass-0 prediction, sigma annealed from sigma_max to 0
+  over S steps with fresh noise per step (ancestral). Point estimate = mean of chains; uncertainty
+  = per-peak share sd (existing `ms2_share_sd`), per-candidate presence agreement (fraction of
+  chains with total share above a floor) and spectrum CV (intensity-weighted mean sd / mean).
+- Use in FDR:
+  - B1 filter: drop pseudo-spectrum peaks with sd / mean above a cut, and candidates with low
+    agreement, before Sage.
+  - B2 rescoring: Sage `--write-pin` on the pseudo-spectra, append presence, mean share, spectrum
+    CV and agreement per spectrum, rescore with `redeem-scoring` (linear SVM). Control: the same
+    rescoring without the uncertainty columns.
+- Pass criterion: B2 with uncertainty beats B2 without it (peptides at 1% q at equal entrapment),
+  and entrapment hits have higher spectrum CV than targets.
+
+### Runs (after D1, D2)
+
+All from `runs/train_joint_59546507/best.safetensors`, 1 epoch, batch 16, lr 3e-4, mix-prob 0.5,
+matching the plain fine-tune `60235673`: A with R = 3; B = A + sigma_max 1.0. Evaluate A at
+recycles 0..6 on the sweep set and on held-out Sage; evaluate B with K = 8 chains, S = 4 steps,
+filter (B1) and rescoring (B2).
