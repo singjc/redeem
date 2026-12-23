@@ -93,6 +93,30 @@ unsafe impl Sync for RTCNNTFModel {}
 
 // Core Model Implementation
 
+impl RTCNNTFModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
+        let aa_indices_out = xs.i((.., .., 0))?;
+        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
+        log::debug!("[RTCNNTFModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
+        let mod_x_out = xs.i((.., .., 1..1 + MOD_FEATURE_SIZE))?;
+
+        let x = self.rt_encoder.forward(&aa_indices_out, &mod_x_out)?;
+
+        log::debug!("Encoder output shape: {:?}", x.clone().shape());
+
+        let x = self.dropout.forward(&x, train)?;
+
+        log::debug!(
+            "Decoder input shape (post-dropout): {:?}",
+            x.clone().shape()
+        );
+
+        let x = self.rt_decoder.forward(&x)?;
+
+        x.squeeze(1)
+    }
+}
+
 impl ModelInterface for RTCNNTFModel {
     fn property_type(&self) -> PropertyType {
         PropertyType::RT
@@ -299,25 +323,7 @@ impl ModelInterface for RTCNNTFModel {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let aa_indices_out = xs.i((.., .., 0))?;
-        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
-        log::debug!("[RTCNNTFModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
-        let mod_x_out = xs.i((.., .., 1..1 + MOD_FEATURE_SIZE))?;
-
-        let x = self.rt_encoder.forward(&aa_indices_out, &mod_x_out)?;
-
-        log::debug!("Encoder output shape: {:?}", x.clone().shape());
-
-        let x = self.dropout.forward(&x, self.is_training)?;
-
-        log::debug!(
-            "Decoder input shape (post-dropout): {:?}",
-            x.clone().shape()
-        );
-
-        let x = self.rt_decoder.forward(&x)?;
-
-        x.squeeze(1)
+        self.forward_t(xs, self.is_training)
     }
 
     /// Set model to evaluation mode for inference
@@ -391,8 +397,8 @@ impl ModelInterface for RTCNNTFModel {
 }
 
 impl crate::models::architecture::Architecture for RTCNNTFModel {
-    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
-        <Self as ModelInterface>::forward(self, input)
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        RTCNNTFModel::forward_t(self, input, train)
     }
 
     fn varmap(&self) -> &VarMap {
