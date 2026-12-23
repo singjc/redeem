@@ -288,7 +288,7 @@ impl fmt::Debug for CCSCNNLSTMModel {
 mod tests {
     use super::*;
     use crate::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
-    use crate::models::model_interface::ModelInterface;
+    use crate::models::model_interface::{ModelInterface, PredictionResult};
     use crate::pretrained::{locate_pretrained_model, PretrainedModel};
     use candle_core::Device;
     use std::path::PathBuf;
@@ -380,6 +380,39 @@ mod tests {
         println!("{:?}", result);
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_ccs_pretrained_parity_fixture() {
+        ensure_models();
+        let (model_path, constants_path) = resolved_model_and_constants();
+        let model =
+            CCSCNNLSTMModel::new(model_path, Some(constants_path), 0, 8, 4, true, Device::Cpu)
+                .unwrap();
+        let sequence: Arc<[u8]> = Arc::from(b"AGHCEWQMKYR".to_vec().into_boxed_slice());
+        let mods: Arc<[u8]> = Arc::from(
+            b"Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
+                .to_vec()
+                .into_boxed_slice(),
+        );
+        let sites: Arc<[u8]> = Arc::from(b"0;4;8".to_vec().into_boxed_slice());
+        let result = model
+            .predict(
+                &[sequence.clone(), sequence.clone(), sequence],
+                &[mods.clone(), mods.clone(), mods.clone()],
+                &[sites.clone(), sites.clone(), sites],
+                Some(vec![2, 2, 2]),
+                None,
+                None,
+            )
+            .unwrap();
+        let PredictionResult::CCSResult(values) = result else {
+            panic!("expected CCS predictions")
+        };
+        assert_eq!(values.len(), 3);
+        for value in values {
+            assert!((value - 184.49707).abs() <= 1e-5, "{value}");
+        }
     }
 }
 
