@@ -15,27 +15,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Public production integration version.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION: u32 = 760;
+pub const PRACTICAL_IDENTIFIER_BATCH_VERSION: u32 = 760;
 /// Stable search-space schema used before materialization into the v0.75.2 candidate catalog.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA: &str =
     "redeem.foundation.practical_identifier.search_space.v0760";
 /// Stable ordered batch-request schema.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_BATCH_SCHEMA: &str =
     "redeem.foundation.practical_identifier.batch.v0760";
 /// Stable ordered batch-response schema.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA: &str =
     "redeem.foundation.practical_identifier.batch_response.v0760";
 
 fn default_search_space_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA.to_string()
 }
 
 fn default_batch_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_BATCH_SCHEMA.to_string()
 }
 
 fn default_batch_response_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA.to_string()
 }
 
 /// One peptidoform search-space entry expanded deterministically over explicit charge states.
@@ -79,10 +79,10 @@ impl FoundationPracticalIdentifierSearchSpace {
 
     /// Expand every peptidoform over its explicit charge states in stable input order.
     pub fn materialize_catalog(&self) -> Result<FoundationPracticalIdentifierCatalog> {
-        if self.schema != FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA {
+        if self.schema != PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA {
             bail!(
                 "v0.76.0 search-space schema mismatch: expected {}, observed {}",
-                FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
+                PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
                 self.schema
             );
         }
@@ -247,10 +247,10 @@ impl FoundationPracticalIdentifierBatchService {
 }
 
 fn validate_batch(batch: &FoundationPracticalIdentifierBatchRequest) -> Result<()> {
-    if batch.schema != FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA {
+    if batch.schema != PRACTICAL_IDENTIFIER_BATCH_SCHEMA {
         bail!(
             "v0.76.0 batch schema mismatch: expected {}, observed {}",
-            FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA,
+            PRACTICAL_IDENTIFIER_BATCH_SCHEMA,
             batch.schema
         );
     }
@@ -274,8 +274,8 @@ fn validate_batch(batch: &FoundationPracticalIdentifierBatchRequest) -> Result<(
 mod tests {
     use super::*;
     use crate::{
-        FoundationPracticalIdentifierPeak, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
-        FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+        FoundationPracticalIdentifierPeak, PRACTICAL_IDENTIFIER_API_SCHEMA,
+        PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
     };
 
     fn search_space() -> FoundationPracticalIdentifierSearchSpace {
@@ -297,7 +297,7 @@ mod tests {
 
     fn request(query_id: &str, charge: i32, top_k: usize) -> FoundationPracticalIdentifierRequest {
         FoundationPracticalIdentifierRequest {
-            schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
+            schema: PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
             query_id: query_id.into(),
             observed_precursor_mz: 400.0,
             observed_charge: charge,
@@ -354,11 +354,11 @@ mod tests {
         assert_eq!(response.responses[1].query_id, "q3");
         assert_eq!(
             response.responses[0].candidate_pool,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
         assert_eq!(
             response.responses[1].candidate_pool,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
         assert_eq!(response.total_candidates_scored, 3);
         assert_eq!(response.total_returned_hits, 3);

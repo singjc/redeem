@@ -8,8 +8,8 @@
 
 use super::diffusion::{
     DiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
-    SpectrumConditionedDiffusionBlock, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    SpectrumConditionedDiffusionBlock, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_PAD,
+    DIFFUSION_VOCAB_SIZE, OPEN_PTM_VOCAB_SIZE,
 };
 use super::featurize::Peptidoform;
 use super::model::PrecursorContextBatch;
@@ -23,10 +23,10 @@ use std::path::Path;
 /// Validated v0.12.3 coefficient for combining fragment evidence with causal
 /// sequence likelihood. The coefficient was frozen before the 512-record
 /// confirmation slice and recovered every literal candidate-pool oracle there.
-pub const FOUNDATION_CAUSAL_RERANK_WEIGHT: f64 = 0.1;
+pub const CAUSAL_RERANK_WEIGHT: f64 = 0.1;
 
 /// Stable identifier for the validated v0.12.3 hybrid ranking policy.
-pub const FOUNDATION_CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
+pub const CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
 
 /// Combine fragment evidence with causal total log-likelihood.
 ///
@@ -119,7 +119,7 @@ impl FoundationCausalCollator {
                         .encode_open_ptm(
                             peptide,
                             self.config.max_tokens,
-                            super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+                            super::diffusion::OPEN_PTM_MASS_SCALE_DA,
                         )
                         .map_err(candle_core::Error::Msg)
                 })
@@ -148,8 +148,8 @@ impl FoundationCausalCollator {
         }
         let batch = rows.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
-        let mut targets = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
+        let mut targets = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
         let mut shifted_mod_features = vec![0.0f32; batch * width * 2];
         let mut target_mod_mass = vec![0.0f32; batch * width];
@@ -167,9 +167,9 @@ impl FoundationCausalCollator {
             let active_length = row
                 .tokens
                 .iter()
-                .position(|&t| t == FOUNDATION_DIFFUSION_PAD)
+                .position(|&t| t == DIFFUSION_PAD)
                 .unwrap_or(width);
-            if active_length == 0 || row.tokens[active_length - 1] != FOUNDATION_DIFFUSION_EOS {
+            if active_length == 0 || row.tokens[active_length - 1] != DIFFUSION_EOS {
                 candle_core::bail!("causal open-PTM target must terminate with EOS");
             }
             for position in 0..active_length {
@@ -230,8 +230,8 @@ impl FoundationCausalCollator {
         }
         let batch = target_rows.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
-        let mut targets = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
+        let mut targets = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
         let mut active_indices = Vec::<u32>::new();
         let mut target_classes = Vec::<u32>::new();
@@ -245,30 +245,30 @@ impl FoundationCausalCollator {
             }
             let active_length = row
                 .iter()
-                .position(|&token| token == FOUNDATION_DIFFUSION_PAD)
+                .position(|&token| token == DIFFUSION_PAD)
                 .unwrap_or(width);
             if active_length == 0 {
                 candle_core::bail!("causal target row has no active tokens");
             }
-            if row[active_length - 1] != FOUNDATION_DIFFUSION_EOS {
+            if row[active_length - 1] != DIFFUSION_EOS {
                 candle_core::bail!("causal target active prefix must terminate with EOS");
             }
             for (position, &token) in row.iter().enumerate() {
                 if position < active_length {
-                    if token == FOUNDATION_DIFFUSION_PAD || token == FOUNDATION_DIFFUSION_MASK {
+                    if token == DIFFUSION_PAD || token == DIFFUSION_MASK {
                         candle_core::bail!(
                             "causal clean target position {position} contains PAD/MASK"
                         );
                     }
                     let vocab_size = if self.open_ptm {
-                        FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                        OPEN_PTM_VOCAB_SIZE
                     } else {
-                        FOUNDATION_DIFFUSION_VOCAB_SIZE
+                        DIFFUSION_VOCAB_SIZE
                     };
                     if token as usize >= vocab_size {
                         candle_core::bail!("causal clean target token {token} exceeds vocabulary");
                     }
-                    if token == FOUNDATION_DIFFUSION_EOS && position + 1 != active_length {
+                    if token == DIFFUSION_EOS && position + 1 != active_length {
                         candle_core::bail!(
                             "causal clean target may contain EOS only at the final active position"
                         );
@@ -281,7 +281,7 @@ impl FoundationCausalCollator {
                     if position > 0 {
                         shifted[flat] = row[position - 1];
                     }
-                } else if token != FOUNDATION_DIFFUSION_PAD {
+                } else if token != DIFFUSION_PAD {
                     candle_core::bail!("causal padded target suffix must contain only PAD");
                 }
             }
@@ -324,7 +324,7 @@ impl FoundationCausalCollator {
         }
         let batch = prefixes.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
 
         for (row_index, prefix) in prefixes.iter().enumerate() {
@@ -335,16 +335,13 @@ impl FoundationCausalCollator {
                 );
             }
             for (position, &token) in prefix.iter().enumerate() {
-                if token == FOUNDATION_DIFFUSION_PAD
-                    || token == FOUNDATION_DIFFUSION_MASK
-                    || token == FOUNDATION_DIFFUSION_EOS
-                {
+                if token == DIFFUSION_PAD || token == DIFFUSION_MASK || token == DIFFUSION_EOS {
                     candle_core::bail!("causal prefix position {position} contains PAD/MASK/EOS");
                 }
                 let vocab_size = if self.open_ptm {
-                    FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                    OPEN_PTM_VOCAB_SIZE
                 } else {
-                    FOUNDATION_DIFFUSION_VOCAB_SIZE
+                    DIFFUSION_VOCAB_SIZE
                 };
                 if token as usize >= vocab_size {
                     candle_core::bail!("causal prefix token {token} exceeds vocabulary");
@@ -391,20 +388,17 @@ impl FoundationCausalCollator {
 
         let batch = prefixes.len();
         let width = prefix_len + 1;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
         let mask = vec![1.0f32; batch * width];
         for (row_index, prefix) in prefixes.iter().enumerate() {
             for (position, &token) in prefix.iter().enumerate() {
-                if token == FOUNDATION_DIFFUSION_PAD
-                    || token == FOUNDATION_DIFFUSION_MASK
-                    || token == FOUNDATION_DIFFUSION_EOS
-                {
+                if token == DIFFUSION_PAD || token == DIFFUSION_MASK || token == DIFFUSION_EOS {
                     candle_core::bail!("causal prefix position {position} contains PAD/MASK/EOS");
                 }
                 let vocab_size = if self.open_ptm {
-                    FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                    OPEN_PTM_VOCAB_SIZE
                 } else {
-                    FOUNDATION_DIFFUSION_VOCAB_SIZE
+                    DIFFUSION_VOCAB_SIZE
                 };
                 if token as usize >= vocab_size {
                     candle_core::bail!("causal prefix token {token} exceeds vocabulary");
@@ -494,9 +488,9 @@ impl PeptideSpectrumCausalModel {
     ) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let vocab_size = if open_ptm {
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            OPEN_PTM_VOCAB_SIZE
         } else {
-            FOUNDATION_DIFFUSION_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE
         };
         let spectrum_encoder = FoundationSpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
         let token_embedding = nn::embedding(
@@ -827,11 +821,11 @@ pub fn foundation_causal_next_token_loss(
     batch: &CausalBatch,
 ) -> Result<Tensor> {
     let (b, l, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let flat_logits = output.token_logits.reshape((b * l, classes))?;
@@ -851,11 +845,11 @@ pub fn foundation_causal_sequence_mean_nlls(
     batch: &CausalBatch,
 ) -> Result<Tensor> {
     let (rows, width, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let (target_rows, target_width) = batch.target_tokens.dims2()?;
@@ -901,11 +895,11 @@ pub fn foundation_causal_sequence_token_accuracy(
     batch: &CausalBatch,
 ) -> Result<Vec<(usize, usize)>> {
     let (rows, width, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let (target_rows, target_width) = batch.target_tokens.dims2()?;
@@ -1060,14 +1054,14 @@ mod conditioning_margin_tests {
 mod token_accuracy_tests {
     use super::{
         foundation_causal_sequence_token_accuracy, CausalBatch, CausalInputBatch, CausalOutput,
-        FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+        DIFFUSION_PAD, OPEN_PTM_VOCAB_SIZE,
     };
     use candle_core::{DType, Device, Tensor};
 
     #[test]
     fn counts_active_tokens_and_flags_exact_rows() {
         let device = Device::Cpu;
-        let classes = FOUNDATION_OPEN_PTM_VOCAB_SIZE;
+        let classes = OPEN_PTM_VOCAB_SIZE;
         let rows = 2usize;
         let width = 3usize;
         // Row 0 predicts both active targets (5, 2) correctly; row 1 misses the second (7 vs 2).
@@ -1087,7 +1081,7 @@ mod token_accuracy_tests {
             spectrum_memory_mask: placeholder.clone(),
             spectrum_embedding: placeholder.clone(),
         };
-        let pad = FOUNDATION_DIFFUSION_PAD;
+        let pad = DIFFUSION_PAD;
         let targets =
             Tensor::from_vec(vec![5u32, 2, pad, 5, 2, pad], (rows, width), &device).unwrap();
         // Only the first two positions of each row are active prediction positions.

@@ -56,7 +56,7 @@ pub use ccs_physics::{
     foundation_ccs_physics_features_from_values, predict_foundation_ccs_physics_native,
     CcsPhysicsFitConfig, CcsPhysicsFitResult, FoundationCcsPhysicsFeatureSummary,
     FoundationCcsPhysicsMetrics, FoundationCcsPhysicsSourceWeightSummary,
-    FOUNDATION_CCS_PHYSICS_FEATURE_COUNT, FOUNDATION_CCS_PHYSICS_FEATURE_NAMES,
+    CCS_PHYSICS_FEATURE_COUNT, CCS_PHYSICS_FEATURE_NAMES,
 };
 
 pub use chemistry::{
@@ -66,8 +66,8 @@ pub use chemistry::{
 };
 
 pub use config::{
-    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation,
-    FOUNDATION_MS2_SOFTPLUS_BETA, FOUNDATION_V3_FIXTURE_SHAPE,
+    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, MS2_SOFTPLUS_BETA,
+    V3_FIXTURE_SHAPE,
 };
 
 pub use collate::{
@@ -97,27 +97,23 @@ pub use diffusion::{
     foundation_diffusion_is_open_modification_token, foundation_diffusion_residue_ptm_valid,
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
     FoundationDiffusionVocabulary, FoundationSpectrumEncoder, FoundationSpectrumEncoding,
-    SpectrumConditionedDiffusionBlock, FOUNDATION_DIFFUSION_CARBAMIDOMETHYL,
-    FOUNDATION_DIFFUSION_DEAMIDATED, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_FIRST_RESIDUE,
-    FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_NTERM_ACETYL,
-    FOUNDATION_DIFFUSION_OPEN_CTERM_MOD, FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
-    FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD, FOUNDATION_DIFFUSION_OXIDATION,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_PHOSPHO, FOUNDATION_DIFFUSION_RESIDUE_ACETYL,
-    FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
-    FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    SpectrumConditionedDiffusionBlock, DIFFUSION_CARBAMIDOMETHYL, DIFFUSION_DEAMIDATED,
+    DIFFUSION_EOS, DIFFUSION_FIRST_RESIDUE, DIFFUSION_MASK, DIFFUSION_NTERM_ACETYL,
+    DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD, DIFFUSION_OPEN_RESIDUE_MOD,
+    DIFFUSION_OXIDATION, DIFFUSION_PAD, DIFFUSION_PHOSPHO, DIFFUSION_RESIDUE_ACETYL,
+    DIFFUSION_VOCAB_SIZE, OPEN_PTM_MASS_SCALE_DA, OPEN_PTM_VOCAB_SIZE,
 };
 
 pub use experiment::{
     build_foundation_benchmark_manifest, foundation_dataset_fingerprint,
     foundation_record_fingerprint, FoundationBenchmarkEntry, FoundationBenchmarkManifest,
-    FoundationPartition, FOUNDATION_BENCHMARK_MANIFEST_VERSION,
+    FoundationPartition, BENCHMARK_MANIFEST_VERSION,
 };
 
 pub use export::{
     prepare_foundation_forward_export, FoundationExportManifest,
-    FoundationExportTargetNormalization, FoundationExportTargetStandardization,
-    FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY,
-    FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE, FOUNDATION_EXPORT_SCHEMA_VERSION,
+    FoundationExportTargetNormalization, FoundationExportTargetStandardization, EXPORT_BACKEND,
+    EXPORT_MODEL_FAMILY, EXPORT_REGRESSION_OUTPUT_SPACE, EXPORT_SCHEMA_VERSION,
 };
 pub use featurize::{
     exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
@@ -144,9 +140,8 @@ pub use onnx::{
 
 pub use fragment_likelihood::{
     foundation_fragment_likelihood_score, FoundationFragmentLikelihoodScore,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
+    FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FRAGMENT_LIKELIHOOD_ARCHITECTURE,
+    FRAGMENT_LIKELIHOOD_MAX_PEAKS, FRAGMENT_LIKELIHOOD_PPM, FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
 };
 
 pub use fragment_relation::{
@@ -154,13 +149,12 @@ pub use fragment_relation::{
     foundation_fragment_relation_legacy_log_prior,
     foundation_fragment_relation_validate_mass_geometry, FoundationFragmentCleavageGeometry,
     FoundationFragmentRelationBatch, FoundationFragmentRelationFeatureRows,
-    PeptideSpectrumFragmentRelationEnergy, FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA,
-    FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE, FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN,
-    FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS, FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY,
-    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM, FOUNDATION_FRAGMENT_RELATION_HIDDEN,
-    FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET, FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS,
-    FOUNDATION_FRAGMENT_RELATION_OBJECTIVE, FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE,
-    FOUNDATION_FRAGMENT_RELATION_POOLED, FOUNDATION_FRAGMENT_RELATION_PPM,
+    PeptideSpectrumFragmentRelationEnergy, FRAGMENT_RELATION_ABS_TOLERANCE_DA,
+    FRAGMENT_RELATION_ARCHITECTURE, FRAGMENT_RELATION_CANDIDATE_HIDDEN,
+    FRAGMENT_RELATION_CORE_CHANNELS, FRAGMENT_RELATION_EXPLAINED_INTENSITY,
+    FRAGMENT_RELATION_FEATURE_DIM, FRAGMENT_RELATION_HIDDEN, FRAGMENT_RELATION_MATCHED_OFFSET,
+    FRAGMENT_RELATION_MAX_PEAKS, FRAGMENT_RELATION_OBJECTIVE, FRAGMENT_RELATION_PEAK_COVERAGE,
+    FRAGMENT_RELATION_POOLED, FRAGMENT_RELATION_PPM,
 };
 
 pub use identifier_api::{
@@ -168,25 +162,23 @@ pub use identifier_api::{
     FoundationPracticalIdentifierModification, FoundationPracticalIdentifierModificationSite,
     FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
     FoundationPracticalIdentifierResponse, FoundationPracticalIdentifierResultHit,
-    FoundationPracticalIdentifierService, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION, FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K,
+    FoundationPracticalIdentifierService, PRACTICAL_IDENTIFIER_API_SCHEMA,
+    PRACTICAL_IDENTIFIER_API_VERSION, PRACTICAL_IDENTIFIER_DEFAULT_TOP_K,
 };
 
 pub use identifier_batch::{
     FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierBatchResponse,
     FoundationPracticalIdentifierBatchService, FoundationPracticalIdentifierSearchSpace,
-    FoundationPracticalIdentifierSearchSpaceEntry,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION,
-    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
+    FoundationPracticalIdentifierSearchSpaceEntry, PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA,
+    PRACTICAL_IDENTIFIER_BATCH_SCHEMA, PRACTICAL_IDENTIFIER_BATCH_VERSION,
+    PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
 };
 
 pub use identifier_core::{
     FoundationPracticalIdentifier, FoundationPracticalIdentifierBuildTimings,
     FoundationPracticalIdentifierCandidate, FoundationPracticalIdentifierHit,
-    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
-    FOUNDATION_PRACTICAL_IDENTIFIER_VERSION,
+    PRACTICAL_IDENTIFIER_ARCHITECTURE, PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
+    PRACTICAL_IDENTIFIER_CANDIDATE_POOL, PRACTICAL_IDENTIFIER_SCORE, PRACTICAL_IDENTIFIER_VERSION,
 };
 
 pub use loss::{

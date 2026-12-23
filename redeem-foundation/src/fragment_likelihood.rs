@@ -15,24 +15,24 @@
 
 use super::diffusion::{
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_PAD,
+    FoundationDiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_PAD,
 };
 use super::featurize::Peptidoform;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
 use redeem_core::mass::{AMMONIA_MASS_DA, PROTON_MASS_DA, WATER_MASS_DA};
 
 /// Stable architecture identifier for the bounded v0.23 experiment.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE: &str =
+pub const FRAGMENT_LIKELIHOOD_ARCHITECTURE: &str =
     "v01323_mass_aware_global_proposal_prior_plus_frozen_forward_ms2_cleavage_intensity_likelihood";
 /// Primary score definition.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE: &str =
+pub const FRAGMENT_LIKELIHOOD_PRIMARY_SCORE: &str =
     "fixed_equal_rank_fusion_of_v01323_legacy_rank_and_sqrt_intensity_cosine_b1_b2_y1_y2";
 /// Fixed fragment matching tolerance in ppm.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_PPM: f64 = 20.0;
+pub const FRAGMENT_LIKELIHOOD_PPM: f64 = 20.0;
 /// Fixed absolute fragment matching floor in Da.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA: f64 = 0.02;
+pub const FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA: f64 = 0.02;
 /// Historical inverse spectrum encoder retained at most this many peaks.
-pub const FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS: usize = 256;
+pub const FRAGMENT_LIKELIHOOD_MAX_PEAKS: usize = 256;
 
 /// One fixed candidate-to-spectrum biochemical likelihood summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -167,7 +167,7 @@ fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, Strin
     let tokens = vocabulary.encode(peptide, 256)?;
     Ok(tokens
         .into_iter()
-        .take_while(|&token| token != FOUNDATION_DIFFUSION_PAD && token != FOUNDATION_DIFFUSION_EOS)
+        .take_while(|&token| token != DIFFUSION_PAD && token != DIFFUSION_EOS)
         .filter_map(foundation_diffusion_token_mass_da)
         .sum())
 }
@@ -179,7 +179,7 @@ fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>
     let mut residue_count = 0usize;
     let mut prefixes = Vec::<f64>::new();
     for token in tokens {
-        if token == FOUNDATION_DIFFUSION_PAD || token == FOUNDATION_DIFFUSION_EOS {
+        if token == DIFFUSION_PAD || token == DIFFUSION_EOS {
             break;
         }
         if foundation_diffusion_token_residue(token).is_some() {
@@ -215,7 +215,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
             .total_cmp(&left.intensity)
             .then_with(|| left.mz.total_cmp(&right.mz))
     });
-    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS);
+    peaks.truncate(FRAGMENT_LIKELIHOOD_MAX_PEAKS);
     let max_intensity = peaks
         .iter()
         .map(|peak| f64::from(peak.intensity))
@@ -238,9 +238,9 @@ fn best_peak_support(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f64 {
     if !(theoretical_mz > 0.0 && theoretical_mz.is_finite()) {
         return 0.0;
     }
-    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
-        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
-    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
+    let sigma = (theoretical_mz * FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+        .max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+    let cutoff = (3.0 * sigma).max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
     let mut best = 0.0f64;
     for &(observed_mz, normalized_intensity) in peaks {
         let error = (observed_mz - theoretical_mz).abs();

@@ -15,10 +15,9 @@ use super::data::{
 };
 use super::diffusion::{
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
-    FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK,
-    FOUNDATION_DIFFUSION_OPEN_CTERM_MOD, FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
-    FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD, FOUNDATION_DIFFUSION_PAD,
-    FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    FoundationDiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD,
+    DIFFUSION_OPEN_NTERM_MOD, DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA,
+    OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
@@ -1422,25 +1421,23 @@ impl Model {
                 .squeeze(1)?
                 .squeeze(0)?
                 .to_vec1::<f32>()?;
-            if classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE || logits.len() != classes {
+            if classes != OPEN_PTM_VOCAB_SIZE || logits.len() != classes {
                 anyhow::bail!("foundation inverse decoder vocabulary shape mismatch");
             }
             let next = best_valid_token(&logits, saw_residue, saw_cterm).ok_or_else(|| {
                 anyhow::anyhow!("foundation inverse decoder produced no valid next token")
             })?;
-            if next == FOUNDATION_DIFFUSION_EOS {
+            if next == DIFFUSION_EOS {
                 tokens.push(next);
                 masses.push(0.0);
                 return vocabulary
-                    .decode_open_ptm(&tokens, &masses, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
+                    .decode_open_ptm(&tokens, &masses, OPEN_PTM_MASS_SCALE_DA)
                     .map_err(anyhow::Error::msg);
             }
 
             let mass = if matches!(
                 next,
-                FOUNDATION_DIFFUSION_OPEN_NTERM_MOD
-                    | FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD
-                    | FOUNDATION_DIFFUSION_OPEN_CTERM_MOD
+                DIFFUSION_OPEN_NTERM_MOD | DIFFUSION_OPEN_RESIDUE_MOD | DIFFUSION_OPEN_CTERM_MOD
             ) {
                 self.inverse
                     .open_ptm_mass_prediction(&output)?
@@ -1456,7 +1453,7 @@ impl Model {
             if foundation_diffusion_token_residue(next).is_some() {
                 saw_residue = true;
             }
-            if next == FOUNDATION_DIFFUSION_OPEN_CTERM_MOD {
+            if next == DIFFUSION_OPEN_CTERM_MOD {
                 saw_cterm = true;
             }
             tokens.push(next);
@@ -1545,7 +1542,7 @@ impl Model {
                     .squeeze(1)?
                     .squeeze(0)?
                     .to_vec1::<f32>()?;
-                if classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE || logits.len() != classes {
+                if classes != OPEN_PTM_VOCAB_SIZE || logits.len() != classes {
                     anyhow::bail!("foundation inverse decoder vocabulary shape mismatch");
                 }
                 // Numerically stable log-softmax partition.
@@ -1571,7 +1568,7 @@ impl Model {
                         continue;
                     }
                     let log_prob = beam.log_prob + (f64::from(logits[token as usize]) - log_z);
-                    if token == FOUNDATION_DIFFUSION_EOS {
+                    if token == DIFFUSION_EOS {
                         if beam.residues < min_residues {
                             continue;
                         }
@@ -1587,7 +1584,7 @@ impl Model {
                             }
                         }
                         let mut tokens = beam.tokens.clone();
-                        tokens.push(FOUNDATION_DIFFUSION_EOS);
+                        tokens.push(DIFFUSION_EOS);
                         let mut masses = beam.masses.clone();
                         masses.push(0.0);
                         finished.push((tokens, masses, log_prob, beam.residues));
@@ -1595,14 +1592,14 @@ impl Model {
                     }
                     let is_open_ptm = matches!(
                         token,
-                        FOUNDATION_DIFFUSION_OPEN_NTERM_MOD
-                            | FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD
-                            | FOUNDATION_DIFFUSION_OPEN_CTERM_MOD
+                        DIFFUSION_OPEN_NTERM_MOD
+                            | DIFFUSION_OPEN_RESIDUE_MOD
+                            | DIFFUSION_OPEN_CTERM_MOD
                     );
                     let token_mass = if is_open_ptm {
                         f64::from(predicted_open_mass.ok_or_else(|| {
                             anyhow::anyhow!("open-PTM decoder is missing its mass head")
-                        })?) * FOUNDATION_OPEN_PTM_MASS_SCALE_DA
+                        })?) * OPEN_PTM_MASS_SCALE_DA
                     } else {
                         foundation_diffusion_token_mass_da(token).ok_or_else(|| {
                             anyhow::anyhow!("inverse decoder produced a massless non-EOS token")
@@ -1628,7 +1625,7 @@ impl Model {
                         neutral_mass,
                         residues: beam.residues + usize::from(is_residue),
                         saw_residue: beam.saw_residue || is_residue,
-                        saw_cterm: beam.saw_cterm || token == FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
+                        saw_cterm: beam.saw_cterm || token == DIFFUSION_OPEN_CTERM_MOD,
                     });
                 }
             }
@@ -1645,7 +1642,7 @@ impl Model {
             .max_by(|left, right| score(left.2, left.3).total_cmp(&score(right.2, right.3)));
         match best {
             Some((tokens, masses, _, _)) => vocabulary
-                .decode_open_ptm(&tokens, &masses, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
+                .decode_open_ptm(&tokens, &masses, OPEN_PTM_MASS_SCALE_DA)
                 .map_err(anyhow::Error::msg),
             None => anyhow::bail!(
                 "foundation inverse beam generation produced no valid candidate (mass gate too tight or no EOS)"
@@ -1790,16 +1787,14 @@ fn compact_open_prefix(
         anyhow::bail!("foundation inverse prefix token/mass lengths differ");
     }
     let width = tokens.len() + 1;
-    let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; width];
+    let mut shifted = vec![DIFFUSION_PAD; width];
     let mut modification_features = vec![0.0f32; width * 2];
     for (position, (&token, &mass)) in tokens.iter().zip(masses).enumerate() {
         shifted[position + 1] = token;
         modification_features[(position + 1) * 2] = mass;
         modification_features[(position + 1) * 2 + 1] = if matches!(
             token,
-            FOUNDATION_DIFFUSION_OPEN_NTERM_MOD
-                | FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD
-                | FOUNDATION_DIFFUSION_OPEN_CTERM_MOD
+            DIFFUSION_OPEN_NTERM_MOD | DIFFUSION_OPEN_RESIDUE_MOD | DIFFUSION_OPEN_CTERM_MOD
         ) {
             1.0
         } else {
@@ -1825,19 +1820,19 @@ fn best_valid_token(logits: &[f32], saw_residue: bool, saw_cterm: bool) -> Optio
 }
 
 fn token_allowed(token: u32, saw_residue: bool, saw_cterm: bool) -> bool {
-    if token == FOUNDATION_DIFFUSION_PAD || token == FOUNDATION_DIFFUSION_MASK {
+    if token == DIFFUSION_PAD || token == DIFFUSION_MASK {
         return false;
     }
-    if token == FOUNDATION_DIFFUSION_EOS {
+    if token == DIFFUSION_EOS {
         return saw_residue;
     }
-    if token == FOUNDATION_DIFFUSION_OPEN_NTERM_MOD {
+    if token == DIFFUSION_OPEN_NTERM_MOD {
         return !saw_residue && !saw_cterm;
     }
-    if token == FOUNDATION_DIFFUSION_OPEN_CTERM_MOD {
+    if token == DIFFUSION_OPEN_CTERM_MOD {
         return saw_residue;
     }
-    if token == FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD {
+    if token == DIFFUSION_OPEN_RESIDUE_MOD {
         return saw_residue && !saw_cterm;
     }
     foundation_diffusion_token_residue(token).is_some() && !saw_cterm
@@ -2884,7 +2879,7 @@ mod tests {
                 config.peptide.max_atoms_per_residue,
                 config.peptide.atom_feature_dim,
             ],
-            crate::FOUNDATION_V3_FIXTURE_SHAPE
+            crate::V3_FIXTURE_SHAPE
         );
     }
 
@@ -3008,18 +3003,10 @@ mod tests {
 
     #[test]
     fn greedy_token_filter_enforces_basic_peptide_grammar() {
-        assert!(!token_allowed(FOUNDATION_DIFFUSION_EOS, false, false));
-        assert!(token_allowed(
-            FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
-            false,
-            false
-        ));
-        assert!(!token_allowed(
-            FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
-            true,
-            false
-        ));
-        assert!(token_allowed(FOUNDATION_DIFFUSION_EOS, true, false));
+        assert!(!token_allowed(DIFFUSION_EOS, false, false));
+        assert!(token_allowed(DIFFUSION_OPEN_NTERM_MOD, false, false));
+        assert!(!token_allowed(DIFFUSION_OPEN_NTERM_MOD, true, false));
+        assert!(token_allowed(DIFFUSION_EOS, true, false));
         assert!(!token_allowed(3, true, true));
     }
 
@@ -3117,13 +3104,13 @@ mod tests {
             .encode_open_ptm(
                 &peptidoform,
                 model.config.inverse.max_tokens,
-                FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+                OPEN_PTM_MASS_SCALE_DA,
             )
             .unwrap();
         let active = row
             .tokens
             .iter()
-            .position(|&token| token == FOUNDATION_DIFFUSION_EOS)
+            .position(|&token| token == DIFFUSION_EOS)
             .unwrap()
             + 1;
         assert!(

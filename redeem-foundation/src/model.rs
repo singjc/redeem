@@ -1,10 +1,9 @@
 //! Hierarchical chemistry-aware peptide encoder and multi-task prediction heads.
 
-use super::ccs_physics::FOUNDATION_CCS_PHYSICS_FEATURE_COUNT;
+use super::ccs_physics::CCS_PHYSICS_FEATURE_COUNT;
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{
-    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation,
-    FOUNDATION_MS2_SOFTPLUS_BETA,
+    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, MS2_SOFTPLUS_BETA,
 };
 use super::featurize::FoundationBatch;
 use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
@@ -535,7 +534,7 @@ pub(crate) fn standardized_ccs_physics_baseline(
             .iter()
             .map(|value| *value as f32)
             .collect::<Vec<_>>(),
-        (FOUNDATION_CCS_PHYSICS_FEATURE_COUNT, 1),
+        (CCS_PHYSICS_FEATURE_COUNT, 1),
         device,
     )?;
     let native = features.matmul(&coefficients)?;
@@ -573,13 +572,8 @@ pub fn apply_ms2_output_activation(
         Ms2OutputActivation::Relu => logits.relu(),
         Ms2OutputActivation::Softplus => {
             let positive = logits.relu()?;
-            let tail = logits
-                .abs()?
-                .affine(-FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?
-                .exp()?;
-            let tail = (tail + 1.0)?
-                .log()?
-                .affine(1.0 / FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?;
+            let tail = logits.abs()?.affine(-MS2_SOFTPLUS_BETA, 0.0)?.exp()?;
+            let tail = (tail + 1.0)?.log()?.affine(1.0 / MS2_SOFTPLUS_BETA, 0.0)?;
             &positive + &tail
         }
     }

@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Current on-disk benchmark-manifest format.
-pub const FOUNDATION_BENCHMARK_MANIFEST_VERSION: u32 = 1;
+pub const BENCHMARK_MANIFEST_VERSION: u32 = 1;
 
 /// Train/validation/test assignment stored in a benchmark manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -326,7 +326,7 @@ impl FoundationBenchmarkManifest {
         &self,
         records: &[FoundationTrainingRecord],
     ) -> Result<SplitIndices> {
-        if self.format_version != FOUNDATION_BENCHMARK_MANIFEST_VERSION {
+        if self.format_version != BENCHMARK_MANIFEST_VERSION {
             return Err(anyhow!(
                 "unsupported foundation benchmark manifest version {}",
                 self.format_version
@@ -473,7 +473,7 @@ pub fn build_foundation_benchmark_manifest(
     }
     entries.sort_by_key(|entry| entry.record_index);
     let manifest = FoundationBenchmarkManifest {
-        format_version: FOUNDATION_BENCHMARK_MANIFEST_VERSION,
+        format_version: BENCHMARK_MANIFEST_VERSION,
         dataset_fingerprint: {
             let all_indices: Vec<usize> = (0..records.len()).collect();
             foundation_dataset_fingerprint(records, &all_indices)?

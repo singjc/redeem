@@ -22,9 +22,9 @@ use super::{
     transformer::*,
 };
 
-pub(crate) const FOUNDATION_PAIR_FF_DIM: usize = 512;
+pub(crate) const PAIR_FF_DIM: usize = 512;
 /// Number of pair interaction blocks the ONNX interaction chain composes.
-pub(crate) const FOUNDATION_EXPORT_INTERACTION_LAYERS: usize = 2;
+pub(crate) const EXPORT_INTERACTION_LAYERS: usize = 2;
 
 /// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
 ///

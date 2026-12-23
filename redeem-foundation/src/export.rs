@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use super::normalization::FoundationRegressionNormalization;
 use super::{CheckpointMetadata, FoundationTargetNormalizationConfig, ModelConfig};
 
-pub const FOUNDATION_EXPORT_SCHEMA_VERSION: u32 = 2;
-pub const FOUNDATION_EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
-pub const FOUNDATION_EXPORT_BACKEND: &str = "onnx";
+pub const EXPORT_SCHEMA_VERSION: u32 = 2;
+pub const EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
+pub const EXPORT_BACKEND: &str = "onnx";
 
 const INPUT_NAMES: [&str; 13] = [
     "atom_features",
@@ -35,7 +35,7 @@ const OUTPUT_NAMES: [&str; 3] = ["rt", "ccs", "ms2"];
 ///
 /// The graph emits the specialists' train-standardized values. Native units are recovered as
 /// `value * standard_deviation + mean` using [`FoundationExportManifest::target_normalization`].
-pub const FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE: &str = "train-standardized";
+pub const EXPORT_REGRESSION_OUTPUT_SPACE: &str = "train-standardized";
 
 /// Resolved standardization for one regression output.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -92,7 +92,7 @@ pub struct FoundationExportManifest {
     pub instrument_vocabulary_size: usize,
     pub input_names: Vec<String>,
     pub output_names: Vec<String>,
-    /// Space of the `rt` and `ccs` outputs; see [`FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE`].
+    /// Space of the `rt` and `ccs` outputs; see [`EXPORT_REGRESSION_OUTPUT_SPACE`].
     #[serde(default)]
     pub regression_output_space: String,
     /// Checkpoint RT/CCS standardization. Present on every checkpoint-backed export manifest.
@@ -115,9 +115,9 @@ pub struct FoundationExportManifest {
 impl FoundationExportManifest {
     pub fn for_model(config: &ModelConfig) -> Self {
         Self {
-            schema_version: FOUNDATION_EXPORT_SCHEMA_VERSION,
-            model_family: FOUNDATION_EXPORT_MODEL_FAMILY.to_string(),
-            backend: FOUNDATION_EXPORT_BACKEND.to_string(),
+            schema_version: EXPORT_SCHEMA_VERSION,
+            model_family: EXPORT_MODEL_FAMILY.to_string(),
+            backend: EXPORT_BACKEND.to_string(),
             sequence_length: config.peptide.max_sequence_len,
             max_sequence_length: config.peptide.max_sequence_len,
             dynamic_sequence_length: true,
@@ -129,7 +129,7 @@ impl FoundationExportManifest {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
-            regression_output_space: FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE.to_string(),
+            regression_output_space: EXPORT_REGRESSION_OUTPUT_SPACE.to_string(),
             target_normalization: None,
             rt_precursor_context_invariant: config.peptide.charge_invariant_rt,
         }
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn prepares_manifest_from_checkpoint_metadata() {
         let manifest = prepare_foundation_forward_export(&metadata()).unwrap();
-        assert_eq!(manifest.backend, FOUNDATION_EXPORT_BACKEND);
+        assert_eq!(manifest.backend, EXPORT_BACKEND);
         assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
     }
 

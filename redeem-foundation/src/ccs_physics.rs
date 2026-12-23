@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Number of scalar features in the frozen CCS physical prior.
-pub const FOUNDATION_CCS_PHYSICS_FEATURE_COUNT: usize = 8;
+pub const CCS_PHYSICS_FEATURE_COUNT: usize = 8;
 
 /// Stable feature names/order for [`CcsPhysicsBaselineConfig::coefficients_native`].
-pub const FOUNDATION_CCS_PHYSICS_FEATURE_NAMES: [&str; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT] = [
+pub const CCS_PHYSICS_FEATURE_NAMES: [&str; CCS_PHYSICS_FEATURE_COUNT] = [
     "intercept",
     "charge_over_4",
     "charge_squared_over_16",
@@ -138,7 +138,7 @@ pub struct CcsPhysicsFitResult {
 pub fn foundation_ccs_physics_features(
     peptide: &Peptidoform,
     context: &TrainingContext,
-) -> [f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT] {
+) -> [f64; CCS_PHYSICS_FEATURE_COUNT] {
     foundation_ccs_physics_features_from_values(
         peptide.sequence.chars().count(),
         context.charge,
@@ -154,7 +154,7 @@ pub fn foundation_ccs_physics_features_from_values(
     sequence_len: usize,
     charge: Option<i32>,
     precursor_mz: Option<f32>,
-) -> [f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT] {
+) -> [f64; CCS_PHYSICS_FEATURE_COUNT] {
     let charge_present = if charge.is_some() { 1.0 } else { 0.0 };
     let mz_present = if precursor_mz.is_some() { 1.0 } else { 0.0 };
     let charge = charge.unwrap_or(0) as f64 * charge_present;
@@ -334,11 +334,10 @@ fn fit_foundation_ccs_physics_baseline_internal(
         }
     }
 
-    let mut normal =
-        [[0.0f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT]; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT];
-    let mut rhs = [0.0f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT];
+    let mut normal = [[0.0f64; CCS_PHYSICS_FEATURE_COUNT]; CCS_PHYSICS_FEATURE_COUNT];
+    let mut rhs = [0.0f64; CCS_PHYSICS_FEATURE_COUNT];
     let mut target_stats = RunningStats::default();
-    let mut feature_stats = [RunningStats::default(); FOUNDATION_CCS_PHYSICS_FEATURE_COUNT];
+    let mut feature_stats = [RunningStats::default(); CCS_PHYSICS_FEATURE_COUNT];
     let mut labelled_indices = Vec::new();
     let mut effective_weight_sum = 0.0f64;
     let mut positive_weight_labels = 0usize;
@@ -378,21 +377,21 @@ fn fit_foundation_ccs_physics_baseline_internal(
         labelled_indices.push(index);
     }
 
-    if labelled_indices.len() < FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+    if labelled_indices.len() < CCS_PHYSICS_FEATURE_COUNT {
         bail!(
             "CCS physics fit found only {} finite labels; at least {} are required",
             labelled_indices.len(),
-            FOUNDATION_CCS_PHYSICS_FEATURE_COUNT
+            CCS_PHYSICS_FEATURE_COUNT
         );
     }
-    if positive_weight_labels < FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+    if positive_weight_labels < CCS_PHYSICS_FEATURE_COUNT {
         bail!(
             "CCS physics fit found only {positive_weight_labels} positive-weight labels; at least {} are required",
-            FOUNDATION_CCS_PHYSICS_FEATURE_COUNT
+            CCS_PHYSICS_FEATURE_COUNT
         );
     }
 
-    for index in 1..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+    for index in 1..CCS_PHYSICS_FEATURE_COUNT {
         normal[index][index] += config.ridge_lambda;
     }
     let coefficients_native = solve_linear_system(normal, rhs)?;
@@ -417,7 +416,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
     };
     let train_metrics =
         evaluate_foundation_ccs_physics_baseline(records, &labelled_indices, &baseline)?;
-    let feature_summaries = FOUNDATION_CCS_PHYSICS_FEATURE_NAMES
+    let feature_summaries = CCS_PHYSICS_FEATURE_NAMES
         .iter()
         .zip(feature_stats)
         .map(|(&name, stats)| FoundationCcsPhysicsFeatureSummary {
@@ -511,8 +510,8 @@ pub fn evaluate_foundation_ccs_physics_baseline(
 }
 
 fn dot(
-    coefficients: &[f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT],
-    features: &[f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT],
+    coefficients: &[f64; CCS_PHYSICS_FEATURE_COUNT],
+    features: &[f64; CCS_PHYSICS_FEATURE_COUNT],
 ) -> f64 {
     coefficients
         .iter()
@@ -522,11 +521,11 @@ fn dot(
 }
 
 fn solve_linear_system(
-    mut matrix: [[f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT]; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT],
-    mut rhs: [f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT],
-) -> Result<[f64; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT]> {
-    for pivot in 0..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
-        let best = (pivot..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT)
+    mut matrix: [[f64; CCS_PHYSICS_FEATURE_COUNT]; CCS_PHYSICS_FEATURE_COUNT],
+    mut rhs: [f64; CCS_PHYSICS_FEATURE_COUNT],
+) -> Result<[f64; CCS_PHYSICS_FEATURE_COUNT]> {
+    for pivot in 0..CCS_PHYSICS_FEATURE_COUNT {
+        let best = (pivot..CCS_PHYSICS_FEATURE_COUNT)
             .max_by(|&left, &right| {
                 matrix[left][pivot]
                     .abs()
@@ -540,12 +539,12 @@ fn solve_linear_system(
         if !diagonal.is_finite() || diagonal.abs() < 1e-12 {
             bail!("CCS physics ridge system is numerically singular at column {pivot}");
         }
-        for col in pivot..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+        for col in pivot..CCS_PHYSICS_FEATURE_COUNT {
             matrix[pivot][col] /= diagonal;
         }
         rhs[pivot] /= diagonal;
 
-        for row in 0..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+        for row in 0..CCS_PHYSICS_FEATURE_COUNT {
             if row == pivot {
                 continue;
             }
@@ -553,7 +552,7 @@ fn solve_linear_system(
             if factor == 0.0 {
                 continue;
             }
-            for col in pivot..FOUNDATION_CCS_PHYSICS_FEATURE_COUNT {
+            for col in pivot..CCS_PHYSICS_FEATURE_COUNT {
                 matrix[row][col] -= factor * matrix[pivot][col];
             }
             rhs[row] -= factor * rhs[pivot];

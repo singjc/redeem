@@ -4,7 +4,7 @@ use redeem_foundation::model::{apply_ms2_output_activation, gradient_scaled_iden
 use redeem_foundation::{
     CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, PeptideFoundationEncoder,
     PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform, PrecursorContextBatch,
-    FOUNDATION_MS2_SOFTPLUS_BETA,
+    MS2_SOFTPLUS_BETA,
 };
 
 #[test]
@@ -90,7 +90,7 @@ fn ms2_softplus_is_positive_and_restores_negative_logit_gradient() {
         .to_vec1::<f32>()
         .unwrap();
 
-    let expected_zero = (2.0f64.ln() / FOUNDATION_MS2_SOFTPLUS_BETA) as f32;
+    let expected_zero = (2.0f64.ln() / MS2_SOFTPLUS_BETA) as f32;
     assert!(activated[0] > 0.01 && activated[0] < 0.02);
     assert!((activated[1] - expected_zero).abs() < 1e-6);
     assert!((activated[2] - 0.5).abs() < 0.02);

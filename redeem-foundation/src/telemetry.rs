@@ -29,10 +29,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Schema identifier written into every telemetry file.
-pub const FOUNDATION_TELEMETRY_SCHEMA: &str = "redeem.foundation.telemetry/v1";
+pub const TELEMETRY_SCHEMA: &str = "redeem.foundation.telemetry/v1";
 
 /// Forward MS2 channel labels, in head channel order (see `dataset::fragment_channel`).
-pub const FOUNDATION_MS2_CHANNEL_LABELS: [&str; 8] =
+pub const MS2_CHANNEL_LABELS: [&str; 8] =
     ["b+", "b++", "y+", "y++", "b-H2O", "y-H2O", "b-NH3", "y-NH3"];
 
 /// Sizes of the fixed telemetry samples. Every field has a default, so `telemetry: {}`
@@ -284,12 +284,12 @@ impl FoundationTelemetryWriter {
             Vec::new()
         });
         let file = TelemetryFile {
-            schema: FOUNDATION_TELEMETRY_SCHEMA,
+            schema: TELEMETRY_SCHEMA,
             epoch: context.epoch,
             global_update: context.global_update,
             learning_rate: context.learning_rate,
             rt_objective: format!("{:?}", model.config().rt_objective),
-            ms2_channels: &FOUNDATION_MS2_CHANNEL_LABELS,
+            ms2_channels: &MS2_CHANNEL_LABELS,
             weights,
             forward,
             forward_embeddings,

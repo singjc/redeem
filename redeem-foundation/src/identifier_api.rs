@@ -10,8 +10,8 @@ use super::featurize::{Modification, ModificationSite, Peptidoform};
 use super::identifier_core::{
     FoundationPracticalIdentifier, FoundationPracticalIdentifierBuildTimings,
     FoundationPracticalIdentifierCandidate, FoundationPracticalIdentifierHit,
-    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
+    PRACTICAL_IDENTIFIER_ARCHITECTURE, PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
+    PRACTICAL_IDENTIFIER_CANDIDATE_POOL, PRACTICAL_IDENTIFIER_SCORE,
 };
 use super::spectrum::FoundationSpectrum;
 use anyhow::{bail, Context, Result};
@@ -19,19 +19,18 @@ use redeem_core::mass::precursor_neutral_mass;
 use serde::{Deserialize, Serialize};
 
 /// Public serialization/API contract version.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION: u32 = 752;
+pub const PRACTICAL_IDENTIFIER_API_VERSION: u32 = 752;
 /// Stable schema identifier embedded in serialized catalogs, requests, and responses.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA: &str =
-    "redeem.foundation.practical_identifier.v0752";
+pub const PRACTICAL_IDENTIFIER_API_SCHEMA: &str = "redeem.foundation.practical_identifier.v0752";
 /// Default number of already-ranked hits returned to callers.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K: usize = 10;
+pub const PRACTICAL_IDENTIFIER_DEFAULT_TOP_K: usize = 10;
 
 fn default_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_API_SCHEMA.to_string()
 }
 
 fn default_top_k() -> usize {
-    FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K
+    PRACTICAL_IDENTIFIER_DEFAULT_TOP_K
 }
 
 /// Stable serialized modification-site representation.
@@ -199,10 +198,10 @@ impl FoundationPracticalIdentifierService {
 
     /// Build a production identifier service from one serialized-domain catalog.
     pub fn new(catalog: FoundationPracticalIdentifierCatalog) -> Result<Self> {
-        if catalog.schema != FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA {
+        if catalog.schema != PRACTICAL_IDENTIFIER_API_SCHEMA {
             bail!(
                 "v0.75.2 catalog schema mismatch: expected {}, observed {}",
-                FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
+                PRACTICAL_IDENTIFIER_API_SCHEMA,
                 catalog.schema
             );
         }
@@ -270,10 +269,10 @@ impl FoundationPracticalIdentifierService {
         Ok(FoundationPracticalIdentifierResponse {
             schema: default_schema(),
             query_id: request.query_id.clone(),
-            architecture: FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE.to_string(),
-            score: FOUNDATION_PRACTICAL_IDENTIFIER_SCORE.to_string(),
-            candidate_policy: FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY.to_string(),
-            candidate_pool: FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+            architecture: PRACTICAL_IDENTIFIER_ARCHITECTURE.to_string(),
+            score: PRACTICAL_IDENTIFIER_SCORE.to_string(),
+            candidate_policy: PRACTICAL_IDENTIFIER_CANDIDATE_POLICY.to_string(),
+            candidate_pool: PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
             catalog_fingerprint: self.catalog_fingerprint.clone(),
             catalog_size: self.catalog_size,
             candidates_scored,
@@ -358,10 +357,10 @@ fn catalog_candidate_into(
 }
 
 fn validate_request(request: &FoundationPracticalIdentifierRequest) -> Result<()> {
-    if request.schema != FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA {
+    if request.schema != PRACTICAL_IDENTIFIER_API_SCHEMA {
         bail!(
             "v0.75.2 request schema mismatch: expected {}, observed {}",
-            FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
+            PRACTICAL_IDENTIFIER_API_SCHEMA,
             request.schema
         );
     }
@@ -374,10 +373,10 @@ fn validate_request(request: &FoundationPracticalIdentifierRequest) -> Result<()
     if !(request.observed_precursor_mz.is_finite() && request.observed_precursor_mz > 0.0) {
         bail!("v0.75.2 observed precursor m/z must be positive and finite");
     }
-    if !(1..=FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL).contains(&request.top_k) {
+    if !(1..=PRACTICAL_IDENTIFIER_CANDIDATE_POOL).contains(&request.top_k) {
         bail!(
             "v0.75.2 top_k must be in 1..={} and only truncates ranked output",
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
     }
     if !request.peaks.iter().any(|peak| {
@@ -397,10 +396,7 @@ fn fingerprint_catalog(candidates: &[FoundationPracticalIdentifierCatalogCandida
         }
     }
 
-    feed(
-        &mut hash,
-        FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.as_bytes(),
-    );
+    feed(&mut hash, PRACTICAL_IDENTIFIER_API_SCHEMA.as_bytes());
     for candidate in candidates {
         feed(&mut hash, &[0xff]);
         feed(&mut hash, candidate.key.as_bytes());
@@ -564,7 +560,7 @@ mod tests {
         let response_yaml = service.identify_yaml_str(&request_yaml).unwrap();
         let response: FoundationPracticalIdentifierResponse =
             serde_yaml::from_str(&response_yaml).unwrap();
-        assert_eq!(response.schema, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA);
+        assert_eq!(response.schema, PRACTICAL_IDENTIFIER_API_SCHEMA);
         assert_eq!(response.query_id, request.query_id);
         assert!(!response.hits.is_empty());
     }

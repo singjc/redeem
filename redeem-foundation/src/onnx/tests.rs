@@ -828,7 +828,7 @@ mod tests {
     fn pair_interaction_graph_contract_uses_zero_checkpoint_tensors() {
         let metadata = metadata();
         let model_dim = metadata.model.peptide.model_dim;
-        let pair_ff_dim = FOUNDATION_PAIR_FF_DIM;
+        let pair_ff_dim = PAIR_FF_DIM;
         let residue_ff_dim = metadata.model.peptide.transformer_ff_dim;
         let mut tensors = HashMap::new();
         let specs = [
@@ -927,9 +927,9 @@ mod tests {
     #[test]
     fn pair_interaction_chain_contract_composes_masks_and_checkpoint_names() {
         let mut metadata = metadata();
-        metadata.model.peptide.transformer_layers = FOUNDATION_EXPORT_INTERACTION_LAYERS;
+        metadata.model.peptide.transformer_layers = EXPORT_INTERACTION_LAYERS;
         let model_dim = metadata.model.peptide.model_dim;
-        let pair_ff_dim = FOUNDATION_PAIR_FF_DIM;
+        let pair_ff_dim = PAIR_FF_DIM;
         let residue_ff_dim = metadata.model.peptide.transformer_ff_dim;
         let atom_features = metadata.model.peptide.atom_feature_dim;
         let mut tensors = HashMap::new();

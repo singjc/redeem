@@ -3,7 +3,7 @@ use redeem_foundation::{
     FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierCatalog,
     FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
     FoundationPracticalIdentifierSearchSpace, FoundationPracticalIdentifierService,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+    PRACTICAL_IDENTIFIER_API_SCHEMA, PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,7 +192,7 @@ fn finish_request<W: Write>(
     request: PendingRequest,
 ) -> Result<(usize, usize)> {
     let response = service.identify(&FoundationPracticalIdentifierRequest {
-        schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
+        schema: PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
         query_id: request.query_id,
         observed_precursor_mz: request.observed_precursor_mz,
         observed_charge: request.observed_charge,
@@ -403,7 +403,7 @@ fn run_identify_stream(
             counts.candidates_scored,
             counts.returned_hits,
             elapsed,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
         ),
     )?;
     println!("v0770_version={STREAM_VERSION}");
@@ -415,7 +415,7 @@ fn run_identify_stream(
     println!("total_candidates_scored={}", counts.candidates_scored);
     println!("total_returned_hits={}", counts.returned_hits);
     println!("elapsed_seconds={elapsed:.6}");
-    println!("candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
+    println!("candidate_pool={PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
     println!("target_forcing=NO");
     println!("protected_data_required=NO");
     println!("output_hits={}", output_hits.display());
@@ -450,7 +450,7 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[1] == "--self-test" {
         self_test()?;
         println!("v0770_practical_identifier_stream_self_test=PASS");
-        println!("v0770_candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
+        println!("v0770_candidate_pool={PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
         println!("v0770_protected_data_required=NO");
         return Ok(());
     }

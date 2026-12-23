@@ -11,8 +11,7 @@
 
 use super::featurize::Peptidoform;
 use super::fragment_likelihood::{
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_PPM,
+    FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FRAGMENT_LIKELIHOOD_MAX_PEAKS, FRAGMENT_LIKELIHOOD_PPM,
 };
 use super::fragment_relation::foundation_fragment_cleavage_geometry;
 use super::spectrum::FoundationSpectrum;
@@ -23,18 +22,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 /// Integration version for the practical identifier API.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_VERSION: u32 = 751;
+pub const PRACTICAL_IDENTIFIER_VERSION: u32 = 751;
 /// Frozen architecture selected and protected-confirmed by v0.75.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE: &str =
+pub const PRACTICAL_IDENTIFIER_ARCHITECTURE: &str =
     "observed_charge_neutral_mass256_plus_deterministic_open_ptm_fragment_geometry";
 /// Frozen deterministic score selected and protected-confirmed by v0.75.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_SCORE: &str =
+pub const PRACTICAL_IDENTIFIER_SCORE: &str =
     "open_ptm_core_b1_b2_y1_y2_uniform_sqrt_intensity_cosine_20ppm_abs0p02Da";
 /// Frozen candidate-generation policy. This value is not a tunable parameter.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY: &str =
+pub const PRACTICAL_IDENTIFIER_CANDIDATE_POLICY: &str =
     "observed_charge_compatible_nearest_neutral_mass256_no_target_forcing";
 /// Number of same-charge neutral-mass-nearest candidates scored per query when available.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL: usize = 256;
+pub const PRACTICAL_IDENTIFIER_CANDIDATE_POOL: usize = 256;
 
 /// One peptidoform/charge candidate supplied to the practical identifier.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,7 +226,7 @@ impl FoundationPracticalIdentifier {
         let pool = nearest_mass_pool(
             charge_mass_sorted,
             observed_neutral_mass,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
         );
         if pool.is_empty() {
             bail!("v0.75.1 same-charge candidate pool is empty");
@@ -327,7 +326,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
             .total_cmp(&left.intensity)
             .then_with(|| left.mz.total_cmp(&right.mz))
     });
-    peaks.truncate(FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS);
+    peaks.truncate(FRAGMENT_LIKELIHOOD_MAX_PEAKS);
     let max_intensity = peaks
         .iter()
         .map(|peak| f64::from(peak.intensity))
@@ -350,9 +349,9 @@ fn best_peak_support_fast(theoretical_mz: f64, peaks: &[(f64, f64)]) -> f64 {
     if !(theoretical_mz > 0.0 && theoretical_mz.is_finite()) {
         return 0.0;
     }
-    let sigma = (theoretical_mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
-        .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
-    let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
+    let sigma = (theoretical_mz * FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+        .max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+    let cutoff = (3.0 * sigma).max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
     let low = theoretical_mz - cutoff;
     let high = theoretical_mz + cutoff;
     let start = peaks.partition_point(|row| row.0 < low);
@@ -437,9 +436,9 @@ mod tests {
         let mut dot = 0.0f64;
         let mut obs_norm = 0.0f64;
         for &mz in theoretical_mz {
-            let sigma = (mz * FOUNDATION_FRAGMENT_LIKELIHOOD_PPM * 1e-6)
-                .max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
-            let cutoff = (3.0 * sigma).max(FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
+            let sigma = (mz * FRAGMENT_LIKELIHOOD_PPM * 1e-6)
+                .max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA / 3.0);
+            let cutoff = (3.0 * sigma).max(FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA);
             let low = mz - cutoff;
             let high = mz + cutoff;
             let start = peaks.partition_point(|row| row.0 < low);
@@ -464,14 +463,14 @@ mod tests {
 
     #[test]
     fn frozen_constants_match_contract() {
-        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_VERSION, 751);
-        assert_eq!(FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, 256);
+        assert_eq!(PRACTICAL_IDENTIFIER_VERSION, 751);
+        assert_eq!(PRACTICAL_IDENTIFIER_CANDIDATE_POOL, 256);
         assert_eq!(
-            FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE,
+            PRACTICAL_IDENTIFIER_ARCHITECTURE,
             "observed_charge_neutral_mass256_plus_deterministic_open_ptm_fragment_geometry"
         );
         assert_eq!(
-            FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
+            PRACTICAL_IDENTIFIER_SCORE,
             "open_ptm_core_b1_b2_y1_y2_uniform_sqrt_intensity_cosine_20ppm_abs0p02Da"
         );
     }

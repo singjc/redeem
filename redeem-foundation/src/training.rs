@@ -16,7 +16,7 @@ use super::ccs_alignment::fit_ccs_source_alignment;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
-use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
+use super::diffusion::OPEN_PTM_MASS_SCALE_DA;
 use super::epoch_sampling::{EpochSamplingConfig, FoundationEpochSampler};
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
@@ -2411,7 +2411,7 @@ impl EvaluationAccumulator {
                 self.inverse_ptm_scaled_squared_error_sum,
                 self.inverse_ptm_site_count,
             )
-            .map(|mse| mse.sqrt() * FOUNDATION_OPEN_PTM_MASS_SCALE_DA),
+            .map(|mse| mse.sqrt() * OPEN_PTM_MASS_SCALE_DA),
             retrieval_queries: self.retrieval_queries,
             retrieval_top1_accuracy: ratio(
                 self.retrieval_top1_count as f64,
