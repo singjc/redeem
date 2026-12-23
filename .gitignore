@@ -42,3 +42,6 @@ scripts/*
 tools/*
 scratch/*
 examples/*
+# redeem-scoring Percolator/andes reference data and goldens
+!redeem-scoring/tests/data/
+!redeem-scoring/tests/data/**
