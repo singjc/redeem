@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
     use crate::onnx::*;
-    use crate::{FoundationCheckpointMetadata, FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use crate::{FoundationCheckpointMetadata, FoundationExportManifest, FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use candle_core::{DType, Device, Tensor};
     use redeem_onnx::{Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
+    use redeem_onnx::graph::*;
     use crate::onnx::context::v3_pair_encoder_decomposition;
     use std::collections::HashMap;
 
