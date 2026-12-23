@@ -116,6 +116,160 @@ unsafe impl Send for MS2BertModel {}
 unsafe impl Sync for MS2BertModel {}
 
 // Code Model Implementation
+impl MS2BertModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
+        let (_batch_size, seq_len, _) = xs.shape().dims3()?;
+
+        // Separate the input tensor into the different parts
+
+        // Calculate starting indices
+        let start_mod_x = 1;
+        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
+        let start_nce = start_charge + 1;
+        let start_instrument = start_nce + 1;
+
+        // Extract tensors using indexing
+        let aa_indices_out = xs.i((.., .., 0))?;
+        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
+        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?;
+        let nce_out = xs.i((.., 0..1, start_nce..start_nce + 1))?;
+        let instrument_out = xs.i((.., 0..1, start_instrument..start_instrument + 1))?;
+
+        // Adjust shapes after extraction if necessary
+        // let aa_indices_out = aa_indices_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
+        let charge_out = charge_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
+        let nce_out = nce_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
+        let instrument_out = instrument_out.squeeze(2)?.squeeze(1)?; // Squeeze to remove dimensions of size 1 if needed
+
+        log::trace!(
+            "[MS2BertModel::forward] aa_indices_out shape: {:?}, device: {:?}",
+            aa_indices_out.shape(),
+            aa_indices_out.device()
+        );
+        log::trace!(
+            "[MS2BertModel::forward] mod_x_out shape: {:?}, device: {:?}",
+            mod_x_out.shape(),
+            mod_x_out.device()
+        );
+
+        log::trace!(
+            "[MS2BertModel::forward] charge_out shape: {:?}, device: {:?}",
+            charge_out.shape(),
+            charge_out.device()
+        );
+        log::trace!(
+            "[MS2BertModel::forward] nce_out shape: {:?}, device: {:?}",
+            nce_out.shape(),
+            nce_out.device()
+        );
+        log::trace!(
+            "[MS2BertModel::forward] instrument_out shape: {:?}, device: {:?}",
+            instrument_out.shape(),
+            instrument_out.device()
+        );
+
+        // Forward pass through input_nn with dropout
+        let in_x = self.dropout.forward(
+            &self.input_nn.forward(&aa_indices_out, &mod_x_out)?,
+            train,
+        )?;
+
+        log::trace!(
+            "[MS2BertModel::forward] in_x shape (post dropout-input_nn): {:?}, device: {:?}",
+            in_x.shape(),
+            in_x.device()
+        );
+
+        // Prepare metadata for meta_nn
+        let meta_x = self
+            .meta_nn
+            .forward(&charge_out, &nce_out, &instrument_out)?
+            .unsqueeze(1)?
+            .repeat(vec![1, seq_len, 1])?;
+        log::trace!(
+            "[MS2BertModel::forward] meta_x (post meta_nn) shape: {:?}, device: {:?}",
+            meta_x.shape(),
+            meta_x.device()
+        );
+
+        // Concatenate in_x and meta_x along dimension 2
+        let combined_input = Tensor::cat(&[in_x.clone(), meta_x], 2)?;
+        log::trace!(
+            "[MS2BertModel::forward] combined_input shape: {:?}, device: {:?}",
+            combined_input.shape(),
+            combined_input.device()
+        );
+
+        // Forward pass through hidden_nn
+        let hidden_x = self.hidden_nn.forward(&combined_input.clone(), None)?;
+        log::trace!(
+            "[MS2BertModel::forward] hidden_x shape: {:?}, device: {:?}",
+            hidden_x.shape(),
+            hidden_x.device()
+        );
+
+        // // Handle attentions if needed (similar to PyTorch)
+        // if self.output_attentions {
+        //     self.attentions = hidden_x[1];
+        // } else {
+        //     self.attentions = None;
+        // }
+
+        // Apply dropout and combine with input
+        let x_tmp = (hidden_x + combined_input * 0.2)?;
+        let hidden_output = self.dropout.forward(&x_tmp, train)?;
+        log::trace!(
+            "[MS2BertModel::forward] hidden_output shape: {:?}, device: {:?}",
+            hidden_output.shape(),
+            hidden_output.device()
+        );
+
+        // Forward pass through output_nn
+        let mut out_x = self.output_nn.forward(&hidden_output)?;
+        log::trace!(
+            "[MS2BertModel::forward] out_x shape: {:?}, device: {:?}",
+            out_x.shape(),
+            out_x.device()
+        );
+
+        // Handle modloss if applicable (similar logic as PyTorch)
+        if self.num_modloss_types > 0 {
+            if self.mask_modloss {
+                // Create a tensor of zeros with the appropriate shape
+                let zeros_shape = (
+                    out_x.shape().dims()[0],
+                    out_x.shape().dims()[1],
+                    self.num_modloss_types,
+                );
+                let zeros_tensor = Tensor::zeros(zeros_shape, DType::F32, &self.device)?; // Adjust device as necessary
+
+                // Concatenate along the last dimension
+                out_x = Tensor::cat(&[out_x, zeros_tensor], 2)?;
+            } else {
+                // // Forward pass through the first modloss neural network
+                // let modloss_output = self.modloss_nn[0].forward(in_x)?;
+
+                // // // If output attentions is enabled, save them
+                // // if self.output_attentions {
+                // //     self.modloss_attentions = Some(modloss_output.clone()); // Assuming you want to store a clone
+                // // }
+
+                // // Add hidden_x to the first output
+                // let modloss_combined = &modloss_output + hidden_x;
+
+                // // Forward pass through the last modloss neural network
+                // let modloss_final = self.modloss_nn.last().unwrap().forward(&modloss_combined)?;
+
+                // // Concatenate the outputs along the last dimension
+                // out_x = Tensor::cat(&[out_x, modloss_final], 2)?;
+                todo!();
+            }
+        }
+
+        out_x.i((.., 3.., ..))
+    }
+}
+
 impl ModelInterface for MS2BertModel {
     fn property_type(&self) -> PropertyType {
         PropertyType::MS2
@@ -171,155 +325,7 @@ impl ModelInterface for MS2BertModel {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let (_batch_size, seq_len, _) = xs.shape().dims3()?;
-
-        // Separate the input tensor into the different parts
-
-        // Calculate starting indices
-        let start_mod_x = 1;
-        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
-        let start_nce = start_charge + 1;
-        let start_instrument = start_nce + 1;
-
-        // Extract tensors using indexing
-        let aa_indices_out = xs.i((.., .., 0))?;
-        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
-        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?;
-        let nce_out = xs.i((.., 0..1, start_nce..start_nce + 1))?;
-        let instrument_out = xs.i((.., 0..1, start_instrument..start_instrument + 1))?;
-
-        // Adjust shapes after extraction if necessary
-        // let aa_indices_out = aa_indices_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
-        let charge_out = charge_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
-        let nce_out = nce_out.squeeze(2)?; // Squeeze to remove dimensions of size 1 if needed
-        let instrument_out = instrument_out.squeeze(2)?.squeeze(1)?; // Squeeze to remove dimensions of size 1 if needed
-
-        log::trace!(
-            "[MS2BertModel::forward] aa_indices_out shape: {:?}, device: {:?}",
-            aa_indices_out.shape(),
-            aa_indices_out.device()
-        );
-        log::trace!(
-            "[MS2BertModel::forward] mod_x_out shape: {:?}, device: {:?}",
-            mod_x_out.shape(),
-            mod_x_out.device()
-        );
-
-        log::trace!(
-            "[MS2BertModel::forward] charge_out shape: {:?}, device: {:?}",
-            charge_out.shape(),
-            charge_out.device()
-        );
-        log::trace!(
-            "[MS2BertModel::forward] nce_out shape: {:?}, device: {:?}",
-            nce_out.shape(),
-            nce_out.device()
-        );
-        log::trace!(
-            "[MS2BertModel::forward] instrument_out shape: {:?}, device: {:?}",
-            instrument_out.shape(),
-            instrument_out.device()
-        );
-
-        // Forward pass through input_nn with dropout
-        let in_x = self.dropout.forward(
-            &self.input_nn.forward(&aa_indices_out, &mod_x_out)?,
-            self.is_training,
-        )?;
-
-        log::trace!(
-            "[MS2BertModel::forward] in_x shape (post dropout-input_nn): {:?}, device: {:?}",
-            in_x.shape(),
-            in_x.device()
-        );
-
-        // Prepare metadata for meta_nn
-        let meta_x = self
-            .meta_nn
-            .forward(&charge_out, &nce_out, &instrument_out)?
-            .unsqueeze(1)?
-            .repeat(vec![1, seq_len, 1])?;
-        log::trace!(
-            "[MS2BertModel::forward] meta_x (post meta_nn) shape: {:?}, device: {:?}",
-            meta_x.shape(),
-            meta_x.device()
-        );
-
-        // Concatenate in_x and meta_x along dimension 2
-        let combined_input = Tensor::cat(&[in_x.clone(), meta_x], 2)?;
-        log::trace!(
-            "[MS2BertModel::forward] combined_input shape: {:?}, device: {:?}",
-            combined_input.shape(),
-            combined_input.device()
-        );
-
-        // Forward pass through hidden_nn
-        let hidden_x = self.hidden_nn.forward(&combined_input.clone(), None)?;
-        log::trace!(
-            "[MS2BertModel::forward] hidden_x shape: {:?}, device: {:?}",
-            hidden_x.shape(),
-            hidden_x.device()
-        );
-
-        // // Handle attentions if needed (similar to PyTorch)
-        // if self.output_attentions {
-        //     self.attentions = hidden_x[1];
-        // } else {
-        //     self.attentions = None;
-        // }
-
-        // Apply dropout and combine with input
-        let x_tmp = (hidden_x + combined_input * 0.2)?;
-        let hidden_output = self.dropout.forward(&x_tmp, self.is_training)?;
-        log::trace!(
-            "[MS2BertModel::forward] hidden_output shape: {:?}, device: {:?}",
-            hidden_output.shape(),
-            hidden_output.device()
-        );
-
-        // Forward pass through output_nn
-        let mut out_x = self.output_nn.forward(&hidden_output)?;
-        log::trace!(
-            "[MS2BertModel::forward] out_x shape: {:?}, device: {:?}",
-            out_x.shape(),
-            out_x.device()
-        );
-
-        // Handle modloss if applicable (similar logic as PyTorch)
-        if self.num_modloss_types > 0 {
-            if self.mask_modloss {
-                // Create a tensor of zeros with the appropriate shape
-                let zeros_shape = (
-                    out_x.shape().dims()[0],
-                    out_x.shape().dims()[1],
-                    self.num_modloss_types,
-                );
-                let zeros_tensor = Tensor::zeros(zeros_shape, DType::F32, &self.device)?; // Adjust device as necessary
-
-                // Concatenate along the last dimension
-                out_x = Tensor::cat(&[out_x, zeros_tensor], 2)?;
-            } else {
-                // // Forward pass through the first modloss neural network
-                // let modloss_output = self.modloss_nn[0].forward(in_x)?;
-
-                // // // If output attentions is enabled, save them
-                // // if self.output_attentions {
-                // //     self.modloss_attentions = Some(modloss_output.clone()); // Assuming you want to store a clone
-                // // }
-
-                // // Add hidden_x to the first output
-                // let modloss_combined = &modloss_output + hidden_x;
-
-                // // Forward pass through the last modloss neural network
-                // let modloss_final = self.modloss_nn.last().unwrap().forward(&modloss_combined)?;
-
-                // // Concatenate the outputs along the last dimension
-                // out_x = Tensor::cat(&[out_x, modloss_final], 2)?;
-                todo!();
-            }
-        }
-
-        out_x.i((.., 3.., ..))
+        self.forward_t(xs, self.is_training)
     }
 
     /// Set model to evaluation mode for inference
@@ -550,8 +556,8 @@ mod tests {
 }
 
 impl crate::models::architecture::Architecture for MS2BertModel {
-    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
-        <Self as ModelInterface>::forward(self, input)
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        MS2BertModel::forward_t(self, input, train)
     }
 
     fn varmap(&self) -> &VarMap {
