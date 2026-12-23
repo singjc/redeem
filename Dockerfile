@@ -65,6 +65,7 @@ COPY redeem-dquartic ./redeem-dquartic
 COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
 COPY redeem-io ./redeem-io
 COPY redeem-nn ./redeem-nn
+COPY redeem-onnx ./redeem-onnx
 COPY redeem-peptdeep ./redeem-peptdeep
 COPY redeem-properties ./redeem-properties
 COPY redeem-properties-py ./redeem-properties-py

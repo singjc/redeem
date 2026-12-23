@@ -2,6 +2,9 @@
 name = "redeem-io"
 version = "0.1.0"
 edition = "2021"
+description = "Shared PIN, library TSV and transition-table IO for ReDeeM"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
 
 [dependencies]
 anyhow.workspace = true
