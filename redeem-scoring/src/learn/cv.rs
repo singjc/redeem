@@ -55,7 +55,14 @@ mod tests {
     #[test]
     fn fits_come_back_by_fold_with_members_in_order() {
         let fits = cross_fit_with(3, 2, |f, m| (f, m));
-        assert_eq!(fits, vec![vec![(0, 0), (0, 1)], vec![(1, 0), (1, 1)], vec![(2, 0), (2, 1)]]);
+        assert_eq!(
+            fits,
+            vec![
+                vec![(0, 0), (0, 1)],
+                vec![(1, 0), (1, 1)],
+                vec![(2, 0), (2, 1)]
+            ]
+        );
     }
 
     #[test]
@@ -66,12 +73,18 @@ mod tests {
             mix: HashMix::Splitmix,
         };
         let mut seen = vec![None; 100];
-        score_held_with(&folds, 100, |i| i as u64, |f| f != 1, |f, at| {
-            for &i in at {
-                assert!(seen[i].is_none());
-                seen[i] = Some(f);
-            }
-        });
+        score_held_with(
+            &folds,
+            100,
+            |i| i as u64,
+            |f| f != 1,
+            |f, at| {
+                for &i in at {
+                    assert!(seen[i].is_none());
+                    seen[i] = Some(f);
+                }
+            },
+        );
         for (i, s) in seen.iter().enumerate() {
             let f = folds.fold_of(i as u64);
             assert_eq!(*s, (f != 1).then_some(f));

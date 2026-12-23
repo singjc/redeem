@@ -67,13 +67,7 @@ pub struct StratumWalk<'g, const F: usize> {
 impl<'g, const F: usize> StratumWalk<'g, F> {
     /// A walk over a stratum with `local[f]` rows of family `f`, the families' `roles`, the
     /// fold's decoy ratio `k`, its global steps and the shrinkage `kappa`.
-    pub fn new(
-        k: f64,
-        roles: [Role; F],
-        local: [usize; F],
-        global: &'g Steps,
-        kappa: f64,
-    ) -> Self {
+    pub fn new(k: f64, roles: [Role; F], local: [usize; F], global: &'g Steps, kappa: f64) -> Self {
         Self {
             roles,
             k,

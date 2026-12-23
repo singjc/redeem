@@ -218,11 +218,30 @@ mod tests {
 
     #[test]
     fn hashed_maps_of_other_parameters_have_other_ids() {
-        let a = HashedFolds { k: 3, seed: 7, mix: HashMix::Splitmix };
-        assert_eq!(a.id(), HashedFolds { k: 3, seed: 7, mix: HashMix::Splitmix }.id());
+        let a = HashedFolds {
+            k: 3,
+            seed: 7,
+            mix: HashMix::Splitmix,
+        };
+        assert_eq!(
+            a.id(),
+            HashedFolds {
+                k: 3,
+                seed: 7,
+                mix: HashMix::Splitmix
+            }
+            .id()
+        );
         assert_ne!(a.id(), HashedFolds { seed: 8, ..a }.id());
         assert_ne!(a.id(), HashedFolds { k: 4, ..a }.id());
-        assert_ne!(a.id(), HashedFolds { mix: HashMix::GoldenMul, ..a }.id());
+        assert_ne!(
+            a.id(),
+            HashedFolds {
+                mix: HashMix::GoldenMul,
+                ..a
+            }
+            .id()
+        );
         assert_eq!(FoldMap::Hashed(a).id(), a.id());
     }
 
@@ -238,7 +257,10 @@ mod tests {
         for &f in &fold {
             seen[usize::from(f)] = true;
         }
-        assert!(seen.iter().all(|&s| s), "every one of the {MAX_FOLDS} folds is used");
+        assert!(
+            seen.iter().all(|&s| s),
+            "every one of the {MAX_FOLDS} folds is used"
+        );
         assert_eq!(place(&order, |o| o.0, |o| o.1, 0, 7), vec![0u8; 2000]);
     }
 }

@@ -57,9 +57,14 @@ fn folds_reproduce_percolator_training_sets() {
         let fold = folds_by_spectrum(&pin.meta, 3, seed);
         let got: Vec<(usize, usize, usize)> = (0..3u8)
             .map(|f| {
-                let train: Vec<redeem_scoring::RowId> =
-                (0..pin.meta.len() as redeem_scoring::RowId).filter(|&i| fold[i as usize] != f).collect();
-                let decoy: Vec<bool> = train.iter().map(|&i| pin.meta[i as usize].label < 0).collect();
+                let train: Vec<redeem_scoring::RowId> = (0..pin.meta.len()
+                    as redeem_scoring::RowId)
+                    .filter(|&i| fold[i as usize] != f)
+                    .collect();
+                let decoy: Vec<bool> = train
+                    .iter()
+                    .map(|&i| pin.meta[i as usize].label < 0)
+                    .collect();
                 let w = init_direction(&pin, &norm, &train, 0.01, false).unwrap();
                 let feature = w.iter().position(|&v| v != 0.0).unwrap() + 1;
                 let s = score(&pin.rows, &train, &w, Some(&norm));
@@ -108,9 +113,13 @@ fn colliding_scan_hashes_split_as_percolator_at_any_thread_count() {
     let fold = folds_by_spectrum(&pin.meta, 3, 42);
     let got: Vec<Split> = (0..3u8)
         .map(|f| {
-            let train: Vec<redeem_scoring::RowId> =
-                (0..pin.meta.len() as redeem_scoring::RowId).filter(|&i| fold[i as usize] != f).collect();
-            let decoy: Vec<bool> = train.iter().map(|&i| pin.meta[i as usize].label < 0).collect();
+            let train: Vec<redeem_scoring::RowId> = (0..pin.meta.len() as redeem_scoring::RowId)
+                .filter(|&i| fold[i as usize] != f)
+                .collect();
+            let decoy: Vec<bool> = train
+                .iter()
+                .map(|&i| pin.meta[i as usize].label < 0)
+                .collect();
             let w = init_direction(&pin, &norm, &train, 0.01, false).unwrap();
             let feature = w.iter().position(|&v| v != 0.0).unwrap() + 1;
             let s = score(&pin.rows, &train, &w, Some(&norm));
@@ -192,8 +201,18 @@ fn spectra_with_the_same_best_peptide_share_a_fold() {
     for s in 0..600u64 {
         let best = format!("K.PEPTWDE{}K.R", letters(s / 6));
         meta.push(row((s % 2) as u32, s, 1, &best));
-        meta.push(row((s % 2) as u32, s, -1, &format!("K.DCQY{}K.R", letters(s))));
-        meta.push(row((s % 2) as u32, s, 1, &format!("K.QTHER{}K.R", letters(s % 7))));
+        meta.push(row(
+            (s % 2) as u32,
+            s,
+            -1,
+            &format!("K.DCQY{}K.R", letters(s)),
+        ));
+        meta.push(row(
+            (s % 2) as u32,
+            s,
+            1,
+            &format!("K.QTHER{}K.R", letters(s % 7)),
+        ));
     }
     for seed in [1u64, 42, 7] {
         let fold = redeem_scoring::folds_by_precursor(&meta, 3, seed);
@@ -204,14 +223,18 @@ fn spectra_with_the_same_best_peptide_share_a_fold() {
             let first = 3 * (s / 6 * 6);
             assert_eq!(fold[first], f, "spectra of one best peptide split");
         }
-        let sizes: Vec<usize> = (0..3u8).map(|f| fold.iter().filter(|&&x| x == f).count()).collect();
+        let sizes: Vec<usize> = (0..3u8)
+            .map(|f| fold.iter().filter(|&&x| x == f).count())
+            .collect();
         assert!(sizes.iter().all(|&c| c > 400), "unbalanced folds {sizes:?}");
     }
 }
 
 #[test]
 fn precursor_folds_fill_every_fold_with_few_units() {
-    let meta: Vec<_> = (0..3u64).map(|s| row(0, s, 1, &format!("PEPTWDE{}", letters(s)))).collect();
+    let meta: Vec<_> = (0..3u64)
+        .map(|s| row(0, s, 1, &format!("PEPTWDE{}", letters(s))))
+        .collect();
     for seed in [1u64, 2, 3, 42] {
         let fold = redeem_scoring::folds_by_precursor(&meta, 3, seed);
         let mut seen = [false; 3];
@@ -227,9 +250,13 @@ fn precursor_folds_fill_every_fold_with_few_units() {
 
 #[test]
 fn one_dominant_sequence_falls_back_to_spectrum_folds() {
-    let meta: Vec<_> = (0..600u64).map(|s| row(0, s, if s % 2 == 0 { 1 } else { -1 }, "K.PEPTWDE.R")).collect();
+    let meta: Vec<_> = (0..600u64)
+        .map(|s| row(0, s, if s % 2 == 0 { 1 } else { -1 }, "K.PEPTWDE.R"))
+        .collect();
     let fold = redeem_scoring::folds_by_precursor(&meta, 3, 42);
     assert_eq!(fold, redeem_scoring::folds_by_spectrum(&meta, 3, 42));
-    let sizes: Vec<usize> = (0..3u8).map(|f| fold.iter().filter(|&&x| x == f).count()).collect();
+    let sizes: Vec<usize> = (0..3u8)
+        .map(|f| fold.iter().filter(|&&x| x == f).count())
+        .collect();
     assert!(sizes.iter().all(|&c| c > 150), "{sizes:?}");
 }

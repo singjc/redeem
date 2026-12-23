@@ -1,12 +1,12 @@
-use crate::RowId;
 use crate::learn::codec::RowCodec;
 use crate::learn::matrix::{decode_rows, read_rows, RowData, LANES};
+use crate::RowId;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::fs::File;
 
-pub use crate::learn::matrix::Rows;
 pub(crate) use crate::learn::matrix::stride_for;
+pub use crate::learn::matrix::Rows;
 
 const CHUNK: usize = 4096;
 
@@ -1019,16 +1019,12 @@ mod tests {
         let all: Vec<RowId> = (0..n as RowId).collect();
         let ram = Rows::gather(&store, &norm, &all);
         let codec = Arc::new(RowCodec::scan(&store, &norm, ram.stride));
-        let spilled = Rows::gather_within(
-            &store,
-            &norm,
-            &all,
-            &Budget::new(0, dir.path()),
-            &codec,
-        )
-        .unwrap();
+        let spilled =
+            Rows::gather_within(&store, &norm, &all, &Budget::new(0, dir.path()), &codec).unwrap();
         assert!(spilled.is_spilled());
-        let rows: Vec<RowId> = (0..n as RowId).filter(|r| r % 3 != 1 || r % 41 == 0).collect();
+        let rows: Vec<RowId> = (0..n as RowId)
+            .filter(|r| r % 3 != 1 || r % 41 == 0)
+            .collect();
         let pos: Vec<bool> = rows.iter().map(|r| r % 5 == 0).collect();
         let subset: Vec<usize> = (0..rows.len())
             .filter(|k| ((k / 2500) % 2 == 0 && k % 97 < 60) || k % 1777 == 0)

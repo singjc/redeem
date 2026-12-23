@@ -439,7 +439,10 @@ fn a_large_study_gives_the_same_bytes_in_memory_coded_and_on_disk() {
     spill_study(
         500_000,
         true,
-        Some((("SPILL_CV_DIGEST", SPILL_CV_DIGEST), ("SPILL_FILES", SPILL_FILES))),
+        Some((
+            ("SPILL_CV_DIGEST", SPILL_CV_DIGEST),
+            ("SPILL_FILES", SPILL_FILES),
+        )),
     );
 }
 

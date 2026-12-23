@@ -103,7 +103,9 @@ fn rows_of(res: &CvResult, f: usize, train_rows: bool) -> Vec<redeem_scoring::Ro
 }
 
 fn decoys(pin: &Pin, rows: &[redeem_scoring::RowId]) -> Vec<bool> {
-    rows.iter().map(|&i| pin.meta[i as usize].label < 0).collect()
+    rows.iter()
+        .map(|&i| pin.meta[i as usize].label < 0)
+        .collect()
 }
 
 fn bits(v: &[f64]) -> Vec<u64> {
@@ -134,7 +136,10 @@ fn cv_deterministic_across_threads() {
         assert!(res.fits.windows(2).all(|p| p[0].round <= p[1].round));
     }
     let order = |res: &CvResult| -> Vec<(usize, usize, usize)> {
-        res.fits.iter().map(|r| (r.round, r.fold, r.member)).collect()
+        res.fits
+            .iter()
+            .map(|r| (r.round, r.fold, r.member))
+            .collect()
     };
     assert_eq!(order(&a), order(&b));
 }

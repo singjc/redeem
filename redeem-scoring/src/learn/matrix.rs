@@ -313,7 +313,10 @@ pub fn read_rows(file: &File, codec: &RowCodec, ids: &[usize], mut f: impl FnMut
         let lo = ids[a];
         let mut b = a + 1;
         while b < ids.len() {
-            assert!(ids[b] >= ids[b - 1], "learn::matrix::read_rows: ids must not decrease");
+            assert!(
+                ids[b] >= ids[b - 1],
+                "learn::matrix::read_rows: ids must not decrease"
+            );
             if ids[b] - ids[b - 1] > gap_rows || ids[b] - lo >= span_rows {
                 break;
             }
@@ -359,14 +362,8 @@ mod tests {
         let all: Vec<RowId> = (0..6).collect();
         let ram = Rows::gather(&store, &norm, &all);
         let codec = Arc::new(RowCodec::scan(&store, &norm, ram.stride));
-        let spilled = Rows::gather_within(
-            &store,
-            &norm,
-            &all,
-            &Budget::new(0, dir.path()),
-            &codec,
-        )
-        .unwrap();
+        let spilled =
+            Rows::gather_within(&store, &norm, &all, &Budget::new(0, dir.path()), &codec).unwrap();
         assert!(spilled.is_spilled());
         let ids = [0, 0, 1, 3, 3, 3, 5];
         let collect = |rows: &Rows| {

@@ -214,5 +214,9 @@ fn rows_gather_panics_on_unreached_index() {
     )
     .unwrap();
     let norm = stdv(&pin);
-    Rows::gather(&pin.rows, &norm, &[0, pin.meta.len() as redeem_scoring::RowId]);
+    Rows::gather(
+        &pin.rows,
+        &norm,
+        &[0, pin.meta.len() as redeem_scoring::RowId],
+    );
 }

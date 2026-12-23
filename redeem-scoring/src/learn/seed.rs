@@ -88,7 +88,11 @@ mod tests {
             let mut d = std::collections::HashSet::new();
             for member in 0..8 {
                 for fold in 0..3 {
-                    let fit = |round| Purpose::Fit { fold, round, member };
+                    let fit = |round| Purpose::Fit {
+                        fold,
+                        round,
+                        member,
+                    };
                     assert!(t.insert(transfer.of(fit(0))), "transfer fit seeds repeat");
                     if member == 0 {
                         for round in 0..3 {
@@ -98,7 +102,11 @@ mod tests {
                 }
             }
             assert_eq!(transfer.of(Purpose::Member(0)), root);
-            for scheme in [SeedScheme::Percolator, SeedScheme::TransferV1, SeedScheme::DiaV1] {
+            for scheme in [
+                SeedScheme::Percolator,
+                SeedScheme::TransferV1,
+                SeedScheme::DiaV1,
+            ] {
                 let s = Seeds { root, scheme };
                 assert_eq!((s.of(Purpose::Folds), s.of(Purpose::Sample)), (root, root));
             }

@@ -584,7 +584,10 @@ fn handle_classifiers(matches: &ArgMatches) -> Result<()> {
             let result = score_pin(pin_path, &config)?;
             write_score_output(pin_path, &result, output_path)?;
             if !score_matches.get_flag("no_report") {
-                write_score_report(&result, &PathBuf::from(format!("redeem_score_{}.html", config.model_type)))?;
+                write_score_report(
+                    &result,
+                    &PathBuf::from(format!("redeem_score_{}.html", config.model_type)),
+                )?;
             }
             eprintln!(
                 "[ReDeeM::Classifiers] Completed scoring {} PSMs.",

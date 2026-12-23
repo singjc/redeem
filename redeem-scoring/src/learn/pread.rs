@@ -50,7 +50,10 @@ mod tests {
     fn reads_at_an_offset_and_fails_past_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
-        File::create(&path).unwrap().write_all(b"0123456789").unwrap();
+        File::create(&path)
+            .unwrap()
+            .write_all(b"0123456789")
+            .unwrap();
         let file = File::open(&path).unwrap();
         let mut buf = [0u8; 4];
         file.read_exact_at(&mut buf, 3).unwrap();

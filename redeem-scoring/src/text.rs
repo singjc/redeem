@@ -1,8 +1,8 @@
 use crate::budget::{Budget, Reservation};
+use crate::pread::ReadAt;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use crate::pread::ReadAt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -353,7 +353,12 @@ mod tests {
         for i in 0..n {
             let mut rec = Vec::new();
             let pad = "P".repeat(i % 37);
-            append_record(&mut rec, &format!("psm{i}"), &format!("K.{pad}R.A"), "p1\tp2");
+            append_record(
+                &mut rec,
+                &format!("psm{i}"),
+                &format!("K.{pad}R.A"),
+                "p1\tp2",
+            );
             b.push_record(&rec).unwrap();
         }
         b.finish().unwrap()
@@ -369,7 +374,10 @@ mod tests {
         let mut rows: Vec<usize> = (0..n).map(|i| (i * 7919) % n).collect();
         rows.extend([3, 3, n - 1, 0, 40_000, 3]);
         let sparse: Vec<usize> = (0..n).rev().step_by(997).collect();
-        assert_eq!(spilled.get_many(&sparse).unwrap()[1].psm_id, format!("psm{}", n - 998));
+        assert_eq!(
+            spilled.get_many(&sparse).unwrap()[1].psm_id,
+            format!("psm{}", n - 998)
+        );
         let got = spilled.get_many(&rows).unwrap();
         assert_eq!(got.len(), rows.len());
         for (&i, t) in rows.iter().zip(&got) {

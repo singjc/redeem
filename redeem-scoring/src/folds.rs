@@ -1,6 +1,6 @@
-use crate::pin::RowMeta;
 use crate::learn::folds::{fast_uint_hash, place, FoldMap};
 use crate::learn::seed::{Purpose, SeedScheme, Seeds};
+use crate::pin::RowMeta;
 use rayon::prelude::*;
 
 fn scan_hash(m: &RowMeta) -> u32 {

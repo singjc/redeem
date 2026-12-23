@@ -294,9 +294,9 @@ fn output_identical_when_the_budget_is_sized_to_the_input() {
             3,
             allowed,
             redeem_scoring::Sizing::FitInput {
-            cap: u64::MAX,
-            why: "test allowance".to_string(),
-        },
+                cap: u64::MAX,
+                why: "test allowance".to_string(),
+            },
         );
         same(
             &format!("automatic budget within {allowed} bytes"),

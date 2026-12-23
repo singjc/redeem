@@ -158,7 +158,9 @@ pub fn write_results(
     file_names: &[String],
     res: &Results,
 ) -> Result<(), String> {
-    let order = psm_order(meta, res.rows, res.scores, |i| texts.get(i).map(|t| t.psm_id))?;
+    let order = psm_order(meta, res.rows, res.scores, |i| {
+        texts.get(i).map(|t| t.psm_id)
+    })?;
     write_ordered(target, decoy, meta, texts, file_names, res, &order)
 }
 

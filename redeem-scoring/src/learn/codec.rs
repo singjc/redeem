@@ -174,7 +174,11 @@ mod tests {
                 (r % 7) as f32,
                 (r % 300) as f32,
                 if r == 17 { -0.0 } else { (r % 3) as f32 },
-                if r == 99 { f32::NAN } else { (r % 5) as f32 - 2.0 },
+                if r == 99 {
+                    f32::NAN
+                } else {
+                    (r % 5) as f32 - 2.0
+                },
                 3.0,
                 (r % 11) as f32 * 0.5 - 1.0,
             ];

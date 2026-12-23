@@ -1,6 +1,6 @@
+use crate::learn::tdc::order_key64;
 use crate::pin::RowMeta;
 use crate::RowId;
-use crate::learn::tdc::order_key64;
 use rayon::prelude::*;
 
 pub use crate::learn::tdc::{descending_order, mix_max_q, tdc_cut, tdc_q};
@@ -43,7 +43,11 @@ where
 /// The rows of `meta` grouped by file, in row order within a file (a counting sort), and
 /// where each file's rows start.
 fn rows_by_file(meta: &[RowMeta]) -> (Vec<usize>, Vec<RowId>) {
-    let nfiles = meta.par_iter().map(|m| m.file as usize + 1).max().unwrap_or(0);
+    let nfiles = meta
+        .par_iter()
+        .map(|m| m.file as usize + 1)
+        .max()
+        .unwrap_or(0);
     let mut start = vec![0usize; nfiles + 1];
     for m in meta {
         start[m.file as usize + 1] += 1;

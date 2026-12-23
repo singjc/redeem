@@ -99,7 +99,11 @@ impl<'a, S: Sample> TrainView<'a, S> {
     pub fn for_each(&self, mut f: impl FnMut(&[f32], bool, u32)) {
         for i in 0..self.sample.len() {
             if self.keeps(i) {
-                f(self.sample.row(i), self.sample.is_target(i), self.sample.group(i));
+                f(
+                    self.sample.row(i),
+                    self.sample.is_target(i),
+                    self.sample.group(i),
+                );
             }
         }
     }

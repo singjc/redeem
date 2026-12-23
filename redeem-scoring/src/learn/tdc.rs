@@ -80,12 +80,7 @@ const SELECT_CHUNK: usize = 1 << 15;
 /// correctly rounded division is monotone. Only buckets whose bound passes
 /// are gathered and walked exactly, from the lowest score up, so the result
 /// is the one the full sort gives, ties included.
-pub fn tdc_cut(
-    scores: &[f64],
-    is_decoy: &[bool],
-    fdr: f64,
-    skip_decoys_plus_one: bool,
-) -> TdcCut {
+pub fn tdc_cut(scores: &[f64], is_decoy: &[bool], fdr: f64, skip_decoys_plus_one: bool) -> TdcCut {
     let n = scores.len().min(is_decoy.len());
     if n < SELECT_MIN {
         return tdc_cut_sorted(scores, is_decoy, fdr, skip_decoys_plus_one);

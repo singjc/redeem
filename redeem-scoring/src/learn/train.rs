@@ -144,14 +144,20 @@ impl std::fmt::Display for TrainError {
             Self::RoundsNeedOneMember => write!(f, "a schedule of several rounds takes one member"),
             Self::RoundsNeedHeld => write!(f, "a schedule of several rounds needs held-out scores"),
             Self::RoundsNeedStop => {
-                write!(f, "a schedule of several rounds must stop at a fold without a model")
+                write!(
+                    f,
+                    "a schedule of several rounds must stop at a fold without a model"
+                )
             }
             Self::QLength { rows, got } => {
                 write!(f, "the q function gave {got} q-values for {rows} rows")
             }
             Self::HeldNeedsOneMember => write!(f, "held-out scores need exactly one member"),
             Self::ConstantNeedsHeld => {
-                write!(f, "a schedule that rejects constant scores needs held-out scores")
+                write!(
+                    f,
+                    "a schedule that rejects constant scores needs held-out scores"
+                )
             }
             Self::FoldFailed(e) => write!(f, "{e}"),
         }
@@ -240,11 +246,7 @@ fn round_q<S: Sample>(member: &S, held: &[f32], q: &QFn) -> Result<Vec<f64>, Tra
 
 /// The targets of the single member selected by `select` from the previous round's q-values,
 /// or `None` when every target trains.
-fn selection<S: Sample>(
-    select: &Select,
-    q: Option<&[f64]>,
-    members: &[S],
-) -> Option<Vec<bool>> {
+fn selection<S: Sample>(select: &Select, q: Option<&[f64]>, members: &[S]) -> Option<Vec<bool>> {
     let (Select::TargetsAtQ(cut), Some(q), Some(m)) = (select, q, members.first()) else {
         return None;
     };

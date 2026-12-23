@@ -101,7 +101,9 @@ fn no_q(_: &[f32], _: &[bool]) -> Vec<f64> {
 }
 
 fn sign_q(s: &[f32], _: &[bool]) -> Vec<f64> {
-    s.iter().map(|&v| if v >= 0.0 { 0.0 } else { 1.0 }).collect()
+    s.iter()
+        .map(|&v| if v >= 0.0 { 0.0 } else { 1.0 })
+        .collect()
 }
 
 struct Data {
@@ -185,7 +187,14 @@ fn one_round(d: &Data) -> Fitted<f32> {
         &sign_q,
         &names,
     );
-    train(&Stub::new(never), std::slice::from_ref(d), FOLDS, &sched, &SEEDS).unwrap()
+    train(
+        &Stub::new(never),
+        std::slice::from_ref(d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -208,8 +217,15 @@ fn each_fit_sees_only_rows_outside_its_fold() {
         let want = (0..300u64).filter(|&i| FOLDS.fold_of(i) != fold).count();
         assert!(want > 0);
         assert_eq!(s.groups.len(), want);
-        assert!(s.groups.iter().all(|&g| FOLDS.fold_of(u64::from(g)) != fold));
-        assert!(s.labels.iter().zip(&s.groups).all(|(&l, &g)| l == d.target[g as usize]));
+        assert!(s
+            .groups
+            .iter()
+            .all(|&g| FOLDS.fold_of(u64::from(g)) != fold));
+        assert!(s
+            .labels
+            .iter()
+            .zip(&s.groups)
+            .all(|(&l, &g)| l == d.target[g as usize]));
     }
 }
 
@@ -281,7 +297,10 @@ fn targets_at_q_selects_from_previous_round() {
     let held0 = one_round(&d).held.unwrap();
     let stub = Stub::new(never);
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), false)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::TargetsAtQ(0.5), false),
+    ];
     let sched = schedule(rounds, OnFailure::StopKeepPrevious, &sign_q, &names);
     let fitted = train(&stub, std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
     assert_eq!(fitted.rounds_done, 2);
@@ -290,7 +309,9 @@ fn targets_at_q_selects_from_previous_round() {
     assert_eq!(second.len(), 3);
     for s in second {
         let fold = fold_round(s.seed).0;
-        let outside: Vec<usize> = (0..300).filter(|&i| FOLDS.fold_of(i as u64) != fold).collect();
+        let outside: Vec<usize> = (0..300)
+            .filter(|&i| FOLDS.fold_of(i as u64) != fold)
+            .collect();
         let want: Vec<u32> = outside
             .iter()
             .filter(|&&i| !d.target[i] || held0[i] >= 0.0)
@@ -298,7 +319,11 @@ fn targets_at_q_selects_from_previous_round() {
             .collect();
         assert!(want.len() < outside.len(), "some targets are left out");
         assert_eq!(s.groups, want);
-        assert!(s.labels.iter().zip(&s.groups).all(|(&l, &g)| l == d.target[g as usize]));
+        assert!(s
+            .labels
+            .iter()
+            .zip(&s.groups)
+            .all(|(&l, &g)| l == d.target[g as usize]));
     }
 }
 
@@ -308,7 +333,10 @@ fn warm_start_passes_previous_fold_model() {
     let models0 = one_round(&d).models;
     let stub = Stub::new(never);
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::AllTargets, true)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::AllTargets, true),
+    ];
     let sched = schedule(rounds, OnFailure::StopKeepPrevious, &sign_q, &names);
     train(&stub, std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
     let seen = stub.seen.lock().unwrap();
@@ -325,7 +353,12 @@ fn stop_keep_previous_returns_last_good_round() {
     let d = data(300, 0.0);
     let first = one_round(&d);
     let names: Vec<String> = Vec::new();
-    let rounds = || vec![round(Select::AllTargets, false), round(Select::AllTargets, true)];
+    let rounds = || {
+        vec![
+            round(Select::AllTargets, false),
+            round(Select::AllTargets, true),
+        ]
+    };
     let sched = schedule(rounds(), OnFailure::StopKeepPrevious, &sign_q, &names);
     let stub = Stub::new(|_, r| r == 1);
     let fitted = train(&stub, std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
@@ -352,7 +385,13 @@ fn error_rule_fails_on_a_fold_without_a_model() {
         &no_q,
         &names,
     );
-    let got = train(&Stub::new(|f, _| f == 2), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS);
+    let got = train(
+        &Stub::new(|f, _| f == 2),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    );
     assert!(matches!(got, Err(TrainError::FoldFailed(e)) if e == "fold 2: constant score"));
 }
 
@@ -383,10 +422,19 @@ fn no_held_scores_when_not_asked() {
 fn rounds_need_held() {
     let d = data(30, 0.0);
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), true)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::TargetsAtQ(0.5), true),
+    ];
     let mut sched = schedule(rounds, OnFailure::StopKeepPrevious, &sign_q, &names);
     sched.held = false;
-    let got = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS);
+    let got = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    );
     assert!(matches!(got, Err(TrainError::RoundsNeedHeld)));
 }
 
@@ -425,7 +473,10 @@ fn rounds_need_one_member() {
     let ds = [data(30, 0.0), data(30, 1.0)];
     let members: &[Data] = &ds;
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), true)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::TargetsAtQ(0.5), true),
+    ];
     let sched = schedule(rounds, OnFailure::ReportFold, &sign_q, &names);
     let got = train(&Stub::new(never), members, FOLDS, &sched, &SEEDS);
     assert!(matches!(got, Err(TrainError::RoundsNeedOneMember)));
@@ -468,9 +519,18 @@ fn same_bytes_at_one_and_many_threads() {
 fn rounds_need_stop() {
     let d = data(30, 0.0);
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), true)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::TargetsAtQ(0.5), true),
+    ];
     let sched = schedule(rounds, OnFailure::ReportFold, &sign_q, &names);
-    let got = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS);
+    let got = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    );
     assert!(matches!(got, Err(TrainError::RoundsNeedStop)));
 }
 
@@ -478,9 +538,18 @@ fn rounds_need_stop() {
 fn a_short_q_function_is_an_error() {
     let d = data(30, 0.0);
     let names: Vec<String> = Vec::new();
-    let rounds = vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), true)];
+    let rounds = vec![
+        round(Select::AllTargets, false),
+        round(Select::TargetsAtQ(0.5), true),
+    ];
     let sched = schedule(rounds, OnFailure::StopKeepPrevious, &no_q, &names);
-    let got = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS);
+    let got = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    );
     assert!(matches!(got, Err(TrainError::QLength { rows: 30, got: 0 })));
 }
 
@@ -497,7 +566,10 @@ fn min_positives_fail_before_fit() {
     sched.min_positives = 1000;
     let stub = Stub::new(never);
     let fitted = train(&stub, std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
-    assert!(stub.seen.lock().unwrap().is_empty(), "the learner never runs");
+    assert!(
+        stub.seen.lock().unwrap().is_empty(),
+        "the learner never runs"
+    );
     let want: Vec<String> = (0..3)
         .map(|f| {
             let pos = (0..300)
@@ -527,9 +599,18 @@ fn constant_held_fold_fails() {
         &names,
     );
     sched.reject_constant = true;
-    let fitted = train(&Stub::new(|f, _| f == 2), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS)
-        .unwrap();
-    assert_eq!(fitted.failed, ["fold 1: constant score", "fold 2: constant score"]);
+    let fitted = train(
+        &Stub::new(|f, _| f == 2),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    )
+    .unwrap();
+    assert_eq!(
+        fitted.failed,
+        ["fold 1: constant score", "fold 2: constant score"]
+    );
     assert!(fitted.models[1].is_empty() && fitted.models[2].is_empty());
     assert_eq!(fitted.models[0].len(), 1);
     let held = fitted.held.unwrap();
@@ -537,7 +618,14 @@ fn constant_held_fold_fails() {
         assert_eq!(h.is_nan(), FOLDS.fold_of(i as u64) != 0, "row {i}");
     }
     sched.reject_constant = false;
-    let fitted = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
+    let fitted = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    )
+    .unwrap();
     assert!(fitted.failed.is_empty(), "the check is off");
 }
 
@@ -555,10 +643,22 @@ fn on_round_sees_each_round() {
         );
         seen.lock().unwrap().push(entry);
     };
-    let rounds = || vec![round(Select::AllTargets, false), round(Select::TargetsAtQ(0.5), true)];
+    let rounds = || {
+        vec![
+            round(Select::AllTargets, false),
+            round(Select::TargetsAtQ(0.5), true),
+        ]
+    };
     let mut sched = schedule(rounds(), OnFailure::StopKeepPrevious, &sign_q, &names);
     sched.on_round = Some(&report);
-    let fitted = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS).unwrap();
+    let fitted = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    )
+    .unwrap();
     assert_eq!(fitted.rounds_done, 2);
     assert_eq!(
         *seen.lock().unwrap(),
@@ -587,6 +687,12 @@ fn constant_needs_held() {
     );
     sched.held = false;
     sched.reject_constant = true;
-    let got = train(&Stub::new(never), std::slice::from_ref(&d), FOLDS, &sched, &SEEDS);
+    let got = train(
+        &Stub::new(never),
+        std::slice::from_ref(&d),
+        FOLDS,
+        &sched,
+        &SEEDS,
+    );
     assert!(matches!(got, Err(TrainError::ConstantNeedsHeld)));
 }

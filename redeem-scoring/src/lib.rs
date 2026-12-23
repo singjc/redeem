@@ -4,12 +4,12 @@
 //! tracks upstream Percolator master (https://github.com/percolator/percolator, commit
 //! a9783ee8) and writes Percolator's result files.
 
-pub mod hash;
-pub mod learn;
 pub mod args;
 pub mod cv;
 pub mod direction;
 pub mod folds;
+pub mod hash;
+pub mod learn;
 pub mod learner;
 pub mod merge;
 pub mod normalize;

@@ -71,7 +71,12 @@ mod tests {
 
     #[test]
     fn summary_groups_by_task_and_round() {
-        let records = [record(0, 10, 5), record(0, 20, 3), record(1, 30, 7), record(1, 40, 9)];
+        let records = [
+            record(0, 10, 5),
+            record(0, 20, 3),
+            record(1, 30, 7),
+            record(1, 40, 9),
+        ];
         let s = summarise(&records);
         assert_eq!(s.len(), 2);
         assert_eq!(s.iter().map(|g| g.2).collect::<Vec<_>>(), vec![2, 2]);
