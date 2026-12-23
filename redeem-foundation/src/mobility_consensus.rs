@@ -3,8 +3,8 @@
 //! This is the v0.50/v0.52 source-affine, reliability-weighted consensus
 //! mechanism used without the historical checkpoint dependency.
 
-use super::corpus::FoundationRecordProvenance;
-use super::data::FoundationTrainingRecord;
+use super::corpus::RecordProvenance;
+use super::data::TrainingRecord;
 use super::featurize::ModificationSite;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +99,7 @@ impl MobilityConsensusSupervision {
 }
 
 pub(crate) fn finite_mobility_ccs_indices(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     indices: &[usize],
 ) -> Vec<usize> {
     indices
@@ -124,8 +124,8 @@ pub(crate) fn finite_mobility_ccs_indices(
 }
 
 pub(crate) fn build_train_consensus_supervision(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
     indices: &[usize],
 ) -> Result<MobilityConsensusSupervision> {
     let groups = collect_mobility_groups(records, provenance, indices)?;
@@ -277,8 +277,8 @@ pub(crate) fn build_train_consensus_supervision(
 }
 
 pub(crate) fn build_partition_consensus_examples(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
     indices: &[usize],
     source_supervision: &BTreeMap<String, SourceSupervision>,
 ) -> Result<Vec<MobilityConsensusExample>> {
@@ -328,8 +328,8 @@ pub(crate) fn bruker_ccs_factor_from_values(charge: i32, precursor_mz: f32) -> O
     Some(charge_f * 1059.62245 / reduced_mass.sqrt())
 }
 fn collect_mobility_groups(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
     indices: &[usize],
 ) -> Result<BTreeMap<String, Vec<MobilityObservation>>> {
     let mut groups = BTreeMap::<String, Vec<MobilityObservation>>::new();
@@ -528,7 +528,7 @@ fn build_consensus_from_groups(
     ))
 }
 
-pub(crate) fn peptidoform_charge_key(record: &FoundationTrainingRecord) -> String {
+pub(crate) fn peptidoform_charge_key(record: &TrainingRecord) -> String {
     let mut modifications = record
         .peptidoform
         .modifications
@@ -648,8 +648,8 @@ mod tests {
     use super::super::featurize::Peptidoform;
     use super::*;
 
-    fn example(sequence: &str, source_mobility: f32) -> FoundationTrainingRecord {
-        FoundationTrainingRecord {
+    fn example(sequence: &str, source_mobility: f32) -> TrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: Some(350.0 * source_mobility),
@@ -664,8 +664,8 @@ mod tests {
             run_id: None,
         }
     }
-    fn provenance(source_id: &str, index: usize) -> FoundationRecordProvenance {
-        FoundationRecordProvenance {
+    fn provenance(source_id: &str, index: usize) -> RecordProvenance {
+        RecordProvenance {
             source_index: index,
             source_id: source_id.to_string(),
             source_record_index: index,

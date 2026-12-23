@@ -4,7 +4,7 @@
 //! `rt_norm`, `ccs_norm`, `ms2` (normalized graph outputs) and `expected.tsv` (denormalized).
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
-use redeem_foundation::{self as rf, FoundationTrainingRecord, Model};
+use redeem_foundation::{self as rf, Model, TrainingRecord};
 use redeem_foundation::{Modification as LocalMod, ModificationSite as LocalSite};
 use redeem_foundation_featurizer::{
     FoundationFeaturizerConfig, Modification, ModificationSite, PeptideGraphFeaturizer,
@@ -108,7 +108,7 @@ fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?,
         }])?;
         rb.set_context(&[resolved.clone()])?;
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: rf::Peptidoform {
                 sequence: f[1].into(),
                 modifications: split()

@@ -1,18 +1,13 @@
 use redeem_foundation::{
-    evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
-    fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
-    CcsPhysicsFitConfig, FoundationRecordProvenance, FoundationTrainingRecord, Peptidoform,
-    RetentionTimeLabels, TrainingContext,
+    ccs_physics_features, evaluate_foundation_ccs_physics_baseline,
+    fit_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline_source_weighted,
+    CcsPhysicsFitConfig, Peptidoform, RecordProvenance, RetentionTimeLabels, TrainingContext,
+    TrainingRecord,
 };
 use std::collections::BTreeMap;
 
-fn record(
-    sequence: &str,
-    charge: Option<i32>,
-    mz: Option<f32>,
-    ccs: f64,
-) -> FoundationTrainingRecord {
-    FoundationTrainingRecord {
+fn record(sequence: &str, charge: Option<i32>, mz: Option<f32>, ccs: f64) -> TrainingRecord {
+    TrainingRecord {
         peptidoform: Peptidoform::unmodified(sequence),
         retention_time: RetentionTimeLabels::default(),
         ccs: Some(ccs as f32),
@@ -35,7 +30,7 @@ fn ccs_physics_features_match_the_documented_scaling_and_missing_masks() {
         precursor_mz: Some(500.0),
         ..TrainingContext::default()
     };
-    let features = foundation_ccs_physics_features(&peptide, &context);
+    let features = ccs_physics_features(&peptide, &context);
     assert_eq!(features[0], 1.0);
     assert_eq!(features[1], 0.75);
     assert_eq!(features[2], 9.0 / 16.0);
@@ -45,7 +40,7 @@ fn ccs_physics_features_match_the_documented_scaling_and_missing_masks() {
     assert_eq!(features[6], 1.0);
     assert_eq!(features[7], 1.0);
 
-    let missing = foundation_ccs_physics_features(
+    let missing = ccs_physics_features(
         &peptide,
         &TrainingContext {
             charge: None,
@@ -85,7 +80,7 @@ fn full_train_ccs_physics_fit_recovers_a_synthetic_linear_prior_without_validati
         };
         let sequence = sequences[index % sequences.len()];
         let probe = record(sequence, charge, mz, 0.0);
-        let features = foundation_ccs_physics_features(&probe.peptidoform, &probe.context);
+        let features = ccs_physics_features(&probe.peptidoform, &probe.context);
         let target = coefficients
             .iter()
             .zip(features)
@@ -151,7 +146,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
                 let charge = Some(2 + (pattern % 3) as i32);
                 let mz = Some(375.0 + (pattern % 8) as f32 * 55.0);
                 let probe = record(sequence, charge, mz, 0.0);
-                let features = foundation_ccs_physics_features(&probe.peptidoform, &probe.context);
+                let features = ccs_physics_features(&probe.peptidoform, &probe.context);
                 let target = coefficients
                     .iter()
                     .zip(features)
@@ -160,7 +155,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
                     + offset;
                 let index = records.len();
                 records.push(record(sequence, charge, mz, target));
-                provenance.push(FoundationRecordProvenance {
+                provenance.push(RecordProvenance {
                     source_index,
                     source_id: source_id.to_string(),
                     source_record_index,
@@ -208,7 +203,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
             let charge = Some(2 + (pattern % 3) as i32);
             let mz = Some(375.0 + (pattern % 8) as f32 * 55.0);
             let probe = record(sequence, charge, mz, 0.0);
-            let features = foundation_ccs_physics_features(&probe.peptidoform, &probe.context);
+            let features = ccs_physics_features(&probe.peptidoform, &probe.context);
             let target = coefficients
                 .iter()
                 .zip(features)
@@ -236,9 +231,8 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
 fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normalization() {
     use candle_core::Device;
     use redeem_foundation::{
-        CcsPhysicsBaselineConfig, Config, FoundationRegressionNormalization,
-        FoundationRegressionNormalizationStrategy, FoundationTargetNormalizationConfig, Model,
-        ModelConfig,
+        CcsPhysicsBaselineConfig, Config, Model, ModelConfig, RegressionNormalization,
+        RegressionNormalizationStrategy, TargetNormalizationConfig,
     };
 
     let model = Config {
@@ -258,15 +252,15 @@ fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normali
         }),
         ..Config::default()
     };
-    let normalization = FoundationTargetNormalizationConfig {
-        ccs: FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+    let normalization = TargetNormalizationConfig {
+        ccs: RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
             mean: Some(451.0),
             standard_deviation: Some(90.0),
             label_count: 10,
-            ..FoundationRegressionNormalization::default()
+            ..RegressionNormalization::default()
         },
-        ..FoundationTargetNormalizationConfig::default()
+        ..TargetNormalizationConfig::default()
     };
 
     let error = match Model::new(

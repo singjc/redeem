@@ -21,7 +21,7 @@ use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 use redeem_nn::layers::LayerNorm;
 
 #[cfg(feature = "onnx-export")]
-use super::onnx::{FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable};
+use super::onnx::{EncoderExportOutputs, ExportContext, TensorTable};
 #[cfg(feature = "onnx-export")]
 use redeem_onnx::OnnxGraph;
 
@@ -1572,9 +1572,9 @@ impl PairTaskPeptideModel {
     pub(crate) fn emit_encoder_graph(
         &self,
         _graph: &mut OnnxGraph,
-        _context: &FoundationExportContext<'_>,
-        tensors: &FoundationTensorTable,
-    ) -> redeem_onnx::Result<FoundationEncoderExportOutputs> {
+        _context: &ExportContext<'_>,
+        tensors: &TensorTable,
+    ) -> redeem_onnx::Result<EncoderExportOutputs> {
         // Validate the checkpoint handle before touching the destination graph.  The native
         // encoder lowering is not implemented yet, but accepting an unvalidated table here would
         // make a future partial lowering capable of silently producing a graph with missing or

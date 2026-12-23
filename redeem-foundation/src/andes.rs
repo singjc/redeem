@@ -91,7 +91,7 @@ impl AndesPeptideForm {
 }
 
 /// Convert a normal Andes peptide/form string without silently dropping PTMs.
-pub fn foundation_peptidoform_from_andes_form(raw: &str) -> Result<Peptidoform> {
+pub fn peptidoform_from_andes_form(raw: &str) -> Result<Peptidoform> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Andes Form peptide is empty")
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn modified_form_uses_canonical_parser() {
-        let peptide = foundation_peptidoform_from_andes_form("PEP[+15.9949]TIDE").unwrap();
+        let peptide = peptidoform_from_andes_form("PEP[+15.9949]TIDE").unwrap();
         assert_eq!(peptide.sequence, "PEPTIDE");
         assert_eq!(peptide.modifications.len(), 1);
     }

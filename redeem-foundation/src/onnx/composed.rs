@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
 use redeem_onnx::{
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::FoundationExportManifest;
+use crate::ExportManifest;
 
 use super::*;
 use super::{
@@ -24,7 +24,7 @@ use super::{
 
 pub fn build_foundation_post_encoder_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let pair_chain = build_foundation_pair_interaction_chain_graph(metadata, tensors)?;
     let normalization = build_foundation_output_normalization_graph(metadata, tensors)?;
@@ -103,7 +103,7 @@ pub fn build_foundation_post_encoder_graph(
 /// introduced.
 pub fn build_foundation_ms2_composed_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_ms2_specialist_head_graph(metadata, tensors)?;
@@ -836,7 +836,7 @@ pub fn build_foundation_ms2_composed_graph(
 /// hidden input.
 pub fn build_foundation_rt_composed_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_rt_specialist_graph(metadata, tensors)?;
@@ -931,7 +931,7 @@ pub fn build_foundation_rt_composed_graph(
 /// Compose the post-encoder boundary with the complete native mobility/CCS specialist path.
 pub fn build_foundation_ccs_composed_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_ccs_specialist_graph(metadata, tensors)?;

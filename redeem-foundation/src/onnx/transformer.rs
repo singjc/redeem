@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
 use redeem_onnx::{
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::FoundationExportManifest;
+use crate::ExportManifest;
 
 use super::*;
 use super::{
@@ -24,7 +24,7 @@ use super::{
 
 pub fn build_foundation_transformer_feed_forward_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
     namespace: &str,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
@@ -125,7 +125,7 @@ pub fn build_foundation_transformer_feed_forward_graph(
 
 pub fn build_foundation_mobility_transformer_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_transformer_graph_with_namespace(
@@ -142,7 +142,7 @@ pub fn build_foundation_mobility_transformer_graph(
 /// for a disabled path, and every parameter is required from the matching checkpoint namespace.
 pub fn build_foundation_ms2_transformer_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
     context: bool,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -178,7 +178,7 @@ pub fn build_foundation_ms2_transformer_graph(
 /// graph preserves the masked `[B,L,D]` contract.
 pub(crate) fn build_foundation_transformer_graph_with_namespace(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
     namespace: &str,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {

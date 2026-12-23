@@ -14,11 +14,11 @@
 //! the historical forward target aggregates their fragment charge.
 
 use super::diffusion::{
-    diffusion_token_mass_da, foundation_diffusion_token_residue, FoundationDiffusionVocabulary,
-    DIFFUSION_EOS, DIFFUSION_PAD,
+    diffusion_token_mass_da, diffusion_token_residue, DiffusionVocabulary, DIFFUSION_EOS,
+    DIFFUSION_PAD,
 };
 use super::featurize::Peptidoform;
-use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
+use super::spectrum::{Spectrum, SpectrumPeak};
 use redeem_core::mass::{AMMONIA_MASS_DA, PROTON_MASS_DA, WATER_MASS_DA};
 
 /// Stable architecture identifier for the bounded v0.23 experiment.
@@ -36,7 +36,7 @@ pub const FRAGMENT_LIKELIHOOD_MAX_PEAKS: usize = 256;
 
 /// One fixed candidate-to-spectrum biochemical likelihood summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct FoundationFragmentLikelihoodScore {
+pub struct FragmentLikelihoodScore {
     /// Primary sqrt-intensity cosine over b1, b2, y1, y2 channels.
     pub core_cosine: f64,
     /// Same diagnostic over all eight historical forward-MS2 channels.
@@ -57,14 +57,14 @@ pub struct FoundationFragmentLikelihoodScore {
 /// `predicted_ms2[cleavage][channel]` must follow the foundation head channel
 /// order: b1, b2, y1, y2, b-H2O, y-H2O, b-NH3, y-NH3.  The first four channels
 /// define the frozen primary v0.23 score.
-pub fn foundation_fragment_likelihood_score(
+pub fn fragment_likelihood_score(
     peptide: &Peptidoform,
-    spectrum: &FoundationSpectrum,
+    spectrum: &Spectrum,
     predicted_ms2: &[Vec<f32>],
-) -> std::result::Result<FoundationFragmentLikelihoodScore, String> {
+) -> std::result::Result<FragmentLikelihoodScore, String> {
     let cleavage_prefixes = cleavage_prefix_masses(peptide)?;
     if cleavage_prefixes.is_empty() {
-        return Ok(FoundationFragmentLikelihoodScore::default());
+        return Ok(FragmentLikelihoodScore::default());
     }
     if predicted_ms2.len() < cleavage_prefixes.len() {
         return Err(format!(
@@ -148,7 +148,7 @@ pub fn foundation_fragment_likelihood_score(
         }
     }
 
-    Ok(FoundationFragmentLikelihoodScore {
+    Ok(FragmentLikelihoodScore {
         core_cosine: sqrt_intensity_cosine(&predicted_core, &observed_core),
         all_channel_cosine: sqrt_intensity_cosine(&predicted_all, &observed_all),
         cleavage_cosine: sqrt_intensity_cosine(&predicted_cleavage, &observed_cleavage),
@@ -163,7 +163,7 @@ pub fn foundation_fragment_likelihood_score(
 }
 
 fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, String> {
-    let vocabulary = FoundationDiffusionVocabulary;
+    let vocabulary = DiffusionVocabulary;
     let tokens = vocabulary.encode(peptide, 256)?;
     Ok(tokens
         .into_iter()
@@ -173,7 +173,7 @@ fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, Strin
 }
 
 fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>, String> {
-    let vocabulary = FoundationDiffusionVocabulary;
+    let vocabulary = DiffusionVocabulary;
     let tokens = vocabulary.encode(peptide, 256)?;
     let mut prefix_mass = 0.0f64;
     let mut residue_count = 0usize;
@@ -182,7 +182,7 @@ fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>
         if token == DIFFUSION_PAD || token == DIFFUSION_EOS {
             break;
         }
-        if foundation_diffusion_token_residue(token).is_some() {
+        if diffusion_token_residue(token).is_some() {
             if residue_count > 0 {
                 prefixes.push(prefix_mass);
             }
@@ -197,7 +197,7 @@ fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>
     Ok(prefixes)
 }
 
-fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
+fn normalized_retained_peaks(spectrum: &Spectrum) -> Vec<(f64, f64)> {
     let mut peaks = spectrum
         .peaks
         .iter()
@@ -208,7 +208,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
                 && peak.intensity.is_finite()
                 && peak.intensity > 0.0
         })
-        .collect::<Vec<FoundationSpectrumPeak>>();
+        .collect::<Vec<SpectrumPeak>>();
     peaks.sort_by(|left, right| {
         right
             .intensity
@@ -281,9 +281,9 @@ mod tests {
     #[test]
     fn missing_peaks_are_soft_zero_evidence_not_invalidity() {
         let peptide = Peptidoform::unmodified("PEPTIDE");
-        let spectrum = FoundationSpectrum::default();
+        let spectrum = Spectrum::default();
         let predicted = vec![vec![1.0; 8]; 6];
-        let score = foundation_fragment_likelihood_score(&peptide, &spectrum, &predicted).unwrap();
+        let score = fragment_likelihood_score(&peptide, &spectrum, &predicted).unwrap();
         assert_eq!(score.core_cosine, 0.0);
         assert_eq!(score.matched_core_ions, 0);
         assert_eq!(score.core_ions, 24);
@@ -293,9 +293,9 @@ mod tests {
     fn aligned_fragment_pattern_scores_above_empty_pattern() {
         let peptide = Peptidoform::unmodified("AG");
         // A b1 peak for alanine at ~72.0444 and complementary y1 for glycine at ~76.0393.
-        let spectrum = FoundationSpectrum::from_pairs([(72.0444, 100.0), (76.0393, 80.0)]);
+        let spectrum = Spectrum::from_pairs([(72.0444, 100.0), (76.0393, 80.0)]);
         let predicted = vec![vec![1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]];
-        let score = foundation_fragment_likelihood_score(&peptide, &spectrum, &predicted).unwrap();
+        let score = fragment_likelihood_score(&peptide, &spectrum, &predicted).unwrap();
         assert!(score.core_cosine > 0.8, "score={score:?}");
         assert!(score.matched_core_ions >= 2);
     }
@@ -306,10 +306,9 @@ mod tests {
         let oxidized = super::super::dataset::parse_modified_peptide("M[UniMod:35]C").unwrap();
         let predicted = vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         // Unmodified M b1 is ~132.0478; oxidation shifts it by ~15.9949 Da.
-        let spectrum = FoundationSpectrum::from_pairs([(132.0478, 100.0)]);
-        let base =
-            foundation_fragment_likelihood_score(&unmodified, &spectrum, &predicted).unwrap();
-        let ox = foundation_fragment_likelihood_score(&oxidized, &spectrum, &predicted).unwrap();
+        let spectrum = Spectrum::from_pairs([(132.0478, 100.0)]);
+        let base = fragment_likelihood_score(&unmodified, &spectrum, &predicted).unwrap();
+        let ox = fragment_likelihood_score(&oxidized, &spectrum, &predicted).unwrap();
         assert!(base.core_cosine > ox.core_cosine);
     }
 }

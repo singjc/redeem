@@ -2,9 +2,9 @@ use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_foundation::{
-    FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationPartition, FoundationSpectrum,
-    FoundationTrainingConfig, Model, SplitConfig, SplitMode, load_foundation_corpus,
-    load_foundation_records_from_run_partition, train_foundation_model,
+    BenchmarkManifest, CorpusConfig, Model, Partition, Spectrum, SplitConfig, SplitMode,
+    TrainingConfig, load_foundation_corpus, load_foundation_records_from_run_partition,
+    train_foundation_model,
 };
 use redeem_nn::device::get_device;
 use serde::Deserialize;
@@ -23,16 +23,13 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         );
     }
 
-    let training = config
-        .foundation
-        .clone()
-        .unwrap_or_else(|| FoundationTrainingConfig {
-            batch_size: config.batch_size,
-            learning_rate: f64::from(config.learning_rate),
-            epochs: config.epochs,
-            early_stopping_patience: config.early_stopping_patience,
-            ..FoundationTrainingConfig::default()
-        });
+    let training = config.foundation.clone().unwrap_or_else(|| TrainingConfig {
+        batch_size: config.batch_size,
+        learning_rate: f64::from(config.learning_rate),
+        epochs: config.epochs,
+        early_stopping_patience: config.early_stopping_patience,
+        ..TrainingConfig::default()
+    });
     let device = get_device(&config.device)?;
     let summary = train_foundation_model(
         &config.train_data,
@@ -73,8 +70,8 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     }
 
     let partition = match config.foundation_partition.as_str() {
-        "train" => FoundationPartition::Train,
-        "validation" => FoundationPartition::Validation,
+        "train" => Partition::Train,
+        "validation" => Partition::Validation,
         "test" => anyhow::bail!(
             "foundation properties inference keeps the historical test partition closed"
         ),
@@ -91,7 +88,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     let mut records =
         load_foundation_records_from_run_partition(&config.inference_data, partition)?;
     if config.foundation_spectra_only {
-        records.retain(|record| FoundationSpectrum::from_training_record(record).is_some());
+        records.retain(|record| Spectrum::from_training_record(record).is_some());
     }
     if let Some(limit) = config.foundation_max_records {
         records.truncate(limit);
@@ -176,7 +173,7 @@ fn optional_display<T: std::fmt::Display>(value: Option<T>) -> String {
 /// keys (for example `benchmark_manifest`) are ignored.
 #[derive(Debug, Deserialize)]
 struct PrepareSource {
-    corpus: FoundationCorpusConfig,
+    corpus: CorpusConfig,
 }
 
 /// Options for [`run_prepare`], mirrored from the CLI arguments.
@@ -240,7 +237,7 @@ pub fn run_prepare(options: &PrepareOptions<'_>) -> Result<()> {
     // across the validity boundary, is caught here) and re-validate it against
     // the records it was built from. A prepared run can then never ship a
     // manifest that training would reject.
-    let reloaded = FoundationBenchmarkManifest::read_tsv(options.output)
+    let reloaded = BenchmarkManifest::read_tsv(options.output)
         .with_context(|| format!("re-read benchmark manifest {}", options.output))?;
     reloaded
         .validate_against_records(&corpus.records)

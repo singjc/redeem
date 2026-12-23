@@ -15,7 +15,7 @@
 //! Validation labels are consulted only after scores have been frozen.
 
 use super::featurize::{ModificationSite, Peptidoform};
-use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
+use super::spectrum::{Spectrum, SpectrumPeak};
 use candle_core::{Device, Module, Result, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder};
 use redeem_core::mass::{peptidoform_neutral_mass, residue_mass, PROTON_MASS_DA, WATER_MASS_DA};
@@ -74,7 +74,7 @@ pub const FRAGMENT_RELATION_PRECURSOR_ERROR: usize = 76;
 /// The accepted v0.13.23 ordering is converted to a Plackett-Luce-like
 /// log-prior without fitting any validation-set coefficient.  Rank one is zero;
 /// lower-ranked candidates receive increasingly negative prior energy.
-pub fn foundation_fragment_relation_legacy_log_prior(rank: usize) -> f32 {
+pub fn fragment_relation_legacy_log_prior(rank: usize) -> f32 {
     if rank == 0 || rank == usize::MAX {
         return -20.0;
     }
@@ -83,7 +83,7 @@ pub fn foundation_fragment_relation_legacy_log_prior(rank: usize) -> f32 {
 
 /// CPU feature rows for one same-spectrum candidate group.
 #[derive(Debug, Clone)]
-pub struct FoundationFragmentRelationFeatureRows {
+pub struct FragmentRelationFeatureRows {
     /// Flat `[candidates, max_cleavages, feature_dim]` payload.
     pub features: Vec<f32>,
     /// Flat `[candidates, max_cleavages]` cleavage mask.
@@ -98,9 +98,9 @@ pub struct FoundationFragmentRelationFeatureRows {
     pub contested_peaks: usize,
 }
 
-impl FoundationFragmentRelationFeatureRows {
+impl FragmentRelationFeatureRows {
     /// Materialize the CPU rows as Candle tensors.
-    pub fn to_batch(&self, device: &Device) -> Result<FoundationFragmentRelationBatch> {
+    pub fn to_batch(&self, device: &Device) -> Result<FragmentRelationBatch> {
         if self.candidates == 0 || self.max_cleavages == 0 {
             candle_core::bail!("v0.24 relation batch requires non-empty candidates/cleavages");
         }
@@ -114,7 +114,7 @@ impl FoundationFragmentRelationFeatureRows {
         if self.mask.len() != self.candidates * self.max_cleavages {
             candle_core::bail!("v0.24 relation mask payload length mismatch");
         }
-        Ok(FoundationFragmentRelationBatch {
+        Ok(FragmentRelationBatch {
             features: Tensor::from_vec(
                 self.features.clone(),
                 (
@@ -135,16 +135,16 @@ impl FoundationFragmentRelationFeatureRows {
 
 /// Tensorized v0.24 fragment/peak relations.
 #[derive(Debug, Clone)]
-pub struct FoundationFragmentRelationBatch {
+pub struct FragmentRelationBatch {
     /// `[candidates, cleavages, 77]` explicit biochemical relations.
     pub features: Tensor,
     /// `[candidates, cleavages]` valid-cleavage mask.
     pub mask: Tensor,
 }
 
-impl FoundationFragmentRelationBatch {
+impl FragmentRelationBatch {
     /// Concatenate independent same-spectrum groups along the candidate axis.
-    pub fn cat(groups: &[FoundationFragmentRelationFeatureRows], device: &Device) -> Result<Self> {
+    pub fn cat(groups: &[FragmentRelationFeatureRows], device: &Device) -> Result<Self> {
         if groups.is_empty() {
             candle_core::bail!("v0.24 relation batch concatenation requires at least one group");
         }
@@ -160,7 +160,7 @@ impl FoundationFragmentRelationBatch {
             mask.extend_from_slice(&group.mask);
             candidates += group.candidates;
         }
-        FoundationFragmentRelationFeatureRows {
+        FragmentRelationFeatureRows {
             features,
             mask,
             candidates,
@@ -218,7 +218,7 @@ impl PeptideSpectrumFragmentRelationEnergy {
     /// only from explicit relation features; legacy ranks remain diagnostics.
     pub fn forward_grouped(
         &self,
-        batch: &FoundationFragmentRelationBatch,
+        batch: &FragmentRelationBatch,
         candidates_per_group: usize,
     ) -> Result<Tensor> {
         if candidates_per_group == 0 {
@@ -277,13 +277,13 @@ struct PeakMatch {
 ///
 /// This function is target-label-free.  Candidate competition is computed only
 /// from theoretical ion claims made by the supplied hypothesis set.
-pub fn foundation_fragment_relation_features(
+pub fn fragment_relation_features(
     peptides: &[Peptidoform],
-    spectrum: &FoundationSpectrum,
+    spectrum: &Spectrum,
     predicted_ms2: &[Vec<Vec<f32>>],
     precursor_mass_errors_da: &[f64],
     max_cleavages: usize,
-) -> std::result::Result<FoundationFragmentRelationFeatureRows, String> {
+) -> std::result::Result<FragmentRelationFeatureRows, String> {
     if peptides.is_empty() {
         return Err("v0.24 relation features require at least one candidate".into());
     }
@@ -480,7 +480,7 @@ pub fn foundation_fragment_relation_features(
         }
     }
 
-    Ok(FoundationFragmentRelationFeatureRows {
+    Ok(FragmentRelationFeatureRows {
         features,
         mask,
         candidates: peptides.len(),
@@ -533,7 +533,7 @@ fn residue_class(residue: char) -> usize {
     }
 }
 
-fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<NormalizedPeak> {
+fn normalized_retained_peaks(spectrum: &Spectrum) -> Vec<NormalizedPeak> {
     let mut peaks = spectrum
         .peaks
         .iter()
@@ -544,7 +544,7 @@ fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<NormalizedPea
                 && peak.intensity.is_finite()
                 && peak.intensity > 0.0
         })
-        .collect::<Vec<FoundationSpectrumPeak>>();
+        .collect::<Vec<SpectrumPeak>>();
     peaks.sort_by(|left, right| {
         right
             .intensity
@@ -624,7 +624,7 @@ fn core_fragment_mz(prefix_mass: f64, suffix_with_water: f64) -> [f64; 4] {
 /// complementary suffix mass includes water and all C-terminal/residue
 /// modifications on the C-terminal side.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FoundationFragmentCleavageGeometry {
+pub struct FragmentCleavageGeometry {
     /// Zero-based cleavage index.
     pub cleavage_index: usize,
     /// Neutral N-terminal residue-prefix mass before adding proton(s).
@@ -639,15 +639,15 @@ pub struct FoundationFragmentCleavageGeometry {
 ///
 /// No PTM vocabulary lookup is involved: every finite signed mass delta already
 /// accepted by the open-PTM representation contributes directly to the masses.
-pub fn foundation_fragment_cleavage_geometry(
+pub fn fragment_cleavage_geometry(
     peptide: &Peptidoform,
-) -> std::result::Result<Vec<FoundationFragmentCleavageGeometry>, String> {
+) -> std::result::Result<Vec<FragmentCleavageGeometry>, String> {
     let prefixes = cleavage_prefix_masses(peptide)?;
     let total_residue_mass = peptide_residue_mass(peptide)?;
     let mut geometry = Vec::with_capacity(prefixes.len());
     for (cleavage_index, prefix_mass_da) in prefixes.into_iter().enumerate() {
         let suffix_with_water_mass_da = total_residue_mass - prefix_mass_da + WATER_MASS_DA;
-        geometry.push(FoundationFragmentCleavageGeometry {
+        geometry.push(FragmentCleavageGeometry {
             cleavage_index,
             prefix_mass_da,
             suffix_with_water_mass_da,
@@ -662,7 +662,7 @@ pub fn foundation_fragment_cleavage_geometry(
 /// This path is intentionally independent of the closed diffusion PTM token
 /// vocabulary: every finite residue/N-term/C-term mass delta is represented
 /// directly in theoretical fragment masses.
-pub fn foundation_fragment_relation_validate_mass_geometry(
+pub fn fragment_relation_validate_mass_geometry(
     peptide: &Peptidoform,
 ) -> std::result::Result<(), String> {
     let prefixes = cleavage_prefix_masses(peptide)?;
@@ -744,9 +744,9 @@ mod tests {
     use candle_core::DType;
     use candle_nn::{VarBuilder, VarMap};
 
-    fn spectrum_at_b1_a() -> FoundationSpectrum {
-        FoundationSpectrum {
-            peaks: vec![FoundationSpectrumPeak {
+    fn spectrum_at_b1_a() -> Spectrum {
+        Spectrum {
+            peaks: vec![SpectrumPeak {
                 mz: (71.037_113_805 + PROTON_MASS_DA) as f32,
                 intensity: 100.0,
             }],
@@ -757,14 +757,9 @@ mod tests {
     fn relation_feature_width_and_mask_are_stable() {
         let peptides = vec![Peptidoform::unmodified("AG")];
         let predicted = vec![vec![vec![1.0, 0.5, 0.8, 0.4, 0.0, 0.0, 0.0, 0.0]]];
-        let rows = foundation_fragment_relation_features(
-            &peptides,
-            &spectrum_at_b1_a(),
-            &predicted,
-            &[0.0],
-            63,
-        )
-        .unwrap();
+        let rows =
+            fragment_relation_features(&peptides, &spectrum_at_b1_a(), &predicted, &[0.0], 63)
+                .unwrap();
         assert_eq!(rows.features.len(), 63 * FRAGMENT_RELATION_FEATURE_DIM);
         assert_eq!(rows.mask.iter().filter(|&&value| value > 0.5).count(), 1);
         assert_eq!(rows.candidates, 1);
@@ -774,7 +769,7 @@ mod tests {
     fn same_spectrum_candidate_competition_changes_peak_claim_feature() {
         let peptide = Peptidoform::unmodified("AG");
         let predicted_one = vec![vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]];
-        let single = foundation_fragment_relation_features(
+        let single = fragment_relation_features(
             &[peptide.clone()],
             &spectrum_at_b1_a(),
             &predicted_one,
@@ -782,7 +777,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let shared = foundation_fragment_relation_features(
+        let shared = fragment_relation_features(
             &[peptide.clone(), peptide],
             &spectrum_at_b1_a(),
             &[predicted_one[0].clone(), predicted_one[0].clone()],
@@ -800,7 +795,7 @@ mod tests {
         let device = Device::Cpu;
         let peptide = Peptidoform::unmodified("AG");
         let predicted = vec![vec![vec![1.0, 0.2, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0]]; 2];
-        let rows = foundation_fragment_relation_features(
+        let rows = fragment_relation_features(
             &[peptide.clone(), peptide],
             &spectrum_at_b1_a(),
             &predicted,

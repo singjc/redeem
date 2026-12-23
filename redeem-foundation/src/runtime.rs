@@ -8,31 +8,27 @@ use super::causal::{
     causal_sequence_mean_nlls, CausalBatch, CausalInputBatch, CausalOutput,
     PeptideSpectrumCausalModel,
 };
-use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
+use super::collate::{Collator, CollatorConfig, CorruptionConfig};
 use super::config::{CcsContextMode, Config, Ms2OutputActivation};
-use super::data::{
-    FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
-};
+use super::data::{RetentionTimeLabels, RetentionTimeObjective, TrainingContext, TrainingRecord};
 use super::diffusion::{
-    diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
-    FoundationDiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD,
-    DIFFUSION_OPEN_NTERM_MOD, DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA,
-    OPEN_PTM_VOCAB_SIZE,
+    diffusion_token_mass_da, diffusion_token_residue, DiffusionConfig, DiffusionVocabulary,
+    DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD,
+    DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA, OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
-use super::export::FoundationExportManifest;
+use super::export::ExportManifest;
 use super::featurize::Peptidoform;
 use super::model::{MultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch};
-use super::normalization::FoundationTargetNormalizationConfig;
+use super::normalization::TargetNormalizationConfig;
 #[cfg(feature = "onnx-export")]
 use super::onnx::{
     build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
-    native_checkpoint_export_name, FoundationEncoderExportBoundary, FoundationEncoderExportOutputs,
-    FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
-    FoundationTensorTable,
+    native_checkpoint_export_name, EncoderExportBoundary, EncoderExportOutputs, ExportContext,
+    ExportInitializers, ModelExport, TensorTable,
 };
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
-use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
+use super::spectrum::{Spectrum, SpectrumBatch, SpectrumCollator};
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor, Var};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
@@ -269,7 +265,7 @@ impl ModelConfig {
 pub struct CheckpointMetadata {
     pub schema: String,
     pub model: ModelConfig,
-    pub target_normalization: FoundationTargetNormalizationConfig,
+    pub target_normalization: TargetNormalizationConfig,
     pub completed_epochs: usize,
     pub best_validation_loss: Option<f64>,
     pub corpus_fingerprint: Option<String>,
@@ -280,7 +276,7 @@ pub struct CheckpointMetadata {
 
 /// Counts for a partial teacher warm start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoundationCompatibleWarmStartReport {
+pub struct CompatibleWarmStartReport {
     pub loaded_variables: usize,
     pub missing_student_variables: usize,
     pub shape_mismatches: usize,
@@ -290,7 +286,7 @@ pub struct FoundationCompatibleWarmStartReport {
 impl CheckpointMetadata {
     pub fn new(
         model: ModelConfig,
-        target_normalization: FoundationTargetNormalizationConfig,
+        target_normalization: TargetNormalizationConfig,
         instrument_names: Vec<String>,
     ) -> Self {
         Self {
@@ -328,7 +324,7 @@ impl CheckpointMetadata {
 
 /// Pooled per-record representations returned by [`Model::record_embeddings`].
 #[derive(Debug, Clone)]
-pub struct FoundationRecordEmbeddings {
+pub struct RecordEmbeddings {
     /// Shared peptide embedding: the global token (pair backbone) or residue mean.
     pub peptide: Vec<Vec<f32>>,
     /// RT, CCS and MS2 task tokens, in that order (pair/task-token backbone only).
@@ -337,7 +333,7 @@ pub struct FoundationRecordEmbeddings {
 
 /// Per-record forward and inverse inference result.
 #[derive(Debug, Clone)]
-pub struct FoundationRecordPrediction {
+pub struct RecordPrediction {
     pub properties: PredictionOutput,
     /// Teacher-forced mean spectrum->peptide next-token NLL when a spectrum exists.
     pub inverse_mean_nll: Option<f32>,
@@ -348,7 +344,7 @@ pub struct FoundationRecordPrediction {
 /// Intermediate native representation used to diagnose ONNX parity for the production pair encoder.
 #[cfg(feature = "onnx-export")]
 #[doc(hidden)]
-pub struct FoundationEncoderParitySnapshot {
+pub struct EncoderParitySnapshot {
     /// Canonical v3 input tensors. Keeping these in the snapshot makes fixtures
     /// self-describing and prevents missing context from being confused with zero.
     pub atom_features: Tensor,
@@ -443,7 +439,7 @@ impl PeptideModel {
 /// respect the observed precursor mass and resist the greedy early-EOS collapse.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationInverseDecodeConfig {
+pub struct InverseDecodeConfig {
     /// Number of hypotheses kept per step. `1` is greedy.
     pub beam_width: usize,
     /// Prune/finish beams by the observed precursor neutral mass. Requires the
@@ -462,7 +458,7 @@ pub struct FoundationInverseDecodeConfig {
     pub max_candidates: usize,
 }
 
-impl Default for FoundationInverseDecodeConfig {
+impl Default for InverseDecodeConfig {
     fn default() -> Self {
         Self {
             beam_width: 1,
@@ -475,7 +471,7 @@ impl Default for FoundationInverseDecodeConfig {
     }
 }
 
-impl FoundationInverseDecodeConfig {
+impl InverseDecodeConfig {
     /// Whether this policy is the historical greedy single path.
     fn is_greedy(&self) -> bool {
         self.beam_width <= 1 && !self.enforce_precursor_mass && self.min_residues == 0
@@ -489,19 +485,19 @@ pub struct Model {
     peptide: PeptideModel,
     inverse: PeptideSpectrumCausalModel,
     spectrum_alignment: Linear,
-    peptide_collator: FoundationCollator,
-    causal_collator: super::causal::FoundationCausalCollator,
-    spectrum_collator: FoundationSpectrumCollator,
-    normalization: FoundationTargetNormalizationConfig,
+    peptide_collator: Collator,
+    causal_collator: super::causal::CausalCollator,
+    spectrum_collator: SpectrumCollator,
+    normalization: TargetNormalizationConfig,
     instrument_names: Vec<String>,
-    inverse_decode: FoundationInverseDecodeConfig,
+    inverse_decode: InverseDecodeConfig,
 }
 
 impl Model {
     /// Randomly initialize the complete trainable model.
     pub fn new(
         config: ModelConfig,
-        normalization: FoundationTargetNormalizationConfig,
+        normalization: TargetNormalizationConfig,
         instrument_names: Vec<String>,
         device: Device,
     ) -> Result<Self> {
@@ -561,16 +557,15 @@ impl Model {
             config.peptide.contrastive_dim,
             vb.pp("alignment.spectrum"),
         )?;
-        let peptide_collator = FoundationCollator::new(
+        let peptide_collator = Collator::new(
             config.peptide.clone(),
-            FoundationCollatorConfig {
+            CollatorConfig {
                 retention_time_objective: config.rt_objective,
                 corruption: no_corruption(),
             },
         )?;
-        let causal_collator =
-            super::causal::FoundationCausalCollator::new_open_ptm(config.inverse.clone())?;
-        let spectrum_collator = FoundationSpectrumCollator::new(config.inverse.spectrum.clone())?;
+        let causal_collator = super::causal::CausalCollator::new_open_ptm(config.inverse.clone())?;
+        let spectrum_collator = SpectrumCollator::new(config.inverse.spectrum.clone())?;
         Ok(Self {
             config,
             device,
@@ -583,17 +578,17 @@ impl Model {
             spectrum_collator,
             normalization,
             instrument_names,
-            inverse_decode: FoundationInverseDecodeConfig::default(),
+            inverse_decode: InverseDecodeConfig::default(),
         })
     }
 
     /// Override the inverse decoding policy (greedy by default).
-    pub fn set_inverse_decode(&mut self, decode: FoundationInverseDecodeConfig) {
+    pub fn set_inverse_decode(&mut self, decode: InverseDecodeConfig) {
         self.inverse_decode = decode;
     }
 
     /// Current inverse decoding policy.
-    pub fn inverse_decode(&self) -> &FoundationInverseDecodeConfig {
+    pub fn inverse_decode(&self) -> &InverseDecodeConfig {
         &self.inverse_decode
     }
 
@@ -618,7 +613,7 @@ impl Model {
         &self.config
     }
 
-    pub fn target_normalization(&self) -> FoundationTargetNormalizationConfig {
+    pub fn target_normalization(&self) -> TargetNormalizationConfig {
         self.normalization
     }
 
@@ -645,8 +640,8 @@ impl Model {
     /// The manifest records that `rt`/`ccs` are emitted train-standardized and carries the
     /// checkpoint's RT/CCS mean and standard deviation. Fails closed when either is missing.
     #[cfg(feature = "onnx-export")]
-    pub fn export_manifest(&self) -> Result<FoundationExportManifest> {
-        FoundationExportManifest::for_checkpoint(&CheckpointMetadata::new(
+    pub fn export_manifest(&self) -> Result<ExportManifest> {
+        ExportManifest::for_checkpoint(&CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
@@ -662,18 +657,18 @@ impl Model {
     #[cfg(feature = "onnx-export")]
     pub fn export_forward_onnx(
         &self,
-        initializers: &FoundationExportInitializers,
+        initializers: &ExportInitializers,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let metadata = CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
         );
-        let manifest = FoundationExportManifest::for_model(&self.config);
+        let manifest = ExportManifest::for_model(&self.config);
         manifest
             .validate_against(&metadata)
             .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
-        self.export_forward(FoundationExportContext::new(&metadata, initializers))
+        self.export_forward(ExportContext::new(&metadata, initializers))
     }
 
     /// Export RT, CCS, and MS2 from an explicit checkpoint tensor table.
@@ -684,7 +679,7 @@ impl Model {
     #[cfg(feature = "onnx-export")]
     pub fn export_forward_onnx_with_tensors(
         &self,
-        tensors: &FoundationTensorTable,
+        tensors: &TensorTable,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         let metadata = CheckpointMetadata::new(
             self.config.clone(),
@@ -722,7 +717,7 @@ impl Model {
                 ))
             })
             .collect::<HashMap<_, _>>();
-        self.export_forward_onnx_with_tensors(&FoundationTensorTable::from_tensors(tensors))
+        self.export_forward_onnx_with_tensors(&TensorTable::from_tensors(tensors))
     }
 
     /// Save the checkpoint-backed RT, CCS, and MS2 graph as an embedded-weight ONNX artifact.
@@ -742,8 +737,8 @@ impl Model {
     #[cfg(feature = "onnx-export")]
     pub fn encoder_export_boundary(
         &self,
-        context: &FoundationExportContext<'_>,
-    ) -> redeem_onnx::Result<FoundationEncoderExportBoundary> {
+        context: &ExportContext<'_>,
+    ) -> redeem_onnx::Result<EncoderExportBoundary> {
         let metadata = context.metadata;
         if metadata.model != self.config
             || metadata.target_normalization != self.normalization
@@ -759,7 +754,7 @@ impl Model {
             ));
         };
         let boundary = model.encoder_export_boundary();
-        let manifest = FoundationExportManifest::for_model(&self.config);
+        let manifest = ExportManifest::for_model(&self.config);
         let input_names: [String; 13] =
             manifest
                 .input_names
@@ -770,7 +765,7 @@ impl Model {
                         names.len()
                     ))
                 })?;
-        Ok(FoundationEncoderExportBoundary {
+        Ok(EncoderExportBoundary {
             input_names,
             model_dim: boundary.model_dim,
             graph_hidden_dim: boundary.graph_hidden_dim,
@@ -793,9 +788,9 @@ impl Model {
     pub fn emit_encoder_onnx(
         &self,
         graph: &mut redeem_onnx::OnnxGraph,
-        context: &FoundationExportContext<'_>,
-        tensors: &FoundationTensorTable,
-    ) -> redeem_onnx::Result<FoundationEncoderExportOutputs> {
+        context: &ExportContext<'_>,
+        tensors: &TensorTable,
+    ) -> redeem_onnx::Result<EncoderExportOutputs> {
         let _ = self.encoder_export_boundary(context)?;
         let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
             return Err(redeem_onnx::Error::InvalidGraph(
@@ -811,10 +806,7 @@ impl Model {
     /// tokens. Precursor context (charge, m/z, NCE, instrument) enters the CCS and MS2 tokens
     /// and, unless `charge_invariant_rt` isolates them, can reach every token through attention.
     /// The residue-transformer backbone returns its residue-mean embedding and no task tokens.
-    pub fn record_embeddings(
-        &self,
-        records: &[FoundationTrainingRecord],
-    ) -> Result<FoundationRecordEmbeddings> {
+    pub fn record_embeddings(&self, records: &[TrainingRecord]) -> Result<RecordEmbeddings> {
         if records.is_empty() {
             anyhow::bail!("foundation record embeddings require at least one record");
         }
@@ -823,7 +815,7 @@ impl Model {
             PeptideModel::ResiduePairTaskTokens(model) => {
                 let (rt, ccs, ms2, peptide, _, _) =
                     model.forward_representation_t(&batch.input, &batch.context, false)?;
-                Ok(FoundationRecordEmbeddings {
+                Ok(RecordEmbeddings {
                     peptide: peptide.to_dtype(DType::F32)?.to_vec2()?,
                     task_tokens: Some([
                         rt.to_dtype(DType::F32)?.to_vec2()?,
@@ -834,7 +826,7 @@ impl Model {
             }
             PeptideModel::ResidueTransformer(_) => {
                 let output = self.forward_properties_t(&batch.input, &batch.context, false)?;
-                Ok(FoundationRecordEmbeddings {
+                Ok(RecordEmbeddings {
                     peptide: output
                         .foundation
                         .peptide_embedding
@@ -940,7 +932,7 @@ impl Model {
     pub(crate) fn load_compatible_weights(
         &mut self,
         checkpoint: impl AsRef<Path>,
-    ) -> Result<FoundationCompatibleWarmStartReport> {
+    ) -> Result<CompatibleWarmStartReport> {
         let checkpoint = checkpoint.as_ref();
         if !checkpoint.is_dir() {
             anyhow::bail!(
@@ -969,7 +961,7 @@ impl Model {
         // read under a different meaning, so those tensors keep their initialization.
         let instrument_compatible =
             metadata.model.peptide.instrument_context == self.config.peptide.instrument_context;
-        let mut report = FoundationCompatibleWarmStartReport {
+        let mut report = CompatibleWarmStartReport {
             loaded_variables: 0,
             missing_student_variables: 0,
             shape_mismatches: 0,
@@ -1051,7 +1043,7 @@ impl Model {
     pub(crate) fn inverse_forward_t(
         &self,
         batch: &CausalBatch,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
     ) -> candle_core::Result<CausalOutput> {
@@ -1071,7 +1063,7 @@ impl Model {
     pub(crate) fn inverse_scheduled_sampling_forward(
         &self,
         batch: &CausalBatch,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         teacher_output: &CausalOutput,
         substitution_probability: f64,
@@ -1093,7 +1085,7 @@ impl Model {
                     continue;
                 }
                 let true_token = true_tokens[row][position];
-                if foundation_diffusion_token_residue(true_token).is_none() {
+                if diffusion_token_residue(true_token).is_none() {
                     continue;
                 }
                 let step = &logits[row][position - 1];
@@ -1102,7 +1094,7 @@ impl Model {
                     .enumerate()
                     .max_by(|left, right| left.1.total_cmp(right.1))
                     .map_or(true_token, |(index, _)| index as u32);
-                if foundation_diffusion_token_residue(predicted).is_some() {
+                if diffusion_token_residue(predicted).is_some() {
                     mixed[row][position] = predicted;
                 }
             }
@@ -1131,15 +1123,15 @@ impl Model {
         self.spectrum_alignment.forward(embedding)
     }
 
-    pub(crate) fn causal_collator(&self) -> &super::causal::FoundationCausalCollator {
+    pub(crate) fn causal_collator(&self) -> &super::causal::CausalCollator {
         &self.causal_collator
     }
 
-    pub(crate) fn spectrum_collator(&self) -> &FoundationSpectrumCollator {
+    pub(crate) fn spectrum_collator(&self) -> &SpectrumCollator {
         &self.spectrum_collator
     }
 
-    pub(crate) fn peptide_collator(&self) -> &FoundationCollator {
+    pub(crate) fn peptide_collator(&self) -> &Collator {
         &self.peptide_collator
     }
 
@@ -1148,8 +1140,8 @@ impl Model {
     #[doc(hidden)]
     pub fn encoder_parity_snapshot(
         &self,
-        records: &[FoundationTrainingRecord],
-    ) -> Result<FoundationEncoderParitySnapshot> {
+        records: &[TrainingRecord],
+    ) -> Result<EncoderParitySnapshot> {
         if records.is_empty() {
             anyhow::bail!("foundation parity snapshot requires at least one record");
         }
@@ -1205,7 +1197,7 @@ impl Model {
         let residue_embeddings = normalized_hidden
             .narrow(1, 4, normalized_hidden.dims3()?.1 - 4)?
             .contiguous()?;
-        Ok(FoundationEncoderParitySnapshot {
+        Ok(EncoderParitySnapshot {
             atom_features: batch.input.atom_features,
             adjacency: batch.input.adjacency,
             atom_mask: batch.input.atom_mask,
@@ -1252,10 +1244,7 @@ impl Model {
         })
     }
 
-    pub fn predict_records(
-        &self,
-        records: &[FoundationTrainingRecord],
-    ) -> Result<Vec<PredictionOutput>> {
+    pub fn predict_records(&self, records: &[TrainingRecord]) -> Result<Vec<PredictionOutput>> {
         if records.is_empty() {
             return Ok(Vec::new());
         }
@@ -1336,21 +1325,17 @@ impl Model {
     }
 
     /// Forward + inverse inference for materialized records.
-    pub fn infer_records(
-        &self,
-        records: &[FoundationTrainingRecord],
-    ) -> Result<Vec<FoundationRecordPrediction>> {
+    pub fn infer_records(&self, records: &[TrainingRecord]) -> Result<Vec<RecordPrediction>> {
         let properties = self.predict_records(records)?;
         let mut results = Vec::with_capacity(records.len());
         for (record, properties) in records.iter().zip(properties) {
             let inverse_mean_nll = self.inverse_mean_nll(record)?;
-            let generated_peptidoform =
-                if FoundationSpectrum::from_training_record(record).is_some() {
-                    self.generate_peptide(record).ok()
-                } else {
-                    None
-                };
-            results.push(FoundationRecordPrediction {
+            let generated_peptidoform = if Spectrum::from_training_record(record).is_some() {
+                self.generate_peptide(record).ok()
+            } else {
+                None
+            };
+            results.push(RecordPrediction {
                 properties,
                 inverse_mean_nll,
                 generated_peptidoform,
@@ -1360,8 +1345,8 @@ impl Model {
     }
 
     /// Teacher-forced inverse score for one known spectrum/peptidoform pair.
-    pub fn inverse_mean_nll(&self, record: &FoundationTrainingRecord) -> Result<Option<f32>> {
-        let Some(spectrum) = FoundationSpectrum::from_training_record(record) else {
+    pub fn inverse_mean_nll(&self, record: &TrainingRecord) -> Result<Option<f32>> {
+        let Some(spectrum) = Spectrum::from_training_record(record) else {
             return Ok(None);
         };
         let causal = self
@@ -1382,7 +1367,7 @@ impl Model {
     /// callers normally use teacher-forced candidate NLL; beam search should only
     /// be added if free-generation evaluation demonstrates that greedy decoding is
     /// the actual bottleneck.
-    pub fn generate_peptide(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
+    pub fn generate_peptide(&self, record: &TrainingRecord) -> Result<Peptidoform> {
         if self.inverse_decode.is_greedy() {
             self.generate_peptide_greedy(record)
         } else {
@@ -1392,8 +1377,8 @@ impl Model {
 
     /// Historical single-path greedy decoder: argmax over grammar-valid tokens,
     /// emitting EOS as soon as it is the highest-scoring valid token.
-    fn generate_peptide_greedy(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
-        let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
+    fn generate_peptide_greedy(&self, record: &TrainingRecord) -> Result<Peptidoform> {
+        let spectrum = Spectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
         })?;
         let spectrum = self.spectrum_collator.collate(&[spectrum], &self.device)?;
@@ -1403,7 +1388,7 @@ impl Model {
         let context = self
             .inverse
             .prepare_context(&spectrum, &peptide.context, false)?;
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let mut tokens = Vec::<u32>::new();
         let mut masses = Vec::<f32>::new();
         let mut saw_residue = false;
@@ -1450,7 +1435,7 @@ impl Model {
                 0.0
             };
 
-            if foundation_diffusion_token_residue(next).is_some() {
+            if diffusion_token_residue(next).is_some() {
                 saw_residue = true;
             }
             if next == DIFFUSION_OPEN_CTERM_MOD {
@@ -1469,9 +1454,9 @@ impl Model {
     /// `enforce_precursor_mass` is set and the record carries a measured
     /// precursor, forbids EOS until the running neutral mass lands within
     /// tolerance of the observed precursor and prunes beams that overshoot it.
-    fn generate_peptide_beam(&self, record: &FoundationTrainingRecord) -> Result<Peptidoform> {
+    fn generate_peptide_beam(&self, record: &TrainingRecord) -> Result<Peptidoform> {
         let decode = &self.inverse_decode;
-        let spectrum = FoundationSpectrum::from_training_record(record).ok_or_else(|| {
+        let spectrum = Spectrum::from_training_record(record).ok_or_else(|| {
             anyhow::anyhow!("foundation inverse generation requires an observed spectrum")
         })?;
         let spectrum = self.spectrum_collator.collate(&[spectrum], &self.device)?;
@@ -1481,7 +1466,7 @@ impl Model {
         let context = self
             .inverse
             .prepare_context(&spectrum, &peptide.context, false)?;
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
 
         let beam_width = decode.beam_width.max(1);
         let min_residues = decode.min_residues.max(1);
@@ -1617,7 +1602,7 @@ impl Model {
                     } else {
                         0.0
                     });
-                    let is_residue = foundation_diffusion_token_residue(token).is_some();
+                    let is_residue = diffusion_token_residue(token).is_some();
                     expansions.push(Beam {
                         tokens,
                         masses,
@@ -1652,10 +1637,10 @@ impl Model {
 }
 
 #[cfg(feature = "onnx-export")]
-impl FoundationModelExport for Model {
+impl ModelExport for Model {
     fn export_forward(
         &self,
-        context: FoundationExportContext<'_>,
+        context: ExportContext<'_>,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
         if self.config.peptide_backbone != PeptideBackbone::ResiduePairTaskTokens {
             return Err(redeem_onnx::Error::InvalidGraph(
@@ -1727,8 +1712,8 @@ pub fn read_foundation_checkpoint_metadata(
 // inherited the parent normalization; a production warm start must be equally
 // strict until an explicit, tested target-space remapping exists.
 fn ensure_warm_start_target_space(
-    checkpoint: FoundationTargetNormalizationConfig,
-    active: FoundationTargetNormalizationConfig,
+    checkpoint: TargetNormalizationConfig,
+    active: TargetNormalizationConfig,
 ) -> Result<()> {
     if checkpoint != active {
         anyhow::bail!(
@@ -1752,7 +1737,7 @@ fn read_metadata(checkpoint: &Path) -> Result<CheckpointMetadata> {
 
 fn outputs_to_predictions(
     output: &MultiTaskOutput,
-    normalization: FoundationTargetNormalizationConfig,
+    normalization: TargetNormalizationConfig,
     expected: usize,
 ) -> Result<Vec<PredictionOutput>> {
     let rt = normalization
@@ -1835,7 +1820,7 @@ fn token_allowed(token: u32, saw_residue: bool, saw_cterm: bool) -> bool {
     if token == DIFFUSION_OPEN_RESIDUE_MOD {
         return saw_residue && !saw_cterm;
     }
-    foundation_diffusion_token_residue(token).is_some() && !saw_cterm
+    diffusion_token_residue(token).is_some() && !saw_cterm
 }
 
 /// Length-normalized beam score: total log-probability divided by `residues^power`.
@@ -1857,11 +1842,11 @@ fn inverse_mass_overshoots(neutral_mass: f64, target: f64, tolerance: f64) -> bo
     neutral_mass > target + tolerance
 }
 
-fn no_corruption() -> FoundationCorruptionConfig {
-    FoundationCorruptionConfig {
+fn no_corruption() -> CorruptionConfig {
+    CorruptionConfig {
         residue_mask_probability: 0.0,
         chemistry_mask_probability: 0.0,
-        ..FoundationCorruptionConfig::default()
+        ..CorruptionConfig::default()
     }
 }
 
@@ -1874,7 +1859,7 @@ pub fn theoretical_precursor_mz(peptide: &Peptidoform, charge: i32) -> Result<f3
 /// The record as a caller that knows only the peptide and charge sends it: no instrument, no
 /// NCE, and the theoretical precursor m/z (as [`Model`] prediction fills it) in place
 /// of the measured one. Without a usable charge or peptide mass the m/z is dropped.
-pub fn blind_prediction_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
+pub fn blind_prediction_record(mut record: TrainingRecord) -> TrainingRecord {
     record.context.instrument_id = Some(0);
     record.context.instrument_name = None;
     record.context.nce = None;
@@ -1885,7 +1870,7 @@ pub fn blind_prediction_record(mut record: FoundationTrainingRecord) -> Foundati
     record
 }
 
-pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTrainingRecord> {
+pub(crate) fn prediction_record(input: &PredictionInput) -> Result<TrainingRecord> {
     prediction_record_with_charge_policy(input, false)
 }
 
@@ -1896,7 +1881,7 @@ pub(crate) fn prediction_record(input: &PredictionInput) -> Result<FoundationTra
 pub(crate) fn prediction_record_with_charge_policy(
     input: &PredictionInput,
     allow_absent_charge: bool,
-) -> Result<FoundationTrainingRecord> {
+) -> Result<TrainingRecord> {
     if input.sequence.is_empty() {
         anyhow::bail!("foundation prediction sequence cannot be empty");
     }
@@ -1916,7 +1901,7 @@ pub(crate) fn prediction_record_with_charge_policy(
         (None, None) => None,
     };
 
-    Ok(FoundationTrainingRecord {
+    Ok(TrainingRecord {
         peptidoform,
         retention_time: RetentionTimeLabels::default(),
         ccs: None,
@@ -1980,7 +1965,7 @@ mod tests {
         config.inverse.dropout = 0.0;
         let model = Model::new(
             config,
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
@@ -2032,7 +2017,7 @@ mod tests {
         assert!(!config.warm_start_compatible_with(base.config()));
         let model = Model::new(
             config.clone(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
@@ -2051,7 +2036,7 @@ mod tests {
         let metadata = |model: &Model| CheckpointMetadata {
             schema: "redeem.foundation.model".into(),
             model: model.config().clone(),
-            target_normalization: FoundationTargetNormalizationConfig::default(),
+            target_normalization: TargetNormalizationConfig::default(),
             completed_epochs: 0,
             best_validation_loss: None,
             corpus_fingerprint: None,
@@ -2457,14 +2442,14 @@ mod tests {
 
     #[test]
     fn warm_start_requires_identical_rt_and_ccs_target_space() {
-        use super::super::normalization::FoundationRegressionNormalizationStrategy;
+        use super::super::normalization::RegressionNormalizationStrategy;
 
-        let mut saved = FoundationTargetNormalizationConfig::default();
-        saved.rt.strategy = FoundationRegressionNormalizationStrategy::TrainStandardize;
+        let mut saved = TargetNormalizationConfig::default();
+        saved.rt.strategy = RegressionNormalizationStrategy::TrainStandardize;
         saved.rt.mean = Some(20.0);
         saved.rt.standard_deviation = Some(4.0);
         saved.rt.label_count = 128;
-        saved.ccs.strategy = FoundationRegressionNormalizationStrategy::TrainStandardize;
+        saved.ccs.strategy = RegressionNormalizationStrategy::TrainStandardize;
         saved.ccs.mean = Some(450.0);
         saved.ccs.standard_deviation = Some(60.0);
         saved.ccs.label_count = 100;
@@ -2482,7 +2467,7 @@ mod tests {
         assert!(ensure_warm_start_target_space(saved, changed_ccs).is_err());
 
         let mut changed_policy = saved;
-        changed_policy.rt.strategy = FoundationRegressionNormalizationStrategy::None;
+        changed_policy.rt.strategy = RegressionNormalizationStrategy::None;
         assert!(ensure_warm_start_target_space(saved, changed_policy).is_err());
     }
 
@@ -2542,14 +2527,14 @@ mod tests {
     }
 
     #[cfg(feature = "onnx-export")]
-    fn standardized_export_normalization() -> FoundationTargetNormalizationConfig {
-        let mut normalization = FoundationTargetNormalizationConfig::default();
+    fn standardized_export_normalization() -> TargetNormalizationConfig {
+        let mut normalization = TargetNormalizationConfig::default();
         for (target, mean, sd) in [
             (&mut normalization.rt, 50.0, 20.0),
             (&mut normalization.ccs, 450.0, 100.0),
         ] {
             target.strategy =
-                super::super::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
+                super::super::normalization::RegressionNormalizationStrategy::TrainStandardize;
             target.mean = Some(mean);
             target.standard_deviation = Some(sd);
             target.label_count = 1;
@@ -2563,7 +2548,7 @@ mod tests {
         let config = compact_v4_config();
         let unresolved = Model::new(
             config.clone(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
@@ -2597,13 +2582,13 @@ mod tests {
         let config = compact_v4_config();
         let model = Model::new(
             config.clone(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
         .unwrap();
         let error = model
-            .export_forward_onnx(&FoundationExportInitializers::with_zero_heads(&config))
+            .export_forward_onnx(&ExportInitializers::with_zero_heads(&config))
             .unwrap_err();
 
         assert!(error
@@ -2687,20 +2672,20 @@ mod tests {
         let config = compact_v4_config();
         let model = Model::new(
             config.clone(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
         .unwrap();
         let metadata = CheckpointMetadata::new(
             config.clone(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
         );
-        let initializers = FoundationExportInitializers::default();
-        let context = FoundationExportContext::new(&metadata, &initializers);
+        let initializers = ExportInitializers::default();
+        let context = ExportContext::new(&metadata, &initializers);
         let mut graph = context.build_atom_input_graph();
-        let expected_inputs = FoundationExportManifest::for_model(model.config()).input_names;
+        let expected_inputs = ExportManifest::for_model(model.config()).input_names;
         assert_eq!(
             graph
                 .inputs()
@@ -2716,7 +2701,7 @@ mod tests {
         let input_count = graph.inputs().len();
         let node_count = graph.nodes().len();
 
-        let tensors = FoundationTensorTable::from_tensors(HashMap::new());
+        let tensors = TensorTable::from_tensors(HashMap::new());
         let error = model
             .emit_encoder_onnx(&mut graph, &context, &tensors)
             .unwrap_err();
@@ -2732,7 +2717,7 @@ mod tests {
     fn parameter_breakdown(config: ModelConfig) -> BTreeMap<String, usize> {
         let model = Model::new(
             config,
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
@@ -3042,7 +3027,7 @@ mod tests {
         config.inverse.dropout = 0.0;
         let model = Model::new(
             config,
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             Vec::new(),
             Device::Cpu,
         )
@@ -3052,7 +3037,7 @@ mod tests {
         peptidoform
             .modifications
             .push(Modification::mass_delta(3, 15.9949));
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: peptidoform.clone(),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -3072,7 +3057,7 @@ mod tests {
         };
 
         let device = Device::Cpu;
-        let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
+        let spectrum = Spectrum::from_training_record(&record).unwrap();
         let spectrum = model
             .spectrum_collator
             .collate(&[spectrum], &device)
@@ -3100,7 +3085,7 @@ mod tests {
             .to_vec1::<f32>()
             .unwrap();
 
-        let row = FoundationDiffusionVocabulary
+        let row = DiffusionVocabulary
             .encode_open_ptm(
                 &peptidoform,
                 model.config.inverse.max_tokens,
@@ -3171,24 +3156,24 @@ mod tests {
 
     #[test]
     fn inverse_decode_config_default_is_greedy() {
-        let decode = FoundationInverseDecodeConfig::default();
+        let decode = InverseDecodeConfig::default();
         assert!(decode.is_greedy());
         assert_eq!(decode.beam_width, 1);
         assert!(!decode.enforce_precursor_mass);
 
-        assert!(!FoundationInverseDecodeConfig {
+        assert!(!InverseDecodeConfig {
             beam_width: 8,
-            ..FoundationInverseDecodeConfig::default()
+            ..InverseDecodeConfig::default()
         }
         .is_greedy());
-        assert!(!FoundationInverseDecodeConfig {
+        assert!(!InverseDecodeConfig {
             enforce_precursor_mass: true,
-            ..FoundationInverseDecodeConfig::default()
+            ..InverseDecodeConfig::default()
         }
         .is_greedy());
-        assert!(!FoundationInverseDecodeConfig {
+        assert!(!InverseDecodeConfig {
             min_residues: 3,
-            ..FoundationInverseDecodeConfig::default()
+            ..InverseDecodeConfig::default()
         }
         .is_greedy());
     }
@@ -3196,8 +3181,8 @@ mod tests {
     #[test]
     fn inverse_decode_config_missing_field_deserializes_to_greedy() {
         // Older training configs omit `inverse_decode`; it must default to greedy.
-        let decode: FoundationInverseDecodeConfig = serde_yaml::from_str("{}").unwrap();
-        assert_eq!(decode, FoundationInverseDecodeConfig::default());
+        let decode: InverseDecodeConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(decode, InverseDecodeConfig::default());
         assert!(decode.is_greedy());
     }
 
@@ -3237,16 +3222,16 @@ mod tests {
         config.inverse.dropout = 0.0;
         Model::new(
             config,
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             Vec::new(),
             Device::Cpu,
         )
         .unwrap()
     }
 
-    fn tiny_inverse_record() -> FoundationTrainingRecord {
+    fn tiny_inverse_record() -> TrainingRecord {
         use super::super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext};
-        FoundationTrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -3279,7 +3264,7 @@ mod tests {
         // the returned mass lands inside the window and honors the length floor.
         let tolerance = 400.0;
         let min_residues = 3;
-        model.set_inverse_decode(FoundationInverseDecodeConfig {
+        model.set_inverse_decode(InverseDecodeConfig {
             beam_width: 8,
             enforce_precursor_mass: true,
             mass_tolerance_da: tolerance,
@@ -3309,10 +3294,7 @@ mod tests {
         let device = Device::Cpu;
         let spectrum = model
             .spectrum_collator
-            .collate(
-                &[FoundationSpectrum::from_training_record(&record).unwrap()],
-                &device,
-            )
+            .collate(&[Spectrum::from_training_record(&record).unwrap()], &device)
             .unwrap();
         let peptide = model
             .peptide_collator

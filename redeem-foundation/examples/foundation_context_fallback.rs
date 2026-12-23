@@ -10,7 +10,7 @@
 //! `trained_instrument_contexts`), and `model.peptide.instrument_context.inference_ids` is
 //! rewritten so every context a caller names resolves to its nearest ancestor whose components
 //! are all trained in every table (see
-//! `FoundationInstrumentContextSpec::trained_inference_ids_per_table`). Corpus-driven training and
+//! `InstrumentContextSpec::trained_inference_ids_per_table`). Corpus-driven training and
 //! scoring read context ids directly and are unaffected; caller-named contexts
 //! (`PredictionInput`) and exported name-indexed tables follow `inference_ids`.
 //!
@@ -20,7 +20,7 @@
 
 use anyhow::{Context, Result};
 use candle_core::Device;
-use redeem_foundation::acquisition_context::FoundationInstrumentContextSpec;
+use redeem_foundation::acquisition_context::InstrumentContextSpec;
 use redeem_foundation::layers::trained_instrument_contexts;
 use serde_yaml::Value;
 use std::fmt::Write as _;
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
         .and_then(|p| p.get_mut("instrument_context"))
         .filter(|c| !c.is_null())
         .context("metadata has no model.peptide.instrument_context (free-text checkpoint)")?;
-    let mut spec: FoundationInstrumentContextSpec = serde_yaml::from_value(context.clone())?;
+    let mut spec: InstrumentContextSpec = serde_yaml::from_value(context.clone())?;
     spec.validate(spec.len()).map_err(anyhow::Error::msg)?;
 
     let weights = input.join("model.safetensors");

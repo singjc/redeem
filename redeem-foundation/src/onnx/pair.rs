@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
 use redeem_onnx::{
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::FoundationExportManifest;
+use crate::ExportManifest;
 
 use super::*;
 use super::{
@@ -24,7 +24,7 @@ use super::{
 
 pub(crate) fn build_foundation_pair_interaction_graph_at(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
@@ -984,7 +984,7 @@ pub(crate) fn build_foundation_pair_interaction_graph_at(
 
 pub fn build_foundation_pair_initialization_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     let tokens = sequence + 4;
@@ -1404,7 +1404,7 @@ pub fn build_foundation_pair_initialization_graph(
 /// accepted. Dropout is intentionally absent because this graph is an inference export.
 pub fn build_foundation_pair_interaction_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_pair_interaction_graph_at(metadata, tensors, 0)
 }
@@ -1412,7 +1412,7 @@ pub fn build_foundation_pair_interaction_graph(
 /// Build the second native residue-pair interaction block from `interaction.1.*` tensors.
 pub fn build_foundation_pair_interaction_1_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_pair_interaction_graph_at(metadata, tensors, 1)
 }
@@ -1424,7 +1424,7 @@ pub fn build_foundation_pair_interaction_1_graph(
 /// only the shared masks and source tensors as public inputs.
 pub fn build_foundation_pair_interaction_chain_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let layers = metadata.model.peptide.transformer_layers;
     if layers == 0 {

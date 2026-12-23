@@ -1,8 +1,7 @@
 use redeem_core::mass::ion_mobility_to_ccs_bruker;
 use redeem_foundation::{
-    apply_source_metadata, split_foundation_records, FoundationCcsDerivationMode,
-    FoundationDatasetLoader, FoundationMetadataMergePolicy, FoundationSourceMetadata,
-    FoundationTableLoaderConfig, SplitConfig, SplitMode,
+    apply_source_metadata, split_foundation_records, CcsDerivationMode, DatasetLoader,
+    MetadataMergePolicy, SourceMetadata, SplitConfig, SplitMode, TableLoaderConfig,
 };
 
 fn inspection_table() -> &'static [u8] {
@@ -17,13 +16,9 @@ fn inspection_table() -> &'static [u8] {
 
 #[test]
 fn table_report_exposes_schema_and_label_coverage() {
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
-        .load_reader_with_report(
-            inspection_table(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader_with_report(inspection_table(), b'\t', &TableLoaderConfig::default())
         .unwrap();
 
     assert_eq!(report.schema.profile, "generic");
@@ -61,13 +56,9 @@ fn public_run_split_keeps_complete_runs_disjoint() {
         "DDDDDDK\t2\trun-c\tC\n",
         "EEEEEEK\t2\trun-d\tD\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let records = loader
-        .load_reader(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
     let split = split_foundation_records(
         &records,
@@ -104,13 +95,9 @@ fn openswath_profile_avoids_sequence_nce_collision_and_parses_terminal_modificat
         "sequence\tprecursor_mz\tprecursor_charge\tfragment_type\tfragment_series_number\tproduct_charge\tretention_time\tion_mobility\tintensity\n",
         ".(UniMod:1)AAAAAAGAASGLPGPVAQGLK\t500.2\t2\tb\t3\t1\t1234.5\t1.05\t1000\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
-        .load_reader_with_report(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader_with_report(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
 
     assert_eq!(report.schema.profile, "openswath_finetuning");
@@ -140,13 +127,9 @@ fn ip2_profile_prefers_modified_peptide_sequence() {
         "PrecursorMz\tProductMz\tAnnotation\tProteinId\tGeneName\tPeptideSequence\tModifiedPeptideSequence\tPrecursorCharge\tLibraryIntensity\tNormalizedRetentionTime\tPrecursorIonMobility\tFragmentType\tFragmentCharge\tFragmentSeriesNumber\tFragmentLossType\tDecoyMobility\n",
         "500.2\t300.1\ty3\tP1\tGENE\tACDEFGK\tAC(UniMod:4)DEFGK\t2\t1000\t42.5\t1.02\ty\t1\t3\tnoloss\t0\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
-        .load_reader_with_report(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader_with_report(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
 
     assert_eq!(report.schema.profile, "ip2_bruker_spectral_library");
@@ -188,11 +171,11 @@ fn auto_bruker_derives_ccs_from_ion_mobility() {
         "sequence\tprecursor_mz\tprecursor_charge\tfragment_type\tfragment_series_number\tproduct_charge\tretention_time\tion_mobility\tintensity\n",
         "PEPTIDEK\t500.2\t2\tb\t3\t1\t1234.5\t1.05\t1000\n",
     );
-    let config = FoundationTableLoaderConfig {
-        ccs_derivation: FoundationCcsDerivationMode::AutoBruker,
-        ..FoundationTableLoaderConfig::default()
+    let config = TableLoaderConfig {
+        ccs_derivation: CcsDerivationMode::AutoBruker,
+        ..TableLoaderConfig::default()
     };
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
         .load_reader_with_report(table.as_bytes(), b'\t', &config)
         .unwrap();
@@ -214,11 +197,11 @@ fn explicit_ccs_wins_over_ion_mobility_derivation() {
         "ModifiedPeptide\tPrecursorCharge\tPrecursorMz\tIonMobility\tCCS\n",
         "PEPTIDEK\t2\t500.2\t1.05\t499.5\n",
     );
-    let config = FoundationTableLoaderConfig {
-        ccs_derivation: FoundationCcsDerivationMode::AutoBruker,
-        ..FoundationTableLoaderConfig::default()
+    let config = TableLoaderConfig {
+        ccs_derivation: CcsDerivationMode::AutoBruker,
+        ..TableLoaderConfig::default()
     };
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
         .load_reader_with_report(table.as_bytes(), b'\t', &config)
         .unwrap();
@@ -234,13 +217,9 @@ fn ccs_derivation_can_be_disabled() {
         "sequence\tprecursor_mz\tprecursor_charge\tfragment_type\tfragment_series_number\tproduct_charge\tretention_time\tion_mobility\tintensity\n",
         "PEPTIDEK\t500.2\t2\tb\t3\t1\t1234.5\t1.05\t1000\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
-        .load_reader_with_report(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader_with_report(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
 
     assert_eq!(report.records[0].ccs, None);
@@ -259,13 +238,9 @@ fn modification_family_split_groups_same_unimod_across_sequences() {
         "CC(UniMod:4)AAAAK\t2\n",
         "PEPTIDEK\t2\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let records = loader
-        .load_reader(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
     let split = split_foundation_records(
         &records,
@@ -298,13 +273,9 @@ fn modification_family_split_rejects_numeric_only_open_modifications() {
         "PEPM[+15.9949]IDEK\t2\n",
         "AC(UniMod:4)DEFGK\t2\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let records = loader
-        .load_reader(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
     let error = split_foundation_records(
         &records,
@@ -364,13 +335,9 @@ fn table_report_quantifies_exact_graph_and_fallback_ptms() {
         ".(UniMod:1)PEPTIDEK\t2\n",
         "PEPS(UniMod:21)IDEK\t2\n",
     );
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let report = loader
-        .load_reader_with_report(
-            table.as_bytes(),
-            b'\t',
-            &FoundationTableLoaderConfig::default(),
-        )
+        .load_reader_with_report(table.as_bytes(), b'\t', &TableLoaderConfig::default())
         .unwrap();
 
     assert_eq!(report.stats.modification_occurrences, 5);
@@ -412,11 +379,11 @@ fn table_report_quantifies_exact_graph_and_fallback_ptms() {
 #[test]
 fn source_metadata_is_optional_and_fill_missing_preserves_row_values() {
     let input = b"sequence\tprecursor_charge\tfragment_type\tfragment_series_number\tproduct_charge\tintensity\nPEPTIDEK\t2\ty\t3\t1\t100\n";
-    let config = FoundationTableLoaderConfig {
+    let config = TableLoaderConfig {
         strict: true,
-        ..FoundationTableLoaderConfig::default()
+        ..TableLoaderConfig::default()
     };
-    let mut loader = FoundationDatasetLoader::new(16);
+    let mut loader = DatasetLoader::new(16);
     let records = loader.load_reader(&input[..], b'\t', &config).unwrap();
     let mut dataset = loader.finish(records);
 
@@ -426,21 +393,21 @@ fn source_metadata_is_optional_and_fill_missing_preserves_row_values() {
 
     let empty_stats = apply_source_metadata(
         &mut dataset,
-        &FoundationSourceMetadata::default(),
-        FoundationMetadataMergePolicy::FillMissing,
+        &SourceMetadata::default(),
+        MetadataMergePolicy::FillMissing,
     );
     assert_eq!(empty_stats.nce_assignments, 0);
     assert_eq!(dataset.records[0].context.nce, None);
 
     let stats = apply_source_metadata(
         &mut dataset,
-        &FoundationSourceMetadata {
+        &SourceMetadata {
             nce: Some(27.0),
             instrument: Some("Orbitrap Astral".to_string()),
             run_id: None,
             gradient_seconds: None,
         },
-        FoundationMetadataMergePolicy::FillMissing,
+        MetadataMergePolicy::FillMissing,
     );
     assert_eq!(stats.nce_assignments, 1);
     assert_eq!(stats.instrument_assignments, 1);
@@ -456,18 +423,18 @@ fn source_metadata_is_optional_and_fill_missing_preserves_row_values() {
     dataset.records[0].context.nce = Some(30.0);
     apply_source_metadata(
         &mut dataset,
-        &FoundationSourceMetadata {
+        &SourceMetadata {
             nce: Some(20.0),
-            ..FoundationSourceMetadata::default()
+            ..SourceMetadata::default()
         },
-        FoundationMetadataMergePolicy::FillMissing,
+        MetadataMergePolicy::FillMissing,
     );
     assert_eq!(dataset.records[0].context.nce, Some(30.0));
 }
 
 #[test]
 fn loads_pan_human_library_packed_annotations_as_observed_fragments() {
-    use redeem_foundation::{FoundationDatasetLoader, FoundationTableLoaderConfig};
+    use redeem_foundation::{DatasetLoader, TableLoaderConfig};
     use std::fs;
 
     // Real PHL/DPHL exports may carry a `.csv` suffix while using tabs, and the
@@ -479,10 +446,10 @@ fn loads_pan_human_library_packed_annotations_as_observed_fragments() {
     );
     fs::write(&path, table).unwrap();
 
-    let mut loader = FoundationDatasetLoader::new(8);
-    let config = FoundationTableLoaderConfig {
+    let mut loader = DatasetLoader::new(8);
+    let config = TableLoaderConfig {
         delimiter: Some(b'\t'),
-        ..FoundationTableLoaderConfig::default()
+        ..TableLoaderConfig::default()
     };
     let report = loader.load_path_with_report(&path, &config).unwrap();
     assert_eq!(report.schema.profile, "pan_human_transition_library");

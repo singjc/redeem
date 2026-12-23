@@ -13,7 +13,7 @@
 use super::chemistry::common_unimod_definition;
 use super::featurize::{exact_graph_modification_for, Modification, ModificationSite, Peptidoform};
 use super::layers::PeptideTransformerBlock;
-use super::spectrum::{FoundationSpectrumBatch, FoundationSpectrumConfig};
+use super::spectrum::{SpectrumBatch, SpectrumConfig};
 use candle_core::{Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, Dropout, Linear, VarBuilder};
 use redeem_core::mass::residue_mass;
@@ -82,7 +82,7 @@ pub struct DiffusionConfig {
     /// Final-step categorical replacement probability.
     pub beta_end: f64,
     /// Observed-spectrum packing configuration.
-    pub spectrum: FoundationSpectrumConfig,
+    pub spectrum: SpectrumConfig,
     /// Default hard precursor neutral-mass tolerance for candidate filtering.
     pub precursor_mass_tolerance_da: f64,
 }
@@ -100,7 +100,7 @@ impl Default for DiffusionConfig {
             diffusion_steps: 20,
             beta_start: 0.02,
             beta_end: 0.35,
-            spectrum: FoundationSpectrumConfig::default(),
+            spectrum: SpectrumConfig::default(),
             precursor_mass_tolerance_da: 0.05,
         }
     }
@@ -203,9 +203,9 @@ pub struct OpenPtmTokenRow {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FoundationDiffusionVocabulary;
+pub struct DiffusionVocabulary;
 
-impl FoundationDiffusionVocabulary {
+impl DiffusionVocabulary {
     /// Vocabulary size.
     pub const fn size(self) -> usize {
         DIFFUSION_VOCAB_SIZE
@@ -627,11 +627,6 @@ pub fn diffusion_token_residue(token: u32) -> Option<char> {
     RESIDUES.get(offset).copied()
 }
 
-/// Return the amino-acid residue represented by one diffusion token.
-pub fn foundation_diffusion_token_residue(token: u32) -> Option<char> {
-    diffusion_token_residue(token)
-}
-
 /// Monoisotopic neutral-mass contribution of one clean diffusion token.
 ///
 /// Residue tokens contribute residue masses, PTM markers contribute their
@@ -655,7 +650,7 @@ pub fn diffusion_token_mass_da(token: u32) -> Option<f64> {
 }
 
 /// Whether a residue-local PTM diffusion token is chemically valid on a residue.
-pub fn foundation_diffusion_residue_ptm_valid(token: u32, residue: char) -> bool {
+pub fn diffusion_residue_ptm_valid(token: u32, residue: char) -> bool {
     let unimod_id = match token {
         DIFFUSION_RESIDUE_ACETYL => 1,
         DIFFUSION_CARBAMIDOMETHYL => 4,
@@ -711,7 +706,7 @@ pub fn residue_modification_token(modification: &Modification) -> std::result::R
 /// Tensorized noised/clean token batch for x0 denoising training.
 #[derive(Debug, Clone)]
 
-pub struct FoundationSpectrumEncoding {
+pub struct SpectrumEncoding {
     /// Per-peak contextual embeddings `[batch, peaks, model_dim]`.
     pub peak_embeddings: Tensor,
     /// Mask-aware pooled spectrum embedding `[batch, model_dim]`.
@@ -720,13 +715,13 @@ pub struct FoundationSpectrumEncoding {
 
 /// Transformer spectrum encoder for observed peak features.
 #[derive(Clone)]
-pub struct FoundationSpectrumEncoder {
+pub struct SpectrumEncoder {
     input_projection: Linear,
     layers: Vec<PeptideTransformerBlock>,
     output_norm: LayerNorm,
 }
 
-impl FoundationSpectrumEncoder {
+impl SpectrumEncoder {
     /// Build the spectrum encoder.
     pub fn new(config: &DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         let mut layers = Vec::with_capacity(config.spectrum_layers);
@@ -751,11 +746,7 @@ impl FoundationSpectrumEncoder {
     }
 
     /// Encode observed product-ion peaks and produce a pooled spectrum embedding.
-    pub fn forward_t(
-        &self,
-        batch: &FoundationSpectrumBatch,
-        train: bool,
-    ) -> Result<FoundationSpectrumEncoding> {
+    pub fn forward_t(&self, batch: &SpectrumBatch, train: bool) -> Result<SpectrumEncoding> {
         let mut hidden = self.input_projection.forward(&batch.peak_features)?;
         let (b, p, d) = hidden.dims3()?;
         let mask = batch.peak_mask.unsqueeze(2)?.broadcast_as((b, p, d))?;
@@ -771,7 +762,7 @@ impl FoundationSpectrumEncoder {
             .clamp(1.0, f64::INFINITY)?
             .unsqueeze(1)?;
         let spectrum_embedding = summed.broadcast_div(&denominator)?;
-        Ok(FoundationSpectrumEncoding {
+        Ok(SpectrumEncoding {
             peak_embeddings,
             spectrum_embedding,
         })

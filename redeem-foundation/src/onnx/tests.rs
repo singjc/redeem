@@ -2,10 +2,7 @@
 mod tests {
     use crate::onnx::context::v3_pair_encoder_decomposition;
     use crate::onnx::*;
-    use crate::{
-        CheckpointMetadata, FoundationExportManifest, FoundationTargetNormalizationConfig,
-        ModelConfig,
-    };
+    use crate::{CheckpointMetadata, ExportManifest, ModelConfig, TargetNormalizationConfig};
     use candle_core::{DType, Device, Tensor};
     use redeem_onnx::graph::*;
     use redeem_onnx::{
@@ -16,25 +13,22 @@ mod tests {
     fn metadata() -> CheckpointMetadata {
         CheckpointMetadata::new(
             ModelConfig::default(),
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".to_string()],
         )
     }
 
-    fn tensor_table() -> FoundationTensorTable {
+    fn tensor_table() -> TensorTable {
         let tensor = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &Device::Cpu).unwrap();
-        FoundationTensorTable::from_tensors(HashMap::from([(
-            "heads.rt.weight".to_string(),
-            tensor,
-        )]))
+        TensorTable::from_tensors(HashMap::from([("heads.rt.weight".to_string(), tensor)]))
     }
 
     #[test]
     fn instrument_present_is_masked_where_the_alias_is_unknown() {
-        use crate::acquisition_context::FoundationInstrumentContextSpec;
+        use crate::acquisition_context::InstrumentContextSpec;
         let mut metadata = metadata();
         metadata.model.peptide.instrument_vocab_size = 4;
-        metadata.model.peptide.instrument_context = Some(FoundationInstrumentContextSpec {
+        metadata.model.peptide.instrument_context = Some(InstrumentContextSpec {
             component_names: vec!["instrument_model".into()],
             component_cardinalities: vec![4],
             components: vec![vec![0], vec![1], vec![2], vec![3]],
@@ -92,8 +86,7 @@ mod tests {
     #[test]
     fn tensor_table_preserves_shape_and_dtype() {
         let tensor = Tensor::from_vec(vec![1u32, 2, 3], (3,), &Device::Cpu).unwrap();
-        let table =
-            FoundationTensorTable::from_tensors(HashMap::from([("ids".to_string(), tensor)]));
+        let table = TensorTable::from_tensors(HashMap::from([("ids".to_string(), tensor)]));
         let initializer = table.initializer("ids", "ids").unwrap();
         assert_eq!(initializer.dims, vec![3]);
         assert_eq!(initializer.elem_type, TensorElementType::Uint32);
@@ -119,7 +112,7 @@ mod tests {
     #[test]
     fn rt_head_is_a_real_checkpoint_backed_gemm_slice() {
         let metadata = metadata();
-        let mut initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
+        let mut initializers = ExportInitializers::with_zero_heads(&metadata.model);
         initializers.rt_weight[0] = 2.0;
         initializers.rt_bias[0] = -1.0;
         let graph = build_foundation_rt_head_graph(&metadata, &initializers).unwrap();
@@ -141,7 +134,7 @@ mod tests {
     #[test]
     fn rt_head_rejects_mismatched_checkpoint_shapes() {
         let metadata = metadata();
-        let mut initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
+        let mut initializers = ExportInitializers::with_zero_heads(&metadata.model);
         initializers.rt_weight.pop();
         let error = build_foundation_rt_head_graph(&metadata, &initializers).unwrap_err();
         assert!(error.to_string().contains("RT weight"));
@@ -179,11 +172,9 @@ mod tests {
                 Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap(),
             ),
         ]);
-        let graph = build_foundation_rt_specialist_graph(
-            &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
-        )
-        .unwrap();
+        let graph =
+            build_foundation_rt_specialist_graph(&metadata, &TensorTable::from_tensors(tensors))
+                .unwrap();
         assert_eq!(graph.inputs()[0].shape.dims.len(), 3);
         assert_eq!(
             graph.inputs()[1].shape.dims,
@@ -238,11 +229,9 @@ mod tests {
             "specialists.rt.output.bias".to_string(),
             Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap(),
         );
-        let error = build_foundation_rt_specialist_graph(
-            &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
-        )
-        .unwrap_err();
+        let error =
+            build_foundation_rt_specialist_graph(&metadata, &TensorTable::from_tensors(tensors))
+                .unwrap_err();
         assert!(error.to_string().contains("specialists.rt.hidden.weight"));
     }
 
@@ -251,7 +240,7 @@ mod tests {
         let metadata = metadata();
         let features = metadata.model.peptide.atom_feature_dim;
         let hidden = metadata.model.peptide.graph_hidden_dim;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "chemistry.atom_input.weight".to_string(),
                 Tensor::zeros((hidden, features), DType::F32, &Device::Cpu).unwrap(),
@@ -320,7 +309,7 @@ mod tests {
         );
         let graph = build_foundation_masked_linear_residual_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
+            &TensorTable::from_tensors(tensors),
             "chemistry.graph.0.output.weight",
             "chemistry.graph.0.output.bias",
         )
@@ -344,7 +333,7 @@ mod tests {
     fn masked_residual_rejects_checkpoint_shape_mismatch() {
         let metadata = metadata();
         let hidden = metadata.model.peptide.graph_hidden_dim;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "weight".to_string(),
                 Tensor::zeros((hidden, hidden - 1), DType::F32, &Device::Cpu).unwrap(),
@@ -366,7 +355,7 @@ mod tests {
         let graph_hidden = metadata.model.peptide.graph_hidden_dim;
         let features = metadata.model.peptide.atom_feature_dim;
         let model_dim = metadata.model.peptide.model_dim;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "chemistry.graph_to_residue.weight".to_string(),
                 Tensor::zeros((model_dim, graph_hidden), DType::F32, &Device::Cpu).unwrap(),
@@ -402,7 +391,7 @@ mod tests {
         let metadata = metadata();
         let sequence = metadata.model.peptide.max_sequence_len;
         let model_dim = metadata.model.peptide.model_dim;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "sequence.residue_embedding.weight".to_string(),
                 Tensor::zeros((21, model_dim), DType::F32, &Device::Cpu).unwrap(),
@@ -442,7 +431,7 @@ mod tests {
         let mut metadata = metadata();
         metadata.model.specialists.ms2_residual_blend = false;
         metadata.model.specialists.ms2_fragment_tokens = false;
-        let manifest = FoundationExportManifest::for_model(&metadata.model);
+        let manifest = ExportManifest::for_model(&metadata.model);
         let graph = build_foundation_input_graph(&metadata);
         assert_eq!(graph.inputs().len(), 13);
         assert_eq!(
@@ -458,7 +447,7 @@ mod tests {
 
         let error = build_foundation_forward_graph(
             &metadata,
-            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+            &ExportInitializers::with_zero_heads(&metadata.model),
         )
         .unwrap_err();
         assert!(error
@@ -476,7 +465,7 @@ mod tests {
 
         let error = build_foundation_forward_graph(
             &metadata,
-            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+            &ExportInitializers::with_zero_heads(&metadata.model),
         )
         .unwrap_err()
         .to_string();
@@ -494,7 +483,7 @@ mod tests {
 
         let error = build_foundation_forward_graph(
             &metadata,
-            &FoundationExportInitializers::with_zero_heads(&metadata.model),
+            &ExportInitializers::with_zero_heads(&metadata.model),
         )
         .unwrap_err()
         .to_string();
@@ -557,7 +546,7 @@ mod tests {
                 );
             }
         }
-        let table = FoundationTensorTable::from_tensors(tensors);
+        let table = TensorTable::from_tensors(tensors);
         let graph = build_foundation_ms2_specialist_head_graph(&metadata, &table).unwrap();
         assert_eq!(graph.inputs().len(), 3);
         assert_eq!(graph.inputs()[0].name, "contextual_residue_embeddings");
@@ -611,7 +600,7 @@ mod tests {
         }
         let error = build_foundation_ms2_specialist_head_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
+            &TensorTable::from_tensors(tensors),
         )
         .unwrap_err();
         assert!(error.to_string().contains("fragment_projection.weight"));
@@ -622,7 +611,7 @@ mod tests {
         let metadata = metadata();
         let model_dim = metadata.model.peptide.model_dim;
         let vocab = metadata.model.peptide.instrument_vocab_size;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "task.embedding".to_string(),
                 Tensor::zeros((4, model_dim), DType::F32, &Device::Cpu).unwrap(),
@@ -704,8 +693,8 @@ mod tests {
     #[test]
     fn explicit_export_context_delegates_to_forward_hook() {
         let metadata = metadata();
-        let initializers = FoundationExportInitializers::with_zero_heads(&metadata.model);
-        let context = FoundationExportContext::new(&metadata, &initializers);
+        let initializers = ExportInitializers::with_zero_heads(&metadata.model);
+        let context = ExportContext::new(&metadata, &initializers);
         let error = export_foundation_forward_graph(context).unwrap_err();
         assert!(error
             .to_string()
@@ -715,8 +704,8 @@ mod tests {
     #[test]
     fn explicit_export_context_delegates_to_atom_input_hook() {
         let metadata = metadata();
-        let initializers = FoundationExportInitializers::default();
-        let context = FoundationExportContext::new(&metadata, &initializers);
+        let initializers = ExportInitializers::default();
+        let context = ExportContext::new(&metadata, &initializers);
         let graph = export_foundation_atom_input_graph(context);
 
         assert_eq!(graph.name(), "redeem_foundation_forward");
@@ -741,7 +730,7 @@ mod tests {
         assert!(plan.layers[5].contains("left*right"));
     }
 
-    fn graph_layer_tensors(hidden: usize) -> FoundationTensorTable {
+    fn graph_layer_tensors(hidden: usize) -> TensorTable {
         let mut tensors = HashMap::new();
         for name in ["self", "neighbor", "output"] {
             tensors.insert(
@@ -761,7 +750,7 @@ mod tests {
             "chemistry.graph.0.norm.bias".to_string(),
             Tensor::zeros(hidden, DType::F32, &Device::Cpu).unwrap(),
         );
-        FoundationTensorTable::from_tensors(tensors)
+        TensorTable::from_tensors(tensors)
     }
 
     #[test]
@@ -890,7 +879,7 @@ mod tests {
                 );
             }
         }
-        let table = FoundationTensorTable::from_tensors(tensors);
+        let table = TensorTable::from_tensors(tensors);
         let graph = build_foundation_pair_interaction_graph(&metadata, &table).unwrap();
         let graph_1 = build_foundation_pair_interaction_1_graph(&metadata, &table).unwrap();
         assert_eq!(graph.outputs().len(), 2);
@@ -1035,7 +1024,7 @@ mod tests {
                 Tensor::zeros(shape.as_slice(), DType::F32, &Device::Cpu).unwrap(),
             );
         }
-        let table = FoundationTensorTable::from_tensors(tensors);
+        let table = TensorTable::from_tensors(tensors);
         let graph = build_foundation_pair_interaction_chain_graph(&metadata, &table).unwrap();
         assert_eq!(
             graph
@@ -1158,7 +1147,7 @@ mod tests {
         }
         let graph = build_foundation_mobility_transformer_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
+            &TensorTable::from_tensors(tensors),
             0,
         )
         .unwrap();
@@ -1185,7 +1174,7 @@ mod tests {
         );
         let error = build_foundation_mobility_transformer_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
+            &TensorTable::from_tensors(tensors),
             0,
         )
         .unwrap_err();
@@ -1197,7 +1186,7 @@ mod tests {
     fn output_normalization_graph_contract_uses_native_checkpoint_names_and_mask() {
         let metadata = metadata();
         let dim = metadata.model.peptide.model_dim;
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 "output.residue_norm.weight".to_string(),
                 Tensor::ones(dim, DType::F32, &Device::Cpu).unwrap(),
@@ -1237,7 +1226,7 @@ mod tests {
     fn output_normalization_graph_rejects_missing_checkpoint_weights() {
         let error = build_foundation_output_normalization_graph(
             &metadata(),
-            &FoundationTensorTable::from_tensors(HashMap::new()),
+            &TensorTable::from_tensors(HashMap::new()),
         )
         .unwrap_err();
         assert!(error.to_string().contains("output.residue_norm.weight"));
@@ -1249,7 +1238,7 @@ mod tests {
         let d = metadata.model.peptide.model_dim;
         let ff = metadata.model.peptide.transformer_ff_dim;
         let namespace = "specialists.ms2.context_transformer.0";
-        let tensors = FoundationTensorTable::from_tensors(HashMap::from([
+        let tensors = TensorTable::from_tensors(HashMap::from([
             (
                 format!("{namespace}.ff_norm.weight"),
                 Tensor::ones(d, DType::F32, &Device::Cpu).unwrap(),
@@ -1298,7 +1287,7 @@ mod tests {
         append_ms2_specialist_output(
             &mut graph,
             &metadata,
-            &FoundationTensorTable::from_tensors(HashMap::new()),
+            &TensorTable::from_tensors(HashMap::new()),
             HashMap::new(),
             "ms2",
         )
@@ -1334,7 +1323,7 @@ mod tests {
         }
         let graph = build_foundation_pair_initialization_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(tensors),
+            &TensorTable::from_tensors(tensors),
         )
         .unwrap();
         assert_eq!(graph.inputs()[0].name, "contextual_task_tokens");
@@ -1496,7 +1485,7 @@ mod tests {
     #[test]
     fn native_checkpoint_names_are_normalized_and_export_names_kept() {
         let t = || Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap();
-        let table = FoundationTensorTable::from_native_or_export_tensors(HashMap::from([
+        let table = TensorTable::from_native_or_export_tensors(HashMap::from([
             (
                 "peptide.encoder.chemistry.atom_input.weight".to_string(),
                 t(),
@@ -1518,7 +1507,7 @@ mod tests {
         metadata.model.peptide.transformer_layers = 4;
         let error = build_foundation_pair_interaction_chain_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(HashMap::new()),
+            &TensorTable::from_tensors(HashMap::new()),
         )
         .unwrap_err();
         assert!(error
@@ -1532,7 +1521,7 @@ mod tests {
         metadata.model.specialists.mobility_length_mass = true;
         let error = build_foundation_ccs_specialist_graph(
             &metadata,
-            &FoundationTensorTable::from_tensors(HashMap::new()),
+            &TensorTable::from_tensors(HashMap::new()),
         )
         .unwrap_err();
         assert!(error.to_string().contains("mobility_length_mass"));

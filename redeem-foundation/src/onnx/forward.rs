@@ -9,7 +9,7 @@ use super::{
     chemistry::*, composed::*, context::*, heads::*, lowering::*, pair::*, tensor_table::*,
     transformer::*,
 };
-use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
@@ -20,10 +20,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::FoundationExportManifest;
+use crate::ExportManifest;
 
 pub fn export_foundation_forward_graph(
-    context: FoundationExportContext<'_>,
+    context: ExportContext<'_>,
 ) -> redeem_onnx::Result<OnnxGraph> {
     context.build_forward_graph()
 }
@@ -33,7 +33,7 @@ pub fn export_foundation_forward_graph(
 /// The returned graph contains only the stable input contract. Numerical slices such as the RT
 /// Gemm and masked residual primitive remain separate hooks, so this function cannot imply
 /// numerical parity by inserting zero-valued model parameters.
-pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) -> OnnxGraph {
+pub fn export_foundation_atom_input_graph(context: ExportContext<'_>) -> OnnxGraph {
     context.build_atom_input_graph()
 }
 
@@ -54,7 +54,7 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 /// risking namespace, mask, shape, or operation-order drift, so the checked rejection is retained.
 pub fn build_foundation_forward_graph(
     metadata: &CheckpointMetadata,
-    _initializers: &FoundationExportInitializers,
+    _initializers: &ExportInitializers,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
     if specialists.ms2_residual_blend || specialists.ms2_fragment_tokens {
@@ -169,7 +169,7 @@ pub(crate) fn splice_resolved_context(
 #[cfg(feature = "onnx-export")]
 pub fn build_foundation_forward_graph_from_tensors(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
     if !specialists.enabled || !specialists.rt || !specialists.mobility_ccs || !specialists.ms2 {
@@ -424,7 +424,7 @@ pub fn build_foundation_forward_graph_from_tensors(
 
 /// Builds the named input boundary for the Foundation forward graph.
 pub fn build_foundation_input_graph(metadata: &CheckpointMetadata) -> OnnxGraph {
-    let manifest = FoundationExportManifest::for_model(&metadata.model);
+    let manifest = ExportManifest::for_model(&metadata.model);
     let mut graph = OnnxGraph::new("redeem_foundation_forward");
     let batch = Dim::from("batch");
     let sequence = Dim::from("sequence");
@@ -989,7 +989,7 @@ pub fn build_foundation_specialist_context_graph(
 /// Build the checkpoint-backed contextual task-token slice over the native 13-input boundary.
 pub fn build_foundation_contextual_task_tokens_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let instrument_vocab = metadata.model.peptide.instrument_vocab_size;

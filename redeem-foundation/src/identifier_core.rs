@@ -13,8 +13,8 @@ use super::featurize::Peptidoform;
 use super::fragment_likelihood::{
     FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FRAGMENT_LIKELIHOOD_MAX_PEAKS, FRAGMENT_LIKELIHOOD_PPM,
 };
-use super::fragment_relation::foundation_fragment_cleavage_geometry;
-use super::spectrum::FoundationSpectrum;
+use super::fragment_relation::fragment_cleavage_geometry;
+use super::spectrum::Spectrum;
 use anyhow::{bail, Result};
 use redeem_core::mass::{peptidoform_neutral_mass, precursor_neutral_mass};
 use std::cmp::Ordering;
@@ -37,7 +37,7 @@ pub const PRACTICAL_IDENTIFIER_CANDIDATE_POOL: usize = 256;
 
 /// One peptidoform/charge candidate supplied to the practical identifier.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationPracticalIdentifierCandidate {
+pub struct PracticalIdentifierCandidate {
     /// Stable caller-provided key returned in ranked hits.
     pub key: String,
     /// Exact peptidoform chemistry used for neutral-mass and fragment calculations.
@@ -46,7 +46,7 @@ pub struct FoundationPracticalIdentifierCandidate {
     pub charge: i32,
 }
 
-impl FoundationPracticalIdentifierCandidate {
+impl PracticalIdentifierCandidate {
     /// Construct one candidate. Validation occurs when the identifier is built.
     pub fn new(key: impl Into<String>, peptidoform: Peptidoform, charge: i32) -> Self {
         Self {
@@ -67,14 +67,14 @@ struct PreparedCandidate {
 
 /// Build-time diagnostics only; they do not participate in ranking.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct FoundationPracticalIdentifierBuildTimings {
+pub struct PracticalIdentifierBuildTimings {
     pub index_build_seconds: f64,
     pub geometry_precompute_seconds: f64,
 }
 
 /// One ranked practical-identifier candidate.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationPracticalIdentifierHit {
+pub struct PracticalIdentifierHit {
     /// One-based rank after deterministic geometry scoring.
     pub rank: usize,
     /// Zero-based position in the original candidate catalog.
@@ -93,15 +93,15 @@ pub struct FoundationPracticalIdentifierHit {
 
 /// Reusable frozen v0.75 practical identifier.
 #[derive(Debug, Clone)]
-pub struct FoundationPracticalIdentifier {
+pub struct PracticalIdentifier {
     candidates: Vec<PreparedCandidate>,
     mass_sorted_by_charge: BTreeMap<i32, Vec<(f64, usize)>>,
-    build_timings: FoundationPracticalIdentifierBuildTimings,
+    build_timings: PracticalIdentifierBuildTimings,
 }
 
-impl FoundationPracticalIdentifier {
+impl PracticalIdentifier {
     /// Build and validate the frozen practical identifier candidate index.
-    pub fn new(candidates: Vec<FoundationPracticalIdentifierCandidate>) -> Result<Self> {
+    pub fn new(candidates: Vec<PracticalIdentifierCandidate>) -> Result<Self> {
         if candidates.is_empty() {
             bail!("v0.75.1 practical identifier requires a non-empty candidate catalog");
         }
@@ -148,8 +148,8 @@ impl FoundationPracticalIdentifier {
         let geometry_started = Instant::now();
         let mut prepared = Vec::with_capacity(candidates.len());
         for (candidate, neutral_mass) in candidates.into_iter().zip(masses) {
-            let geometry = foundation_fragment_cleavage_geometry(&candidate.peptidoform)
-                .map_err(anyhow::Error::msg)?;
+            let geometry =
+                fragment_cleavage_geometry(&candidate.peptidoform).map_err(anyhow::Error::msg)?;
             let mut fragment_mz = Vec::with_capacity(geometry.len() * 4);
             for cleavage in geometry {
                 fragment_mz.extend_from_slice(&cleavage.core_mz);
@@ -166,7 +166,7 @@ impl FoundationPracticalIdentifier {
         Ok(Self {
             candidates: prepared,
             mass_sorted_by_charge,
-            build_timings: FoundationPracticalIdentifierBuildTimings {
+            build_timings: PracticalIdentifierBuildTimings {
                 index_build_seconds,
                 geometry_precompute_seconds,
             },
@@ -179,7 +179,7 @@ impl FoundationPracticalIdentifier {
     }
 
     /// Build-time diagnostics. They do not affect ranking.
-    pub fn build_timings(&self) -> FoundationPracticalIdentifierBuildTimings {
+    pub fn build_timings(&self) -> PracticalIdentifierBuildTimings {
         self.build_timings
     }
 
@@ -188,8 +188,8 @@ impl FoundationPracticalIdentifier {
         &self,
         observed_charge: i32,
         observed_precursor_mz: f64,
-        spectrum: &FoundationSpectrum,
-    ) -> Result<Vec<FoundationPracticalIdentifierHit>> {
+        spectrum: &Spectrum,
+    ) -> Result<Vec<PracticalIdentifierHit>> {
         let observed_neutral_mass = precursor_neutral_mass(observed_precursor_mz, observed_charge)
             .map_err(anyhow::Error::msg)?;
         self.identify_neutral_mass(observed_charge, observed_neutral_mass, spectrum)
@@ -200,8 +200,8 @@ impl FoundationPracticalIdentifier {
         &self,
         observed_charge: i32,
         observed_neutral_mass: f64,
-        spectrum: &FoundationSpectrum,
-    ) -> Result<Vec<FoundationPracticalIdentifierHit>> {
+        spectrum: &Spectrum,
+    ) -> Result<Vec<PracticalIdentifierHit>> {
         if observed_charge <= 0 {
             bail!("v0.75.1 observed precursor charge must be positive");
         }
@@ -257,7 +257,7 @@ impl FoundationPracticalIdentifier {
             .enumerate()
             .map(|(rank0, (candidate_index, geometry_score))| {
                 let candidate = &self.candidates[candidate_index];
-                FoundationPracticalIdentifierHit {
+                PracticalIdentifierHit {
                     rank: rank0 + 1,
                     candidate_index,
                     key: candidate.key.clone(),
@@ -308,7 +308,7 @@ fn nearest_mass_pool(mass_sorted: &[(f64, usize)], observed_mass: f64, count: us
     out
 }
 
-fn normalized_retained_peaks(spectrum: &FoundationSpectrum) -> Vec<(f64, f64)> {
+fn normalized_retained_peaks(spectrum: &Spectrum) -> Vec<(f64, f64)> {
     let mut peaks = spectrum
         .peaks
         .iter()
@@ -501,26 +501,14 @@ mod tests {
     #[test]
     fn practical_identifier_is_charge_isolated_and_deterministic() {
         let candidates = vec![
-            FoundationPracticalIdentifierCandidate::new(
-                "PEPTIDE|z2",
-                Peptidoform::unmodified("PEPTIDE"),
-                2,
-            ),
-            FoundationPracticalIdentifierCandidate::new(
-                "PEPTIDK|z2",
-                Peptidoform::unmodified("PEPTIDK"),
-                2,
-            ),
-            FoundationPracticalIdentifierCandidate::new(
-                "PEPTIDE|z3",
-                Peptidoform::unmodified("PEPTIDE"),
-                3,
-            ),
+            PracticalIdentifierCandidate::new("PEPTIDE|z2", Peptidoform::unmodified("PEPTIDE"), 2),
+            PracticalIdentifierCandidate::new("PEPTIDK|z2", Peptidoform::unmodified("PEPTIDK"), 2),
+            PracticalIdentifierCandidate::new("PEPTIDE|z3", Peptidoform::unmodified("PEPTIDE"), 3),
         ];
-        let identifier = FoundationPracticalIdentifier::new(candidates).unwrap();
+        let identifier = PracticalIdentifier::new(candidates).unwrap();
         let query_geometry =
-            foundation_fragment_cleavage_geometry(&Peptidoform::unmodified("PEPTIDE")).unwrap();
-        let spectrum = FoundationSpectrum::from_pairs(
+            fragment_cleavage_geometry(&Peptidoform::unmodified("PEPTIDE")).unwrap();
+        let spectrum = Spectrum::from_pairs(
             query_geometry
                 .iter()
                 .flat_map(|row| row.core_mz)
@@ -542,24 +530,16 @@ mod tests {
     #[test]
     fn duplicate_keys_and_nonpositive_charges_fail_closed() {
         let duplicate = vec![
-            FoundationPracticalIdentifierCandidate::new(
-                "same",
-                Peptidoform::unmodified("PEPTIDE"),
-                2,
-            ),
-            FoundationPracticalIdentifierCandidate::new(
-                "same",
-                Peptidoform::unmodified("PEPTIDK"),
-                2,
-            ),
+            PracticalIdentifierCandidate::new("same", Peptidoform::unmodified("PEPTIDE"), 2),
+            PracticalIdentifierCandidate::new("same", Peptidoform::unmodified("PEPTIDK"), 2),
         ];
-        assert!(FoundationPracticalIdentifier::new(duplicate).is_err());
+        assert!(PracticalIdentifier::new(duplicate).is_err());
 
-        let bad_charge = vec![FoundationPracticalIdentifierCandidate::new(
+        let bad_charge = vec![PracticalIdentifierCandidate::new(
             "bad",
             Peptidoform::unmodified("PEPTIDE"),
             0,
         )];
-        assert!(FoundationPracticalIdentifier::new(bad_charge).is_err());
+        assert!(PracticalIdentifier::new(bad_charge).is_err());
     }
 }

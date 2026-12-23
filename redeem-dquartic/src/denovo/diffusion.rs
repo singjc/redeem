@@ -17,7 +17,7 @@ use redeem_foundation::featurize::Peptidoform;
 use redeem_foundation::loss::contrastive_info_nce_loss;
 use redeem_foundation::model::PrecursorContextBatch;
 use redeem_foundation::rng::XorShift64Star;
-use redeem_foundation::spectrum::FoundationSpectrumBatch;
+use redeem_foundation::spectrum::SpectrumBatch;
 use redeem_nn::layers::LayerNorm;
 
 pub struct DiffusionBatch {
@@ -55,19 +55,19 @@ pub struct DiffusionBatch {
 
 /// Deterministic multinomial forward-process collator.
 #[derive(Debug, Clone)]
-pub struct FoundationDiffusionCollator {
+pub struct DiffusionCollator {
     config: DiffusionConfig,
-    vocabulary: FoundationDiffusionVocabulary,
+    vocabulary: DiffusionVocabulary,
     open_ptm: bool,
 }
 
-impl FoundationDiffusionCollator {
+impl DiffusionCollator {
     /// Construct the diffusion collator.
     pub fn new(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: false,
         })
     }
@@ -77,7 +77,7 @@ impl FoundationDiffusionCollator {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: true,
         })
     }
@@ -360,7 +360,7 @@ impl FoundationDiffusionCollator {
 /// `x0_probabilities` must contain one value for every vocabulary id. PAD and
 /// MASK are ignored as clean targets because neither occurs in a clean active
 /// peptide sequence.
-pub fn foundation_diffusion_reverse_probabilities(
+pub fn diffusion_reverse_probabilities(
     config: &DiffusionConfig,
     xt_token: u32,
     x0_probabilities: &[f64],
@@ -479,7 +479,7 @@ pub struct DiffusionOutput {
 #[derive(Clone)]
 pub struct PeptideSpectrumDiffusionModel {
     config: DiffusionConfig,
-    spectrum_encoder: FoundationSpectrumEncoder,
+    spectrum_encoder: SpectrumEncoder,
     token_embedding: Embedding,
     position_embedding: Embedding,
     precursor_projection: Linear,
@@ -515,7 +515,7 @@ impl PeptideSpectrumDiffusionModel {
         } else {
             DIFFUSION_VOCAB_SIZE
         };
-        let spectrum_encoder = FoundationSpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
+        let spectrum_encoder = SpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
         let token_embedding = nn::embedding(
             vocab_size,
             config.model_dim,
@@ -580,7 +580,7 @@ impl PeptideSpectrumDiffusionModel {
     pub fn forward_t(
         &self,
         diffusion: &DiffusionBatch,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
     ) -> Result<DiffusionOutput> {
@@ -793,7 +793,7 @@ pub fn diffusion_length_loss(output: &DiffusionOutput, batch: &DiffusionBatch) -
 /// This is the first explicit bridge by which the inverse spectrum lane can
 /// regularize the existing foundation representation. It is intentionally an
 /// optional objective rather than being baked into the denoising loss.
-pub fn foundation_spectrum_peptide_alignment_loss(
+pub fn spectrum_peptide_alignment_loss(
     spectrum_embedding: &Tensor,
     peptide_embedding: &Tensor,
     temperature: f64,
@@ -811,8 +811,8 @@ mod tests {
     };
     use redeem_foundation::chemistry::common_unimod_definition;
     use redeem_foundation::featurize::{Modification, ModificationSite};
-    use redeem_foundation::spectrum::FoundationSpectrumConfig;
-    use redeem_foundation::FoundationSpectrum;
+    use redeem_foundation::spectrum::SpectrumConfig;
+    use redeem_foundation::Spectrum;
 
     fn modified_peptide() -> Peptidoform {
         let oxidation = common_unimod_definition(35).unwrap();
@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn residue_ptm_vocabulary_round_trips_current_corpus_chemistry() {
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let peptide = modified_peptide();
         let tokens = vocabulary.encode(&peptide, 32).unwrap();
         assert_eq!(tokens[0], DIFFUSION_NTERM_ACETYL);
@@ -845,7 +845,7 @@ mod tests {
             ..DiffusionConfig::default()
         };
         assert!(config.alpha_bar(1).unwrap() > config.alpha_bar(20).unwrap());
-        let collator = FoundationDiffusionCollator::new(config).unwrap();
+        let collator = DiffusionCollator::new(config).unwrap();
         let peptide = Peptidoform::unmodified("PEPTIDEK");
         let early = collator
             .collate(&[peptide.clone()], &[1], 7, &device)
@@ -864,7 +864,7 @@ mod tests {
             max_tokens: 8,
             ..DiffusionConfig::default()
         };
-        let collator = FoundationDiffusionCollator::new(config.clone()).unwrap();
+        let collator = DiffusionCollator::new(config.clone()).unwrap();
         let mut row = vec![DIFFUSION_PAD; config.max_tokens];
         row[0] = DIFFUSION_MASK;
         row[1] = DIFFUSION_MASK;
@@ -887,21 +887,16 @@ mod tests {
         x0[3] = 0.7;
         x0[11] = 0.3;
 
-        let posterior =
-            foundation_diffusion_reverse_probabilities(&config, DIFFUSION_MASK, &x0, 1).unwrap();
+        let posterior = diffusion_reverse_probabilities(&config, DIFFUSION_MASK, &x0, 1).unwrap();
         let total: f64 = posterior.iter().sum();
         assert!((total - 1.0).abs() < 1e-10);
         assert!((posterior[3] - 0.7).abs() < 1e-10);
         assert!((posterior[11] - 0.3).abs() < 1e-10);
         assert_eq!(posterior[DIFFUSION_MASK as usize], 0.0);
 
-        let later = foundation_diffusion_reverse_probabilities(
-            &config,
-            DIFFUSION_MASK,
-            &x0,
-            config.diffusion_steps,
-        )
-        .unwrap();
+        let later =
+            diffusion_reverse_probabilities(&config, DIFFUSION_MASK, &x0, config.diffusion_steps)
+                .unwrap();
         assert!((later.iter().sum::<f64>() - 1.0).abs() < 1e-10);
         assert!(later[DIFFUSION_MASK as usize] > 0.0);
     }
@@ -909,7 +904,7 @@ mod tests {
     #[test]
     fn clean_diffusion_token_masses_match_decoded_peptidoform_mass() {
         let peptide = modified_peptide();
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let tokens = vocabulary.encode(&peptide, 32).unwrap();
         let token_mass: f64 = tokens
             .iter()
@@ -919,16 +914,10 @@ mod tests {
             .sum();
         let peptide_mass = peptidoform_neutral_mass(&peptide).unwrap();
         assert!((token_mass + WATER_MASS_DA - peptide_mass).abs() < 1e-5);
-        assert!(foundation_diffusion_residue_ptm_valid(
-            DIFFUSION_OXIDATION,
-            'M'
-        ));
-        assert!(!foundation_diffusion_residue_ptm_valid(
-            DIFFUSION_OXIDATION,
-            'A'
-        ));
-        assert_eq!(foundation_diffusion_token_residue(3), Some('A'));
-        assert_eq!(foundation_diffusion_token_residue(22), Some('Y'));
+        assert!(diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'M'));
+        assert!(!diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'A'));
+        assert_eq!(diffusion_token_residue(3), Some('A'));
+        assert_eq!(diffusion_token_residue(22), Some('Y'));
     }
 
     #[test]
@@ -952,24 +941,24 @@ mod tests {
             feed_forward_dim: 64,
             spectrum_layers: 1,
             decoder_layers: 1,
-            spectrum: FoundationSpectrumConfig {
+            spectrum: SpectrumConfig {
                 max_peaks: 8,
-                ..FoundationSpectrumConfig::default()
+                ..SpectrumConfig::default()
             },
             ..DiffusionConfig::default()
         };
         let spectra = vec![
-            FoundationSpectrum::from_pairs([(100.0, 10.0), (250.0, 30.0), (500.0, 20.0)]),
-            FoundationSpectrum::from_pairs([(120.0, 15.0), (330.0, 25.0), (700.0, 5.0)]),
+            Spectrum::from_pairs([(100.0, 10.0), (250.0, 30.0), (500.0, 20.0)]),
+            Spectrum::from_pairs([(120.0, 15.0), (330.0, 25.0), (700.0, 5.0)]),
         ];
         let spectrum_collator =
-            redeem_foundation::FoundationSpectrumCollator::new(config.spectrum.clone()).unwrap();
+            redeem_foundation::SpectrumCollator::new(config.spectrum.clone()).unwrap();
         let spectrum_batch = spectrum_collator.collate(&spectra, &device).unwrap();
         let peptides = vec![
             Peptidoform::unmodified("PEPTIDEK"),
             Peptidoform::unmodified("MELTQK"),
         ];
-        let diffusion_batch = FoundationDiffusionCollator::new(config.clone())
+        let diffusion_batch = DiffusionCollator::new(config.clone())
             .unwrap()
             .collate(&peptides, &[4, 17], 19, &device)
             .unwrap();
@@ -1022,7 +1011,7 @@ mod open_ptm_tests {
                 Modification::mass_delta_at_site(ModificationSite::NTerm, 0, -17.0265),
             ],
         };
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let encoded = vocabulary
             .encode_open_ptm(&peptide, 32, OPEN_PTM_MASS_SCALE_DA)
             .unwrap();

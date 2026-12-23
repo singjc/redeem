@@ -7,8 +7,8 @@
 //! coefficients cannot silently drift away from the model-side feature definition.
 
 use super::config::CcsPhysicsBaselineConfig;
-use super::corpus::FoundationRecordProvenance;
-use super::data::{FoundationTrainingRecord, TrainingContext};
+use super::corpus::RecordProvenance;
+use super::data::{TrainingContext, TrainingRecord};
 use super::featurize::Peptidoform;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,7 @@ impl CcsPhysicsFitConfig {
 
 /// Distribution summary for one physical input feature on the fitted train labels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationCcsPhysicsFeatureSummary {
+pub struct CcsPhysicsFeatureSummary {
     /// Stable feature name.
     pub name: String,
     /// Minimum observed value.
@@ -74,7 +74,7 @@ pub struct FoundationCcsPhysicsFeatureSummary {
 
 /// Source-level weighting applied while fitting a production CCS prior.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationCcsPhysicsSourceWeightSummary {
+pub struct CcsPhysicsSourceWeightSummary {
     /// Logical corpus source identifier.
     pub source_id: String,
     /// Number of finite CCS-labelled training records from this source.
@@ -89,7 +89,7 @@ pub struct FoundationCcsPhysicsSourceWeightSummary {
 
 /// Native-unit regression diagnostics for a frozen physical CCS prior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct FoundationCcsPhysicsMetrics {
+pub struct CcsPhysicsMetrics {
     /// Number of finite CCS labels evaluated.
     pub label_count: usize,
     /// Native CCS mean absolute error.
@@ -120,11 +120,11 @@ pub struct CcsPhysicsFitResult {
     /// Ridge regularization used by the fit.
     pub ridge_lambda: f64,
     /// Native-unit fit diagnostics on the training partition.
-    pub train_metrics: FoundationCcsPhysicsMetrics,
+    pub train_metrics: CcsPhysicsMetrics,
     /// Feature distributions on the training labels.
-    pub feature_summaries: Vec<FoundationCcsPhysicsFeatureSummary>,
+    pub feature_summaries: Vec<CcsPhysicsFeatureSummary>,
     /// Source-weighting diagnostics. Empty for a uniform-record fit.
-    pub source_weight_summaries: Vec<FoundationCcsPhysicsSourceWeightSummary>,
+    pub source_weight_summaries: Vec<CcsPhysicsSourceWeightSummary>,
     /// Sum of per-record regression weights. Equals the finite-label count for
     /// both uniform fits and normalized source-weighted fits.
     pub effective_weight_sum: f64,
@@ -135,11 +135,11 @@ pub struct CcsPhysicsFitResult {
 /// Missing scalar context is represented by zero plus an explicit presence mask,
 /// matching the model-side context semantics.  Sequence length is the intrinsic
 /// peptide residue count and is independent of acquisition metadata.
-pub fn foundation_ccs_physics_features(
+pub fn ccs_physics_features(
     peptide: &Peptidoform,
     context: &TrainingContext,
 ) -> [f64; CCS_PHYSICS_FEATURE_COUNT] {
-    foundation_ccs_physics_features_from_values(
+    ccs_physics_features_from_values(
         peptide.sequence.chars().count(),
         context.charge,
         context.precursor_mz,
@@ -150,7 +150,7 @@ pub fn foundation_ccs_physics_features(
 ///
 /// This is shared by production fitting and the historical scalar-head audit so
 /// all offline diagnostics use exactly the same feature order/scaling.
-pub fn foundation_ccs_physics_features_from_values(
+pub fn ccs_physics_features_from_values(
     sequence_len: usize,
     charge: Option<i32>,
     precursor_mz: Option<f32>,
@@ -175,9 +175,9 @@ pub fn foundation_ccs_physics_features_from_values(
 /// Predict native CCS from a frozen physical prior for one record.
 pub fn predict_foundation_ccs_physics_native(
     baseline: &CcsPhysicsBaselineConfig,
-    record: &FoundationTrainingRecord,
+    record: &TrainingRecord,
 ) -> f64 {
-    let features = foundation_ccs_physics_features(&record.peptidoform, &record.context);
+    let features = ccs_physics_features(&record.peptidoform, &record.context);
     dot(&baseline.coefficients_native, &features)
 }
 
@@ -187,7 +187,7 @@ pub fn predict_foundation_ccs_physics_native(
 /// The function consumes every finite CCS label in `indices`; it performs no
 /// sampling and never accesses validation/test records implicitly.
 pub fn fit_foundation_ccs_physics_baseline(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     indices: &[usize],
     config: CcsPhysicsFitConfig,
 ) -> Result<CcsPhysicsFitResult> {
@@ -208,8 +208,8 @@ pub fn fit_foundation_ccs_physics_baseline(
 /// baseline target mean/std remain the ordinary unweighted train-partition values
 /// because they must exactly match the trainer's train-only CCS normalization.
 pub fn fit_foundation_ccs_physics_baseline_source_weighted(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
     indices: &[usize],
     source_weights: &BTreeMap<String, f64>,
     config: CcsPhysicsFitConfig,
@@ -278,7 +278,7 @@ pub fn fit_foundation_ccs_physics_baseline_source_weighted(
             normalized_weight * total_labels_f64 / label_count as f64
         };
         per_source_weight.insert(source.clone(), per_record_weight);
-        source_weight_summaries.push(FoundationCcsPhysicsSourceWeightSummary {
+        source_weight_summaries.push(CcsPhysicsSourceWeightSummary {
             source_id: source.clone(),
             label_count,
             requested_weight,
@@ -315,7 +315,7 @@ pub fn fit_foundation_ccs_physics_baseline_source_weighted(
 }
 
 fn fit_foundation_ccs_physics_baseline_internal(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     indices: &[usize],
     weights: Option<&[f64]>,
     config: CcsPhysicsFitConfig,
@@ -353,7 +353,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
         if !weight.is_finite() || weight < 0.0 {
             bail!("CCS physics fit encountered invalid weight {weight} at record {index}");
         }
-        let features = foundation_ccs_physics_features(&record.peptidoform, &record.context);
+        let features = ccs_physics_features(&record.peptidoform, &record.context);
         if features.iter().any(|value| !value.is_finite()) {
             bail!("CCS physics fit encountered non-finite features at record {index}");
         }
@@ -419,7 +419,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
     let feature_summaries = CCS_PHYSICS_FEATURE_NAMES
         .iter()
         .zip(feature_stats)
-        .map(|(&name, stats)| FoundationCcsPhysicsFeatureSummary {
+        .map(|(&name, stats)| CcsPhysicsFeatureSummary {
             name: name.to_string(),
             min: stats.min.unwrap_or(f64::NAN),
             mean: stats.mean().unwrap_or(f64::NAN),
@@ -441,10 +441,10 @@ fn fit_foundation_ccs_physics_baseline_internal(
 
 /// Evaluate a frozen physical prior on the supplied original record indices.
 pub fn evaluate_foundation_ccs_physics_baseline(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     indices: &[usize],
     baseline: &CcsPhysicsBaselineConfig,
-) -> Result<FoundationCcsPhysicsMetrics> {
+) -> Result<CcsPhysicsMetrics> {
     let mut target_stats = RunningStats::default();
     let mut prediction_stats = RunningStats::default();
     let mut absolute_error_sum = 0.0f64;
@@ -459,7 +459,7 @@ pub fn evaluate_foundation_ccs_physics_baseline(
             continue;
         };
         let target = f64::from(target);
-        let features = foundation_ccs_physics_features(&record.peptidoform, &record.context);
+        let features = ccs_physics_features(&record.peptidoform, &record.context);
         if features.iter().any(|value| !value.is_finite()) {
             bail!("CCS physics evaluation encountered non-finite features at record {index}");
         }
@@ -477,7 +477,7 @@ pub fn evaluate_foundation_ccs_physics_baseline(
 
     let count = target_stats.count;
     if count == 0 {
-        return Ok(FoundationCcsPhysicsMetrics::default());
+        return Ok(CcsPhysicsMetrics::default());
     }
     let n = count as f64;
     let target_mean = target_stats.mean().unwrap_or(0.0);
@@ -496,7 +496,7 @@ pub fn evaluate_foundation_ccs_physics_baseline(
         None
     };
 
-    Ok(FoundationCcsPhysicsMetrics {
+    Ok(CcsPhysicsMetrics {
         label_count: count,
         mae_native: Some(absolute_error_sum / n),
         rmse_native: Some((squared_error_sum / n).sqrt()),

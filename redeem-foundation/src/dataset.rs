@@ -3,7 +3,7 @@
 //! ReDeeM already consumes several transition-list and spectral-library
 //! dialects.  This module provides the foundation model with a deliberately
 //! small, schema-tolerant loader that groups long-form fragment rows into one
-//! [`FoundationTrainingRecord`](crate::FoundationTrainingRecord)
+//! [`TrainingRecord`](crate::TrainingRecord)
 //! per precursor observation.  Header matching ignores case, spaces,
 //! underscores, and hyphens so OpenSWATH-style and generic TSV/CSV exports can
 //! share the same adapter.
@@ -13,7 +13,7 @@
 //! intrinsic/portable target whereas observed RT depends on LC context.
 
 use super::chemistry::common_unimod_definition;
-use super::data::{FoundationTrainingRecord, FragmentTarget, RetentionTimeLabels, TrainingContext};
+use super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext, TrainingRecord};
 use super::featurize::{exact_graph_modification_for, ModificationSite, Peptidoform};
 use anyhow::{anyhow, Context, Result};
 use csv::{ReaderBuilder, StringRecord};
@@ -44,7 +44,7 @@ pub enum FragmentIntensityNormalization {
 /// precedence over derived values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationCcsDerivationMode {
+pub enum CcsDerivationMode {
     /// Preserve legacy behavior and never synthesize CCS labels.
     #[default]
     Disabled,
@@ -56,7 +56,7 @@ pub enum FoundationCcsDerivationMode {
 /// Options controlling schema inference and default acquisition context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationTableLoaderConfig {
+pub struct TableLoaderConfig {
     /// Optional explicit delimiter.  When absent, `.tsv` uses tab and all other
     /// paths use comma.
     pub delimiter: Option<u8>,
@@ -76,7 +76,7 @@ pub struct FoundationTableLoaderConfig {
     /// The default is `disabled` for backward compatibility with existing
     /// corpus fingerprints/checkpoints. New Bruker/timsTOF corpora should set
     /// this to `auto-bruker`; it can be disabled globally or per source.
-    pub ccs_derivation: FoundationCcsDerivationMode,
+    pub ccs_derivation: CcsDerivationMode,
     /// Per-precursor fragment-intensity normalization.
     pub fragment_normalization: FragmentIntensityNormalization,
     /// Number of MS2 fragment channels the model will consume. Fragments whose
@@ -93,7 +93,7 @@ pub struct FoundationTableLoaderConfig {
     pub strict: bool,
 }
 
-impl Default for FoundationTableLoaderConfig {
+impl Default for TableLoaderConfig {
     fn default() -> Self {
         Self {
             delimiter: None,
@@ -101,7 +101,7 @@ impl Default for FoundationTableLoaderConfig {
             default_instrument: None,
             default_run_id: None,
             default_gradient_seconds: None,
-            ccs_derivation: FoundationCcsDerivationMode::Disabled,
+            ccs_derivation: CcsDerivationMode::Disabled,
             fragment_normalization: FragmentIntensityNormalization::Max,
             fragment_channels: 8,
             strict: true,
@@ -178,7 +178,7 @@ pub struct SchemaCollision {
 /// made by the permissive alias matcher can be audited before a large training
 /// job starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationTableSchemaReport {
+pub struct TableSchemaReport {
     /// Adapter/profile selected for this header set.
     ///
     /// Known real-data dialects use explicit source-specific mappings; all
@@ -340,11 +340,11 @@ pub struct TableLoadStats {
 
 /// Auditable result of loading/inspecting one table.
 #[derive(Debug, Clone)]
-pub struct FoundationTableLoadReport {
+pub struct TableLoadReport {
     /// Parsed and grouped precursor records.
-    pub records: Vec<FoundationTrainingRecord>,
+    pub records: Vec<TrainingRecord>,
     /// Schema inferred from the original source headers.
-    pub schema: FoundationTableSchemaReport,
+    pub schema: TableSchemaReport,
     /// Input delimiter used by the CSV reader.
     pub delimiter: u8,
     /// Parse and label-coverage statistics.
@@ -356,7 +356,7 @@ pub struct FoundationTableLoadReport {
 #[derive(Debug, Clone)]
 pub struct Dataset {
     /// One grouped training record per precursor observation.
-    pub records: Vec<FoundationTrainingRecord>,
+    pub records: Vec<TrainingRecord>,
     /// Instrument id mapping used by the records.
     pub instruments: InstrumentVocabulary,
 }
@@ -364,11 +364,11 @@ pub struct Dataset {
 /// Stateful loader that can accumulate a consistent instrument vocabulary
 /// across multiple training tables.
 #[derive(Debug, Clone)]
-pub struct FoundationDatasetLoader {
+pub struct DatasetLoader {
     instruments: InstrumentVocabulary,
 }
 
-impl FoundationDatasetLoader {
+impl DatasetLoader {
     /// Create a loader using the model's configured instrument vocabulary size.
     pub fn new(instrument_vocab_size: usize) -> Self {
         Self {
@@ -381,8 +381,8 @@ impl FoundationDatasetLoader {
     pub fn load_path<P: AsRef<Path>>(
         &mut self,
         path: P,
-        config: &FoundationTableLoaderConfig,
-    ) -> Result<Vec<FoundationTrainingRecord>> {
+        config: &TableLoaderConfig,
+    ) -> Result<Vec<TrainingRecord>> {
         Ok(self.load_path_with_report(path, config)?.records)
     }
 
@@ -392,8 +392,8 @@ impl FoundationDatasetLoader {
     pub fn load_path_with_report<P: AsRef<Path>>(
         &mut self,
         path: P,
-        config: &FoundationTableLoaderConfig,
-    ) -> Result<FoundationTableLoadReport> {
+        config: &TableLoaderConfig,
+    ) -> Result<TableLoadReport> {
         let path = path.as_ref();
         let file = File::open(path).with_context(|| format!("failed to open {:?}", path))?;
         let delimiter = infer_delimiter(path, config);
@@ -407,8 +407,8 @@ impl FoundationDatasetLoader {
         &mut self,
         reader: R,
         delimiter: u8,
-        config: &FoundationTableLoaderConfig,
-    ) -> Result<Vec<FoundationTrainingRecord>> {
+        config: &TableLoaderConfig,
+    ) -> Result<Vec<TrainingRecord>> {
         Ok(self
             .load_reader_with_report(reader, delimiter, config)?
             .records)
@@ -419,8 +419,8 @@ impl FoundationDatasetLoader {
         &mut self,
         reader: R,
         delimiter: u8,
-        config: &FoundationTableLoaderConfig,
-    ) -> Result<FoundationTableLoadReport> {
+        config: &TableLoaderConfig,
+    ) -> Result<TableLoadReport> {
         const MAX_ERROR_EXAMPLES: usize = 8;
 
         let mut csv = ReaderBuilder::new()
@@ -437,7 +437,7 @@ impl FoundationDatasetLoader {
                 schema_report.collisions.len()
             );
         }
-        let mut records = Vec::<FoundationTrainingRecord>::new();
+        let mut records = Vec::<TrainingRecord>::new();
         let mut group_to_index = HashMap::<String, usize>::new();
         let mut explicit_ccs_groups = BTreeSet::<String>::new();
         let mut derived_ccs_groups = BTreeSet::<String>::new();
@@ -496,7 +496,7 @@ impl FoundationDatasetLoader {
             } else {
                 let index = records.len();
                 group_to_index.insert(group_key.clone(), index);
-                records.push(FoundationTrainingRecord {
+                records.push(TrainingRecord {
                     peptidoform,
                     retention_time,
                     ccs,
@@ -540,7 +540,7 @@ impl FoundationDatasetLoader {
         stats.explicit_ccs_records = explicit_ccs_groups.len();
         stats.derived_ccs_records = derived_ccs_groups.len();
 
-        Ok(FoundationTableLoadReport {
+        Ok(TableLoadReport {
             records,
             schema: schema_report,
             delimiter,
@@ -559,7 +559,7 @@ impl FoundationDatasetLoader {
     }
 
     /// Consume the loader and package records with the inferred vocabulary.
-    pub fn finish(self, records: Vec<FoundationTrainingRecord>) -> Dataset {
+    pub fn finish(self, records: Vec<TrainingRecord>) -> Dataset {
         Dataset {
             records,
             instruments: self.instruments,
@@ -570,7 +570,7 @@ impl FoundationDatasetLoader {
         &mut self,
         row: &StringRecord,
         schema: &TableSchema,
-        config: &FoundationTableLoaderConfig,
+        config: &TableLoaderConfig,
     ) -> Result<Option<ParsedRow>> {
         let raw_sequence = field(row, Some(schema.sequence)).unwrap_or("").trim();
         if raw_sequence.is_empty() {
@@ -651,14 +651,14 @@ fn resolve_ccs(
     ion_mobility: Option<f32>,
     charge: Option<i32>,
     precursor_mz: Option<f32>,
-    mode: FoundationCcsDerivationMode,
+    mode: CcsDerivationMode,
 ) -> (Option<f32>, bool) {
     // Preserve explicit source labels exactly as historical loader behavior did.
     // Derivation is only a fill-missing operation.
     if let Some(ccs) = explicit_ccs {
         return (Some(ccs), false);
     }
-    if mode == FoundationCcsDerivationMode::Disabled {
+    if mode == CcsDerivationMode::Disabled {
         return (None, false);
     }
     let (Some(mobility), Some(charge), Some(precursor_mz)) = (ion_mobility, charge, precursor_mz)
@@ -935,8 +935,8 @@ impl TableSchema {
         })
     }
 
-    fn report(&self, headers: &StringRecord) -> FoundationTableSchemaReport {
-        FoundationTableSchemaReport {
+    fn report(&self, headers: &StringRecord) -> TableSchemaReport {
+        TableSchemaReport {
             profile: self.profile.to_string(),
             headers: headers.iter().map(ToOwned::to_owned).collect(),
             sequence: SchemaField {
@@ -1031,7 +1031,7 @@ fn require_header(headers: &StringRecord, name: &str) -> Result<usize> {
         .ok_or_else(|| anyhow!("required foundation table column '{name}' was not found"))
 }
 
-fn infer_delimiter(path: &Path, config: &FoundationTableLoaderConfig) -> u8 {
+fn infer_delimiter(path: &Path, config: &TableLoaderConfig) -> u8 {
     config.delimiter.unwrap_or_else(|| {
         let extension = path
             .extension()
@@ -1097,10 +1097,7 @@ fn schema_collisions(schema: &TableSchema, headers: &StringRecord) -> Vec<Schema
         .collect()
 }
 
-pub(crate) fn finalize_load_stats(
-    stats: &mut TableLoadStats,
-    records: &[FoundationTrainingRecord],
-) {
+pub(crate) fn finalize_load_stats(stats: &mut TableLoadStats, records: &[TrainingRecord]) {
     stats.precursor_records = records.len();
     let mut sequences = BTreeSet::<String>::new();
     let mut peptidoforms = BTreeSet::<String>::new();
@@ -1626,7 +1623,7 @@ fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Op
     })
 }
 
-fn aggregate_duplicate_fragments(record: &mut FoundationTrainingRecord) {
+fn aggregate_duplicate_fragments(record: &mut TrainingRecord) {
     let mut merged = HashMap::<(usize, usize), (f32, f64, f64)>::new();
     for fragment in record.fragments.drain(..) {
         let entry = merged
@@ -1663,7 +1660,7 @@ fn aggregate_duplicate_fragments(record: &mut FoundationTrainingRecord) {
 /// dropped later by the collator, which applies the same `channel < channels`
 /// cutoff.
 fn normalize_fragment_intensities(
-    record: &mut FoundationTrainingRecord,
+    record: &mut TrainingRecord,
     normalization: FragmentIntensityNormalization,
     channels: usize,
 ) {
@@ -1746,11 +1743,11 @@ mod tests {
 PEPTIDEK\t2\t31.5\t229.1\t0.5\tc\t2\t1\t\n\
 PEPTIDEK\t2\t31.5\t702.3\t1.0\tz.\t6\t1\t\n\
 PEPTIDEK\t2\t31.5\t226.1\t0.4\ty\t2\t1\t\n";
-        let config = FoundationTableLoaderConfig {
+        let config = TableLoaderConfig {
             strict: false,
-            ..FoundationTableLoaderConfig::default()
+            ..TableLoaderConfig::default()
         };
-        let records = FoundationDatasetLoader::new(16)
+        let records = DatasetLoader::new(16)
             .load_reader(table.as_bytes(), b'\t', &config)
             .unwrap();
         assert_eq!(records.len(), 1, "one grouped precursor");
@@ -1776,12 +1773,12 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
         let y_channel = 2usize;
         let c_channel = 8usize;
 
-        let by_only = FoundationTableLoaderConfig {
+        let by_only = TableLoaderConfig {
             strict: false,
             fragment_channels: 8,
-            ..FoundationTableLoaderConfig::default()
+            ..TableLoaderConfig::default()
         };
-        let records = FoundationDatasetLoader::new(16)
+        let records = DatasetLoader::new(16)
             .load_reader(table.as_bytes(), b'\t', &by_only)
             .unwrap();
         let y = records[0]
@@ -1795,12 +1792,12 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             y.intensity
         );
 
-        let with_cz = FoundationTableLoaderConfig {
+        let with_cz = TableLoaderConfig {
             strict: false,
             fragment_channels: 12,
-            ..FoundationTableLoaderConfig::default()
+            ..TableLoaderConfig::default()
         };
-        let records = FoundationDatasetLoader::new(16)
+        let records = DatasetLoader::new(16)
             .load_reader(table.as_bytes(), b'\t', &with_cz)
             .unwrap();
         let y = records[0]
@@ -1842,17 +1839,17 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
         rows.push(rejected);
         let table = corpus_table(&rows);
 
-        let strict = FoundationTableLoaderConfig::default();
-        let error = FoundationDatasetLoader::new(8)
+        let strict = TableLoaderConfig::default();
+        let error = DatasetLoader::new(8)
             .load_reader(table.as_bytes(), b'\t', &strict)
             .unwrap_err();
         assert!(format!("{error:#}").contains("UniMod:36"), "{error:#}");
 
-        let lenient = FoundationTableLoaderConfig {
+        let lenient = TableLoaderConfig {
             strict: false,
-            ..FoundationTableLoaderConfig::default()
+            ..TableLoaderConfig::default()
         };
-        let report = FoundationDatasetLoader::new(8)
+        let report = DatasetLoader::new(8)
             .load_reader_with_report(table.as_bytes(), b'\t', &lenient)
             .unwrap();
         assert_eq!(report.records.len(), supported.len());
@@ -1894,7 +1891,7 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
 
     #[test]
     fn exact_corpus_ptms_shift_precursor_and_fragment_masses_by_unimod_mass() {
-        use crate::foundation_fragment_cleavage_geometry;
+        use crate::fragment_cleavage_geometry;
         use redeem_core::mass::peptidoform_neutral_mass;
 
         let pairs = [
@@ -1915,8 +1912,8 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
                 - peptidoform_neutral_mass(&light).unwrap();
             assert!((precursor - delta).abs() < 1.0e-4, "{precursor} vs {delta}");
 
-            let light_geometry = foundation_fragment_cleavage_geometry(&light).unwrap();
-            let heavy_geometry = foundation_fragment_cleavage_geometry(&heavy).unwrap();
+            let light_geometry = fragment_cleavage_geometry(&light).unwrap();
+            let heavy_geometry = fragment_cleavage_geometry(&heavy).unwrap();
             for (l, h) in light_geometry.iter().zip(&heavy_geometry) {
                 // Every cleavage partitions the modification mass between b and y.
                 let b_shift = h.prefix_mass_da - l.prefix_mass_da;
@@ -1927,27 +1924,23 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
         // Site-resolved: the K8 label sits on residue 3 of LGGKAAR, so b1..b3
         // carry none of it and b4 carries the whole lysine label; y1 carries Arg10.
         let light =
-            foundation_fragment_cleavage_geometry(&parse_modified_peptide("LGGKAAR").unwrap())
-                .unwrap();
-        let heavy = foundation_fragment_cleavage_geometry(
+            fragment_cleavage_geometry(&parse_modified_peptide("LGGKAAR").unwrap()).unwrap();
+        let heavy = fragment_cleavage_geometry(
             &parse_modified_peptide("LGGK[UNIMOD:259]AAR[UNIMOD:267]").unwrap(),
         )
         .unwrap();
-        let b = |g: &[crate::FoundationFragmentCleavageGeometry], i: usize| g[i].prefix_mass_da;
+        let b = |g: &[crate::FragmentCleavageGeometry], i: usize| g[i].prefix_mass_da;
         assert!((b(&heavy, 2) - b(&light, 2)).abs() < 1.0e-9);
         assert!((b(&heavy, 3) - b(&light, 3) - 8.014_199).abs() < 1.0e-4);
-        let y1 = |g: &[crate::FoundationFragmentCleavageGeometry]| {
-            g.last().unwrap().suffix_with_water_mass_da
-        };
+        let y1 =
+            |g: &[crate::FragmentCleavageGeometry]| g.last().unwrap().suffix_with_water_mass_da;
         assert!((y1(&heavy) - y1(&light) - 10.008_269).abs() < 1.0e-4);
         // pyro-Glu reduces every b ion and leaves every y ion unchanged.
         let light =
-            foundation_fragment_cleavage_geometry(&parse_modified_peptide("QPEPTIDEK").unwrap())
+            fragment_cleavage_geometry(&parse_modified_peptide("QPEPTIDEK").unwrap()).unwrap();
+        let pyro =
+            fragment_cleavage_geometry(&parse_modified_peptide("Q[UNIMOD:28]PEPTIDEK").unwrap())
                 .unwrap();
-        let pyro = foundation_fragment_cleavage_geometry(
-            &parse_modified_peptide("Q[UNIMOD:28]PEPTIDEK").unwrap(),
-        )
-        .unwrap();
         for (l, p) in light.iter().zip(&pyro) {
             assert!((p.prefix_mass_da - l.prefix_mass_da + 17.026_549).abs() < 1.0e-4);
             assert!((p.suffix_with_water_mass_da - l.suffix_with_water_mass_da).abs() < 1.0e-9);
@@ -1961,13 +1954,9 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             "PEPTIDEK\t2\tb\t2\t1\t50\t31.5\t410.0\t27\ttimsTOF\n",
             "PEPTIDEK\t2\ty\t3\t1\t100\t31.5\t410.0\t27\ttimsTOF\n",
         );
-        let mut loader = FoundationDatasetLoader::new(8);
+        let mut loader = DatasetLoader::new(8);
         let records = loader
-            .load_reader(
-                table.as_bytes(),
-                b'\t',
-                &FoundationTableLoaderConfig::default(),
-            )
+            .load_reader(table.as_bytes(), b'\t', &TableLoaderConfig::default())
             .unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].fragments.len(), 2);
@@ -1985,13 +1974,9 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             "ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\tRetentionTime\n",
             "PEPTIDEK\t2\t31.5\t1800.0\n",
         );
-        let mut loader = FoundationDatasetLoader::new(8);
+        let mut loader = DatasetLoader::new(8);
         let records = loader
-            .load_reader(
-                table.as_bytes(),
-                b'\t',
-                &FoundationTableLoaderConfig::default(),
-            )
+            .load_reader(table.as_bytes(), b'\t', &TableLoaderConfig::default())
             .unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].retention_time.normalized, Some(31.5));

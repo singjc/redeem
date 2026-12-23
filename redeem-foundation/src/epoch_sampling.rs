@@ -25,8 +25,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::corpus::FoundationRecordProvenance;
-use super::data::FoundationTrainingRecord;
+use super::corpus::RecordProvenance;
+use super::data::TrainingRecord;
 
 /// Task shares and dataset temperature for the balanced epoch sampler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,7 +98,7 @@ pub fn source_family(source: &str) -> &str {
 /// Raw observed spectra without annotated fragments, CCS or RT (MSP-style inverse-only records)
 /// fall into the MS2 bucket: they are sampled with the spectrum lanes but carry no forward-MS2
 /// target, so the forward loss ignores them as it does in the historical order.
-fn primary_bucket(record: &FoundationTrainingRecord) -> Option<usize> {
+fn primary_bucket(record: &TrainingRecord) -> Option<usize> {
     if !record.fragments.is_empty() {
         return Some(0);
     }
@@ -129,19 +129,19 @@ struct Bucket {
 }
 
 /// Precomputed TRAIN buckets for [`EpochSamplingConfig`].
-pub struct FoundationEpochSampler {
+pub struct EpochSampler {
     cumulative_bucket_weight: Vec<f64>,
     buckets: Vec<Bucket>,
     /// (bucket name, families, records) for the startup log.
     pub summary: Vec<(&'static str, usize, usize)>,
 }
 
-impl FoundationEpochSampler {
+impl EpochSampler {
     pub fn new(
         config: &EpochSamplingConfig,
         train_indices: &[usize],
-        records: &[FoundationTrainingRecord],
-        provenance: &[FoundationRecordProvenance],
+        records: &[TrainingRecord],
+        provenance: &[RecordProvenance],
     ) -> Result<Self> {
         config.validate()?;
         let mut grouped: [BTreeMap<&str, Vec<usize>>; 3] = Default::default();
@@ -228,8 +228,8 @@ mod tests {
     use super::super::featurize::Peptidoform;
     use super::*;
 
-    fn record(kind: usize) -> FoundationTrainingRecord {
-        FoundationTrainingRecord {
+    fn record(kind: usize) -> TrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels {
                 normalized: Some(10.0),
@@ -256,14 +256,11 @@ mod tests {
     }
 
     /// 9,000 RT-only records in one big family and 100 in a small one, 600 MS2, 300 CCS.
-    fn corpus() -> (
-        Vec<FoundationTrainingRecord>,
-        Vec<FoundationRecordProvenance>,
-    ) {
+    fn corpus() -> (Vec<TrainingRecord>, Vec<RecordProvenance>) {
         let mut records = Vec::new();
         let mut provenance = Vec::new();
         let mut push = |kind: usize, source: &str| {
-            provenance.push(FoundationRecordProvenance {
+            provenance.push(RecordProvenance {
                 source_index: 0,
                 source_id: source.to_string(),
                 source_record_index: records.len(),
@@ -309,7 +306,7 @@ mod tests {
             rt: 0.3,
             family_temperature: 0.0,
         };
-        let sampler = FoundationEpochSampler::new(&config, &train, &records, &provenance)?;
+        let sampler = EpochSampler::new(&config, &train, &records, &provenance)?;
         assert_eq!(
             sampler.summary,
             vec![("ms2", 1, 600), ("ccs", 1, 300), ("rt", 2, 9_100)]
@@ -357,7 +354,7 @@ mod tests {
             rt: 0.0,
             family_temperature: 1.0,
         };
-        let sampler = FoundationEpochSampler::new(&config, &train, &records, &provenance)?;
+        let sampler = EpochSampler::new(&config, &train, &records, &provenance)?;
         let mut order = train.clone();
         sampler.fill(&mut order, 900, 1);
         // Only CCS records; 900 draws over 300 records cycle each record exactly 3 times.

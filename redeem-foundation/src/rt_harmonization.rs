@@ -8,10 +8,7 @@
 //! The portable peptide RT head should predict the harmonized latent coordinate. Source-specific
 //! transforms are target semantics/provenance only and are never injected into the peptide encoder.
 
-use super::{
-    FoundationBenchmarkManifest, FoundationPartition, FoundationRecordProvenance,
-    FoundationTrainingRecord,
-};
+use super::{BenchmarkManifest, Partition, RecordProvenance, TrainingRecord};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 ///
 /// `harmonized = scale * source_native + offset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationRtHarmonizationTransform {
+pub struct RtHarmonizationTransform {
     /// Positive multiplicative scale from source-native RT to the common latent coordinate.
     pub scale: f64,
     /// Additive offset from source-native RT to the common latent coordinate.
@@ -29,7 +26,7 @@ pub struct FoundationRtHarmonizationTransform {
     pub calibration_id: String,
 }
 
-impl FoundationRtHarmonizationTransform {
+impl RtHarmonizationTransform {
     /// Validate transform parameters.
     pub fn validate(&self) -> Result<()> {
         if !(self.scale > 0.0 && self.scale.is_finite()) {
@@ -68,7 +65,7 @@ impl FoundationRtHarmonizationTransform {
 /// Robust train-only calibration controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationRtHarmonizationFitConfig {
+pub struct RtHarmonizationFitConfig {
     /// Minimum shared TRAIN peptidoforms required to connect two sources in the overlap graph.
     pub min_pair_overlap: usize,
     /// Minimum shared TRAIN peptidoforms required for each fitted source.
@@ -87,7 +84,7 @@ pub struct FoundationRtHarmonizationFitConfig {
     pub canonical_scale: f64,
 }
 
-impl Default for FoundationRtHarmonizationFitConfig {
+impl Default for RtHarmonizationFitConfig {
     fn default() -> Self {
         Self {
             min_pair_overlap: 10,
@@ -102,7 +99,7 @@ impl Default for FoundationRtHarmonizationFitConfig {
     }
 }
 
-impl FoundationRtHarmonizationFitConfig {
+impl RtHarmonizationFitConfig {
     /// Validate numerical controls.
     pub fn validate(&self) -> Result<()> {
         if self.min_pair_overlap == 0 || self.min_source_shared_peptides < 2 {
@@ -130,7 +127,7 @@ impl FoundationRtHarmonizationFitConfig {
 
 /// Cross-source consistency on one benchmark partition.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct FoundationRtCrossSourceConsistency {
+pub struct RtCrossSourceConsistency {
     /// Peptidoforms observed with finite RT in at least two fitted sources.
     pub shared_peptidoforms: usize,
     /// Source-peptidoform observations contributing after within-source aggregation.
@@ -143,7 +140,7 @@ pub struct FoundationRtCrossSourceConsistency {
 
 /// Per-source fit/audit information.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationRtSourceCalibrationSummary {
+pub struct RtSourceCalibrationSummary {
     /// Source identifier.
     pub source_id: String,
     /// TRAIN RT-labelled records before within-source peptidoform aggregation.
@@ -157,16 +154,16 @@ pub struct FoundationRtSourceCalibrationSummary {
     /// Robust source-native scale on the shared TRAIN overlap.
     pub source_native_robust_scale: f64,
     /// Learned source-native -> latent transform.
-    pub transform: FoundationRtHarmonizationTransform,
+    pub transform: RtHarmonizationTransform,
 }
 
 /// Complete train-only RT harmonization fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationRtHarmonizationFitResult {
+pub struct RtHarmonizationFitResult {
     /// Stable fit identifier.
     pub calibration_id: String,
     /// Fit configuration.
-    pub config: FoundationRtHarmonizationFitConfig,
+    pub config: RtHarmonizationFitConfig,
     /// Number of alternating updates performed.
     pub iterations: usize,
     /// Whether the latent coordinate met the convergence threshold.
@@ -176,15 +173,15 @@ pub struct FoundationRtHarmonizationFitResult {
     /// Connected RT sources included in the fit.
     pub fitted_sources: Vec<String>,
     /// Per-source transforms and audit statistics.
-    pub sources: BTreeMap<String, FoundationRtSourceCalibrationSummary>,
+    pub sources: BTreeMap<String, RtSourceCalibrationSummary>,
     /// Distribution-only source standardization consistency on TRAIN.
-    pub train_distribution_baseline: FoundationRtCrossSourceConsistency,
+    pub train_distribution_baseline: RtCrossSourceConsistency,
     /// Learned overlap-based consistency on TRAIN.
-    pub train_harmonized: FoundationRtCrossSourceConsistency,
+    pub train_harmonized: RtCrossSourceConsistency,
     /// Distribution-only source standardization consistency on VALIDATION.
-    pub validation_distribution_baseline: FoundationRtCrossSourceConsistency,
+    pub validation_distribution_baseline: RtCrossSourceConsistency,
     /// Learned overlap-based consistency on VALIDATION.
-    pub validation_harmonized: FoundationRtCrossSourceConsistency,
+    pub validation_harmonized: RtCrossSourceConsistency,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,24 +198,19 @@ struct InitialSourceScale {
 
 /// Fit robust source-specific affine RT transforms strictly from TRAIN records.
 pub fn fit_foundation_rt_harmonization(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
-    benchmark: &FoundationBenchmarkManifest,
-    config: FoundationRtHarmonizationFitConfig,
-) -> Result<FoundationRtHarmonizationFitResult> {
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
+    benchmark: &BenchmarkManifest,
+    config: RtHarmonizationFitConfig,
+) -> Result<RtHarmonizationFitResult> {
     config.validate()?;
     if records.len() != provenance.len() {
         anyhow::bail!("RT harmonization record/provenance lengths differ");
     }
     benchmark.validate_against_records(records)?;
 
-    let train = aggregate_partition(records, provenance, benchmark, FoundationPartition::Train)?;
-    let validation = aggregate_partition(
-        records,
-        provenance,
-        benchmark,
-        FoundationPartition::Validation,
-    )?;
+    let train = aggregate_partition(records, provenance, benchmark, Partition::Train)?;
+    let validation = aggregate_partition(records, provenance, benchmark, Partition::Validation)?;
     let rt_labelled_sources: Vec<String> = train
         .iter()
         .filter(|(_, peptides)| !peptides.is_empty())
@@ -355,7 +347,7 @@ pub fn fit_foundation_rt_harmonization(
     let mut transforms = BTreeMap::new();
     for source in &fitted_sources {
         let model = source_models[source];
-        let transform = FoundationRtHarmonizationTransform {
+        let transform = RtHarmonizationTransform {
             scale: config.canonical_scale / model.slope,
             offset: config.canonical_center
                 - config.canonical_scale * model.intercept / model.slope,
@@ -369,7 +361,7 @@ pub fn fit_foundation_rt_harmonization(
         let initial = initial_scales[source];
         source_summaries.insert(
             source.clone(),
-            FoundationRtSourceCalibrationSummary {
+            RtSourceCalibrationSummary {
                 source_id: source.clone(),
                 train_rt_records,
                 train_rt_peptidoforms,
@@ -381,12 +373,12 @@ pub fn fit_foundation_rt_harmonization(
         );
     }
 
-    let baseline_transforms: BTreeMap<String, FoundationRtHarmonizationTransform> = initial_scales
+    let baseline_transforms: BTreeMap<String, RtHarmonizationTransform> = initial_scales
         .iter()
         .map(|(source, initial)| {
             (
                 source.clone(),
-                FoundationRtHarmonizationTransform {
+                RtHarmonizationTransform {
                     scale: config.canonical_scale / initial.robust_scale,
                     offset: config.canonical_center
                         - config.canonical_scale * initial.median / initial.robust_scale,
@@ -396,7 +388,7 @@ pub fn fit_foundation_rt_harmonization(
         })
         .collect();
 
-    Ok(FoundationRtHarmonizationFitResult {
+    Ok(RtHarmonizationFitResult {
         calibration_id,
         config,
         iterations: completed_iterations,
@@ -416,8 +408,8 @@ pub fn fit_foundation_rt_harmonization(
 
 /// Apply one already-fit transform to a training record while preserving source-native RT.
 pub fn apply_foundation_rt_harmonization(
-    record: &mut FoundationTrainingRecord,
-    transform: &FoundationRtHarmonizationTransform,
+    record: &mut TrainingRecord,
+    transform: &RtHarmonizationTransform,
 ) -> Result<()> {
     transform.validate()?;
     record.retention_time.harmonized = record
@@ -431,13 +423,13 @@ pub fn apply_foundation_rt_harmonization(
 ///
 /// Identity transforms (`scale=1`, `offset=0`) measure the raw source-native coordinate.
 /// This is read-only: it never fits or changes a record.
-pub fn foundation_rt_partition_consistency(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
-    benchmark: &FoundationBenchmarkManifest,
-    partition: FoundationPartition,
-    transforms: &BTreeMap<String, FoundationRtHarmonizationTransform>,
-) -> Result<FoundationRtCrossSourceConsistency> {
+pub fn rt_partition_consistency(
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
+    benchmark: &BenchmarkManifest,
+    partition: Partition,
+    transforms: &BTreeMap<String, RtHarmonizationTransform>,
+) -> Result<RtCrossSourceConsistency> {
     let data = aggregate_partition(records, provenance, benchmark, partition)?;
     Ok(cross_source_consistency(&data, transforms))
 }
@@ -445,10 +437,10 @@ pub fn foundation_rt_partition_consistency(
 type AggregatedRt = BTreeMap<String, BTreeMap<String, f64>>;
 
 fn aggregate_partition(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
-    benchmark: &FoundationBenchmarkManifest,
-    partition: FoundationPartition,
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
+    benchmark: &BenchmarkManifest,
+    partition: Partition,
 ) -> Result<AggregatedRt> {
     let mut values = BTreeMap::<String, BTreeMap<String, Vec<f64>>>::new();
     for entry in benchmark
@@ -600,7 +592,7 @@ fn shared_peptides_by_source(
 fn initial_source_scales(
     data: &AggregatedRt,
     shared: &BTreeMap<String, BTreeSet<String>>,
-    config: &FoundationRtHarmonizationFitConfig,
+    config: &RtHarmonizationFitConfig,
 ) -> Result<BTreeMap<String, InitialSourceScale>> {
     let mut output = BTreeMap::new();
     for (source, peptides) in shared {
@@ -785,8 +777,8 @@ fn relative_latent_change(old: &BTreeMap<String, f64>, new: &BTreeMap<String, f6
 
 fn cross_source_consistency(
     data: &AggregatedRt,
-    transforms: &BTreeMap<String, FoundationRtHarmonizationTransform>,
-) -> FoundationRtCrossSourceConsistency {
+    transforms: &BTreeMap<String, RtHarmonizationTransform>,
+) -> RtCrossSourceConsistency {
     let fitted_set: BTreeSet<String> = transforms.keys().cloned().collect();
     let peptide_sources = invert_source_peptides(data, &fitted_set);
     let mut squared = 0.0f64;
@@ -818,7 +810,7 @@ fn cross_source_consistency(
             observations += 1;
         }
     }
-    FoundationRtCrossSourceConsistency {
+    RtCrossSourceConsistency {
         shared_peptidoforms: shared,
         observations,
         mean_absolute_deviation: (observations > 0).then_some(absolute / observations as f64),
@@ -828,15 +820,15 @@ fn cross_source_consistency(
 }
 
 fn train_record_count(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
-    benchmark: &FoundationBenchmarkManifest,
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
+    benchmark: &BenchmarkManifest,
     source_id: &str,
 ) -> usize {
     benchmark
         .entries
         .iter()
-        .filter(|entry| entry.partition == FoundationPartition::Train)
+        .filter(|entry| entry.partition == Partition::Train)
         .filter(|entry| {
             provenance
                 .get(entry.record_index)
@@ -889,8 +881,8 @@ fn median(values: &mut [f64]) -> Result<f64> {
 }
 
 fn calibration_fingerprint(
-    benchmark: &FoundationBenchmarkManifest,
-    config: &FoundationRtHarmonizationFitConfig,
+    benchmark: &BenchmarkManifest,
+    config: &RtHarmonizationFitConfig,
     transforms: &[(String, u64, u64)],
 ) -> String {
     let mut hash = StableFnv64::new();
@@ -951,7 +943,7 @@ mod tests {
 
     #[test]
     fn affine_transform_round_trips() {
-        let transform = FoundationRtHarmonizationTransform {
+        let transform = RtHarmonizationTransform {
             scale: 0.5,
             offset: 10.0,
             calibration_id: "test".into(),
@@ -977,7 +969,7 @@ mod tests {
                 .or_default()
                 .insert(peptide.into(), 999.0);
         }
-        let transform = |scale: f64, offset: f64| FoundationRtHarmonizationTransform {
+        let transform = |scale: f64, offset: f64| RtHarmonizationTransform {
             scale,
             offset,
             calibration_id: "test".into(),

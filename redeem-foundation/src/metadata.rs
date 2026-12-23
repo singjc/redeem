@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Optional metadata that applies to a whole imported source/table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationSourceMetadata {
+pub struct SourceMetadata {
     /// Normalized collision energy when it is genuinely known for the source.
     pub nce: Option<f32>,
     /// Instrument family/model label when known.
@@ -25,7 +25,7 @@ pub struct FoundationSourceMetadata {
 
 /// How source-level metadata interacts with values already present in rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FoundationMetadataMergePolicy {
+pub enum MetadataMergePolicy {
     /// Preserve row-level values and only fill fields that are missing.
     #[default]
     FillMissing,
@@ -54,8 +54,8 @@ pub struct MetadataApplicationStats {
 /// manifests additive rather than a prerequisite for training or inference.
 pub fn apply_source_metadata(
     dataset: &mut Dataset,
-    metadata: &FoundationSourceMetadata,
-    policy: FoundationMetadataMergePolicy,
+    metadata: &SourceMetadata,
+    policy: MetadataMergePolicy,
 ) -> MetadataApplicationStats {
     let mut stats = MetadataApplicationStats {
         records: dataset.records.len(),
@@ -64,7 +64,7 @@ pub fn apply_source_metadata(
 
     for record in &mut dataset.records {
         if let Some(nce) = metadata.nce {
-            if policy == FoundationMetadataMergePolicy::Override || record.context.nce.is_none() {
+            if policy == MetadataMergePolicy::Override || record.context.nce.is_none() {
                 record.context.nce = Some(nce);
                 stats.nce_assignments += 1;
             }
@@ -82,7 +82,7 @@ pub fn apply_source_metadata(
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|value| !value.is_empty());
-            if policy == FoundationMetadataMergePolicy::Override || !existing {
+            if policy == MetadataMergePolicy::Override || !existing {
                 let id = dataset.instruments.id_for(Some(instrument));
                 record.context.instrument_id = Some(id);
                 record.context.instrument_name = Some(instrument.to_string());
@@ -101,15 +101,14 @@ pub fn apply_source_metadata(
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|value| !value.is_empty());
-            if policy == FoundationMetadataMergePolicy::Override || !existing {
+            if policy == MetadataMergePolicy::Override || !existing {
                 record.run_id = Some(run_id.to_string());
                 stats.run_id_assignments += 1;
             }
         }
 
         if let Some(gradient_seconds) = metadata.gradient_seconds {
-            if policy == FoundationMetadataMergePolicy::Override
-                || record.context.gradient_seconds.is_none()
+            if policy == MetadataMergePolicy::Override || record.context.gradient_seconds.is_none()
             {
                 record.context.gradient_seconds = Some(gradient_seconds);
                 stats.gradient_seconds_assignments += 1;

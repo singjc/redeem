@@ -1,15 +1,15 @@
 //! Heterogeneous batching and self-supervised corruption for foundation training.
 //!
 //! Public proteomics corpora rarely provide RT, CCS, MS2, and acquisition
-//! metadata for every observation.  [`FoundationCollator`] therefore emits
+//! metadata for every observation.  [`Collator`] therefore emits
 //! dense tensors together with per-task masks so a mixed batch can contribute
 //! only the labels it actually contains.  The same collator creates masked
 //! sequence/chemistry views for self-supervised pretraining.
 
 use super::config::Config;
-use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
+use super::data::{RetentionTimeObjective, TrainingRecord};
 use super::featurize::{residue_token_id, FoundationBatch, PeptideGraphFeaturizer};
-use super::loss::FoundationTargets;
+use super::loss::Targets;
 use super::model::PrecursorContextBatch;
 use crate::rng::XorShift64Star;
 use candle_core::{DType, Device, Result, Tensor};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// Corruption probabilities used for masked sequence/chemistry pretraining.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationCorruptionConfig {
+pub struct CorruptionConfig {
     /// Fraction of valid residue identities replaced by the mask/unknown token.
     pub residue_mask_probability: f32,
     /// Fraction of valid residue-local atom features zeroed for reconstruction.
@@ -45,7 +45,7 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
 
-impl Default for FoundationCorruptionConfig {
+impl Default for CorruptionConfig {
     fn default() -> Self {
         Self {
             residue_mask_probability: 0.15,
@@ -58,7 +58,7 @@ impl Default for FoundationCorruptionConfig {
     }
 }
 
-impl FoundationCorruptionConfig {
+impl CorruptionConfig {
     /// Supervised property views: no residue/chemistry masking, but the configured instrument
     /// context dropout, so RT/CCS/MS2 heads learn to predict from coarsened contexts.
     pub fn instrument_only(self) -> Self {
@@ -86,53 +86,53 @@ impl FoundationCorruptionConfig {
 /// Options controlling label selection and self-supervised views.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationCollatorConfig {
+pub struct CollatorConfig {
     /// RT target selection policy.
     pub retention_time_objective: RetentionTimeObjective,
     /// Corruption probabilities for the first training view.
-    pub corruption: FoundationCorruptionConfig,
+    pub corruption: CorruptionConfig,
 }
 
-impl Default for FoundationCollatorConfig {
+impl Default for CollatorConfig {
     fn default() -> Self {
         Self {
             retention_time_objective: RetentionTimeObjective::Normalized,
-            corruption: FoundationCorruptionConfig::default(),
+            corruption: CorruptionConfig::default(),
         }
     }
 }
 
 /// One tensorized training view plus all supervised/self-supervised labels.
 #[derive(Debug, Clone)]
-pub struct FoundationTrainingBatch {
+pub struct TrainingBatch {
     /// Potentially corrupted model input.
     pub input: FoundationBatch,
     /// Acquisition/precursor context.
     pub context: PrecursorContextBatch,
     /// Dense labels and masks.
-    pub targets: FoundationTargets,
+    pub targets: Targets,
 }
 
 /// Pair of independently corrupted views used by the contrastive objective.
 #[derive(Debug, Clone)]
-pub struct FoundationTrainingViews {
+pub struct TrainingViews {
     /// First view; supervised losses are normally evaluated on this view.
-    pub first: FoundationTrainingBatch,
+    pub first: TrainingBatch,
     /// Second independently corrupted view used for contrastive alignment.
-    pub second: FoundationTrainingBatch,
+    pub second: TrainingBatch,
 }
 
 /// Converts heterogeneous CPU records into Candle tensors.
 #[derive(Debug, Clone)]
-pub struct FoundationCollator {
+pub struct Collator {
     model_config: Config,
-    config: FoundationCollatorConfig,
+    config: CollatorConfig,
     featurizer: PeptideGraphFeaturizer,
 }
 
-impl FoundationCollator {
+impl Collator {
     /// Construct a collator using the same shape configuration as the model.
-    pub fn new(model_config: Config, config: FoundationCollatorConfig) -> Result<Self> {
+    pub fn new(model_config: Config, config: CollatorConfig) -> Result<Self> {
         config.corruption.validate()?;
         model_config.validate().map_err(candle_core::Error::Msg)?;
         let featurizer = PeptideGraphFeaturizer::new(model_config.clone())?;
@@ -146,10 +146,10 @@ impl FoundationCollator {
     /// Collate one independently corrupted training view.
     pub fn collate(
         &self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         device: &Device,
         seed: u64,
-    ) -> Result<FoundationTrainingBatch> {
+    ) -> Result<TrainingBatch> {
         if records.is_empty() {
             candle_core::bail!("cannot collate an empty foundation batch");
         }
@@ -172,7 +172,7 @@ impl FoundationCollator {
             masked_classes,
             device,
         )?;
-        Ok(FoundationTrainingBatch {
+        Ok(TrainingBatch {
             input,
             context,
             targets,
@@ -182,11 +182,11 @@ impl FoundationCollator {
     /// Collate two independent corruption views for symmetric contrastive loss.
     pub fn collate_views(
         &self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         device: &Device,
         seed: u64,
-    ) -> Result<FoundationTrainingViews> {
-        Ok(FoundationTrainingViews {
+    ) -> Result<TrainingViews> {
+        Ok(TrainingViews {
             first: self.collate(records, device, seed)?,
             second: self.collate(records, device, seed ^ 0x9e37_79b9_7f4a_7c15)?,
         })
@@ -195,7 +195,7 @@ impl FoundationCollator {
     fn corrupt(
         &self,
         clean: FoundationBatch,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         device: &Device,
         seed: u64,
     ) -> Result<(
@@ -296,7 +296,7 @@ impl FoundationCollator {
 
     fn context_tensors(
         &self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         device: &Device,
         seed: u64,
     ) -> Result<PrecursorContextBatch> {
@@ -371,7 +371,7 @@ impl FoundationCollator {
     /// dropout leaves the instrument dropout pattern of existing configs unchanged.
     fn acquisition_context_with_dropout(
         &self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         seed: u64,
     ) -> (Vec<u32>, Vec<bool>) {
         let corruption = self.config.corruption;
@@ -397,11 +397,7 @@ impl FoundationCollator {
 
     /// Instrument ids clamped to the vocabulary, with hierarchical instrument-context dropout for
     /// training views. The RNG stream is independent of residue/chemistry corruption.
-    fn instrument_ids_with_dropout(
-        &self,
-        records: &[FoundationTrainingRecord],
-        seed: u64,
-    ) -> Vec<u32> {
+    fn instrument_ids_with_dropout(&self, records: &[TrainingRecord], seed: u64) -> Vec<u32> {
         let max_id = self.model_config.instrument_vocab_size.saturating_sub(1) as u32;
         let corruption = self.config.corruption;
         let parents = self
@@ -438,13 +434,13 @@ impl FoundationCollator {
     #[allow(clippy::too_many_arguments)]
     fn target_tensors(
         &self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         chemistry_targets: Tensor,
         chemistry_mask: Option<Tensor>,
         masked_indices: Option<Tensor>,
         masked_classes: Option<Tensor>,
         device: &Device,
-    ) -> Result<FoundationTargets> {
+    ) -> Result<Targets> {
         let b = records.len();
         let l = self.model_config.max_sequence_len;
         let channels = self.model_config.ms2_fragment_channels;
@@ -482,7 +478,7 @@ impl FoundationCollator {
             }
         }
 
-        Ok(FoundationTargets {
+        Ok(Targets {
             rt: mask_present(&rt_mask)
                 .then(|| Tensor::from_vec(rt_values, (b, 1), device))
                 .transpose()?,
@@ -548,20 +544,20 @@ mod tests {
             transformer_layers: 1,
             ..Config::default()
         };
-        let collator = FoundationCollator::new(
+        let collator = Collator::new(
             config.clone(),
-            FoundationCollatorConfig {
-                corruption: FoundationCorruptionConfig {
+            CollatorConfig {
+                corruption: CorruptionConfig {
                     residue_mask_probability: 1.0,
                     chemistry_mask_probability: 1.0,
-                    ..FoundationCorruptionConfig::default()
+                    ..CorruptionConfig::default()
                 },
-                ..FoundationCollatorConfig::default()
+                ..CollatorConfig::default()
             },
         )
         .unwrap();
         let records = vec![
-            FoundationTrainingRecord {
+            TrainingRecord {
                 peptidoform: Peptidoform::unmodified("PEPTIDEK"),
                 retention_time: RetentionTimeLabels {
                     normalized: Some(25.0),
@@ -583,7 +579,7 @@ mod tests {
                 },
                 run_id: None,
             },
-            FoundationTrainingRecord {
+            TrainingRecord {
                 peptidoform: Peptidoform {
                     sequence: "ACDMK".to_string(),
                     modifications: vec![Modification::mass_delta(3, 15.994915)],
@@ -626,19 +622,19 @@ mod tests {
             transformer_layers: 1,
             ..Config::default()
         };
-        let collator = FoundationCollator::new(
+        let collator = Collator::new(
             config,
-            FoundationCollatorConfig {
+            CollatorConfig {
                 retention_time_objective: RetentionTimeObjective::Harmonized,
-                corruption: FoundationCorruptionConfig {
+                corruption: CorruptionConfig {
                     residue_mask_probability: 0.0,
                     chemistry_mask_probability: 0.0,
-                    ..FoundationCorruptionConfig::default()
+                    ..CorruptionConfig::default()
                 },
             },
         )
         .unwrap();
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels {
                 normalized: Some(125.0),
@@ -666,9 +662,9 @@ mod tests {
         );
     }
 
-    fn chain_spec() -> crate::acquisition_context::FoundationInstrumentContextSpec {
+    fn chain_spec() -> crate::acquisition_context::InstrumentContextSpec {
         // unknown <- unknown|hcd <- vendor <- series <- model
-        crate::acquisition_context::FoundationInstrumentContextSpec {
+        crate::acquisition_context::InstrumentContextSpec {
             component_names: vec![
                 "instrument_model".into(),
                 "series".into(),
@@ -690,10 +686,10 @@ mod tests {
 
     fn dropout_ids(coarsen: f32, unknown: f32, spec: bool) -> Vec<u32> {
         dropout_context(
-            FoundationCorruptionConfig {
+            CorruptionConfig {
                 instrument_coarsen_probability: coarsen,
                 instrument_unknown_probability: unknown,
-                ..FoundationCorruptionConfig::default()
+                ..CorruptionConfig::default()
             },
             spec,
         )
@@ -701,7 +697,7 @@ mod tests {
     }
 
     /// (instrument ids, nce_present) for 400 copies of a model-level record with NCE 27.
-    fn dropout_context(corruption: FoundationCorruptionConfig, spec: bool) -> (Vec<u32>, Vec<f32>) {
+    fn dropout_context(corruption: CorruptionConfig, spec: bool) -> (Vec<u32>, Vec<f32>) {
         let config = Config {
             max_sequence_len: 12,
             transformer_layers: 1,
@@ -709,15 +705,15 @@ mod tests {
             instrument_context: spec.then(chain_spec),
             ..Config::default()
         };
-        let collator = FoundationCollator::new(
+        let collator = Collator::new(
             config,
-            FoundationCollatorConfig {
+            CollatorConfig {
                 corruption: corruption.instrument_only(),
-                ..FoundationCollatorConfig::default()
+                ..CollatorConfig::default()
             },
         )
         .unwrap();
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -747,12 +743,12 @@ mod tests {
 
     #[test]
     fn nce_and_blind_dropout() {
-        let none = FoundationCorruptionConfig::default();
+        let none = CorruptionConfig::default();
         let (ids, nce) = dropout_context(none, true);
         assert!(ids.iter().all(|&id| id == 4) && nce.iter().all(|&p| p == 1.0));
         // NCE dropout hides only the energy.
         let (ids, nce) = dropout_context(
-            FoundationCorruptionConfig {
+            CorruptionConfig {
                 nce_drop_probability: 0.5,
                 ..none
             },
@@ -766,7 +762,7 @@ mod tests {
         // Blind views hide both, also without a structured context spec.
         for spec in [true, false] {
             let (ids, nce) = dropout_context(
-                FoundationCorruptionConfig {
+                CorruptionConfig {
                     blind_probability: 0.3,
                     ..none
                 },
@@ -781,7 +777,7 @@ mod tests {
         // Probability 1 always hides, even for a draw of exactly 1.0.
         assert!(draw_hits(1.0, 1.0) && !draw_hits(1.0, 0.999) && draw_hits(0.5, 0.6));
         let (ids, nce) = dropout_context(
-            FoundationCorruptionConfig {
+            CorruptionConfig {
                 blind_probability: 1.0,
                 nce_drop_probability: 1.0,
                 ..none
@@ -790,11 +786,11 @@ mod tests {
         );
         assert!(ids.iter().all(|&id| id == 0) && nce.iter().all(|&p| p == 0.0));
         // Adding NCE/blind dropout leaves the instrument-dropout stream unchanged.
-        let base = FoundationCorruptionConfig {
+        let base = CorruptionConfig {
             instrument_coarsen_probability: 0.5,
             ..none
         };
-        let with_nce = FoundationCorruptionConfig {
+        let with_nce = CorruptionConfig {
             nce_drop_probability: 0.5,
             ..base
         };
@@ -820,10 +816,10 @@ mod tests {
 
     #[test]
     fn property_views_keep_instrument_dropout_only() {
-        let property = FoundationCorruptionConfig {
+        let property = CorruptionConfig {
             instrument_coarsen_probability: 0.3,
             instrument_unknown_probability: 0.1,
-            ..FoundationCorruptionConfig::default()
+            ..CorruptionConfig::default()
         }
         .instrument_only();
         assert_eq!(property.residue_mask_probability, 0.0);

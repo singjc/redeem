@@ -7,13 +7,12 @@
 //! vocabulary.
 
 use super::diffusion::{
-    DiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
-    SpectrumConditionedDiffusionBlock, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_PAD,
-    DIFFUSION_VOCAB_SIZE, OPEN_PTM_VOCAB_SIZE,
+    DiffusionConfig, DiffusionVocabulary, SpectrumConditionedDiffusionBlock, SpectrumEncoder,
+    DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_PAD, DIFFUSION_VOCAB_SIZE, OPEN_PTM_VOCAB_SIZE,
 };
 use super::featurize::Peptidoform;
 use super::model::PrecursorContextBatch;
-use super::spectrum::FoundationSpectrumBatch;
+use super::spectrum::SpectrumBatch;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{self as nn, loss, Embedding, Linear, VarBuilder, VarMap};
 use redeem_nn::layers::LayerNorm;
@@ -33,7 +32,7 @@ pub const CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
 /// The total autoregressive log-likelihood is deliberately retained rather
 /// than length-normalized here. At the small validated coefficient it acts as
 /// a sequence-plausibility regularizer without overwhelming fragment evidence.
-pub fn foundation_fragment_causal_rerank_score(
+pub fn fragment_causal_rerank_score(
     fragment_score: f64,
     ar_total_log_probability: f64,
     weight: f64,
@@ -79,19 +78,19 @@ pub struct CausalBatch {
 
 /// Deterministic causal teacher-forcing collator.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalCollator {
+pub struct CausalCollator {
     config: DiffusionConfig,
-    vocabulary: FoundationDiffusionVocabulary,
+    vocabulary: DiffusionVocabulary,
     open_ptm: bool,
 }
 
-impl FoundationCausalCollator {
+impl CausalCollator {
     /// Construct a collator using the same token/config contract as diffusion.
     pub fn new(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: false,
         })
     }
@@ -101,7 +100,7 @@ impl FoundationCausalCollator {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: true,
         })
     }
@@ -458,7 +457,7 @@ pub struct CausalContext {
 #[derive(Clone)]
 pub struct PeptideSpectrumCausalModel {
     config: DiffusionConfig,
-    spectrum_encoder: FoundationSpectrumEncoder,
+    spectrum_encoder: SpectrumEncoder,
     token_embedding: Embedding,
     causal_start_embedding: Embedding,
     position_embedding: Embedding,
@@ -492,7 +491,7 @@ impl PeptideSpectrumCausalModel {
         } else {
             DIFFUSION_VOCAB_SIZE
         };
-        let spectrum_encoder = FoundationSpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
+        let spectrum_encoder = SpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
         let token_embedding = nn::embedding(
             vocab_size,
             config.model_dim,
@@ -558,7 +557,7 @@ impl PeptideSpectrumCausalModel {
     /// safely reused across arbitrary causal prefixes for the same record.
     pub fn prepare_context(
         &self,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
     ) -> Result<CausalContext> {
@@ -765,7 +764,7 @@ impl PeptideSpectrumCausalModel {
     pub fn forward_t(
         &self,
         input: &CausalInputBatch,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
     ) -> Result<CausalOutput> {
@@ -884,7 +883,7 @@ pub fn causal_sequence_mean_nlls(output: &CausalOutput, batch: &CausalBatch) -> 
 /// `correct_tokens == active_tokens`. This isolates representation/training quality from
 /// free-running decoding: a high teacher-forced accuracy with low free-generation exactness
 /// points at a decoding/exposure-bias problem rather than an under-trained decoder.
-pub fn foundation_causal_sequence_token_accuracy(
+pub fn causal_sequence_token_accuracy(
     output: &CausalOutput,
     batch: &CausalBatch,
 ) -> Result<Vec<(usize, usize)>> {
@@ -931,7 +930,7 @@ pub fn foundation_causal_sequence_token_accuracy(
 /// `max(0, margin + matched_loss - shuffled_loss)`, so minimizing it requires
 /// the matched spectrum to beat the shuffled spectrum by at least `margin` nats.
 /// Prefix tokens and precursor context are intentionally held fixed by callers.
-pub fn foundation_causal_conditioning_margin_loss(
+pub fn causal_conditioning_margin_loss(
     matched_loss: &Tensor,
     shuffled_loss: &Tensor,
     margin: f64,
@@ -944,7 +943,7 @@ pub fn foundation_causal_conditioning_margin_loss(
 
 /// Warm-start report for loading an old diffusion checkpoint into the causal lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoundationCausalWarmStartReport {
+pub struct CausalWarmStartReport {
     /// Number of shared current causal variables loaded from the checkpoint.
     pub loaded_variables: usize,
     /// Number of new causal-only variables left at fresh initialization.
@@ -964,7 +963,7 @@ pub fn load_causal_from_diffusion_checkpoint(
     varmap: &VarMap,
     path: &Path,
     device: &Device,
-) -> Result<FoundationCausalWarmStartReport> {
+) -> Result<CausalWarmStartReport> {
     let checkpoint = candle_core::safetensors::load(path, device)?;
     let data = varmap
         .data()
@@ -1007,7 +1006,7 @@ pub fn load_causal_from_diffusion_checkpoint(
         .filter(|name| !current_names.contains(*name))
         .count();
 
-    Ok(FoundationCausalWarmStartReport {
+    Ok(CausalWarmStartReport {
         loaded_variables,
         causal_only_variables,
         ignored_checkpoint_variables,
@@ -1016,7 +1015,7 @@ pub fn load_causal_from_diffusion_checkpoint(
 
 #[cfg(test)]
 mod conditioning_margin_tests {
-    use super::foundation_causal_conditioning_margin_loss;
+    use super::causal_conditioning_margin_loss;
     use candle_core::{Device, Tensor};
 
     #[test]
@@ -1024,7 +1023,7 @@ mod conditioning_margin_tests {
         let device = Device::Cpu;
         let matched = Tensor::new(&[1.0f32], &device).unwrap();
         let shuffled = Tensor::new(&[1.5f32], &device).unwrap();
-        let loss = foundation_causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
+        let loss = causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap()[0];
@@ -1036,7 +1035,7 @@ mod conditioning_margin_tests {
         let device = Device::Cpu;
         let matched = Tensor::new(&[1.0f32], &device).unwrap();
         let shuffled = Tensor::new(&[1.1f32], &device).unwrap();
-        let loss = foundation_causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
+        let loss = causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap()[0];
@@ -1047,8 +1046,8 @@ mod conditioning_margin_tests {
 #[cfg(test)]
 mod token_accuracy_tests {
     use super::{
-        foundation_causal_sequence_token_accuracy, CausalBatch, CausalInputBatch, CausalOutput,
-        DIFFUSION_PAD, OPEN_PTM_VOCAB_SIZE,
+        causal_sequence_token_accuracy, CausalBatch, CausalInputBatch, CausalOutput, DIFFUSION_PAD,
+        OPEN_PTM_VOCAB_SIZE,
     };
     use candle_core::{DType, Device, Tensor};
 
@@ -1094,7 +1093,7 @@ mod token_accuracy_tests {
             target_modification_mass_scaled: placeholder.clone(),
             target_modification_mask: placeholder,
         };
-        let accuracies = foundation_causal_sequence_token_accuracy(&output, &batch).unwrap();
+        let accuracies = causal_sequence_token_accuracy(&output, &batch).unwrap();
         assert_eq!(accuracies, vec![(2, 2), (1, 2)]);
     }
 }

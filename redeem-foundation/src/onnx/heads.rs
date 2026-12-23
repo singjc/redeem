@@ -4,7 +4,7 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::{CheckpointMetadata, ExportContext, ExportInitializers};
 use candle_core::{DType, Device, Tensor};
 use redeem_onnx::graph::*;
 use redeem_onnx::{
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::config::Ms2OutputActivation;
-use crate::FoundationExportManifest;
+use crate::ExportManifest;
 
 use super::*;
 use super::{
@@ -24,7 +24,7 @@ use super::{
 
 pub fn build_foundation_output_normalization_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
@@ -125,7 +125,7 @@ pub fn build_foundation_output_normalization_graph(
 
 pub fn build_foundation_rt_head_graph(
     metadata: &CheckpointMetadata,
-    initializers: &FoundationExportInitializers,
+    initializers: &ExportInitializers,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     if initializers.rt_weight.len() != model_dim {
@@ -176,7 +176,7 @@ pub fn build_foundation_rt_head_graph(
 /// contract, already assembled by the caller.
 pub fn build_foundation_rt_specialist_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let hidden_dim = metadata.model.specialists.mlp_hidden_dim;
@@ -296,7 +296,7 @@ pub fn build_foundation_rt_specialist_graph(
 /// cleavage mask, returning `[batch, cleavage, channels]`.
 pub fn build_foundation_ms2_specialist_head_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let d = metadata.model.peptide.model_dim;
     let channels = metadata.model.peptide.ms2_fragment_channels;
@@ -625,7 +625,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
 /// normalization and residue masking, and only then runs the mobility Transformer stack.
 pub fn build_foundation_ccs_specialist_graph(
     metadata: &CheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     if metadata.model.specialists.mobility_length_mass {
         return Err(redeem_onnx::Error::InvalidGraph(

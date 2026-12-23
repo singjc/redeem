@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::acquisition_context::FoundationInstrumentContextSpec;
+use super::acquisition_context::InstrumentContextSpec;
 
 /// Non-negative output activation used by the forward MS2 intensity head.
 ///
@@ -163,7 +163,7 @@ pub struct Config {
     /// (model, series, vendor, analyzer, mobility, activation, FAIMS). Filled by training from the
     /// corpus `acquisition_context` vocabulary; omitted from serialized configs when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instrument_context: Option<FoundationInstrumentContextSpec>,
+    pub instrument_context: Option<InstrumentContextSpec>,
     /// Pair-state channel width of the pair encoder (`None` = 128, the historical width).
     ///
     /// Pair-state work grows with length squared and dominates inference time, so compact

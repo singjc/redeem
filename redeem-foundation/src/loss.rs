@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Any unavailable task remains `None`; partially observed tasks use a dense
 /// value tensor plus a binary mask of the same or broadcastable shape.
 #[derive(Debug, Clone, Default)]
-pub struct FoundationTargets {
+pub struct Targets {
     /// RT or normalized RT target `[batch, 1]`.
     pub rt: Option<Tensor>,
     /// Binary RT observation mask `[batch, 1]`.
@@ -41,7 +41,7 @@ pub struct FoundationTargets {
 
 /// Optional outputs from a frozen foundation-model teacher.
 #[derive(Debug, Clone, Default)]
-pub struct FoundationTeacherOutputs {
+pub struct TeacherOutputs {
     /// Teacher RT/iRT prediction `[batch, 1]`.
     pub rt: Option<Tensor>,
     /// Teacher CCS prediction `[batch, 1]`.
@@ -105,8 +105,8 @@ pub struct DistillationLosses {
 /// Compose native supervised losses with available frozen-teacher predictions.
 pub fn multi_task_loss_with_distillation(
     output: &MultiTaskOutput,
-    targets: &FoundationTargets,
-    teacher: &FoundationTeacherOutputs,
+    targets: &Targets,
+    teacher: &TeacherOutputs,
     weights: LossWeights,
     ms2_config: Ms2LossConfig,
     distillation: DistillationConfig,
@@ -329,7 +329,7 @@ pub struct Losses {
 /// Compose all single-view losses while tolerating partially missing labels.
 pub fn multi_task_loss(
     output: &MultiTaskOutput,
-    targets: &FoundationTargets,
+    targets: &Targets,
     weights: LossWeights,
 ) -> Result<Losses> {
     multi_task_loss_with_ms2_config(output, targets, weights, Ms2LossConfig::default())
@@ -338,7 +338,7 @@ pub fn multi_task_loss(
 /// Compose single-view losses with an explicit shape-aware MS2 objective.
 pub fn multi_task_loss_with_ms2_config(
     output: &MultiTaskOutput,
-    targets: &FoundationTargets,
+    targets: &Targets,
     weights: LossWeights,
     ms2_config: Ms2LossConfig,
 ) -> Result<Losses> {

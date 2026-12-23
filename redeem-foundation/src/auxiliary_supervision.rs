@@ -3,7 +3,7 @@
 //! Targets use TRAIN records only at the call site; they are composition/charge
 //! descriptors, NOT computed conformers or experimental peptide contacts.
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 use super::featurize::ModificationSite;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
@@ -14,7 +14,7 @@ const CHEMISTRY_SUMMARY_DIM: usize = 8;
 const CONFORMATION_PROXY_DIM: usize = 14;
 
 pub(crate) fn chemistry_summary_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
@@ -67,7 +67,7 @@ pub(crate) fn chemistry_summary_targets(
 }
 
 pub(crate) fn pair_interaction_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
@@ -130,7 +130,7 @@ pub(crate) fn pair_interaction_targets(
 }
 
 pub(crate) fn conformation_proxy_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
@@ -237,8 +237,8 @@ mod tests {
     use super::super::featurize::Peptidoform;
     use super::*;
 
-    fn sample(sequence: &str) -> FoundationTrainingRecord {
-        FoundationTrainingRecord {
+    fn sample(sequence: &str) -> TrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,

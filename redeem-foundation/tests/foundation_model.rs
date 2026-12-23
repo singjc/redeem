@@ -8,7 +8,7 @@ use redeem_foundation::{
 };
 
 #[test]
-fn foundation_encoder_returns_global_and_residue_embeddings() {
+fn encoder_returns_global_and_residue_embeddings() {
     let device = Device::Cpu;
     let config = Config {
         max_sequence_len: 16,
