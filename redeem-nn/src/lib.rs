@@ -18,5 +18,6 @@ pub mod optim;
 pub mod progress;
 pub mod schedule;
 pub mod sequential;
+pub mod summary;
 pub mod trainer;
 pub mod transformer;
