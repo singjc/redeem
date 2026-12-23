@@ -178,7 +178,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 }
                 let total_mean = (total_pred / total_raw.max(f64::MIN_POSITIVE)) as f32;
                 let (agreement, _chain_shares) = if let Some(chains) = &chains {
-                    let mut vals = Vec::with_capacity(chains.len());
+                    let mut vals: Vec<f32> = Vec::with_capacity(chains.len());
                     for chain in chains {
                         let cs = chain.log_shares.exp()?.to_vec4()?;
                         let mut p = 0.0f64;
