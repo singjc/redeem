@@ -117,6 +117,7 @@ pub fn add_named_slice_i64(
 }
 
 /// Add a one-axis Slice whose end is read from a runtime input dimension.
+#[allow(clippy::too_many_arguments)]
 pub fn add_runtime_end_slice(
     graph: &mut OnnxGraph,
     input: &Value,
