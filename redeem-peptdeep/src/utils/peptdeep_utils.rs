@@ -669,6 +669,23 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "legacy-peptdeep-models")]
+    fn test_parse_model_constants() {
+        use crate::pretrained::{locate_pretrained_model, PretrainedModel};
+        download_pretrained_models_exist().expect("Failed to download pretrained models");
+        let constants_path = locate_pretrained_model(PretrainedModel::AlphapeptdeepRtCnnLstm)
+            .unwrap()
+            .with_extension("pth.model_const.yaml");
+        let constants = parse_model_constants(constants_path.to_str().unwrap()).unwrap();
+        assert_eq!(constants.aa_embedding_size.unwrap(), 27);
+        assert_eq!(constants.charge_factor, Some(0.1));
+        assert_eq!(constants.instruments.len(), 4);
+        assert_eq!(constants.max_instrument_num, 8);
+        assert_eq!(constants.mod_elements.len(), 109);
+        assert_eq!(constants.nce_factor, Some(0.01));
+    }
+
+    #[test]
     #[cfg(feature = "pretrained-download")]
     fn test_ensure_pretrained_models_exist() {
         let result = download_pretrained_models_exist();
