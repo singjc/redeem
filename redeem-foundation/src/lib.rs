@@ -87,7 +87,7 @@ pub use dataset::{
 
 pub use diffusion::{
     diffusion_is_open_modification_token, diffusion_residue_ptm_valid, diffusion_token_mass_da,
-    foundation_diffusion_token_residue, DiffusionConfig, DiffusionVocabulary,
+    diffusion_token_residue, DiffusionConfig, DiffusionVocabulary,
     SpectrumConditionedDiffusionBlock, SpectrumEncoder, SpectrumEncoding,
     DIFFUSION_CARBAMIDOMETHYL, DIFFUSION_DEAMIDATED, DIFFUSION_EOS, DIFFUSION_FIRST_RESIDUE,
     DIFFUSION_MASK, DIFFUSION_NTERM_ACETYL, DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD,
