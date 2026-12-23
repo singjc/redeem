@@ -15,10 +15,12 @@ use redeem_foundation::SplitMode;
 use redeem_scoring::data_handling::RankGrouping;
 
 fn main() -> Result<()> {
-    env_logger::Builder::default()
+    let logger = env_logger::Builder::default()
         .filter_level(LevelFilter::Error)
         .parse_env(env_logger::Env::default().filter_or("REDEEM_LOG", "error,redeem=info"))
-        .init();
+        .build();
+    let level = logger.filter();
+    redeem_progress::install_logger(logger, level)?;
 
     let matches = Command::new("redeem")
         .version(clap::crate_version!())
@@ -26,6 +28,13 @@ fn main() -> Result<()> {
         .about("\u{1F9EA} ReDeeM CLI - Modular Deep Learning Tools for Proteomics")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        .arg(
+            Arg::new("no_progress")
+                .long("no-progress")
+                .help("Disable progress bars")
+                .action(ArgAction::SetTrue)
+                .global(true),
+        )
         .subcommand(
             Command::new("properties")
                 .about("Train or run peptide property prediction models")
@@ -332,6 +341,8 @@ fn main() -> Result<()> {
         )
         .get_matches();
 
+    let no_progress = matches.get_flag("no_progress");
+    redeem_progress::set_enabled(!no_progress);
     match matches.subcommand() {
         Some(("properties", sub_m)) => handle_properties(sub_m),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
@@ -412,6 +423,9 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
 
             let params: PropertyTrainConfig =
                 PropertyTrainConfig::from_arguments(config_path, train_matches)?;
+            if !params.progress {
+                redeem_progress::set_enabled(false);
+            }
 
             match trainer::run_training(&params) {
                 Ok(_) => Ok(()),
@@ -446,6 +460,9 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
 
             let params: PropertyInferenceConfig =
                 PropertyInferenceConfig::from_arguments(config_path, inference_matches)?;
+            if !params.progress {
+                redeem_progress::set_enabled(false);
+            }
 
             match inference::run_inference(&params) {
                 Ok(_) => Ok(()),

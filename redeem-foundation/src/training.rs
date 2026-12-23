@@ -34,6 +34,7 @@ use super::telemetry::{TelemetryConfig, TelemetryEpochContext, TelemetryWriter};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
 use redeem_nn::optim::{AdamW, AdamWConfig};
+use redeem_progress::bar;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -99,6 +100,8 @@ pub struct TrainingConfig {
     pub conformation_proxy_weight: f64,
     pub epochs: usize,
     pub early_stopping_patience: usize,
+    #[serde(default = "default_progress")]
+    pub progress: bool,
     /// Do not early-stop before this many completed epochs. Historical configs use zero.
     #[serde(default)]
     pub early_stopping_min_epochs: usize,
@@ -220,6 +223,10 @@ pub struct TrainingConfig {
     pub inverse_scheduled_sampling_probability: f64,
 }
 
+fn default_progress() -> bool {
+    true
+}
+
 impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
@@ -236,6 +243,7 @@ impl Default for TrainingConfig {
             conformation_proxy_weight: 0.10,
             epochs: 20,
             early_stopping_patience: 4,
+            progress: true,
             early_stopping_min_epochs: 0,
             early_stopping_min_delta: 0.0,
             seed: 20_261_006,
@@ -1065,6 +1073,14 @@ pub fn train_foundation_model(
         );
     }
 
+    let progress = if training.progress {
+        bar(
+            training.epochs.saturating_sub(start_epoch) as u64,
+            "[foundation]",
+        )
+    } else {
+        redeem_progress::ProgressBar::hidden()
+    };
     for epoch in start_epoch..training.epochs {
         let order = epoch_order(
             &train_indices,
@@ -1145,6 +1161,8 @@ pub fn train_foundation_model(
             );
         }
         completed_epochs = epoch + 1;
+        progress.set_message(format!("Epoch {}", completed_epochs));
+        progress.inc(1);
 
         append_history(&history, completed_epochs, train_losses, validation_losses)?;
         let validation_metrics = evaluate_partition(

@@ -145,7 +145,7 @@ impl PropertyModel {
             peptides.len(),
             peptides.len().div_ceil(batch_size)
         );
-        let progress = redeem_nn::progress::Progress::new(peptides.len(), "[inference] Batch:");
+        let progress = redeem_progress::bar(peptides.len() as u64, "[inference] Batch:");
         let batches = peptides
             .par_chunks(batch_size)
             .map(|chunk| {
@@ -162,7 +162,7 @@ impl PropertyModel {
         let outputs: Vec<PeptideData> = batches
             .into_iter()
             .flatten()
-            .inspect(|_| progress.inc())
+            .inspect(|_| progress.inc(1))
             .collect();
         progress.finish();
         Ok(outputs)
