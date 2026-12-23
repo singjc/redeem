@@ -1,6 +1,6 @@
 use crate::properties::{load_data::load_peptide_data, train::input::PropertyTrainConfig};
 use anyhow::{Context, Result};
-use candle_core::{DType, Tensor};
+use maud::{PreEscaped, html};
 use redeem_nn::{
     device::get_device,
     trainer::{TrainConfig, TrainReport, Trainable, train},
@@ -15,7 +15,6 @@ use redeem_peptdeep::models::{
     rt_cnn_lstm_model::RTCNNLSTMModel,
     rt_cnn_transformer_model::RTCNNTFModel,
 };
-use maud::{PreEscaped, html};
 use report_builder::{Report, ReportSection, plots::plot_scatter};
 
 use crate::properties::train::plot::{plot_losses, plot_training_metric};
@@ -47,93 +46,14 @@ fn wrap<A: Architecture + Send + Sync + 'static>(
     PropertyModel::new(Box::new(model), encoder, kind, norm)
 }
 
-fn target(
-    kind: PropertyKind,
-    peptides: &[PeptideData],
-    device: &candle_core::Device,
-) -> Result<Tensor> {
-    match kind {
-        PropertyKind::RT => Ok(Tensor::from_vec(
-            peptides
-                .iter()
-                .map(|p| p.retention_time.unwrap_or_default())
-                .collect(),
-            peptides.len(),
-            device,
-        )?
-        .to_dtype(DType::F32)?),
-        PropertyKind::CCS => Ok(Tensor::from_vec(
-            peptides.iter().map(|p| p.ccs.unwrap_or_default()).collect(),
-            peptides.len(),
-            device,
-        )?
-        .to_dtype(DType::F32)?),
-        PropertyKind::MS2 => Ok(Tensor::from_vec(
-            peptides
-                .iter()
-                .map(|p| {
-                    p.ms2_intensities
-                        .as_ref()
-                        .and_then(|x| x.first())
-                        .and_then(|x| x.first())
-                        .copied()
-                        .unwrap_or_default()
-                })
-                .collect(),
-            peptides.len(),
-            device,
-        )?
-        .to_dtype(DType::F32)?),
-    }
-}
-
 fn batches(
     model: &PropertyModel,
     peptides: &[PeptideData],
     batch_size: usize,
-    kind: PropertyKind,
-    device: &candle_core::Device,
 ) -> Result<Vec<PropertyBatch>> {
     peptides
-        .chunks(batch_size.max(1))
-        .map(|chunk| {
-            let sequences = chunk
-                .iter()
-                .map(|p| p.naked_sequence.clone())
-                .collect::<Vec<_>>();
-            let mods = chunk.iter().map(|p| p.mods.clone()).collect::<Vec<_>>();
-            let sites = chunk
-                .iter()
-                .map(|p| p.mod_sites.clone())
-                .collect::<Vec<_>>();
-            let charges = chunk.iter().map(|p| p.charge).collect::<Vec<_>>();
-            let nces = chunk.iter().map(|p| p.nce).collect::<Vec<_>>();
-            let instruments = chunk
-                .iter()
-                .map(|p| p.instrument.clone())
-                .collect::<Vec<_>>();
-            Ok(PropertyBatch {
-                input: model.encoder().encode_batch(
-                    &sequences,
-                    &mods,
-                    &sites,
-                    Some(
-                        &charges
-                            .iter()
-                            .map(|v| v.unwrap_or_default())
-                            .collect::<Vec<_>>(),
-                    ),
-                    Some(
-                        &nces
-                            .iter()
-                            .map(|v| v.unwrap_or_default())
-                            .collect::<Vec<_>>(),
-                    ),
-                    Some(&instruments),
-                )?,
-                target: target(kind, chunk, device)?,
-            })
-        })
+        .chunks(batch_size)
+        .map(|c| model.batch(c))
         .collect()
 }
 
@@ -303,10 +223,17 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         checkpoint_prefix: format!("redeem_{}", model_arch),
         trainable_prefixes: config.train_var_prefixes.clone(),
     };
-    let train_batches = batches(&model, &train_peptides, batch_size, kind, &device)?;
+    log::info!(
+        "training {} model on {} peptide features ({} batches) for {} epochs",
+        model_arch,
+        train_peptides.len(),
+        train_peptides.len().div_ceil(batch_size),
+        config.epochs
+    );
+    let train_batches = batches(&model, &train_peptides, batch_size)?;
     let val_batches = val_peptides
         .as_ref()
-        .map(|data| batches(&model, data, val_batch_size, kind, &device))
+        .map(|data| batches(&model, data, val_batch_size))
         .transpose()?;
     let train_report = train(
         &model,
@@ -442,7 +369,8 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         // intentionally disabled to avoid generating files during normal training runs.
         // If you need these diagnostics again, re-enable them manually.
 
-        let inference_results: Vec<PeptideData> = model.inference_peptides(&val_peptides, config.batch_size)?;
+        let inference_results: Vec<PeptideData> =
+            model.inference_peptides(&val_peptides, config.batch_size)?;
 
         // (suppressed) Trainer raw predictions are no longer written to `analysis/`.
         // The predictions remain available in `inference_results` for report generation

@@ -40,6 +40,10 @@ impl PeptideEncoder {
         }
     }
 
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     pub fn encode(
         &self,
         sequence: &Arc<[u8]>,

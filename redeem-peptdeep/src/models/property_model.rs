@@ -7,8 +7,8 @@ use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
 use redeem_nn::trainer::{BatchMetrics, Trainable};
 
 use crate::models::{architecture::Architecture, peptide_encoder::PeptideEncoder};
-use crate::utils::data_handling::PeptideData;
 use crate::utils::data_handling::TargetNormalization;
+use crate::utils::data_handling::{PeptideBatchData, PeptideData};
 use crate::utils::stats::Metrics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,19 +173,7 @@ impl PropertyModel {
         peptides: &[PeptideData],
         gate_instruments: bool,
     ) -> Result<Vec<PeptideData>> {
-        let b = crate::utils::data_handling::PeptideBatchData::from(peptides);
-        let charges: Option<Vec<i32>> = b.charges.iter().copied().collect();
-        let nces: Option<Vec<i32>> = b.nces.iter().copied().collect();
-        let all_instruments = b.instruments.iter().all(Option::is_some);
-        let instruments = (!gate_instruments || all_instruments).then_some(&b.instruments[..]);
-        let input = self.encoder.encode_batch(
-            &b.naked_sequence,
-            &b.mods,
-            &b.mod_sites,
-            charges.as_deref(),
-            nces.as_deref(),
-            instruments,
-        )?;
+        let input = self.encode(&PeptideBatchData::from(peptides), gate_instruments)?;
         let output = self.forward_t(&input, false)?;
         let mut out = peptides.to_vec();
         match self.kind {
@@ -206,6 +194,65 @@ impl PropertyModel {
             }
         }
         Ok(out)
+    }
+
+    /// Zero-padded batch input. Charges, NCEs and (if `gate_instruments`)
+    /// instruments are only encoded when every peptide in the batch has one.
+    fn encode(&self, b: &PeptideBatchData, gate_instruments: bool) -> Result<Tensor> {
+        let charges: Option<Vec<i32>> = b.charges.iter().copied().collect();
+        let nces: Option<Vec<i32>> = b.nces.iter().copied().collect();
+        let all_instruments = b.instruments.iter().all(Option::is_some);
+        let instruments = (!gate_instruments || all_instruments).then_some(&b.instruments[..]);
+        self.encoder.encode_batch(
+            &b.naked_sequence,
+            &b.mods,
+            &b.mod_sites,
+            charges.as_deref(),
+            nces.as_deref(),
+            instruments,
+        )
+    }
+
+    /// Training batch: encoded input plus targets (RT, CCS, or MS2 padded to
+    /// `[batch][max_len - 1][8]`), as the legacy `prepare_batch_inputs`.
+    pub fn batch(&self, peptides: &[PeptideData]) -> Result<PropertyBatch> {
+        let b = PeptideBatchData::from(peptides);
+        let device = self.encoder.device();
+        let scalars = |v: &[Option<f32>]| v.iter().map(|x| x.unwrap_or(0.0)).collect::<Vec<_>>();
+        let target = match self.kind {
+            PropertyKind::RT => Tensor::new(scalars(&b.retention_times), device)?,
+            PropertyKind::CCS => Tensor::new(scalars(&b.ccs), device)?,
+            PropertyKind::MS2 => {
+                let n = peptides.len();
+                anyhow::ensure!(n > 0, "MS2 batch is empty; cannot build target tensor");
+                let max_len = b
+                    .naked_sequence
+                    .iter()
+                    .map(|s| s.len().saturating_sub(1))
+                    .max();
+                let max_len = max_len.unwrap_or(0);
+                anyhow::ensure!(
+                    max_len > 0,
+                    "Could not determine fragment length for MS2 targets"
+                );
+                let mut targets = vec![0f32; n * max_len * 8];
+                for (i, rows) in b.ms2_intensities.iter().enumerate() {
+                    let rows = rows.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("Missing MS2 intensities for peptide at index {i}")
+                    })?;
+                    for (r, row) in rows.iter().take(max_len).enumerate() {
+                        let cols = row.len().min(8);
+                        let base = (i * max_len + r) * 8;
+                        targets[base..base + cols].copy_from_slice(&row[..cols]);
+                    }
+                }
+                Tensor::from_vec(targets, (n, max_len, 8), device)?
+            }
+        };
+        Ok(PropertyBatch {
+            input: self.encode(&b, true)?,
+            target,
+        })
     }
 
     fn scalar(&self, encoded: &Tensor) -> Result<f32> {
