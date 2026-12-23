@@ -25,9 +25,11 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | [`redeem-properties-py`](redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
 | [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | |
 | [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [Model notes](redeem-foundation/docs/) |
-| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion and causal decoding | *Not published* | |
+| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | |
 | [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | |
 | [`redeem-classifiers`](redeem-classifiers/) | Semi-supervised PSM rescoring (linear SVM, Percolator-style) | *Not published* | [README](redeem-classifiers/) |
+| [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | |
+| [`redeem-onnx`](redeem-onnx/) | ONNX export primitives (tensor table, graph helpers); sole owner of the git `candle-onnx-export` dependency | *Not published* | |
 | [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | |
 | [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | |
 
