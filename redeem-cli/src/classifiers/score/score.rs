@@ -63,12 +63,20 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
     if !config.progress {
         redeem_progress::set_enabled(false);
     }
-    let temp = tempfile::tempdir().context("create scoring temporary directory")?;
+    let temp_path = std::env::temp_dir().join(format!(
+        "redeem-score-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_path)?;
     let pin = redeem_scoring::read_pin(
         pin_path.as_ref(),
         MemLimit {
             bytes: 1 << 30,
-            spill_dir: temp.path().to_path_buf(),
+            spill_dir: temp_path,
             sizing: Sizing::Fixed,
         },
     )
@@ -109,7 +117,7 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         decoy: None,
         weights: None,
         tdc: true,
-        threads: rayon::current_num_threads().max(1),
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         static_model: false,
         init_weights: None,
         overrule: false,
@@ -146,7 +154,12 @@ pub fn write_score_output<P: AsRef<Path>>(
             results.qvalues.get(row).and_then(|x| *x),
             results.peps.get(row).and_then(|x| *x),
         ) {
-            text.push_str(&format!("\t{score:.6g}\t{q:.6g}\t{pep:.6g}"));
+            text.push('\t');
+            text.push_str(&redeem_scoring::fmt_g(score as f64, 6));
+            text.push('\t');
+            text.push_str(&redeem_scoring::fmt_g(q, 6));
+            text.push('\t');
+            text.push_str(&redeem_scoring::fmt_g(pep, 6));
         } else {
             text.push_str("\t\t\t");
         }
