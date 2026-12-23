@@ -7307,6 +7307,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onnx::context::v3_pair_encoder_decomposition;
     use crate::{FoundationModelConfig, FoundationTargetNormalizationConfig};
     use std::collections::HashMap;
 
