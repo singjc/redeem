@@ -1,6 +1,6 @@
 [package]
 name = "redeem-peptdeep"
-version = "0.1.3"
+version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
 rust-version = "1.76"

@@ -31,6 +31,8 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | [README](redeem-nn/) |
 | [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | [README](redeem-core/) |
 
+All crates and the Python package share one version, `[workspace.package] version` in the root `Cargo.toml`. Publishing a GitHub release `vX.Y.Z` stamps that version into every build and commits it back to the default branch. Builds fail if the version is below what PyPI or crates.io already have. To bump by hand, run `python scripts/set_version.py minor` (or `major`, `patch`, `X.Y.Z`), or run the *Version* workflow.
+
 ## Installation
 
 ### Rust

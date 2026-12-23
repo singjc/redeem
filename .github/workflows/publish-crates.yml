@@ -24,6 +24,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Run this workflow from a release tag to publish that version.
+      - name: Set version from release tag
+        if: github.ref_type == 'tag'
+        run: python3 scripts/set_version.py "${{ github.ref_name }}"
+
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -32,6 +37,6 @@ jobs:
           for crate in "${CRATES[@]}"; do
             crate=$(echo "$crate" | xargs)
             echo "Publishing $crate..."
-            cargo publish -p "$crate"
+            cargo publish --allow-dirty -p "$crate"
             sleep 10  # let the index pick it up before dependents publish
           done

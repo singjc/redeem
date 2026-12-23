@@ -1,6 +1,6 @@
 [package]
 name = "redeem-foundation-onnx"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.76"
 description = "ONNX export of trained ReDeeM foundation checkpoints"

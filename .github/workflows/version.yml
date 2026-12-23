@@ -1,0 +1,48 @@
+name: Version
+
+# Keeps the single workspace version (root Cargo.toml `[workspace.package]`) in sync.
+# - On a published release: commits the release tag's version to the default branch.
+# - Manually: bumps to major/minor/patch (past the highest of the repo, PyPI and crates.io)
+#   or to an explicit X.Y.Z, and commits it to the branch the workflow runs on.
+# The release build workflows stamp the tag version themselves, so tagging is enough.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "major, minor, patch, or an explicit X.Y.Z"
+        required: true
+        default: minor
+
+permissions:
+  contents: write
+
+concurrency:
+  group: version
+  cancel-in-progress: false
+
+jobs:
+  set-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.ref }}
+
+      - name: Set version
+        id: version
+        run: echo "version=$(python3 scripts/set_version.py '${{ github.event.inputs.bump || github.ref_name }}')" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock '*/Cargo.toml'
+          if git diff --staged --quiet; then
+            echo "Already at ${{ steps.version.outputs.version }}"
+            exit 0
+          fi
+          git commit -m "chore(release): set version to ${{ steps.version.outputs.version }}"
+          branch="$(git rev-parse --abbrev-ref HEAD)"
+          git push origin "HEAD:$branch" || { git pull --rebase origin "$branch" && git push origin "HEAD:$branch"; }

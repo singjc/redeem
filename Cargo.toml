@@ -17,15 +17,18 @@ members = [
 
 resolver = "2"
 
+[workspace.package]
+version = "0.1.3"
+
 [workspace.dependencies]
-redeem-core = { path = "redeem-core", version = "0.1.0" }
-redeem-dquartic = { path = "redeem-dquartic", version = "0.1.0" }
-redeem-nn = { path = "redeem-nn", version = "0.1.0" }
-redeem-onnx = { path = "redeem-onnx", version = "0.1.0" }
-redeem-io = { path = "redeem-io", version = "0.1.0" }
+redeem-core = { path = "redeem-core", version = "0.1.3" }
+redeem-dquartic = { path = "redeem-dquartic", version = "0.1.3" }
+redeem-nn = { path = "redeem-nn", version = "0.1.3" }
+redeem-onnx = { path = "redeem-onnx", version = "0.1.3" }
+redeem-io = { path = "redeem-io", version = "0.1.3" }
 redeem-foundation-featurizer = { path = "redeem-foundation-featurizer", version = "0.1.3" }
-redeem-foundation-onnx = { path = "redeem-foundation-onnx", version = "0.1.0" }
-redeem-foundation = { path = "redeem-foundation", version = "0.1.0" }
+redeem-foundation-onnx = { path = "redeem-foundation-onnx", version = "0.1.3" }
+redeem-foundation = { path = "redeem-foundation", version = "0.1.3" }
 redeem-peptdeep = { path = "redeem-peptdeep", version = "0.1.3" }
 redeem-scoring = { path = "redeem-scoring", version = "0.1.3" }
 anyhow = "1.0"

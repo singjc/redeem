@@ -37,6 +37,9 @@ jobs:
     - name: Verify Rust version
       run: rustc --version
 
+    - name: Check formatting
+      run: cargo fmt --all -- --check
+
     - name: Build
       run: cargo build --locked --verbose
 
