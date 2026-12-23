@@ -1,9 +1,7 @@
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Dropout, Module, VarBuilder, VarMap};
-use std::collections::HashMap;
+use candle_nn::{Dropout, Module, VarMap};
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::building_blocks::building_blocks::{
     DecoderLinear, Encoder26aaModCnnLstmAttnSum, MOD_FEATURE_SIZE,
@@ -19,11 +17,7 @@ use redeem_nn::device::get_tensor_stats;
 #[derive(Clone)]
 /// Represents an AlphaPeptDeep CNN-LSTM Retention Time model.
 pub struct RTCNNLSTMModel {
-    var_store: VarBuilder<'static>,
     varmap: VarMap,
-    constants: ModelConstants,
-    device: Device,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
     dropout: Dropout,
     rt_encoder: Encoder26aaModCnnLstmAttnSum,
     rt_decoder: DecoderLinear,
@@ -78,8 +72,7 @@ impl RTCNNLSTMModel {
             None => ModelConstants::default(),
         };
 
-        // Load the mod_to_feature mapping
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
 
         // Encoder
         let dropout = Dropout::new(0.1);
@@ -119,11 +112,7 @@ impl RTCNNLSTMModel {
         .unwrap();
 
         Ok(Self {
-            var_store,
             varmap,
-            constants,
-            device,
-            mod_to_feature,
             dropout,
             rt_encoder,
             rt_decoder,

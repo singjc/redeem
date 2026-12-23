@@ -3,7 +3,6 @@ use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarBuilder, VarMap};
 use std::fmt;
 use std::path::Path;
-use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     building_blocks::building_blocks::{
@@ -19,8 +18,6 @@ use crate::{
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct MS2BertModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
     // Number of fragment types of a fragmentation position to predict, by default 0
     num_modloss_types: usize,
     // If True, the modloss layer will be disabled, by default True
@@ -37,7 +34,15 @@ pub struct MS2BertModel {
 impl MS2BertModel {
     /// Randomly initialized model with default constants.
     pub fn new_untrained(device: Device) -> Result<Self> {
-        Self::from_varmap(VarMap::new(), ModelConstants::default(), 0, 8, 4, true, device)
+        Self::from_varmap(
+            VarMap::new(),
+            ModelConstants::default(),
+            0,
+            8,
+            4,
+            true,
+            device,
+        )
     }
 
     fn from_varmap(
@@ -50,7 +55,7 @@ impl MS2BertModel {
         device: Device,
     ) -> Result<Self> {
         let var_store = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
         let dropout = Dropout::new(0.1);
 
         let meta_dim = 8;
@@ -96,8 +101,6 @@ impl MS2BertModel {
 
         Ok(Self {
             varmap,
-            constants,
-            mod_to_feature,
             num_modloss_types,
             mask_modloss,
             min_inten: 1e-4,

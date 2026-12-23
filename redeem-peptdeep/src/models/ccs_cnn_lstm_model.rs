@@ -2,9 +2,7 @@ use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarMap};
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::{fmt, vec};
 
 use crate::building_blocks::building_blocks::{
@@ -20,9 +18,6 @@ use crate::{
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct CCSCNNLSTMModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
-    device: Device,
     dropout: Dropout,
     ccs_encoder: Encoder26aaModChargeCnnLstmAttnSum,
     ccs_decoder: DecoderLinear,
@@ -80,8 +75,7 @@ impl CCSCNNLSTMModel {
             None => ModelConstants::default(),
         };
 
-        // Load the mod_to_feature mapping
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
 
         let dropout = Dropout::new(0.1);
 
@@ -121,9 +115,6 @@ impl CCSCNNLSTMModel {
 
         Ok(CCSCNNLSTMModel {
             varmap,
-            constants,
-            mod_to_feature,
-            device,
             dropout,
             ccs_encoder,
             ccs_decoder,

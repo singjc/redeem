@@ -1,9 +1,7 @@
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarBuilder, VarMap};
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::building_blocks::building_blocks::DecoderSmall;
 use crate::building_blocks::building_blocks::{
@@ -21,9 +19,6 @@ use redeem_nn::device::get_tensor_stats;
 /// Represents an CNN-TF Retention Time model.
 pub struct RTCNNTFModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    device: Device,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
     dropout: Dropout,
     rt_encoder: Encoder26aaModCnnTransformerAttnSum,
     rt_decoder: DecoderHead,
@@ -68,14 +63,8 @@ impl RTCNNTFModel {
             _ => DecoderHead::MLP(DecoderMLP::new(192, 1, &varbuilder.pp("rt_decoder"))?),
         };
 
-        let constants = ModelConstants::default();
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
-
         Ok(Self {
             varmap,
-            constants,
-            device,
-            mod_to_feature,
             dropout: Dropout::new(0.1),
             rt_encoder,
             rt_decoder,
@@ -142,7 +131,7 @@ impl RTCNNTFModel {
             None => ModelConstants::default(),
         };
 
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
         let dropout = Dropout::new(0.1);
 
         // Pass a scoped VarBuilder for the encoder root so internal
@@ -294,9 +283,6 @@ impl RTCNNTFModel {
         // `training=true` state (which would keep dropout active).
         let mut model = Self {
             varmap,
-            constants,
-            device,
-            mod_to_feature,
             dropout,
             rt_encoder,
             rt_decoder,

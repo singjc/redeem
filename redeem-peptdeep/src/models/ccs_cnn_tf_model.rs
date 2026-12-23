@@ -1,9 +1,7 @@
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarBuilder, VarMap};
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::building_blocks::building_blocks::DecoderSmall;
 use crate::building_blocks::building_blocks::{
@@ -22,9 +20,6 @@ use redeem_nn::device::get_tensor_stats;
 /// Represents an CNN-TF Collision Cross Section model.
 pub struct CCSCNNTFModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    device: Device,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
     dropout: Dropout,
     ccs_encoder: Encoder26aaModChargeCnnTransformerAttnSum,
     ccs_decoder: DecoderHead,
@@ -67,14 +62,8 @@ impl CCSCNNTFModel {
             _ => DecoderHead::MLP(DecoderMLP::new(129, 1, &varbuilder.pp("ccs_decoder"))?),
         };
 
-        let constants = ModelConstants::default();
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
-
         Ok(Self {
             varmap,
-            constants,
-            device,
-            mod_to_feature,
             dropout: Dropout::new(0.1),
             ccs_encoder,
             ccs_decoder,
@@ -130,7 +119,7 @@ impl CCSCNNTFModel {
             None => ModelConstants::default(),
         };
 
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
         let dropout = Dropout::new(0.1);
 
         // Use a scoped view of the varstore for the encoder so that
@@ -220,9 +209,6 @@ impl CCSCNNTFModel {
         // are disabled by default (prevents subtle mismatches).
         let mut model = Self {
             varmap,
-            constants,
-            device,
-            mod_to_feature,
             dropout,
             ccs_encoder,
             ccs_decoder,
