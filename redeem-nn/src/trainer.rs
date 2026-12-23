@@ -85,7 +85,7 @@ fn mean_std(values: &[f32]) -> (f32, f32) {
 
 /// Train a model with AdamW, cosine warmup, validation early stopping and
 /// optional epoch checkpoints. Step order, checkpointing and logging follow
-/// the legacy peptdeep `ModelInterface::train`.
+/// the legacy peptdeep trainer (cfe7d75).
 pub fn train<M, F, V>(
     model: &M,
     config: &TrainConfig,

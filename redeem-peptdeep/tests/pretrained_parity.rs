@@ -1,5 +1,5 @@
 //! Pretrained parity: outputs of the Python `predict` path must match the values
-//! captured from the legacy `ModelInterface` wrappers at cfe7d75.
+//! captured from the legacy RT/CCS/MS2 model wrappers at cfe7d75.
 use candle_core::Device;
 use redeem_peptdeep::models::property_model::{PropertyKind, PropertyModel};
 use redeem_peptdeep::pretrained::{locate_pretrained_model, PretrainedModel};
