@@ -30,7 +30,8 @@ fn main() -> Result<()> {
             Arg::new("no_progress")
                 .long("no-progress")
                 .help("Disable progress bars")
-                .action(ArgAction::SetTrue),
+                .action(ArgAction::SetTrue)
+                .global(true),
         )
         .subcommand(
             Command::new("properties")
@@ -339,8 +340,9 @@ fn main() -> Result<()> {
         .get_matches();
 
     let no_progress = matches.get_flag("no_progress");
+    redeem_progress::set_enabled(!no_progress);
     match matches.subcommand() {
-        Some(("properties", sub_m)) => handle_properties(sub_m, no_progress),
+        Some(("properties", sub_m)) => handle_properties(sub_m),
         Some(("identify", sub_m)) => handle_identifier(sub_m),
         Some(("classifiers", sub_m)) => handle_classifiers(sub_m),
         _ => unreachable!("Subcommand is required by CLI configuration"),
@@ -392,7 +394,7 @@ fn handle_identifier(matches: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn handle_properties(matches: &ArgMatches, no_progress: bool) -> Result<()> {
+fn handle_properties(matches: &ArgMatches) -> Result<()> {
     match matches.subcommand() {
         Some(("train", train_matches)) => {
             let config_path: Option<&PathBuf> = train_matches.get_one("config");
@@ -419,10 +421,9 @@ fn handle_properties(matches: &ArgMatches, no_progress: bool) -> Result<()> {
 
             let mut params: PropertyTrainConfig =
                 PropertyTrainConfig::from_arguments(config_path, train_matches)?;
-            if no_progress {
-                params.progress = false;
+            if !params.progress {
+                redeem_progress::set_enabled(false);
             }
-            redeem_progress::set_enabled(params.progress);
 
             match trainer::run_training(&params) {
                 Ok(_) => Ok(()),
@@ -457,10 +458,9 @@ fn handle_properties(matches: &ArgMatches, no_progress: bool) -> Result<()> {
 
             let mut params: PropertyInferenceConfig =
                 PropertyInferenceConfig::from_arguments(config_path, inference_matches)?;
-            if no_progress {
-                params.progress = false;
+            if !params.progress {
+                redeem_progress::set_enabled(false);
             }
-            redeem_progress::set_enabled(params.progress);
 
             match inference::run_inference(&params) {
                 Ok(_) => Ok(()),
