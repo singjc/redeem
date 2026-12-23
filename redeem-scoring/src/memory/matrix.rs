@@ -2,11 +2,11 @@
 //! column after the features, held as f32 rows in memory, in the row codec's compact layout in
 //! memory, or in a spill file in that layout, and read back in passes.
 
-use crate::learn::budget::{Budget, Reservation};
-use crate::learn::codec::{normalised, RowCodec};
-use crate::learn::norm::Norm;
-use crate::learn::store::Store;
-use crate::learn::RowId;
+use crate::memory::budget::{Budget, Reservation};
+use crate::memory::codec::{normalised, RowCodec};
+use crate::memory::norm::Norm;
+use crate::memory::store::Store;
+use crate::RowId;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -302,7 +302,7 @@ const READ_SPAN_BYTES: usize = 4 << 20;
 /// order. `ids` must not decrease; nearby rows are read together with positioned reads, so
 /// several threads can read one file at once.
 pub fn read_rows(file: &File, codec: &RowCodec, ids: &[usize], mut f: impl FnMut(usize, &[f32])) {
-    use crate::learn::pread::ReadAt;
+    use crate::memory::pread::ReadAt;
     let width = codec.width();
     let span_rows = (READ_SPAN_BYTES / width.max(1)).max(1);
     let gap_rows = (READ_GAP_BYTES / width.max(1)).max(1);
@@ -350,7 +350,7 @@ mod tests {
     fn spilled_scan_repeats_a_row_as_the_ram_scan_does() {
         let dir = tempfile::tempdir().unwrap();
         let unlimited = Budget::new(u64::MAX, dir.path());
-        let mut b = crate::learn::store::StoreBuilder::new(3, &unlimited);
+        let mut b = crate::memory::store::StoreBuilder::new(3, &unlimited);
         for r in 0..6 {
             b.push_row(&[r as f32, 2.0 * r as f32, 0.5]).unwrap();
         }

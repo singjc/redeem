@@ -4,8 +4,8 @@
 //! Decoding gives back, bit for bit, the normalised row that the rows in memory hold, with
 //! fewer bytes to read in each pass over spilled rows.
 
-use crate::learn::norm::Norm;
-use crate::learn::store::Store;
+use crate::memory::norm::Norm;
+use crate::memory::store::Store;
 use std::sync::Mutex;
 
 /// Values a feature written as one byte may take.
@@ -160,14 +160,14 @@ impl RowCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::learn::budget::Budget;
+    use crate::memory::budget::Budget;
 
     #[test]
     fn decoding_gives_back_the_bits_of_every_normalised_row() {
         let dir = tempfile::tempdir().unwrap();
         let budget = Budget::new(u64::MAX, dir.path());
         let nf = 6;
-        let mut b = crate::learn::store::StoreBuilder::new(nf, &budget);
+        let mut b = crate::memory::store::StoreBuilder::new(nf, &budget);
         let mut raw = Vec::new();
         for r in 0..5000usize {
             let row = [
@@ -190,7 +190,7 @@ mod tests {
             mean: vec![1.3, 140.0, 0.9, -0.1, 3.0, 0.7],
             inv_sd: vec![0.37, 0.011, 1.7, 0.66, 1.0, 2.3],
         };
-        let stride = crate::learn::matrix::stride_for(nf + 1);
+        let stride = crate::memory::matrix::stride_for(nf + 1);
         let c = RowCodec::scan(&store, &norm, stride);
         assert_eq!(c.coded, vec![0, 4]);
         assert_eq!(c.width(), 2 + 4 * 4);

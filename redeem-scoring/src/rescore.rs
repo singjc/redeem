@@ -1,13 +1,13 @@
-use crate::direction::init_direction;
+use crate::io::pin::Pin;
 use crate::learn::folds::{HashMix, HashedFolds};
 use crate::learn::learner::Learner;
-use crate::learn::pep::pep_from_q;
 use crate::learn::seed::{Purpose, SeedScheme, Seeds};
-use crate::learn::tdc::{descending_order, tdc_q};
 use crate::learn::train::{train, OnFailure, Round, Sample, Schedule, Select};
-use crate::normalize::stdv;
-use crate::pin::Pin;
-use crate::scores::tdc_winners;
+use crate::memory::normalize::stdv;
+use crate::percolator::direction::init_direction;
+use crate::stats::pep::pep_from_q;
+use crate::stats::scores::tdc_winners;
+use crate::stats::tdc::{descending_order, tdc_q};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RescoreConfig {

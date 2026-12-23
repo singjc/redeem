@@ -1,12 +1,12 @@
-use crate::learn::codec::RowCodec;
-use crate::learn::matrix::{decode_rows, read_rows, RowData, LANES};
+use crate::memory::codec::RowCodec;
+use crate::memory::matrix::{decode_rows, read_rows, RowData, LANES};
 use crate::RowId;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::fs::File;
 
-pub(crate) use crate::learn::matrix::stride_for;
-pub use crate::learn::matrix::Rows;
+pub(crate) use crate::memory::matrix::stride_for;
+pub use crate::memory::matrix::Rows;
 
 const CHUNK: usize = 4096;
 
@@ -993,9 +993,9 @@ fn mfn_timed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::Budget;
-    use crate::codec::RowCodec;
-    use crate::normalize::Norm;
+    use crate::memory::budget::Budget;
+    use crate::memory::codec::RowCodec;
+    use crate::memory::normalize::Norm;
     use std::sync::Arc;
 
     #[test]
@@ -1003,7 +1003,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let unlimited = Budget::new(u64::MAX, dir.path());
         let nf = 5;
-        let mut b = crate::store::StoreBuilder::new(nf, &unlimited);
+        let mut b = crate::memory::store::StoreBuilder::new(nf, &unlimited);
         let n = 3 * CHUNK + 1234;
         for r in 0..n {
             let row: Vec<f32> = (0..nf)

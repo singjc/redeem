@@ -1,13 +1,21 @@
-use crate::args::{parse, Args};
-use crate::cv::{make_room, train, train_mask, CvConfig};
-use crate::direction::init_directions;
-use crate::folds::folds_by_spectrum;
-use crate::merge::{check_separation, merge_folds};
-use crate::normalize::{score, stdv, Norm};
-use crate::pep::{estimate_pi0, pep_from_q};
-use crate::pin::{read_pin, MemLimit, Pin};
-use crate::scores::{mix_max_q, psm_order, tdc_q, tdc_winners};
-use crate::write::{write_ordered, write_weights, Results};
+//! In-process Percolator rescoring and its configuration and fold orchestration.
+
+pub mod args;
+pub mod cv;
+pub mod direction;
+pub mod folds;
+pub mod merge;
+
+use crate::io::pin::{read_pin, MemLimit, Pin};
+use crate::io::write::{write_ordered, write_weights, Results};
+use crate::memory::normalize::{score, stdv, Norm};
+use crate::percolator::args::{parse, Args};
+use crate::percolator::cv::{make_room, train, train_mask, CvConfig};
+use crate::percolator::direction::init_directions;
+use crate::percolator::folds::folds_by_spectrum;
+use crate::percolator::merge::{check_separation, merge_folds};
+use crate::stats::pep::{estimate_pi0, pep_from_q};
+use crate::stats::scores::{mix_max_q, psm_order, tdc_q, tdc_winners};
 use crate::RowId;
 use std::collections::HashMap;
 use std::path::Path;

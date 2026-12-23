@@ -1,13 +1,13 @@
-use crate::budget::Reservation;
-use crate::pin::RowMeta;
-use crate::scores::psm_order;
-use crate::text::{RowText, Texts};
+use crate::io::pin::RowMeta;
+use crate::io::text::{RowText, Texts};
+use crate::memory::budget::Reservation;
+use crate::stats::scores::psm_order;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-pub use crate::learn::format::{fmt_fixed, fmt_g};
+pub use crate::io::format::{fmt_fixed, fmt_g};
 
 fn io_err(path: &Path, e: std::io::Error) -> String {
     format!("write {}: {e}", path.display())

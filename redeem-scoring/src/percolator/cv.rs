@@ -1,12 +1,12 @@
-use crate::budget::Reservation;
-use crate::codec::RowCodec;
-use crate::direction::{init_directions, pin_direction};
-use crate::folds::folds_by_precursor;
+use crate::io::pin::Pin;
 use crate::learn::record::{log_summary, FitRecord};
-use crate::normalize::{per_row_sorted, raw_weights, score, Norm};
-use crate::pin::Pin;
-use crate::scores::tdc_cut;
-use crate::svm::{mfn_from, warm_scores, Examples, MfnOpts, Rows, GRAM_BYTES};
+use crate::memory::budget::Reservation;
+use crate::memory::codec::RowCodec;
+use crate::memory::normalize::{per_row_sorted, raw_weights, score, Norm};
+use crate::models::svm::solver::{mfn_from, warm_scores, Examples, MfnOpts, Rows, GRAM_BYTES};
+use crate::percolator::direction::{init_directions, pin_direction};
+use crate::percolator::folds::folds_by_precursor;
+use crate::stats::scores::tdc_cut;
 use crate::RowId;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -520,7 +520,7 @@ fn gather_examples(
 ) -> Result<Rows, String> {
     let union = example_union(sets);
     let codec = codec.get_or_insert_with(|| {
-        let stride = crate::svm::stride_for(pin.rows.nfeat() + 1);
+        let stride = crate::models::svm::solver::stride_for(pin.rows.nfeat() + 1);
         Arc::new(RowCodec::scan(&pin.rows, norm, stride))
     });
     let compact = Rows::gather_within(&pin.rows, norm, &union, &pin.budget, codec)?;

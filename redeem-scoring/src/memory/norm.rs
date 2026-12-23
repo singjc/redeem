@@ -1,8 +1,8 @@
 //! Feature normalisation and linear scoring over a feature store: the per-feature mean and
 //! inverse standard deviation, and one pass of the store that scores a sorted list of rows.
 
-use crate::learn::store::Store;
-use crate::learn::RowId;
+use crate::memory::store::Store;
+use crate::RowId;
 use std::sync::Mutex;
 
 pub struct Norm {

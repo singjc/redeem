@@ -315,8 +315,8 @@ pub fn mix_max_q(scores: &[f64], is_decoy: &[bool], pi0: f64) -> Vec<f64> {
         return tdc_q(scores, is_decoy, false);
     }
     let n = scores.len();
-    let (order, combined) = crate::learn::pep::combined_desc(scores, is_decoy);
-    let (h_w, h_z) = crate::learn::pep::mix_max_counts(&combined);
+    let (order, combined) = crate::stats::pep::combined_desc(scores, is_decoy);
+    let (h_w, h_z) = crate::stats::pep::mix_max_counts(&combined);
     let mut q = vec![0.0f64; n];
     let mut n_z: i64 = 1;
     let mut n_w: i64 = 0;

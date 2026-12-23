@@ -3,7 +3,7 @@
 //! no fold is left empty while units remain. A hashed map gives the fold of a unit from a seeded
 //! hash instead, so streamed rows can be scored without a table.
 
-use crate::hash::{fnv1a64_extend, splitmix64, FNV1A64_OFFSET, SPLITMIX_GOLDEN};
+use crate::learn::hash::{fnv1a64_extend, splitmix64, FNV1A64_OFFSET, SPLITMIX_GOLDEN};
 use rayon::prelude::*;
 
 const PARK_MILLER_MODULUS: u64 = 4_294_967_291;

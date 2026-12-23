@@ -1,7 +1,7 @@
 //! Seeded samples of training rows by unit: every row of a unit is kept or dropped together,
 //! and the sample is the same whatever the order its rows arrive in.
 
-use crate::hash::{splitmix64, SPLITMIX_GOLDEN};
+use crate::learn::hash::{splitmix64, SPLITMIX_GOLDEN};
 
 /// A sample of at most `cap` items that keeps or drops whole units: an item is kept while the
 /// top `level` bits of its unit's [`sample_hash`] are zero, and `level` rises until the kept

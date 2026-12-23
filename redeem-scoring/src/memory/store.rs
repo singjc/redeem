@@ -2,8 +2,8 @@
 //! and spilled to one file in the spill directory once it does not, with block passes that read
 //! a spilled store back in file order.
 
-use crate::learn::budget::{Budget, Reservation};
-use crate::learn::pread::ReadAt;
+use crate::memory::budget::{Budget, Reservation};
+use crate::memory::pread::ReadAt;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};

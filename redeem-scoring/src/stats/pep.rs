@@ -1,7 +1,7 @@
 //! Posterior error probabilities from target-decoy scores: Storey's pi0 estimate, the mix-max
 //! counts, and PEPs from q-values by a monotone I-spline regression, as Percolator computes them.
 
-use crate::learn::tdc::descending_order;
+use crate::stats::tdc::descending_order;
 
 const NUM_LAMBDA: usize = 100;
 const MAX_LAMBDA: f64 = 0.5;
@@ -347,8 +347,8 @@ fn unit_interval(x: &[f64]) -> Result<Vec<f64>, String> {
     {
         return Err(format!(
             "ERROR: Cannot estimate PEPs by I-spline regression: the scores range from {} to {}, and their span is not a finite number. Check the input for scores that are too large in magnitude.",
-            crate::learn::format::fmt_g(-hi, 6),
-            crate::learn::format::fmt_g(-lo, 6)
+            crate::io::format::fmt_g(-hi, 6),
+            crate::io::format::fmt_g(-lo, 6)
         ));
     }
     if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {

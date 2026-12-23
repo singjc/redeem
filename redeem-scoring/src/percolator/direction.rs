@@ -1,6 +1,6 @@
-use crate::budget::Reservation;
-use crate::normalize::Norm;
-use crate::pin::Pin;
+use crate::io::pin::Pin;
+use crate::memory::budget::Reservation;
+use crate::memory::normalize::Norm;
 use rayon::prelude::*;
 use std::sync::Mutex;
 

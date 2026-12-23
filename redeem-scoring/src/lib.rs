@@ -4,50 +4,41 @@
 //! tracks upstream Percolator master (https://github.com/percolator/percolator, commit
 //! a9783ee8) and writes Percolator's result files.
 
-pub mod args;
-pub mod cv;
-pub mod direction;
-pub mod folds;
-pub mod hash;
-pub mod lda;
+pub mod io;
 pub mod learn;
-pub mod learner;
-pub mod merge;
-pub mod normalize;
-pub mod pin;
+pub mod memory;
+pub mod models;
+pub mod percolator;
 pub mod rescore;
-pub mod run;
-pub mod scores;
-pub mod svm;
-pub mod text;
-pub mod write;
+pub mod stats;
 
-use crate::learn::{budget, codec, pep, pread, store};
+use crate::memory::budget;
 
-pub use crate::learn::RowId;
-
+pub use crate::learn::learner::Learner;
 pub use budget::{Budget, Reservation};
-pub use cv::{train, CvConfig, CvResult};
-pub use direction::init_direction;
-pub use folds::{fold_groups, folds_by_precursor, folds_by_spectrum};
-pub use lda::{Lda, LdaModel};
-pub use learn::learner::Learner;
-pub use learner::{Svm, SvmModel};
-pub use merge::{merge_folds, normalize_fold_scores, MIN_FOLD_DECOYS};
-pub use normalize::{raw_weights, score, stdv, Norm};
-pub use pep::{estimate_pi0, pep_from_q, too_good_separation};
-pub use pin::{read_pin, sequence_key, MemLimit, Pin, RowMeta, Sizing};
+pub use io::pin::{read_pin, sequence_key, MemLimit, Pin, RowMeta, Sizing};
+pub use io::text::{RowText, Texts};
+pub use io::write::{fmt_fixed, fmt_g, write_results, write_weights, Results};
+pub use memory::normalize::{raw_weights, score, stdv, Norm};
+pub use memory::store::Store;
+pub use models::lda::{Lda, LdaModel};
+pub use models::svm::solver::{l2_svm_mfn, MfnOpts, Rows};
+pub use models::svm::{Svm, SvmModel};
+pub use percolator::cv::{train, CvConfig, CvResult};
+pub use percolator::direction::init_direction;
+pub use percolator::folds::{fold_groups, folds_by_precursor, folds_by_spectrum};
+pub use percolator::merge::{merge_folds, normalize_fold_scores, MIN_FOLD_DECOYS};
+pub use percolator::{percolate, run, Percolated, PercolatorConfig};
 pub use rescore::{rescore, RescoreConfig, Scored};
-pub use run::{percolate, run, Percolated, PercolatorConfig};
-pub use scores::{count_at, mix_max_q, tdc_q, tdc_winners, training_sets};
-pub use store::Store;
-pub use svm::{l2_svm_mfn, MfnOpts, Rows};
-pub use text::{RowText, Texts};
-pub use write::{fmt_fixed, fmt_g, write_results, write_weights, Results};
+pub use stats::pep::{estimate_pi0, pep_from_q, too_good_separation};
+pub use stats::scores::{count_at, mix_max_q, tdc_q, tdc_winners, training_sets};
+pub use stats::tdc::descending_order;
 
-/// Cross-validation folds of a rescoring run, as in Percolator: each fold's rows are scored by
-/// a model trained on the other folds.
+/// Cross-validation folds of a rescoring run, as in Percolator.
 pub const FOLDS: usize = 3;
 
 /// Largest seed `--seed` accepts, as in Percolator; seeds run from 1 to it.
 pub const MAX_SEED: u64 = 20000;
+
+/// A PSM's row number in the PIN.
+pub type RowId = u32;

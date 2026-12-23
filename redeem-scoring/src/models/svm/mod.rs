@@ -1,14 +1,13 @@
-//! The rescorer's L2-SVM behind the `learn` interface: a fit normalises its own training rows
-//! with the rescorer's standard-deviation rule (the rescorer itself normalises over the whole
-//! PIN), trains the SVM on them, and keeps the weights in raw feature space, so a model scores
-//! unnormalised rows and warm-starts any later fit.
+//! The SVM learner and its solver.
+
+pub mod solver;
 
 use crate::learn::learner::{FitError, Learner, RowsView, TrainView};
 use crate::learn::train::Sample;
 
-use crate::cv::TASK_BYTES_PER_EXAMPLE;
-use crate::normalize::{norm_of, raw_weights, Norm};
-use crate::svm::{mfn_from, Examples, MfnOpts, Rows, GRAM_BYTES};
+use crate::memory::normalize::{norm_of, raw_weights, Norm};
+use crate::models::svm::solver::{mfn_from, Examples, MfnOpts, Rows, GRAM_BYTES};
+use crate::percolator::cv::TASK_BYTES_PER_EXAMPLE;
 
 /// The linear L2-SVM with its solver options and the costs of positives and negatives.
 pub struct Svm {
@@ -156,7 +155,7 @@ impl Learner for Svm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::svm::l2_svm_mfn;
+    use crate::models::svm::solver::l2_svm_mfn;
 
     const NF: usize = 3;
 

@@ -1,8 +1,8 @@
-use crate::budget::{Budget, Reservation};
-use crate::cv::TASK_BYTES_PER_EXAMPLE;
-use crate::store::{Store, StoreBuilder};
-use crate::svm::{Rows, GRAM_BYTES};
-use crate::text::{append_record, RowText, Texts, TextsBuilder};
+use crate::io::text::{append_record, RowText, Texts, TextsBuilder};
+use crate::memory::budget::{Budget, Reservation};
+use crate::memory::store::{Store, StoreBuilder};
+use crate::models::svm::solver::{Rows, GRAM_BYTES};
+use crate::percolator::cv::TASK_BYTES_PER_EXAMPLE;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;

@@ -1,6 +1,6 @@
-use crate::cv::CvResult;
-use crate::pep::too_good_separation;
-use crate::scores::{descending_order, tdc_q};
+use crate::percolator::cv::CvResult;
+use crate::stats::pep::too_good_separation;
+use crate::stats::scores::{descending_order, tdc_q};
 use rayon::prelude::*;
 
 /// Decoys a cross-validation test fold needs at least for its scores to be rescaled onto the
@@ -54,7 +54,7 @@ fn rescale(w: &mut [f64], sub: f64, scale: f64) {
 }
 
 fn fmt_pct(v: f64) -> String {
-    crate::write::fmt_g(v, 6)
+    crate::io::write::fmt_g(v, 6)
 }
 
 fn fold_scale(
