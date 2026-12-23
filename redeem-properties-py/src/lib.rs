@@ -4,10 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use redeem_core::mass::ccs_to_mobility_bruker;
 
-use redeem_peptdeep::models::{
-
-    property_model::{PropertyKind, PropertyModel},
-};
+use redeem_peptdeep::models::property_model::{PropertyKind, PropertyModel};
 use redeem_peptdeep::pretrained::{locate_pretrained_model, PretrainedModel};
 use redeem_peptdeep::utils::data_handling::PeptideData;
 use redeem_peptdeep::utils::mz_utils;
@@ -17,7 +14,6 @@ use redeem_peptdeep::utils::peptdeep_utils::{
 use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
-
 
 /// Parse inline-modified peptides into the `PeptideData` the model encodes.
 fn peptide_data(
@@ -666,7 +662,12 @@ impl MS2Model {
         nces: Vec<i32>,
         instruments: Option<Vec<Option<String>>>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let data = peptide_data(&peptides, Some(&charges), Some(&nces), instruments.as_deref());
+        let data = peptide_data(
+            &peptides,
+            Some(&charges),
+            Some(&nces),
+            instruments.as_deref(),
+        );
         let outputs = self
             .inner
             .predict_peptides(&data)

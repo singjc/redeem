@@ -100,8 +100,7 @@ where
     let mut first_batches = Some(train_batches(0));
     let steps_per_epoch = first_batches.as_ref().map_or(1, Vec::len).max(1);
     let total_steps = steps_per_epoch.saturating_mul(config.epochs).max(1);
-    let warmup_steps = (config.warmup_fraction.unwrap_or(0.12).clamp(0.0, 1.0)
-        * total_steps as f64)
+    let warmup_steps = (config.warmup_fraction.unwrap_or(0.12).clamp(0.0, 1.0) * total_steps as f64)
         .ceil() as usize;
     // Same selection as the legacy peptdeep trainer: never train metadata
     // tensors, an empty prefix list trains everything, and prefixes that match
