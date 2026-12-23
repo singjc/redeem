@@ -10,3 +10,5 @@ pub use candle_onnx_export::{
 
 pub mod graph;
 pub use graph::*;
+pub mod tensor_table;
+pub use tensor_table::TensorTable;

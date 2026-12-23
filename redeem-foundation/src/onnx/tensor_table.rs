@@ -29,7 +29,7 @@ pub(crate) const FOUNDATION_EXPORT_INTERACTION_LAYERS: usize = 2;
 /// making the ONNX exporter enumerate or depend on `VarBuilder` internals.
 #[derive(Debug, Clone)]
 pub struct FoundationTensorTable {
-    pub(crate) tensors: HashMap<String, Tensor>,
+    inner: redeem_onnx::TensorTable,
 }
 
 /// Model-owned contract for the private production encoder.
@@ -113,7 +113,7 @@ impl FoundationTensorTable {
     }
 
     pub fn from_tensors(tensors: HashMap<String, Tensor>) -> Self {
-        Self { tensors }
+        Self { inner: redeem_onnx::TensorTable::from_tensors(tensors) }
     }
 
     /// Fold factorized structured instrument-context tables into the plain embedding tables the
@@ -122,15 +122,13 @@ impl FoundationTensorTable {
         &self,
         spec: &crate::acquisition_context::FoundationInstrumentContextSpec,
     ) -> candle_core::Result<Self> {
-        let mut tensors = self.tensors.clone();
+        let mut tensors = self.inner.cloned_tensors();
         crate::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
-        Ok(Self { tensors })
+        Ok(Self::from_tensors(tensors))
     }
 
     pub fn tensor(&self, name: &str) -> candle_core::Result<&Tensor> {
-        self.tensors.get(name).ok_or_else(|| {
-            candle_core::Error::Msg(format!("missing Foundation checkpoint tensor `{name}`"))
-        })
+        self.inner.tensor(name)
     }
 
     pub fn initializer(
@@ -138,60 +136,7 @@ impl FoundationTensorTable {
         checkpoint_name: &str,
         initializer_name: &str,
     ) -> candle_core::Result<TensorData> {
-        let tensor = self.tensor(checkpoint_name)?;
-        let dims = tensor
-            .dims()
-            .iter()
-            .map(|&dim| dim as i64)
-            .collect::<Vec<_>>();
-        let result = match tensor.dtype() {
-            DType::F32 => TensorData::from_f32(
-                initializer_name,
-                &dims,
-                &tensor
-                    .flatten_all()?
-                    .to_vec1()
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
-            ),
-            DType::F64 => TensorData::from_f64(
-                initializer_name,
-                &dims,
-                &tensor
-                    .flatten_all()?
-                    .to_vec1()
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
-            ),
-            DType::U8 => TensorData::from_u8(
-                initializer_name,
-                &dims,
-                &tensor
-                    .flatten_all()?
-                    .to_vec1()
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
-            ),
-            DType::U32 => TensorData::from_u32(
-                initializer_name,
-                &dims,
-                &tensor
-                    .flatten_all()?
-                    .to_vec1()
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
-            ),
-            DType::I64 => TensorData::from_i64(
-                initializer_name,
-                &dims,
-                &tensor
-                    .flatten_all()?
-                    .to_vec1()
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?,
-            ),
-            dtype => {
-                return Err(candle_core::Error::Msg(format!(
-                    "unsupported Foundation initializer dtype {dtype:?}"
-                )));
-            }
-        };
-        result.map_err(|error| candle_core::Error::Msg(error.to_string()))
+        self.inner.initializer(checkpoint_name, initializer_name)
     }
 
     /// Validate the complete namespace and dimensions required by the native pair encoder boundary.
@@ -208,7 +153,7 @@ impl FoundationTensorTable {
             boundary.checkpoint_prefix
         };
         let required = format!("{prefix}.graph");
-        if !self.tensors.keys().any(|name| name.starts_with(&required)) {
+        if !self.inner.cloned_tensors().keys().any(|name| name.starts_with(&required)) {
             return Err(candle_core::Error::Msg(format!(
                 "missing Foundation encoder checkpoint namespace `{required}`"
             )));
