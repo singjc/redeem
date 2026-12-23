@@ -5,9 +5,7 @@ mod tests {
     use crate::{CheckpointMetadata, ExportManifest, ModelConfig, TargetNormalizationConfig};
     use candle_core::{DType, Device, Tensor};
     use redeem_onnx::graph::*;
-    use redeem_onnx::{
-        Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-    };
+    use redeem_onnx::{Attribute, Dim, OnnxGraph, TensorElementType};
     use std::collections::HashMap;
 
     fn metadata() -> CheckpointMetadata {
@@ -1299,7 +1297,7 @@ mod tests {
     fn pair_initialization_composes_task_and_residue_hidden_contract() {
         let metadata = metadata();
         let d = metadata.model.peptide.model_dim;
-        let sequence = metadata.model.peptide.max_sequence_len;
+        let _sequence = metadata.model.peptide.max_sequence_len;
         let atom_features = metadata.model.peptide.atom_feature_dim;
         let mut tensors = HashMap::new();
         for (name, shape) in [
@@ -1408,7 +1406,7 @@ mod tests {
     #[test]
     fn specialist_context_bridge_derives_native_scalars_and_cleavage_mask() {
         let metadata = metadata();
-        let sequence = metadata.model.peptide.max_sequence_len;
+        let _sequence = metadata.model.peptide.max_sequence_len;
         let graph = build_foundation_specialist_context_graph(&metadata).unwrap();
 
         assert_eq!(graph.inputs().len(), 13);

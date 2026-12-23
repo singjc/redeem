@@ -41,6 +41,7 @@ const MS2_TASK_CONTEXT_SCALAR_DIM: usize = 5;
 /// The encoder remains responsible for declaring its exact tensor contract and native
 /// checkpoint namespaces. The ONNX exporter may use this contract to lower standard nodes, but
 /// it must not reconstruct private Candle layers from guessed dimensions or aliases.
+#[cfg(feature = "onnx-export")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairEncoderExportBoundary {
     pub(crate) model_dim: usize,
@@ -1460,6 +1461,7 @@ impl PairAwareMobilitySpecialist {
 
 /// Charge-invariant-RT-only attention bias: every non-context query is blocked from the CCS
 /// and MS2 task keys. Used by the ONNX export (which refuses `acquisition_invariant_ccs`).
+#[cfg(any(test, feature = "onnx-export"))]
 pub(crate) fn context_isolation_bias_values(tokens: usize) -> Vec<f32> {
     isolation_bias_values(tokens, true, false)
 }
@@ -1547,6 +1549,7 @@ pub(crate) struct PairTaskPeptideModel {
 }
 
 impl PairTaskPeptideModel {
+    #[cfg(feature = "onnx-export")]
     pub(crate) fn encoder_export_boundary(&self) -> PairEncoderExportBoundary {
         PairEncoderExportBoundary {
             model_dim: self.config.model_dim,

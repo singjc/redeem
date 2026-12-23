@@ -276,6 +276,7 @@ pub(crate) fn build_train_consensus_supervision(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn build_partition_consensus_examples(
     records: &[TrainingRecord],
     provenance: &[RecordProvenance],

@@ -30,7 +30,7 @@ use super::onnx::{
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
 use super::spectrum::{Spectrum, SpectrumBatch, SpectrumCollator};
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, Module, Tensor, Var};
+use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{self as nn, Linear, VarBuilder, VarMap};
 use redeem_core::mass::{precursor_neutral_mass, WATER_MASS_DA};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
@@ -867,30 +867,6 @@ impl Model {
 
     pub(crate) fn varmap(&self) -> &VarMap {
         &self.variables
-    }
-
-    pub(crate) fn trainable_variables(&self) -> Vec<Var> {
-        self.variables
-            .data()
-            .lock()
-            .expect("foundation VarMap lock poisoned")
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    /// Select trainable variables by stable production namespace prefixes.
-    /// This supports staged curriculum updates without creating separate model
-    /// instances or historical version-specific optimizers.
-    pub(crate) fn trainable_variables_with_prefixes(&self, prefixes: &[&str]) -> Vec<Var> {
-        self.variables
-            .data()
-            .lock()
-            .expect("foundation VarMap lock poisoned")
-            .iter()
-            .filter(|(name, _)| prefixes.iter().any(|prefix| name.starts_with(prefix)))
-            .map(|(_, var)| var.clone())
-            .collect()
     }
 
     pub(crate) fn load_weights(&mut self, checkpoint: impl AsRef<Path>) -> Result<()> {
@@ -1838,6 +1814,7 @@ fn inverse_eos_mass_consistent(neutral_mass: f64, target: f64, tolerance: f64) -
 
 /// Whether a partial candidate's neutral mass has already exceeded the precursor
 /// beyond tolerance, so the beam can never complete and must be pruned.
+#[cfg(test)]
 fn inverse_mass_overshoots(neutral_mass: f64, target: f64, tolerance: f64) -> bool {
     neutral_mass > target + tolerance
 }

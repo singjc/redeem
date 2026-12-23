@@ -16,7 +16,8 @@ pub use composed::*;
 pub use context::*;
 pub use forward::*;
 pub use heads::*;
-pub use lowering::*;
+#[cfg(test)]
+pub(crate) use lowering::*;
 pub use pair::*;
 pub use tensor_table::*;
 pub use transformer::*;

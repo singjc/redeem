@@ -9,10 +9,10 @@ use redeem_onnx::{TensorData, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::context::*;
-
+#[cfg(test)]
 pub(crate) const PAIR_FF_DIM: usize = 512;
 /// Number of pair interaction blocks the ONNX interaction chain composes.
+#[cfg(test)]
 pub(crate) const EXPORT_INTERACTION_LAYERS: usize = 2;
 
 /// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
@@ -54,10 +54,10 @@ pub struct EncoderExportBoundary {
 /// private encoder is spliced into the 13-input forward graph.
 #[cfg(feature = "onnx-export")]
 #[derive(Debug, Clone)]
-pub(crate) struct EncoderExportOutputs {
-    pub(crate) normalized_hidden: Value,
-    pub(crate) pair_state: Value,
-    pub(crate) token_mask: Value,
+pub struct EncoderExportOutputs {
+    pub normalized_hidden: Value,
+    pub pair_state: Value,
+    pub token_mask: Value,
 }
 
 /// Map a native `Model` VarMap/checkpoint name to the exporter namespace.
@@ -121,6 +121,7 @@ impl TensorTable {
         Ok(Self::from_tensors(tensors))
     }
 
+    #[cfg(test)]
     pub(crate) fn tensors_mut(&mut self) -> &mut HashMap<String, Tensor> {
         // Keep test and Foundation-specific checkpoint augmentation local to this wrapper.
         // The architecture-agnostic storage remains owned by redeem-onnx::TensorTable.
