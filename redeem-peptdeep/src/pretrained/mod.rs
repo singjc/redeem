@@ -39,8 +39,7 @@ impl std::fmt::Display for PretrainedModel {
 }
 
 impl PretrainedModel {
-    /// Return the architecture string expected by the model wrapper constructors
-    /// (e.g. `RTModelWrapper::new`, `CCSModelWrapper::new`).
+    /// Return the architecture string expected by `PropertyModel::load`.
     pub fn arch(&self) -> &'static str {
         match self {
             #[cfg(feature = "legacy-peptdeep-models")]
