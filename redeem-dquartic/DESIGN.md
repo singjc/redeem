@@ -519,3 +519,22 @@ All from `runs/train_joint_59546507/best.safetensors`, 1 epoch, batch 16, lr 3e-
 matching the plain fine-tune `60235673`: A with R = 3; B = A + sigma_max 1.0. Evaluate A at
 recycles 0..6 on the sweep set and on held-out Sage; evaluate B with K = 8 chains, S = 4 steps,
 filter (B1) and rescoring (B2).
+
+Submitted 2026-12-23 from pinned `experiments/02665132` (build `60903426`) by
+`scripts/codon_submit_rethink.sh`. D1/D2 run in parallel with A/B rather than gating them (the
+training is cheap relative to waiting).
+
+| Job | What |
+|---|---|
+| 60903446 | D1: teacher-forced diffusion, `60235674`, t in {0.1, 0.25, 0.5, 1} -> teacher.tsv |
+| 60903447 | D2: plain `60235673` on the 20-batch sweep set -> sweep.tsv |
+| 60903448 / 60903449 | A train (R = 3) / sweep at passes 0..6 |
+| 60903450 / 60903454 | A discovery at passes 0 / 3 |
+| 60903455 / 60903456 | B train (R = 3, sigma_max 1) / deterministic sweep at passes 0..6 |
+| 60903457 / 60903458 | B discovery at passes 0 / 3 |
+| 60903459 | B chains: K = 8, S = 4, writes `*.uncertainty.tsv` (spectrum_cv, agreement) + PIN |
+
+B1 and B2 are then post hoc on 60903459's outputs: filter on spectrum_cv / agreement, and
+rescore with and without the two columns (`scripts/join_uncertainty_psms.py`, joined on Sage
+`scannr` = MGF TITLE = precursor id). Stochastic chains are seed-reproducible on CUDA only
+(candle cannot seed its CPU generator).
