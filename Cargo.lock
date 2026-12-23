@@ -3063,6 +3063,7 @@ version = "0.1.3"
 dependencies = [
  "log",
  "rayon",
+ "redeem-progress",
  "tempfile",
 ]
 

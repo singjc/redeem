@@ -267,6 +267,7 @@ fn train_in_pool(pin: &Pin, norm: &Norm, cfg: &CvConfig) -> Result<CvResult, Str
     let mut widest = 0usize;
     let (mut rows_on_disk, mut rows_coded) = (false, false);
     let mut records: Vec<FitRecord> = Vec::new();
+    let progress = redeem_progress::bar(cfg.iterations as u64, "CV");
     for it in 0..cfg.iterations {
         let fdr = if it == 0 {
             cfg.initial_selection_fdr
@@ -408,6 +409,7 @@ fn train_in_pool(pin: &Pin, norm: &Norm, cfg: &CvConfig) -> Result<CvResult, Str
         if cfg.verbose > 1 {
             log::info!(target: "rescore", "Estimated {estimated} PSMs with q<{}", cfg.test_fdr);
         }
+        progress.inc(1);
         if estimated > 0
             && found_old_old > 0
             && ((estimated - found_old_old) as f64) <= found_old_old as f64 * MIN_GROWTH

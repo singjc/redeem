@@ -12,6 +12,7 @@ repository = "https://github.com/singjc/redeem"
 [dependencies]
 log.workspace = true
 rayon.workspace = true
+redeem-progress.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
