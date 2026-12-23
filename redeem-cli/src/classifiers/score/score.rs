@@ -109,7 +109,22 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         warnings,
     };
     if config.model_type.eq_ignore_ascii_case("lda") {
-        anyhow::bail!("LDA scoring is not available in this build")
+        let result = redeem_scoring::rescore(
+            &pin,
+            &redeem_scoring::Lda,
+            &redeem_scoring::RescoreConfig {
+                selection_fdr: config.train_fdr as f64,
+                iterations: config.max_iterations,
+                seed: config.seed,
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        for row in 0..n {
+            out.predictions[row] = result.score.get(row).copied();
+            out.qvalues[row] = result.q.get(row).copied();
+            out.peps[row] = result.pep.get(row).copied();
+        }
+        return Ok(out);
     }
     let cfg = PercolatorConfig {
         seed: config.seed,
