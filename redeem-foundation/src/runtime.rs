@@ -12,9 +12,10 @@ use super::collate::{Collator, CollatorConfig, CorruptionConfig};
 use super::config::{CcsContextMode, Config, Ms2OutputActivation};
 use super::data::{RetentionTimeLabels, RetentionTimeObjective, TrainingContext, TrainingRecord};
 use super::diffusion::{
-    diffusion_token_mass_da, diffusion_token_residue, DiffusionConfig, DiffusionVocabulary,
-    DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD,
-    DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA, OPEN_PTM_VOCAB_SIZE,
+    diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
+    DiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD,
+    DIFFUSION_OPEN_NTERM_MOD, DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA,
+    OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
 use super::export::ExportManifest;
@@ -1085,7 +1086,7 @@ impl Model {
                     continue;
                 }
                 let true_token = true_tokens[row][position];
-                if diffusion_token_residue(true_token).is_none() {
+                if foundation_diffusion_token_residue(true_token).is_none() {
                     continue;
                 }
                 let step = &logits[row][position - 1];
@@ -1094,7 +1095,7 @@ impl Model {
                     .enumerate()
                     .max_by(|left, right| left.1.total_cmp(right.1))
                     .map_or(true_token, |(index, _)| index as u32);
-                if diffusion_token_residue(predicted).is_some() {
+                if foundation_diffusion_token_residue(predicted).is_some() {
                     mixed[row][position] = predicted;
                 }
             }
@@ -1435,7 +1436,7 @@ impl Model {
                 0.0
             };
 
-            if diffusion_token_residue(next).is_some() {
+            if foundation_diffusion_token_residue(next).is_some() {
                 saw_residue = true;
             }
             if next == DIFFUSION_OPEN_CTERM_MOD {
@@ -1602,7 +1603,7 @@ impl Model {
                     } else {
                         0.0
                     });
-                    let is_residue = diffusion_token_residue(token).is_some();
+                    let is_residue = foundation_diffusion_token_residue(token).is_some();
                     expansions.push(Beam {
                         tokens,
                         masses,
@@ -1820,7 +1821,7 @@ fn token_allowed(token: u32, saw_residue: bool, saw_cterm: bool) -> bool {
     if token == DIFFUSION_OPEN_RESIDUE_MOD {
         return saw_residue && !saw_cterm;
     }
-    diffusion_token_residue(token).is_some() && !saw_cterm
+    foundation_diffusion_token_residue(token).is_some() && !saw_cterm
 }
 
 /// Length-normalized beam score: total log-probability divided by `residues^power`.

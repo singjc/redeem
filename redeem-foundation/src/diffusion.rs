@@ -627,6 +627,11 @@ pub fn diffusion_token_residue(token: u32) -> Option<char> {
     RESIDUES.get(offset).copied()
 }
 
+/// Return the amino-acid residue represented by one diffusion token.
+pub fn foundation_diffusion_token_residue(token: u32) -> Option<char> {
+    diffusion_token_residue(token)
+}
+
 /// Monoisotopic neutral-mass contribution of one clean diffusion token.
 ///
 /// Residue tokens contribute residue masses, PTM markers contribute their

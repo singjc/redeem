@@ -916,8 +916,8 @@ mod tests {
         assert!((token_mass + WATER_MASS_DA - peptide_mass).abs() < 1e-5);
         assert!(diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'M'));
         assert!(!diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'A'));
-        assert_eq!(diffusion_token_residue(3), Some('A'));
-        assert_eq!(diffusion_token_residue(22), Some('Y'));
+        assert_eq!(foundation_diffusion_token_residue(3), Some('A'));
+        assert_eq!(foundation_diffusion_token_residue(22), Some('Y'));
     }
 
     #[test]
