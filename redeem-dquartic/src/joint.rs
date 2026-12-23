@@ -743,7 +743,6 @@ impl JointModel {
         if !self.diffusion || steps == 0 { return Ok((self.forward(b)?, None)); }
         let (bs, n, t) = b.ms2.dims3()?;
         let k = b.cand_mz.dim(1)?;
-        let k1 = k + 1;
         let mut rng = StdRng::seed_from_u64(seed);
         let samples = if self.noise > 0. { samples.max(1) } else { 1 };
         let mut shares: Option<Tensor> = None;

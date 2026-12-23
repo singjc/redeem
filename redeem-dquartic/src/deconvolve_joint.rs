@@ -149,7 +149,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
         let (out, uncertainty) = JointModel::summarise_chains(&chains)?;
         let chain_flat: Option<(Vec<Vec<f32>>, (usize, usize, usize))> = if chains.len() > 1 {
             let dims = { let (_, cn, ct, ck) = chains[0].log_shares.dims4()?; (cn, ct, ck) };
-            Some((chains.iter().map(|c| c.log_shares.exp()?.flatten_all()?.to_vec1()).collect::<Result<_>>()?, dims))
+            Some((chains.iter().map(|c| c.log_shares.exp()?.flatten_all()?.to_vec1()).collect::<candle_core::Result<_>>()?, dims))
         } else {
             None
         };
