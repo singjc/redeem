@@ -84,17 +84,48 @@ pub fn summary_pretty(varmap: &VarMap, arch: &str) -> String {
     }
     fn write_node(out: &mut String, node: &Node, indent: usize) {
         let pad = "  ".repeat(indent);
-        for (name, shape, _) in &node.tensors {
-            out.push_str(&format!(
-                "{}  ({}): {}\n",
-                pad,
-                name,
-                fmt_tensor(name, shape)
-            ));
-        }
+        let write_tensors = |out: &mut String, node: &Node, pad: &str| {
+            for (name, shape, _) in &node.tensors {
+                out.push_str(&format!("{}({}): {}\n", pad, name, fmt_tensor(name, shape)));
+            }
+        };
+        write_tensors(out, node, &format!("{pad}  "));
+        // Numeric children (layer stacks) collapse into `(a-b): n x <module>` ranges,
+        // printed once from the first member.
+        let mut numeric = BTreeMap::new();
         for (name, child) in &node.children {
-            out.push_str(&format!("{}  ({}):\n", pad, name));
-            write_node(out, child, indent + 2);
+            match name.parse::<usize>() {
+                Ok(idx) => {
+                    numeric.insert(idx, child);
+                }
+                Err(_) => {
+                    out.push_str(&format!("{}  ({}):\n", pad, name));
+                    write_node(out, child, indent + 2);
+                }
+            }
+        }
+        let keys: Vec<usize> = numeric.keys().copied().collect();
+        let mut start = 0;
+        while start < keys.len() {
+            let mut end = start;
+            while end + 1 < keys.len() && keys[end + 1] == keys[end] + 1 {
+                end += 1;
+            }
+            let (a, b) = (keys[start], keys[end]);
+            let rep = numeric[&a];
+            out.push_str(&format!(
+                "{}  ({}-{}): {} x <module>\n",
+                pad,
+                a,
+                b,
+                b - a + 1
+            ));
+            for (name, child) in &rep.children {
+                out.push_str(&format!("{}    ({}):\n", pad, name));
+                write_node(out, child, indent + 3);
+            }
+            write_tensors(out, rep, &format!("{pad}    "));
+            start = end + 1;
         }
     }
     let mut out = format!("{}(\n", arch);
