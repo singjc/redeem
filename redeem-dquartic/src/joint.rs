@@ -349,9 +349,49 @@ pub struct JointConfig {
     /// errors at small t instead of copying the state (sampler exposure bias).
     #[serde(default)]
     pub self_cond: f32,
+    /// Recycling (DESIGN "Rethink", option A): maximum number of extra passes that read features
+    /// of the previous prediction. Training draws r ~ U{0..recycle} passes without gradient before
+    /// the graded pass. 0: off. Mutually exclusive with `diffusion`.
+    #[serde(default)]
+    pub recycle: usize,
+    /// Option B: maximum logit-space Gaussian noise on the recycled prediction (training draws
+    /// sigma ~ U(0, recycle_noise); sampling anneals it to 0 over the passes of each chain).
+    #[serde(default)]
+    pub recycle_noise: f32,
 }
 
 fn default_sample_steps() -> usize { 8 }
+
+/// Recycle-only variables (zero-initialised: a warm start from a plain checkpoint is the plain
+/// model until they train).
+struct Recycle {
+    /// Logit weights of the per-(track, cycle, candidate) features p_k, ln(p_k), others' share.
+    w: Tensor,
+    /// Per-track features (unexplained fraction, claimants) to the track token.
+    track: Linear,
+    /// Per-candidate features (XIC cosine, spectrum-vs-hint cosine, block fraction, tracks
+    /// claimed) to the candidate token.
+    cand: Linear,
+    /// Noise-level embedding (option B only).
+    sigma: Option<Mlp>,
+    max_passes: usize,
+    noise: f32,
+}
+
+fn zero_linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
+    Ok(Linear::new(vb.get_with_hints((o, i), "weight", Init::Const(0.0))?, Some(vb.get_with_hints(o, "bias", Init::Const(0.0))?)))
+}
+
+/// Extra conditioning for one forward pass: additions to the track tokens `[B, 1|N, d]`, to all
+/// context tokens `[B, 1|K+M, d]`, to the candidate tokens `[B, K, d]`, and to the logits
+/// `[B, N, T, K]`.
+#[derive(Default)]
+struct Cond {
+    h: Option<Tensor>,
+    c_all: Option<Tensor>,
+    c_cand: Option<Tensor>,
+    logits: Option<Tensor>,
+}
 
 pub struct JointModel {
     ms2_in: Mlp,
@@ -378,6 +418,7 @@ pub struct JointModel {
     state_w1: Option<Tensor>,
     state_w2: Option<Tensor>,
     state_summary: Option<Linear>,
+    recycle: Option<Recycle>,
     t: usize,
     rank: usize,
 }
@@ -439,12 +480,27 @@ impl JointModel {
                 let vs = vb.pp("diffusion_state_summary");
                 Some(Linear::new(vs.get_with_hints((d, 2), "weight", Init::Const(0.0))?, Some(vs.get_with_hints(d, "bias", Init::Const(0.0))?)))
             } else { None },
+            recycle: if cfg.recycle > 0 {
+                let vr = vb.pp("recycle");
+                Some(Recycle {
+                    w: vr.get_with_hints(3, "w", Init::Const(0.0))?,
+                    track: zero_linear(2, d, vr.pp("track"))?,
+                    cand: zero_linear(4, d, vr.pp("cand"))?,
+                    sigma: if cfg.recycle_noise > 0.0 { Some(Mlp::new_zero_out(1, d, d, vr.pp("sigma"))?) } else { None },
+                    max_passes: cfg.recycle,
+                    noise: cfg.recycle_noise,
+                })
+            } else { None },
             t,
             rank: cfg.rank,
         })
     }
 
+    /// True when the model recycles its own predictions (option A/B).
+    pub fn recycles(&self) -> bool { self.recycle.is_some() }
+
     pub fn forward(&self, b: &JointBatch) -> Result<JointOut> {
+        if self.recycle.is_some() { return self.core(b, Cond::default()); }
         let (bs, n, t) = b.ms2.dims3()?;
         let k = b.cand_mz.dim(1)?;
         let state = Tensor::zeros((bs, n, t, k), DType::F32, b.ms2.device())?;
@@ -458,6 +514,102 @@ impl JointModel {
         let k = b.cand_mz.dim(1)?;
         assert_eq!(t, self.t, "batch cycles != model scans");
         assert_eq!(state.dims(), &[bs, n, t, k]);
+        let mut cond = Cond::default();
+        if let Some(te) = &self.time_embed {
+            let emb = te.forward(&time.reshape((bs, 1, 1))?)?;
+            cond.h = Some(emb.clone());
+            cond.c_all = Some(emb);
+        }
+        if let Some(summary) = &self.state_summary {
+            let intensity = ((b.ms2.exp()? - 1.0)?.relu())?;
+            let est = state.broadcast_mul(&intensity.unsqueeze(3)?)?.sum(1)?.transpose(1, 2)?.contiguous()?;
+            let (xic, _) = candidate_xic(b)?;
+            let cos = unit(&est)?.broadcast_mul(&unit(&xic)?)?.sum(2)?;
+            let denom = (intensity.sum(2)?.sum(1)? + 1e-6)?.reshape((bs, 1))?;
+            let frac = est.sum(2)?.broadcast_div(&denom)?;
+            let sf = Tensor::stack(&[&cos, &frac], 2)?;
+            cond.c_cand = Some(summary.forward(&sf)?);
+        }
+        // The state is deliberately kept scalar per (track, cycle, candidate).  It enters the
+        // competing logits directly, so every candidate sees the others through softmax without
+        // allocating a hidden-width B*N*T*K tensor.  Time is also injected into both token
+        // streams as a cheap scalar conditioning signal.
+        if let (Some(w1), Some(w2)) = (&self.state_w1, &self.state_w2) {
+            cond.logits = Some((state.broadcast_mul(w1)? + (state + 1e-3)?.log()?.broadcast_mul(w2)?)?);
+        }
+        self.core(b, cond)
+    }
+
+    /// Features of a previous prediction `prev` = shares `[B, N, T, K + 1]` (detached), all
+    /// derived from the observation, never from labels. `sigma` `[B]` is the noise level that was
+    /// applied to `prev` (option B), embedded when the model has a noise embedding.
+    fn recycle_cond(&self, b: &JointBatch, prev: &Tensor, sigma: Option<&Tensor>) -> Result<Cond> {
+        let r = self.recycle.as_ref().expect("recycle_cond without recycle");
+        let bs = b.ms2.dim(0)?;
+        let k = b.cand_mz.dim(1)?;
+        let pk = prev.narrow(3, 0, k)?;
+        let pun = prev.narrow(3, k, 1)?; // [B, N, T, 1]
+        let others = pk.broadcast_add(&pun)?.affine(-1.0, 1.0)?.relu()?;
+        let w = |i: usize| r.w.narrow(0, i, 1);
+        let logits = ((pk.broadcast_mul(&w(0)?)? + (&pk + 1e-3)?.log()?.broadcast_mul(&w(1)?)?)? + others.broadcast_mul(&w(2)?)?)?;
+
+        let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?; // [B, N, T]
+        let track_total = (lin.sum(2)? + 1e-6)?; // [B, N]
+        let unexplained = lin.mul(&pun.squeeze(3)?)?.sum(2)?.div(&track_total)?;
+        // Per track and candidate: intensity the candidate claims `[B, N, K]`.
+        let spec = pk.broadcast_mul(&lin.unsqueeze(3)?)?.sum(2)?;
+        let claim = spec.broadcast_div(&track_total.unsqueeze(2)?)?;
+        let claimed = claim.gt(0.1)?.to_dtype(DType::F32)?;
+        let claimants = (claimed.sum(2)? / 4.0)?.clamp(0f32, 1f32)?;
+        let track = r.track.forward(&Tensor::stack(&[&unexplained, &claimants], 2)?)?; // [B, N, d]
+
+        let (xic, _) = candidate_xic(b)?; // [B, K, T]
+        let est_xic = pk.broadcast_mul(&lin.unsqueeze(3)?)?.sum(1)?.transpose(1, 2)?.contiguous()?; // [B, K, T]
+        let cos_xic = unit(&est_xic)?.mul(&unit(&xic)?)?.sum(2)?;
+        let spec_k = spec.transpose(1, 2)?.contiguous()?; // [B, K, N]
+        let hint_k = b.hint.transpose(1, 2)?.contiguous()?;
+        let cos_hint = unit(&spec_k)?.mul(&unit(&hint_k)?)?.sum(2)?;
+        let block = (lin.sum(2)?.sum(1)? + 1e-6)?.reshape((bs, 1))?;
+        let frac = spec_k.sum(2)?.broadcast_div(&block)?;
+        let n_tracks = (b.ms2_mask.sum(1)? + 1e-6)?.reshape((bs, 1))?;
+        let tracks = claimed.sum(1)?.broadcast_div(&n_tracks)?;
+        let cand = r.cand.forward(&Tensor::stack(&[&cos_xic, &cos_hint, &frac, &tracks], 2)?)?; // [B, K, d]
+
+        let mut cond = Cond { h: Some(track), c_all: None, c_cand: Some(cand), logits: Some(logits) };
+        if let (Some(se), Some(sigma)) = (&r.sigma, sigma) {
+            let lvl = (sigma / (r.noise as f64).max(1e-6))?.reshape((bs, 1, 1))?;
+            let emb = se.forward(&lvl)?;
+            cond.h = Some(cond.h.unwrap().broadcast_add(&emb)?);
+            cond.c_all = Some(emb);
+        }
+        Ok(cond)
+    }
+
+    /// Perturb shares in logit space with per-example noise `sigma` `[B]`; padded candidates stay
+    /// at zero.
+    fn perturb(&self, b: &JointBatch, p: &Tensor, sigma: &Tensor) -> Result<Tensor> {
+        let (bs, _, _, k1) = p.dims4()?;
+        let noise = Tensor::randn(0f32, 1f32, p.shape(), p.device())?.broadcast_mul(&sigma.reshape((bs, 1, 1, 1))?)?;
+        let pad = Tensor::cat(&[((&b.cand_mask - 1.0)? * 1e9)?, Tensor::zeros((bs, 1), DType::F32, p.device())?], 1)?.reshape((bs, 1, 1, k1))?;
+        let logits = ((p + 1e-6)?.log()? + noise)?.broadcast_add(&pad)?;
+        candle_nn::ops::softmax(&logits, 3)
+    }
+
+    /// One recycled pass on the previous shares (optionally perturbed with noise `sigma`).
+    fn recycle_pass(&self, b: &JointBatch, prev: &Tensor, sigma: Option<&Tensor>) -> Result<JointOut> {
+        let input = match sigma {
+            Some(s) => self.perturb(b, prev, s)?,
+            None => prev.clone(),
+        };
+        let cond = self.recycle_cond(b, &input.detach(), sigma)?;
+        self.core(b, cond)
+    }
+
+    /// Shared network body. `cond` adds the diffusion or recycling conditioning.
+    fn core(&self, b: &JointBatch, cond: Cond) -> Result<JointOut> {
+        let (bs, n, t) = b.ms2.dims3()?;
+        let k = b.cand_mz.dim(1)?;
+        assert_eq!(t, self.t, "batch cycles != model scans");
         let (xic, n_iso) = candidate_xic(b)?;
         let ms2_unit = unit(&relative(&b.ms2)?)?;
         let sim_cand = ms2_unit.matmul(&unit(&xic)?.transpose(1, 2)?.contiguous()?)?;
@@ -471,21 +623,14 @@ impl JointModel {
         let cand = Tensor::cat(&[xic.clone(), b.cand.clone(), (n_iso.unsqueeze(2)? / 4.0)?], 2)?;
         let mut h = self.ms2_in.forward(&ms2)?;
         let mut c = Tensor::cat(&[self.cand_in.forward(&cand)?, self.ms1_in.forward(&ms1)?], 1)?;
-        if let Some(te) = &self.time_embed {
-            let emb = te.forward(&time.reshape((bs, 1, 1))?)?;
-            h = h.broadcast_add(&emb.broadcast_as(h.shape())?)?;
-            c = c.broadcast_add(&emb.broadcast_as(c.shape())?)?;
+        if let Some(add) = &cond.h {
+            h = h.broadcast_add(add)?;
         }
-        if let Some(summary) = &self.state_summary {
-            let intensity = ((b.ms2.exp()? - 1.0)?.relu())?;
-            let est = state.broadcast_mul(&intensity.unsqueeze(3)?)?.sum(1)?.transpose(1, 2)?.contiguous()?;
-            let (xic, _) = candidate_xic(b)?;
-            let cos = unit(&est)?.broadcast_mul(&unit(&xic)?)?.sum(2)?;
-            let denom = (intensity.sum(2)?.sum(1)? + 1e-6)?.reshape((bs, 1))?;
-            let frac = est.sum(2)?.broadcast_div(&denom)?;
-            let sf = Tensor::stack(&[&cos, &frac], 2)?;
-            let se = summary.forward(&sf)?;
-            let ck = c.narrow(1, 0, k)?.broadcast_add(&se)?;
+        if let Some(add) = &cond.c_all {
+            c = c.broadcast_add(add)?;
+        }
+        if let Some(add) = &cond.c_cand {
+            let ck = c.narrow(1, 0, k)?.broadcast_add(add)?;
             c = Tensor::cat(&[&ck, &c.narrow(1, k, c.dim(1)? - k)?], 1)?;
         }
         let c_mask = Tensor::cat(&[&b.cand_mask, &b.ms1_mask], 1)?;
@@ -503,15 +648,11 @@ impl JointModel {
         let xic_prior = xic.transpose(1, 2)?.unsqueeze(1)?.broadcast_mul(&self.xic_prior)?;
         let pad = ((&b.cand_mask - 1.0)? * 1e9)?.reshape((bs, 1, 1, k))?;
         let hint = b.hint.unsqueeze(2)?.broadcast_mul(&self.hint_prior)?;
-        // The state is deliberately kept scalar per (track, cycle, candidate).  It enters the
-        // competing logits directly, so every candidate sees the others through softmax without
-        // allocating a hidden-width B*N*T*K tensor.  Time is also injected into both token
-        // streams as a cheap scalar conditioning signal.
-        let state_term = if let (Some(w1), Some(w2)) = (&self.state_w1, &self.state_w2) {
-            (state.broadcast_mul(w1)? + (state + 1e-3)?.log()?.broadcast_mul(w2)?)?
-        } else { Tensor::zeros((bs, n, t, k), DType::F32, state.device())? };
-        let logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&hint)?
-            .broadcast_add(&state_term)?.broadcast_add(&pad)?;
+        let mut logits = logits.broadcast_add(&prior)?.broadcast_add(&xic_prior)?.broadcast_add(&hint)?;
+        if let Some(add) = &cond.logits {
+            logits = logits.broadcast_add(add)?;
+        }
+        let logits = logits.broadcast_add(&pad)?;
         let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
         let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
         let presence = self.presence.forward(&cz)?.squeeze(2)?;
@@ -519,6 +660,19 @@ impl JointModel {
     }
 
     pub fn train_loss(&self, b: &JointBatch, presence_weight: f64) -> Result<Tensor> {
+        if let Some(r) = &self.recycle {
+            // Recycling: r passes on the model's own (detached) predictions, then one graded pass.
+            // No label ever enters the input, so there is nothing to copy but its own estimate.
+            let passes = rand::thread_rng().gen_range(0..=r.max_passes);
+            let bs = b.ms2.dim(0)?;
+            let sigma = if r.noise > 0.0 { Some(Tensor::rand(0f32, r.noise, (bs,), b.ms2.device())?) } else { None };
+            let mut out = self.core(b, Cond::default())?;
+            for _ in 0..passes {
+                let prev = out.log_shares.exp()?.detach();
+                out = self.recycle_pass(b, &prev, sigma.as_ref())?;
+            }
+            return joint_loss(&out, b, presence_weight);
+        }
         if !self.diffusion { return joint_loss(&self.forward(b)?, b, presence_weight); }
         let (bs, _, _, _) = b.shares.dims4()?;
         let mut time = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?;
@@ -538,7 +692,63 @@ impl JointModel {
         joint_loss(&out, b, presence_weight)
     }
 
+    /// Recycling chains: pass 0 (shared), then `passes` recycled passes per chain. With noise
+    /// (option B) and more than one chain, each chain perturbs its input with sigma annealed from
+    /// `recycle_noise` down to `recycle_noise / passes`; otherwise one deterministic chain (a model
+    /// trained with noise gets the sigma = 0 embedding).
+    fn recycle_chains(&self, b: &JointBatch, passes: usize, chains: usize, seed: u64) -> Result<Vec<JointOut>> {
+        let r = self.recycle.as_ref().expect("recycle_chains without recycle");
+        let bs = b.ms2.dim(0)?;
+        let dev = b.ms2.device();
+        let detach = |o: JointOut| JointOut { log_shares: o.log_shares.detach(), presence: o.presence.detach() };
+        let first = detach(self.core(b, Cond::default())?);
+        let stochastic = r.sigma.is_some() && chains > 1 && passes > 0;
+        // CUDA chains are reproducible per seed; candle cannot seed its CPU generator.
+        if stochastic && dev.is_cuda() { dev.set_seed(seed)?; }
+        let zero = Tensor::zeros((bs,), DType::F32, dev)?;
+        let mut outs = Vec::new();
+        for _ in 0..if stochastic { chains } else { 1 } {
+            let mut out = first.clone();
+            for s in 0..passes {
+                let prev = out.log_shares.exp()?;
+                out = detach(if stochastic {
+                    let sigma = Tensor::full(r.noise * (passes - s) as f32 / passes as f32, (bs,), dev)?;
+                    self.recycle_pass(b, &prev, Some(&sigma))?
+                } else if r.sigma.is_some() {
+                    self.recycle_pass(b, &prev, Some(&zero))?
+                } else {
+                    self.recycle_pass(b, &prev, None)?
+                });
+            }
+            outs.push(out);
+        }
+        Ok(outs)
+    }
+
+    /// One output per stochastic chain (option B uncertainty). `steps` is the number of recycled
+    /// passes (recycling models) or sampler steps (diffusion models). Plain models and
+    /// deterministic samplers return identical chains.
+    pub fn infer_chains(&self, b: &JointBatch, steps: usize, chains: usize, seed: u64) -> Result<Vec<JointOut>> {
+        let chains = chains.max(1);
+        if self.recycle.is_some() {
+            return self.recycle_chains(b, steps, chains, seed);
+        }
+        (0..chains as u64).map(|i| Ok(self.infer(b, steps, 1, seed.wrapping_add(i))?.0)).collect()
+    }
+
     pub fn infer(&self, b: &JointBatch, steps: usize, samples: usize, seed: u64) -> Result<(JointOut, Option<Tensor>)> {
+        if self.recycle.is_some() {
+            let outs = self.recycle_chains(b, steps, samples.max(1), seed)?;
+            if outs.len() == 1 { return Ok((outs.into_iter().next().unwrap(), None)); }
+            let n = outs.len() as f64;
+            let ps: Vec<Tensor> = outs.iter().map(|o| o.log_shares.exp()).collect::<Result<_>>()?;
+            let mean = (Tensor::stack(&ps, 0)?.sum(0)? / n)?;
+            let tracks: Vec<Tensor> = ps.iter().map(|p| p.sum(2)).collect::<Result<_>>()?;
+            let ts = Tensor::stack(&tracks, 0)?;
+            let variance = ((ts.sqr()?.sum(0)? / n)? - (ts.sum(0)? / n)?.sqr()?)?.relu()?;
+            let presence = (Tensor::stack(&outs.iter().map(|o| o.presence.clone()).collect::<Vec<_>>(), 0)?.sum(0)? / n)?;
+            return Ok((JointOut { log_shares: mean.clamp(1e-30f32, 1f32)?.log()?, presence }, Some(variance)));
+        }
         if !self.diffusion || steps == 0 { return Ok((self.forward(b)?, None)); }
         let (bs, n, t) = b.ms2.dims3()?;
         let k = b.cand_mz.dim(1)?;
@@ -684,11 +894,25 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
 
 /// Validation metrics over batches.
 pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, steps: usize) -> Result<JointMetrics> {
+    evaluate_joint_with(val, dev, presence_weight, &|b| Ok(model.infer(b, steps, 1, 0)?.0))
+}
+
+/// Teacher-forced diagnostic (DESIGN "Rethink", D1): a diffusion model given the label-derived
+/// state at time `t` (as in training). Near-perfect cosine at small t means it copies the state.
+pub fn evaluate_joint_teacher(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, t: f32) -> Result<JointMetrics> {
+    evaluate_joint_with(val, dev, presence_weight, &|b| {
+        let time = Tensor::full(t, (b.ms2.dim(0)?,), b.ms2.device())?;
+        model.forward_t(b, &corrupt(b, &time)?, &time)
+    })
+}
+
+/// Validation metrics of any prediction function.
+pub fn evaluate_joint_with(val: &[JointBatch], dev: &Device, presence_weight: f64, predict: &dyn Fn(&JointBatch) -> Result<JointOut>) -> Result<JointMetrics> {
     let mut m = JointMetrics::default();
     let (mut np, mut na) = (0usize, 0usize);
     for b in val {
         let b = b.to_device(dev)?;
-        let (out, _) = model.infer(&b, steps, 1, 0)?;
+        let out = predict(&b)?;
         m.loss += joint_loss(&out, &b, presence_weight)?.to_scalar::<f32>()? as f64 / val.len() as f64;
         let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
         // Spectra `[B, N, K + 1]` and true per-source spectra `[B, N, S]`.
@@ -848,7 +1072,7 @@ mod tests {
         assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
         assert!(none.iter().all(|c| c.library.is_empty()));
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let out = model.forward(&batch).unwrap();
@@ -880,7 +1104,7 @@ mod tests {
         s1.candidates.truncate(2);
         let batch = collate_joint(&[s0, s1], 64, 64, &Device::Cpu).unwrap();
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let loss = model.train_loss(&batch, 1.0).unwrap();
@@ -956,7 +1180,7 @@ mod tests {
 
     #[test]
     fn design_test_2_one_step_is_normalized() {
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
@@ -989,7 +1213,7 @@ mod tests {
         };
         let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
         let val = collate_joint(&[held], 64, 64, &Device::Cpu).unwrap();
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
@@ -999,6 +1223,102 @@ mod tests {
         assert!(one.cosine_src.is_finite() && many.cosine_src.is_finite(), "one={} many={}", one.cosine_src, many.cosine_src);
         eprintln!("test5 cosine_src steps=1 {:.6}, steps=8 {:.6}", one.cosine_src, many.cosine_src);
         if many.cosine_src < one.cosine_src - 0.01 { panic!("TEST5_NUMBERS one={:.6} many={:.6}", one.cosine_src, many.cosine_src); }
+    }
+
+    fn toy_two_candidates() -> (JointBatch, JointBatch) {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 0 };
+        let mut train = Vec::new();
+        for (i, (a, b)) in [(14.0, 20.0), (20.0, 14.0), (16.0, 21.0), (21.0, 16.0)].into_iter().enumerate() {
+            let qs = vec![q("A", 500.5, a * 3.0), q("B", 502.5, b * 3.0)];
+            train.push(joint_pair(&run(a, b), &qs, &qs[0], &p, &jp, i as u64).unwrap());
+        }
+        let qs = vec![q("A", 500.5, 57.0), q("B", 502.5, 63.0)];
+        let held = joint_pair(&run(19.0, 21.0), &qs, &qs[0], &p, &jp, 99).unwrap();
+        (collate_joint(&train, 64, 64, &Device::Cpu).unwrap(), collate_joint(&[held], 64, 64, &Device::Cpu).unwrap())
+    }
+
+    fn recycle_cfg(recycle: usize, recycle_noise: f32) -> JointConfig {
+        JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle, recycle_noise }
+    }
+
+    fn flat(t: &Tensor) -> Vec<f32> { t.flatten_all().unwrap().to_vec1().unwrap() }
+
+    /// Option A: zero-initialised recycle weights make every recycled pass equal pass 0 (so a
+    /// warm start from a plain checkpoint starts as the plain model), and old configs get no
+    /// recycling.
+    #[test]
+    fn recycle_starts_as_the_plain_model() {
+        let old: JointConfig = serde_json::from_str(r#"{"scans":8,"dim":16,"layers":1,"heads":1,"rank":4}"#).unwrap();
+        assert!(old.recycle == 0 && old.recycle_noise == 0.0);
+        let (batch, _) = toy_two_candidates();
+        for noise in [0.0f32, 0.5] {
+            let vm = VarMap::new();
+            let model = JointModel::new(&recycle_cfg(3, noise), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+            let p0 = flat(&model.forward(&batch).unwrap().log_shares.exp().unwrap());
+            let (out, var) = model.infer(&batch, 3, 1, 0).unwrap();
+            assert!(var.is_none());
+            let p3 = flat(&out.log_shares.exp().unwrap());
+            let diff = p0.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(diff < 1e-5, "noise {noise}: recycled pass differs from pass 0 by {diff}");
+        }
+    }
+
+    /// Option A/B: training gives gradients to the recycle weights; deterministic inference is
+    /// reproducible and normalised with padded candidates at zero; noised chains (B) differ from
+    /// each other and their variance is finite and non-negative.
+    #[test]
+    fn recycle_trains_and_chains_are_normalised_reproducible_and_diverse() {
+        let (batch, val) = toy_two_candidates();
+        let vm = VarMap::new();
+        let model = JointModel::new(&recycle_cfg(2, 1.0), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+        for _ in 0..40 {
+            let l = model.train_loss(&batch, 1.0).unwrap();
+            assert!(l.to_scalar::<f32>().unwrap().is_finite());
+            opt.backward_step(&l).unwrap();
+        }
+        let w = flat(&model.recycle.as_ref().unwrap().w);
+        assert!(w.iter().any(|x| x.abs() > 0.0), "recycle logit weights never trained: {w:?}");
+
+        let k1 = val.cand_mz.dim(1).unwrap() + 1;
+        let mask = flat(&val.cand_mask);
+        let check = |p: &[f32]| {
+            for row in p.chunks(k1) {
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+                for (ci, &x) in row.iter().take(k1 - 1).enumerate() {
+                    if mask[ci] == 0.0 { assert!(x < 1e-6, "padded candidate got {x}"); }
+                }
+            }
+        };
+        let det = flat(&model.infer(&val, 2, 1, 0).unwrap().0.log_shares.exp().unwrap());
+        assert_eq!(det, flat(&model.infer(&val, 2, 1, 0).unwrap().0.log_shares.exp().unwrap()));
+        check(&det);
+
+        let chains = model.infer_chains(&val, 2, 4, 7).unwrap();
+        assert_eq!(chains.len(), 4);
+        let ps: Vec<Vec<f32>> = chains.iter().map(|o| flat(&o.log_shares.exp().unwrap())).collect();
+        ps.iter().for_each(|p| check(p));
+        let spread = ps[1..].iter().map(|p| p.iter().zip(&ps[0]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)).fold(0f32, f32::max);
+        assert!(spread > 1e-6, "noised chains are identical");
+        // (Chains are seed-reproducible on CUDA only; candle cannot seed its CPU generator.)
+        let (mean, var) = model.infer(&val, 2, 4, 7).unwrap();
+        check(&flat(&mean.log_shares.exp().unwrap()));
+        assert!(flat(&var.expect("variance")).iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    /// Option A on the test-5 toy: recycled passes after training are not worse than pass 0.
+    #[test]
+    fn recycle_does_not_hurt_on_the_toy() {
+        let (batch, val) = toy_two_candidates();
+        let vm = VarMap::new();
+        let model = JointModel::new(&recycle_cfg(3, 0.0), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+        for _ in 0..200 { opt.backward_step(&model.train_loss(&batch, 1.0).unwrap()).unwrap(); }
+        let row: Vec<f64> = (0..=3).map(|r| evaluate_joint(&model, &[val.to_device(&Device::Cpu).unwrap()], &Device::Cpu, 1.0, r).unwrap().cosine_src).collect();
+        eprintln!("recycle toy cosine_src by pass {row:?}");
+        assert!(row.iter().all(|c| c.is_finite()));
+        assert!(row[3] >= row[0] - 0.01, "recycling hurt: {row:?}");
     }
 
     /// Toy step sweep up to the 500-1000 step regime of the original Gaussian dquartic.
@@ -1020,7 +1340,7 @@ mod tests {
         let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
         let val = collate_joint(&held, 64, 64, &Device::Cpu).unwrap();
         for (seed, sc) in [(0, 0.0f32), (1, 0.0), (2, 0.0), (0, 0.5), (1, 0.5), (2, 0.5)] {
-            let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: sc };
+            let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: sc, recycle: 0, recycle_noise: 0.0 };
             let vm = VarMap::new();
             let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
             let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();

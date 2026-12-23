@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::extract::Run;
 use crate::joint::{
-    assign_hints, collate_joint, evaluate_joint, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
+    assign_hints, collate_joint, evaluate_joint, evaluate_joint_teacher, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
     JointSample,
 };
 use crate::joint_mix::{donors_for, mixed_joint_pair};
@@ -135,6 +135,18 @@ pub struct TrainJointArgs {
     /// detached one-step prediction (teaches correction instead of copying at small t).
     #[arg(long, default_value_t = 0.0)]
     pub self_cond: f32,
+    /// Recycling (DESIGN "Rethink", option A): up to this many extra passes on the model's own
+    /// predictions (0: off). Validation and `--sweep-steps` then count recycled passes (0 = the
+    /// one-shot pass). Not combinable with `--diffusion`.
+    #[arg(long, default_value_t = 0)]
+    pub recycle: usize,
+    /// Option B: maximum logit-space noise on the recycled prediction (0: deterministic A).
+    #[arg(long, default_value_t = 0.0)]
+    pub recycle_noise: f32,
+    /// Diagnostic D1 (diffusion models): evaluate with the label-derived state at these t, e.g.
+    /// `0.1,0.25,0.5,1`, on the `--sweep-batches` subset. Written to teacher.tsv.
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_teacher: Vec<f32>,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -240,11 +252,17 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let (val_idx, train_idx): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| is_val(&queries[items[i].0][items[i].1]));
     eprintln!("loaded {} store(s), {} train / {} val anchors ({:.1}s)", runs.len(), train_idx.len(), val_idx.len(), t0.elapsed().as_secs_f64());
 
+    anyhow::ensure!(!(a.diffusion && a.recycle > 0), "--diffusion and --recycle are separate methods");
+    anyhow::ensure!(a.recycle_noise == 0.0 || a.recycle > 0, "--recycle-noise needs --recycle");
     let cfg = JointConfig {
         scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank,
         refinement_steps: a.refinement_steps, refinement_noise: a.refinement_noise,
         diffusion: a.diffusion, sample_steps: a.sample_steps, noise: a.noise, self_cond: a.self_cond,
+        recycle: a.recycle, recycle_noise: a.recycle_noise,
     };
+    // Validation step counts: "1" = one-shot (1 diffusion step, or 0 recycled passes), "N" = the
+    // method's default (sample_steps, or all recycles).
+    let (steps_1, steps_n) = if a.recycle > 0 { (0, a.recycle) } else if a.diffusion { (1, a.sample_steps) } else { (1, 1) };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let mut vm = VarMap::new();
@@ -321,14 +339,14 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         )?;
         Ok(())
     };
-    let m0_1 = evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?;
-    let m0_n = evaluate_joint(&model, &val, &dev, a.presence_weight, if a.diffusion { a.sample_steps } else { 1 })?;
+    let m0_1 = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_1)?;
+    let m0_n = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_n)?;
     report(&mut log, 0, 0, f64::NAN, &m0_n, &m0_1, &m0_n, 0.0)?;
     let targeted = |epoch: usize| -> Result<()> {
         if val_hint.is_empty() {
             return Ok(());
         }
-        let m = evaluate_joint(&model, &val_hint, &dev, a.presence_weight, a.sample_steps)?;
+        let m = evaluate_joint(&model, &val_hint, &dev, a.presence_weight, steps_n)?;
         eprintln!(
             "epoch {epoch} with hints: per window {:.3} (raw {:.3}), presence {:.3} / {:.3}, intensity fraction absent {:.3}",
             m.cosine_src, m.cosine_src_raw, m.presence_present, m.presence_absent, m.frac_absent
@@ -381,8 +399,8 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
                 (acc, k, tick, waited) = (0.0, 0, Instant::now(), 0.0);
             }
         }
-        let m1 = evaluate_joint(&model, &val, &dev, a.presence_weight, 1)?;
-        let mn = evaluate_joint(&model, &val, &dev, a.presence_weight, if a.diffusion { a.sample_steps } else { 1 })?;
+        let m1 = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_1)?;
+        let mn = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_n)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &mn, &m1, &mn, t.elapsed().as_secs_f64())?;
         targeted(epoch)?;
         vm.save(a.out.join("last.safetensors"))?;
@@ -392,17 +410,33 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             vm.save(a.out.join("best.safetensors"))?;
         }
     }
-    if !a.sweep_steps.is_empty() {
+    if !a.sweep_steps.is_empty() || !a.sweep_teacher.is_empty() {
         let best_path = a.out.join("best.safetensors");
         if best_path.exists() {
             vm.load(&best_path)?;
         }
         let sub = &val[..a.sweep_batches.min(val.len())];
+        if !a.sweep_teacher.is_empty() {
+            anyhow::ensure!(a.diffusion, "--sweep-teacher needs a --diffusion model");
+            let mut tw = OpenOptions::new().create(true).append(true).open(a.out.join("teacher.tsv"))?;
+            writeln!(tw, "t\tcosine_src\tcosine_src_raw\tn_src")?;
+            for &t in &a.sweep_teacher {
+                let m = evaluate_joint_teacher(&model, sub, &dev, a.presence_weight, t)?;
+                eprintln!("teacher t {t}: per window {:.4} (raw {:.4}, {})", m.cosine_src, m.cosine_src_raw, m.n_src);
+                writeln!(tw, "{t}\t{:.5}\t{:.5}\t{}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
+                tw.flush()?;
+            }
+        }
+        if a.sweep_steps.is_empty() {
+            return Ok(());
+        }
         let mut sw = OpenOptions::new().create(true).append(true).open(a.out.join("sweep.tsv"))?;
         writeln!(sw, "steps\tcosine_src\tcosine_src_raw\tn_src\tseconds")?;
         for &s in &a.sweep_steps {
             let t0 = Instant::now();
-            let m = evaluate_joint(&model, sub, &dev, a.presence_weight, s.max(1))?;
+            // Recycling counts passes from 0; diffusion needs at least one step.
+            let steps = if a.recycle > 0 { s } else { s.max(1) };
+            let m = evaluate_joint(&model, sub, &dev, a.presence_weight, steps)?;
             let secs = t0.elapsed().as_secs_f64();
             eprintln!("sweep steps {s}: per window {:.4} (raw {:.4}, {}) [{secs:.0}s]", m.cosine_src, m.cosine_src_raw, m.n_src);
             writeln!(sw, "{s}\t{:.5}\t{:.5}\t{}\t{secs:.1}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
