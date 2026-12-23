@@ -23,6 +23,10 @@ impl TensorTable {
         self.tensors.clone()
     }
 
+    pub fn tensors_mut(&mut self) -> &mut HashMap<String, Tensor> {
+        &mut self.tensors
+    }
+
     pub fn initializer(
         &self,
         checkpoint_name: &str,

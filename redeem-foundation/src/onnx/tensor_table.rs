@@ -127,6 +127,11 @@ impl FoundationTensorTable {
         Ok(Self::from_tensors(tensors))
     }
 
+    pub(crate) fn tensors_mut(&mut self) -> &mut HashMap<String, Tensor> {
+        // Keep test and Foundation-specific checkpoint augmentation local to this wrapper.
+        // The architecture-agnostic storage remains owned by redeem-onnx::TensorTable.
+        self.inner.tensors_mut()
+    }
     pub fn tensor(&self, name: &str) -> candle_core::Result<&Tensor> {
         self.inner.tensor(name)
     }

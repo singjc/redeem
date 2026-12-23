@@ -810,7 +810,7 @@ mod tests {
         let metadata = metadata();
         let hidden = metadata.model.peptide.graph_hidden_dim;
         let mut tensors = graph_layer_tensors(hidden);
-        tensors.tensors.insert(
+        tensors.tensors_mut().insert(
             "chemistry.graph.0.neighbor.weight".to_string(),
             Tensor::zeros((hidden, hidden - 1), DType::F32, &Device::Cpu).unwrap(),
         );
