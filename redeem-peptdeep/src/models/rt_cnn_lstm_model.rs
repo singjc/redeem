@@ -534,6 +534,54 @@ mod tests {
             Err(e) => println!("Error during batch prediction: {:?}", e),
         }
     }
+
+    #[test]
+    fn test_rt_pretrained_parity_fixture() {
+        ensure_models();
+        let (model_path, constants_path) = resolved_model_and_constants();
+        let model = RTCNNLSTMModel::new(
+            &model_path,
+            Some(&constants_path),
+            0,
+            8,
+            4,
+            true,
+            Device::Cpu,
+        )
+        .unwrap();
+        let peptides = [
+            (
+                "AGHCEWQMKYR",
+                "Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M",
+                "0;4;8",
+            ),
+            ("QPYAVSELAGHQTSAESWGTGR", "", ""),
+            ("GMSVSDLADKLSTDDLNSLIAHAHR", "Oxidation@M", "1"),
+        ];
+        let sequences = peptides
+            .iter()
+            .map(|(sequence, _, _)| Arc::from(sequence.as_bytes().to_vec().into_boxed_slice()))
+            .collect::<Vec<_>>();
+        let mods = peptides
+            .iter()
+            .map(|(_, mods, _)| Arc::from(mods.as_bytes().to_vec().into_boxed_slice()))
+            .collect::<Vec<_>>();
+        let sites = peptides
+            .iter()
+            .map(|(_, _, sites)| Arc::from(sites.as_bytes().to_vec().into_boxed_slice()))
+            .collect::<Vec<_>>();
+        let expected = [0.31340358_f32, 0.16908467, 0.44774804];
+        let PredictionResult::RTResult(actual) = model
+            .predict(&sequences, &mods, &sites, None, None, None)
+            .unwrap()
+        else {
+            panic!("expected RT predictions")
+        };
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() <= 1e-5, "{actual} != {expected}");
+        }
+    }
 }
 
 impl crate::models::architecture::Architecture for RTCNNLSTMModel {
