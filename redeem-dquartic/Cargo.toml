@@ -3,23 +3,45 @@ name = "redeem-dquartic"
 version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
-rust-version = "1.76"
-description = "ReDeeM spectrum-conditioned de novo peptide diffusion"
+rust-version = "1.88"
+description = "ReDeeM DIA MS/MS deconvolution (dquartic) and spectrum-conditioned de novo peptide diffusion"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
+# The raw readers come from the git-only `andes` input crate, so this crate is not published
+# (same convention as redeem-onnx). Nothing publishable depends on it.
+publish = false
+
+[[bin]]
+name = "dquartic"
+path = "src/main.rs"
 
 [dependencies]
 redeem-core.workspace = true
 redeem-nn.workspace = true
 redeem-foundation.workspace = true
+anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+rand.workspace = true
+rayon.workspace = true
+base64 = "0.22"
+arrow = "60"
+parquet = "60"
+clap = { version = "4", features = ["derive"] }
+# Raw readers (mzML, Thermo .raw, Bruker .d, SCIEX .wiff) from andes, pinned.
+# Opening a .raw needs the .NET 8 runtime at run time only.
+andes-input = { package = "input", git = "https://github.com/bigbio/andes.git", rev = "20c537ee586883cb5d7ebaaeb2e689929de282aa", features = ["timstof", "sciex", "thermo"] }
 
 [dependencies.candle-core]
 workspace = true
 
 [dependencies.candle-nn]
 workspace = true
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-nn/cuda", "redeem-foundation/cuda"]
 
 [dev-dependencies]
 env_logger.workspace = true

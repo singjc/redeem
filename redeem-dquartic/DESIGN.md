@@ -1,0 +1,438 @@
+# dquartic v2 design: one model for targeted and discovery deconvolution
+
+Status: implemented and benchmarked on Codon. Conclusion (see "1-step vs N-step conclusion"):
+iterative interference diffusion gives no gain over the one-shot model, so run with `sample_steps = 1`.
+
+## What the current model can and cannot learn
+
+Current model (`src/model.rs`): one query precursor per sample. Tokens are the MS2 tracks of
+its window, the MS1 tracks around it and one precursor token. The head predicts, per MS2
+(track, cycle), the share that belongs to the query. Library fragments enter as a per-track
+hint (`ms2_lib`) and a fixed prior on the logits.
+
+Labels (`src/window.rs`):
+
+- `pair`: adjacent 2 Th windows summed into a virtual wide window. Target = share from the
+  narrow window(s) that isolate the precursor.
+- `overlay`: the precursor's windows plus the same windows `shift` s later. Target = share from
+  the unshifted copy. With a library, `peptide_target` narrows "own" to the peptide.
+
+Consequences:
+
+1. The `pair` label is "this signal survives a 2 Th isolation", not "this signal is from this
+   precursor". All precursors in one 2 Th window get the same target, so the model cannot learn
+   to separate them from these labels. Separation below 2 Th has to come from elution shape,
+   isotope pattern and (diaPASEF) ion mobility, and nothing supervises it.
+2. Queries are deconvolved independently. Two candidates can both claim the full intensity of
+   one fragment. Nothing forces the shares of a peak to add up to the observed intensity.
+3. The library hint is attached to MS2 tracks and has a fixed logit prior. With wrong
+   candidates the hint matches some tracks by chance and the model trusts it: 12.4% entrapment
+   on Sage candidates with the library model, 3.3% without it (1.8% with negatives training).
+4. Diffusion used Gaussian noise on shares or on the own map. Removing Gaussian noise is
+   denoising, not separation. Measured: eps 0.30 vs deterministic 0.707 narrow val cosine.
+5. No ion-mobility axis.
+
+## Inputs: raw map always, targeted information as optional, droppable hints
+
+| Input | Always present | Role |
+|---|---|---|
+| Raw MS2 tracks of the window (`[track, cycle]`, later `[track, cycle, mobility]`) | yes | The evidence. The only thing intensity can be assigned from. |
+| Raw MS1 tracks around the window | yes | Isotope pattern and elution of every candidate. |
+| Candidate tokens: m/z, charge, apex RT (and mobility) | yes | From run MS1 features (discovery) and/or library queries (targeted). |
+| Library fragment hints per candidate: m/z, predicted relative intensity | no | Attached to the candidate token, not to the MS2 tracks. Cross-attention lets the candidate look for its fragments. |
+| Targeted extracted traces for library fragments with no detected track | no | Extra MS2 tokens flagged `extracted`, so weak predicted fragments can still be scored. Never given a label of their own. |
+
+Rules for hints during training:
+
+- Drop all hints for a candidate with p = 0.5 (one model serves both modes).
+- Replace hints with a decoy peptide's fragments with p = 0.2, target unchanged. The model must
+  learn that a hint counts only when the raw data agrees.
+- No fixed logit prior from the library. Its effect must be learned and can be zero.
+
+## Model: all candidates in a window, competing for each peak
+
+```
+raw MS2 tokens  <->  raw MS1 tokens  <->  candidate tokens (+ hint tokens per candidate)
+                                   |
+             per MS2 (track, cycle): softmax over [candidate_1 .. candidate_K, unassigned]
+             per candidate: presence logit
+```
+
+- Shares of a value over all candidates plus `unassigned` sum to 1. Candidates compete, and no
+  candidate can be given more intensity than was observed.
+- `unassigned` absorbs noise, precursors outside the candidate list and ions that are not
+  peptide fragments.
+- Presence per candidate replaces the current "own intensity fraction" as the absent-query
+  score.
+- Attention cost stays sub-quadratic in MS2 tracks: tracks attend to candidates and MS1, not to
+  each other (same pattern as now).
+- Cross-window context: a candidate near a window edge appears in both windows, with one
+  presence and spectrum per window, merged at export.
+
+Discovery = candidates from MS1 features only. Targeted = feature candidates plus library
+queries, with hints. A library query that is not seen should get low presence and leave
+intensity to the other candidates or `unassigned`.
+
+## Labels: synthetic mixing with known sources
+
+Ion counts add, so summing scans with a known source gives exact per-source labels:
+
+| Generator | Mixes | Label resolution | Needs |
+|---|---|---|---|
+| `pair` (exists) | adjacent narrow windows at the same RT | per narrow window | narrow-window run |
+| `overlay` (exists) | own windows + the same windows `shift` s later | per copy | any DIA run |
+| `mix` (`window::mix`) | a clean source window + K donor windows (other m/z, other RT), each scaled by `alpha_k` | per donor | any DIA run |
+
+`mix` gives an adjustable interference level (sum of `alpha_k`), works on non-human runs and
+diaPASEF, and produces training samples where the target candidate set is known per source.
+Inside one source window, precursors are still not resolved. Two ways to get precursor-level
+labels, both for training only:
+
+1. Narrow source windows (2 Th or narrower) and confident single-precursor IDs (q <= 0.01,
+   no second ID within the window and RT tolerance) from the narrow run.
+2. Matched fragments of confident IDs (`peptide_target`), with unmatched peaks left as
+   `unknown`, excluded from the loss instead of labelled not-own.
+
+The circularity risk (labels from the same search engine that scores the output) is accepted
+for training labels only. Evaluation always uses entrapment, never these labels.
+
+## Diffusion: interference is the noise
+
+The original dquartic called the not-own part of the window (window - own) the "noise". Keep
+that meaning and drop the Gaussian noise:
+
+- Forward process: `x_t = x_0 + sum_k alpha_k(t) * donor_k`, `alpha_k(0) = 0`, increasing in t.
+  `x_0` is the clean source window. This is a deterministic, non-Gaussian degradation (as in
+  cold-diffusion-style models) and the training data come directly from `mix`.
+- The network sees `x_t`, t and the candidates and predicts the interference component
+  (`x_t - x_0`), i.e. "predict the noise". `x_0` estimate = `x_t` - predicted interference,
+  clamped to `[0, x_t]` per value.
+- Sampling: start at the observed window. Its interference level is unknown, so either a
+  small head estimates the start t, or sampling always starts at t = 1. Remove a fraction of the
+  predicted interference per step, re-predict. Shares of each candidate are recomputed each
+  step, so an assignment made for one candidate changes what is left for the others.
+- Stochastic sampling (Gaussian noise added only to the assignment logits, small, per step)
+  gives several plausible separations. Per-peak variance across samples is an ambiguity
+  score, usable as a search rescoring feature.
+
+Expected gain is on shared and coeluting fragments and on presence calibration, not on mean
+cosine for clean precursors. Diffusion stays only if it beats a deterministic refiner with the
+same number of steps and the same inputs.
+
+### Concrete formulation for the joint model (to agree before coding experiment 3)
+
+The joint model already outputs, per MS2 (track, cycle), shares over K candidates plus
+`unassigned`. Two places diffusion can act:
+
+| | A. Data space (interference mixing) | B. Assignment space (shares) |
+|---|---|---|
+| x0 | clean source window | true shares (per source; split inside a source free) |
+| x_t | x0 + sum_k alpha_k(t) donor_k (`window::mix`) | shares moved from x0 toward an uninformed assignment (uniform, or the deterministic pass) by t |
+| "noise" the network predicts | donor intensity per value | mis-assigned mass x_t - x0 |
+| labels | exact for any DIA run, any species, diaPASEF | as now: narrow windows only |
+| sampling | start at the observed window, unknown t | start at uniform shares, refine in N steps, conditioned on the raw window |
+
+Recommendation: B for the sampler, A for the training data. Train the refiner on B with t
+drawn per sample, on inputs built by A at random interference levels, so the conditioning
+window covers clean to heavily mixed cases. Diffuse per (track, candidate), the
+intensity-weighted mean over cycles, not per (track, cycle): the old model's comment records
+that per-cycle noise averages out over T copies and leaks the answer. Inference: 4-8 steps,
+several stochastic samples, per-peak share variance exported as an ambiguity column.
+Control: the same network with the same steps and no noise (deterministic refiner).
+
+Decision needed: whether the research goal is the original dquartic map diffusion (A as the
+sampler: generate the clean map) or assignment refinement (B). A keeps the original framing;
+B is cheaper and matches what the joint model outputs.
+
+## Experiments, in order
+
+| # | Change | Compared with | Pass criterion |
+|---|---|---|---|
+| 0 | `mix` generator + unit test: sum of per-source labels = observed intensity | - | exact on synthetic runs (done: `window::tests`; donors from other runs not yet) |
+| 1 | Joint candidate model, deterministic, no hints | `runs/train_56576931` | discovery peptides at 1% FDR >= 40,390 with entrapment <= 1.0% on the 8 Th run (implemented: `train-joint`, `deconvolve-joint`; not yet trained). Note: `56576931` was trained with library-narrowed peptide targets (`--peptide-target 0.8`) and overlay on wide stores; the joint model uses window-level labels on narrow stores only, so labels and data differ as well as the architecture. |
+| 2 | + hints with dropout and decoy hints | 1 | targeted mode gains, discovery mode unchanged, entrapment with wrong candidates (Sage q <= 0.1 list) <= discovery-mode level (implemented: `train-joint --library --hint-dropout 0.5 --decoy-hint 0.2`, `deconvolve-joint --library`; hints enter as candidate features, a per-track feature and a logit bias whose weight starts at 0; validation reports both modes) |
+| 3 | + interference diffusion, N steps | deterministic refiner, N steps | more peptides at equal entrapment, or lower entrapment at equal peptides |
+| 4 | + ion mobility | 1-3 on diaPASEF | same benchmark on a timsTOF run |
+
+Held-out sets: PXD046285 (Astral, human, 8 Th + 2 Th), one non-human DIA run, one diaPASEF
+run. Every run reports targeted and discovery mode, peptides at 1% FDR, entrapment share,
+precursor-feature recall (features with a confident ID / IDs with a feature), and runtime.
+
+## Open questions
+
+- Experiment 1 as implemented (`src/joint.rs`): candidates in training are the 1% FDR
+  identifications of the narrow run inside the block's m/z range and RT span, plus absent ones
+  (identifications of the same m/z range eluting > 120 s away, placed at a random RT). The
+  share label is per narrow window, so two identified precursors in one narrow window are
+  free to split its signal, and unidentified precursors' signal is assigned to the
+  identified ones of their window. At inference, MS1 features play the role of the
+  identifications; whether training on identifications transfers to feature candidates is
+  the first thing the benchmark tests.
+- CPU smoke test on one real Astral 2 Th store (ci_astral_2th_mixed run 01, 69,690
+  identifications), 400 steps, dim 64, 2 layers, merge 4/8, 24 candidates: validation blocks
+  held 23.8 candidates (19.8 present, so the cap of 24 was hit; default now 64) and only 3.9% of
+  MS2 intensity came from windows without a candidate. Loss 2.66 -> 2.25, presence present /
+  absent 0.84 / 0.73, cosine for candidates alone in their window 0.31 -> 0.40 (raw window
+  0.43, 101 candidates). Too short to judge; it shows the pipeline runs end to end, not that
+  the model works. `deconvolve-joint` on the same store wrote 3,484 pseudo-spectra (1/20 of
+  the identifications as candidates) in 48 s on CPU.
+- Candidate budget per window K: MS1 features on Astral give ~260k queries per run. K per
+  window is set by feature density; a cap (e.g. 64) with feature-intensity ordering keeps memory
+  bounded.
+- Whether candidates should be per window (simple) or per precursor across windows (better for
+  staggered and variable windows).
+- Mobility binning for diaPASEF: per-frame tracks vs mobility as a track feature.
+
+### First Option B GPU comparison
+
+Train the learned deterministic and noise-predicting refiners on the same held-out split,
+with the same architecture budget, optimizer step cap, and number of refinement passes.
+Start with one sample per block in both arms. Treat a multi-sample diffusion ensemble as a
+separate, higher-cost uncertainty experiment, not as the compute-matched comparison.
+
+For the initial discovery test, reuse the exact 8 Th PXD046285 MS1 feature list and the
+existing raw-window and direct Sage searches. Report peptide counts at 1% spectrum q,
+entrapment share, and runtime. The existing single-query, no-library model is an external
+reference, not a controlled diffusion comparison. This first test alone cannot establish
+transfer to non-human data, diaPASEF, or library-targeted queries.
+
+The first GPU pair uses 3,000 optimizer steps, four refinement passes, and one sample
+per block on Codon. The sampler predicts Gaussian epsilon on intensity-weighted
+per-track assignment corrections. Reconstruction is supervised on source-window sums,
+not individual candidates within a source. The noise-free control learns a correction
+without Gaussian corruption. Both apply corrections to the original cycle logits and
+renormalize across candidates and `unassigned`. The dataset remains real narrow-to-wide
+pairs for this first comparison. Donor augmentation is a separate experiment.
+
+Slurm: plain joint baseline `59498259` (search `59498414`), learned deterministic
+`59500737` (search `59500738`), and epsilon `59500739` (search `59500740`). The
+matched pair and searches use pinned code `4e2494f` and depend on build `59500736`.
+
+### First Option B results (PXD046285 8 Th, MS1-feature candidates, peptides at 1% q)
+
+| Run | Val per-window cosine (raw 0.376) | Sage peptides (entrapment) | Model-only peptides (entrapment) |
+|---|---|---|---|
+| Joint baseline, batch 16 (`59498259`) | 0.452 | 25,475 (1.1%) | 4,399 (5.4%) |
+| No-noise refiner, batch 4 (`59500737`) | 0.426 | 23,015 (1.2%) | 3,596 (6.3%) |
+| Epsilon refiner, batch 4, noise 2 (`59500739`) | 0.291 | 6,284 (0.8%) | 127 (41%) |
+
+References on the same candidates: raw window 8,611 (1.2%), direct Sage 33,269 (3.0%),
+single-query no-lib model `56576931` 40,390 (1.0%). All three joint runs are 3,000 steps
+(about 1/3 of one epoch), so none is converged, and the joint baseline still trails the
+single-query model by 15k peptides. The epsilon arm fails: it was below raw at
+initialisation (0.349) and fell further. Likely causes in this implementation: the sampler
+divides by alpha(1) = 0.1 at the first step (10x error amplification at sigma 2 in log-share
+space), and the refiner scores each (track, candidate) from 5 scalars with no view of the
+competing candidates. Batch 4 vs 16 also confounds control vs baseline. Next: a refiner
+that attends over candidates per track, a variance-preserving schedule started from the
+deterministic pass, matched batch size, and longer training.
+
+## Interference diffusion (replaces the Option B Gaussian refiner)
+
+Goal: raw DIA window in, one clean pseudo-spectrum per precursor out, with diffusion doing the
+separation. The noise is the interference itself (co-isolated precursors and background), not
+Gaussian noise on assignment logits. This is cold diffusion (Bansal et al. 2022) in
+assignment space, with the observed window as the fully degraded state.
+
+### State and forward process
+
+Per block, per MS2 value (track n, cycle c) and candidate k, the state is the fraction of the
+observed intensity I[n,c] currently attributed to k:
+
+    a_k(t) = s_k + t * (1 - s_k),   t in [0, 1]
+
+- s_k: clean share of k. Labels are per source (narrow window), so for a present candidate
+  s_k = y_src(k) (the summed share of its source); absent candidates have s_k = 0, so a_k = t.
+- t = 1: a_k = 1 for every candidate, i.e. each candidate's map is the whole observed window.
+  Inference starts here, from real data, not from random noise.
+- t = 0: each candidate's map is its own signal only.
+
+### Network
+
+The joint candidate model, conditioned on (a, t):
+- t embedding added to track and candidate tokens.
+- per-(n, c, k) features of the current state (a_k, plus the candidate's current estimated
+  XIC / spectrum cosine with its MS1 XIC) enter the track-candidate logits, so each
+  candidate's assignment depends on the current estimates of all competing candidates
+  through the softmax over candidates + unassigned.
+- Output (x0-prediction): clean shares over K candidates + unassigned, as now. Shares sum to
+  1 per value, so pseudo-spectra never exceed the observed intensity.
+
+### Training
+
+t ~ U(0, 1) per sample, with probability 0.25 of t = 1 (the one-shot case). Input state from
+the labels as above, loss = the existing source-level cross-entropy (`joint_loss`) on the
+predicted clean shares plus presence BCE. No candidate-level labels inside a source.
+
+Interference augmentation (Option A data): with probability `--mix-prob`, 1 to `--max-donors`
+donor windows (same store at a distant RT, or another store) are added to the block as extra
+sources at a random scale (`--donor-scale`, e.g. 0.3..1.5). Donor sources have no candidate,
+so their intensity is labelled `unassigned`. Exact labels for any interference level.
+
+### Sampling (cold diffusion, Bansal et al. Algorithm 2)
+
+    a = 1;  for i = N..1:  t = i/N, t' = (i-1)/N
+        s_hat = model(a, t)                 # clean shares (K + unassigned)
+        a = a - D(s_hat, t) + D(s_hat, t')  # D(s, t) = s + t (1 - s), candidates only
+    output: s_hat of the last step
+
+N = 1 is exactly the one-shot model, so 1-step vs N-step runs from the same checkpoint are the
+diffusion test. Optional `--noise` on a plus several samples gives per-peak share variance
+(`ms2_share_sd`).
+
+### Interfaces (src/joint.rs)
+
+- `JointConfig { ..., diffusion: bool (serde default false), sample_steps: usize (default 8),
+  noise: f32 (default 0) }`. Old configs (with or without `refinement_*`) still load; when
+  `diffusion` is false the model creates no new variables, so old checkpoints load unchanged.
+- `JointModel::forward(&b)` unchanged (one-shot, no state).
+- `JointModel::forward_t(&b, state: &Tensor /*[B,N,T,K]*/, t: &Tensor /*[B]*/) -> JointOut`.
+- `pub fn corrupt(b: &JointBatch, t: &Tensor) -> Result<Tensor>`: label-derived a(t) `[B,N,T,K]`.
+- `JointModel::train_loss(&b, presence_weight) -> Tensor` (samples t when `diffusion`).
+- `JointModel::infer(&b, steps, samples, seed) -> (JointOut, Option<Tensor /*[B,N,K+1] var*/>)`.
+- `evaluate_joint(model, val, dev, presence_weight, steps)`.
+The Option B Gaussian refiner (`refiner`, `predict`, `track_share` sampling) is removed.
+
+### Ownership for the implementation swarm
+
+- `diffusion-core`: src/joint.rs model, loss, `corrupt`, `forward_t`, `infer`,
+  `evaluate_joint`, removal of the Option B refiner, unit tests in joint.rs.
+- `interference-data`: donor mixing in a new src/joint_mix.rs (uses `window::Part`/`Donor`),
+  and src/train_joint.rs (loader, `--diffusion`, `--mix-prob`, `--max-donors`, `--donor-scale`,
+  `--sample-steps`, `--noise`, default batch 16, `steps.tsv` for TrackIO, validation at 1 and
+  N steps every epoch).
+- `inference-eval`: src/deconvolve_joint.rs (`--steps`, `--samples`, `--noise`, defaults from
+  config), scripts: evaluate one checkpoint at several step counts on held-out PXD046285 8 Th
+  and a summary table (peptides at 1% q, entrapment, model-only, runtime).
+Validation: Codon only (`scripts/codon_check.sh`), no local cargo builds.
+
+### Tests to pass before GPU runs
+
+1. `corrupt` gives a = 1 at t = 1, the source share at t = 0, t for absent candidates.
+2. `infer` with 1 step equals `forward_t` at t = 1; N steps are deterministic with noise 0;
+   shares normalised; padded candidates get nothing.
+3. Donor mixing: donor intensity is labelled unassigned exactly; source labels unchanged.
+4. Old plain checkpoint config loads and runs `infer`.
+5. Toy: a two-candidate overlapping window where N steps beats 1 step after training (the
+   point of the method; if this fails, stop before GPU).
+
+### Runs
+
+- Prerequisite: plain joint model, batch 16, 2 epochs (`59546507`, Sage `59546508`), must
+  approach the single-query model (40,390 peptides at 1% q) before the comparison is meaningful.
+- Diffusion model initialised from that checkpoint (`--init`), same data plus donor mixing,
+  evaluated at 1, 4 and 8 steps on held-out PXD046285 8 Th.
+
+### Implementation status (4364e95)
+
+- Tests 1 to 5 pass on Codon (full suite 13 passed, 1 ignored: the legacy Option B test).
+- The network adds a per-candidate state summary: cosine of the candidate's current estimated
+  XIC (sum over tracks of intensity times state) with its MS1 XIC, and its share of block
+  intensity, projected to the candidate token. All diffusion-only variables (time MLP output,
+  state scalars, summary projection) start at zero, and `--init` loads a plain checkpoint while
+  leaving them at init, so the warm-started model starts as the plain model.
+- Test 5 toy (two candidates share a fragment, separable by elution; 200 AdamW steps, dim 16),
+  held-out `cosine_src`, four independent runs:
+
+  | steps = 1 | steps = 8 |
+  |---|---|
+  | 0.9462 | 0.9570 |
+  | 0.9720 | 0.9772 |
+  | 0.9899 | 0.9922 |
+  | 0.9774 | 0.9789 |
+
+  8 steps beat 1 step in every run, by 0.002 to 0.011. The gain is small and the toy is near its
+  ceiling, so this clears the gate but says little about size on real data.
+
+- Queued after the baseline (build `59548560`), matched fine-tunes from
+  `runs/train_joint_59546507/best.safetensors`, 1 epoch, batch 16, lr 3e-4, mix-prob 0.5:
+  plain `59548576` (eval `59548578`) and diffusion `59548577` (evals at 1/4/8 steps
+  `59548579`/`59548580`/`59548581`). The plain fine-tune controls for the extra epoch and the
+  donor mixing, which the baseline build (4e2494f) did not have.
+
+### Step count (1db35b0)
+
+The original Gaussian dquartic needed 500 to 1000 denoising steps. Here the state is continuous
+in t (trained with t ~ U(0, 1)), so any step count can be used at inference without retraining.
+The sampler now detaches each step (1000 chained steps overflowed the stack on drop).
+
+Toy sweep (`design_step_sweep`, 6 training blocks, 3 held-out, 400 steps, three random inits
+per setting), held-out `cosine_src` at 1 / 8 / 128 / 1000 steps:
+
+| training | run 0 | run 1 | run 2 |
+|---|---|---|---|
+| plain cold | 0.974 / 0.979 / 0.980 / 0.980 | 0.968 / 0.971 / 0.972 / 0.972 | 0.926 / 0.921 / 0.918 / 0.918 |
+| self-cond 0.5 | 0.973 / 0.977 / 0.978 / 0.978 | 0.957 / 0.946 / 0.943 / 0.942 | 0.949 / 0.940 / 0.937 / 0.937 |
+
+Every curve is flat by about 128 steps (the sampler approaches its continuous-time limit). Whether
+more steps help or hurt depends on the init, so the toy cannot answer the question. `--self-cond`
+(corrupt the model's own detached one-step prediction instead of the truth, so small-t states
+are not copyable) showed no toy benefit and is tested on real data as a separate arm.
+
+Real-data sweeps on 20 labelled validation batches at 1, 2, 4, ..., 512, 1000 steps
+(`train-joint --epochs 0 --init ... --sweep-steps`, writes sweep.tsv), build `59549725`:
+- diffusion arm `59548577` -> sweep `59549745`
+- self-cond 0.5 arm `59549746` (Sage evals at 1/4/8 steps `59549748`-`59549750`) -> sweep `59549747`
+
+### Long plain baseline (59546507) result
+
+Batch 16, 2 epochs (60,832 steps, 32.8 h on one A100). Narrow-window validation improved a lot:
+per-window cosine 0.430 -> 0.520 -> 0.591 (raw 0.376), per-candidate 0.529, absent-candidate
+intensity 0.005. Held-out PXD046285 8 Th Sage, MS1-feature candidates, peptides at 1% q:
+
+| min-share | peptides | entrapment | model-only (entrapment) |
+|---|---|---|---|
+| 0.05 (default) | 17,367 | 1.1% | 1,646 (9.5%) |
+| 0.01 | 16,957 | 1.0% | 1,341 (10.3%) |
+| 0.0 | 17,278 | 1.1% | 1,269 (11.7%) |
+
+Short 3,000-step baseline: 25,475. Single-query model: 40,390. Direct Sage: 33,269.
+
+Longer training made the held-out search worse while the in-distribution metric rose. It is not
+the peak threshold (all three thresholds agree, and 4364e95 reproduces the 4e2494f number). 55% of
+pseudo-spectra are empty at 0.05: the model concentrates each fragment on few candidates. Training
+blocks are synthetic: 4, 8 or 12 adjacent narrow windows merged (`--merge 4,8,12`), and real
+wide-window stores are dropped (`--max-window`). In a merged block each narrow window is its own
+acquisition, so a candidate's fragments still carry its source window's scan timing and intensity
+pattern; in a real 8 Th window every precursor shares every scan. Longer training likely exploits
+that merge artefact, which makes confident wrong assignments on real wide windows. Candidate fixes:
+train on real wide-window stores (labels from narrow runs of the same sample are not available, so
+this needs a different target), or make merged blocks indistinguishable from real wide windows
+(re-bin all source scans onto one shared cycle grid with matched noise). Early stopping on a
+held-out wide-window search, not narrow validation, is the cheap guard meanwhile.
+The queued fine-tunes are still a matched test:
+plain and diffusion both start from this checkpoint with donor mixing.
+
+### Matched fine-tune results (60235673-684)
+
+Three arms fine-tuned one epoch (30,416 steps) from the long plain baseline with donor mixing,
+then each ran discovery evals and a 1 -> 1000 step sweep as `afterok` dependents:
+plain `60235673` (eval `60235676`), diffusion `60235674` (evals `60235677`-`60235679`, sweep
+`60235683`), self-cond 0.5 `60235675` (evals `60235680`-`60235682`, sweep `60235684`). All 12
+jobs COMPLETED (exit 0). Epoch-1 narrow-window validation, per-window cosine (raw 0.369):
+
+| arm | per-window cosine | cosine (unique) |
+|---|---|---|
+| plain `60235673` | 0.766 | 0.731 |
+| self-cond `60235675` | 0.704 | 0.647 |
+| diffusion `60235674` | 0.583 | 0.566 |
+
+Held-out PXD046285 8 Th Sage discovery (MS1-feature candidates, peptides at 1% q), self-cond
+evals `60235680`-`60235682`: pseudo-spectra 15,341-16,560 peptides at 0.009 entrapment share,
+vs direct Sage 33,269 at 0.030; plain eval `60235676` gave 16,708 at 0.009. No arm beats the
+direct wide-window search on count, but all hold entrapment ~3x below it.
+
+### 1-step vs N-step conclusion (real-data sweep, 20 val batches, per-window cosine)
+
+| steps | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| diffusion `60235683` | 0.7204 | 0.6954 | 0.6474 | 0.5995 | 0.5771 | 0.5684 | 0.5634 | 0.5599 | 0.5576 | 0.5563 | 0.5556 |
+| self-cond `60235684` | 0.7423 | 0.7472 | 0.7425 | 0.7320 | 0.7220 | 0.7149 | 0.7082 | 0.7000 | 0.7021 | 0.7069 | 0.7093 |
+
+**N steps do not beat 1 step on real data.** The diffusion arm is monotonically worse with more
+steps (0.7204 at 1 -> 0.5556 at 1000). The self-cond arm is essentially flat, peaking at 2 steps
+(0.7472) and never clearing its own 1-step value by more than ~0.005. This matches the toy sweep
+(flat by ~128 steps) and the pass criterion in experiment 3 (row 3 of the table above) is not met:
+iterative interference refinement gives no gain over the one-shot model, so the one-shot
+(`sample_steps = 1`) model is the one to use. Step cost roughly doubles per tier (512 ~ 9,000 s,
+1000 ~ 17,600 s of inference), so extra steps are pure overhead here.

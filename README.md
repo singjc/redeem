@@ -22,7 +22,7 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | [`redeem-properties-py`](redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
 | [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | [README](redeem-peptdeep/) |
 | [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [README](redeem-foundation/) · [Model notes](redeem-foundation/docs/) |
-| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | [README](redeem-dquartic/) |
+| [`redeem-dquartic`](redeem-dquartic/) | DIA MS/MS deconvolution (`dquartic` CLI) and spectrum-conditioned de novo peptide diffusion | *Not published* | [README](redeem-dquartic/) |
 | [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | [README](redeem-foundation-featurizer/) |
 | [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring (linear SVM, Percolator-style) | *Not published* | [README](redeem-scoring/) |
 | [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | [README](redeem-io/) |
