@@ -180,9 +180,14 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 let (agreement, _chain_shares) = if let Some(chains) = &chains {
                     let mut vals: Vec<f32> = Vec::with_capacity(chains.len());
                     for chain in chains {
-                        let cs = chain.log_shares.exp()?.to_vec4()?;
+                        let cs = chain.log_shares.exp()?;
+                        let (_, cn, ct, ck) = cs.dims4()?;
+                        let flat: Vec<f32> = cs.flatten_all()?.to_vec1()?;
                         let mut p = 0.0f64;
-                        for k in 0..n { for cy in 0..t { p += x[i][k][cy].exp_m1() as f64 * cs[i][k][cy][ci] as f64; } }
+                        for k in 0..n { for cy in 0..t {
+                            let pos = ((i * cn + k) * ct + cy) * ck + ci;
+                            p += x[i][k][cy].exp_m1() as f64 * flat[pos] as f64;
+                        } }
                         vals.push((p / total_raw.max(f64::MIN_POSITIVE)) as f32);
                     }
                     let agree = vals.iter().filter(|&&v| v >= a.agreement_floor).count() as f32 / vals.len().max(1) as f32;

@@ -593,6 +593,16 @@ impl JointModel {
         let log_shares = avg.clamp(1e-30f32, 1f32)?.log()?;
         Ok((JointOut { log_shares, presence: last.unwrap().presence }, variance))
     }
+
+    /// Return independent stochastic chain outputs for uncertainty-aware evaluation.
+    /// Each chain is inferred separately so callers can measure agreement without
+    /// coupling the chain mean or variance implementation to the export format.
+    pub fn infer_chains(&self, b: &JointBatch, steps: usize, chains: usize, seed: u64) -> Result<Vec<JointOut>> {
+        let n = chains.max(1);
+        (0..n)
+            .map(|i| self.infer(b, steps, 1, seed.wrapping_add(i as u64)).map(|(out, _)| out))
+            .collect()
+    }
 }
 
 fn track_share(p: &Tensor, b: &JointBatch) -> Result<Tensor> {
