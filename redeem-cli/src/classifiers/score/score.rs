@@ -1,4 +1,4 @@
-//! CLI scoring helpers for redeem-classifiers.
+//! CLI scoring helpers for redeem-scoring.
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -7,11 +7,11 @@ use plotly::{Histogram, Layout, Plot};
 use report_builder::{Report, ReportSection};
 use serde::{Deserialize, Serialize};
 
-use redeem_classifiers::config::ModelConfig;
-use redeem_classifiers::data_handling::{PsmMetadata, RankGrouping};
-use redeem_classifiers::math::Array1;
-use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
-use redeem_classifiers::stats::tdc;
+use redeem_scoring::config::ModelConfig;
+use redeem_scoring::data_handling::{PsmMetadata, RankGrouping};
+use redeem_scoring::math::Array1;
+use redeem_scoring::psm_scorer::SemiSupervisedLearner;
+use redeem_scoring::stats::tdc;
 use redeem_io::pin::read_pin_tsv;
 
 /// Parameters for running the semi-supervised scorer.
@@ -86,7 +86,7 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         scan_nr: Some(pin_data.scan_nrs),
         exp_mass: Some(pin_data.exp_masses),
     };
-    let x = redeem_classifiers::math::Array2::from_shape_vec(
+    let x = redeem_scoring::math::Array2::from_shape_vec(
         (labels.len(), pin_data.n_features),
         pin_data.features,
     )?;

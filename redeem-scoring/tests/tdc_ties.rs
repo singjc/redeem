@@ -1,5 +1,5 @@
-use redeem_classifiers::math::Array1;
-use redeem_classifiers::stats::tdc;
+use redeem_scoring::math::Array1;
+use redeem_scoring::stats::tdc;
 
 #[test]
 fn tdc_processes_tied_scores_as_one_block() {

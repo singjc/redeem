@@ -3,7 +3,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use log::LevelFilter;
 use std::path::PathBuf;
 
-use redeem_classifiers::data_handling::RankGrouping;
+use redeem_scoring::data_handling::RankGrouping;
 use redeem_cli::classifiers::score::score::{
     ScoreConfig, load_score_config, score_pin, write_score_output, write_score_report,
 };

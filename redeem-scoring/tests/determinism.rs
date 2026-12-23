@@ -1,7 +1,7 @@
-use redeem_classifiers::config::ModelConfig;
-use redeem_classifiers::data_handling::{PsmMetadata, RankGrouping};
-use redeem_classifiers::math::{Array1, Array2};
-use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
+use redeem_scoring::config::ModelConfig;
+use redeem_scoring::data_handling::{PsmMetadata, RankGrouping};
+use redeem_scoring::math::{Array1, Array2};
+use redeem_scoring::psm_scorer::SemiSupervisedLearner;
 
 fn run(seed: u64) -> Vec<f32> {
     let x = Array2::from_shape_vec(

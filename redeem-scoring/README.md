@@ -1,4 +1,4 @@
-# redeem-classifiers
+# redeem-scoring
 
 Semi-supervised PSM rescoring in the style of Percolator: a linear SVM
 ([`light-svm`](https://crates.io/crates/light-svm)) is trained iteratively on
@@ -14,9 +14,9 @@ the per-fold calibrated score. q-values come from target-decoy competition
 ## Usage
 
 ```rust
-use redeem_classifiers::config::ModelConfig;
-use redeem_classifiers::data_handling::RankGrouping;
-use redeem_classifiers::psm_scorer::SemiSupervisedLearner;
+use redeem_scoring::config::ModelConfig;
+use redeem_scoring::data_handling::RankGrouping;
+use redeem_scoring::psm_scorer::SemiSupervisedLearner;
 
 let mut learner = SemiSupervisedLearner::new(
     ModelConfig::default(),   // linear SVM, C+ = C- = 1

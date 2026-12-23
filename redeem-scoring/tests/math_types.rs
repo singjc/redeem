@@ -1,6 +1,6 @@
 //! Integration tests for the custom Array1 and Array2 math types.
 
-use redeem_classifiers::math::{Array1, Array2};
+use redeem_scoring::math::{Array1, Array2};
 
 // ---------------------------------------------------------------------------
 // Array1 basics

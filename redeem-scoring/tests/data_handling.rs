@@ -1,7 +1,7 @@
 //! Integration tests for Experiment construction and data_handling.
 
-use redeem_classifiers::data_handling::{Experiment, PsmMetadata};
-use redeem_classifiers::math::{Array1, Array2};
+use redeem_scoring::data_handling::{Experiment, PsmMetadata};
+use redeem_scoring::math::{Array1, Array2};
 
 fn make_metadata(n: usize) -> PsmMetadata {
     PsmMetadata {
