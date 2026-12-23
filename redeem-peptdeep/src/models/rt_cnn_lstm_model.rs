@@ -38,6 +38,27 @@ unsafe impl Sync for RTCNNLSTMModel {}
 
 // Core Model Implementation
 
+impl RTCNNLSTMModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
+        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
+
+        let aa_indices_out = xs.i((.., .., 0))?;
+        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
+        log::debug!("[RTCNNLSTMModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
+        let mod_x_out = xs.i((.., .., 1..1 + MOD_FEATURE_SIZE))?;
+
+        let x = self.rt_encoder.forward(&aa_indices_out, &mod_x_out)?;
+
+        let x = self.dropout.forward(&x, train)?;
+
+        let x = self.rt_decoder.forward(&x)?;
+
+        let result = x.squeeze(1)?;
+
+        Ok(result)
+    }
+}
+
 impl ModelInterface for RTCNNLSTMModel {
     fn property_type(&self) -> PropertyType {
         PropertyType::RT
@@ -127,22 +148,7 @@ impl ModelInterface for RTCNNLSTMModel {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
-
-        let aa_indices_out = xs.i((.., .., 0))?;
-        let (mean, min, max) = get_tensor_stats(&aa_indices_out)?;
-        log::debug!("[RTCNNLSTMModel] aa_indices_out stats - min: {min}, max: {max}, mean: {mean}");
-        let mod_x_out = xs.i((.., .., 1..1 + MOD_FEATURE_SIZE))?;
-
-        let x = self.rt_encoder.forward(&aa_indices_out, &mod_x_out)?;
-
-        let x = self.dropout.forward(&x, self.is_training)?;
-
-        let x = self.rt_decoder.forward(&x)?;
-
-        let result = x.squeeze(1)?;
-
-        Ok(result)
+        self.forward_t(xs, self.is_training)
     }
 
     /// Set model to evaluation mode for inference
@@ -531,8 +537,8 @@ mod tests {
 }
 
 impl crate::models::architecture::Architecture for RTCNNLSTMModel {
-    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
-        <Self as ModelInterface>::forward(self, input)
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        RTCNNLSTMModel::forward_t(self, input, train)
     }
 
     fn varmap(&self) -> &VarMap {
