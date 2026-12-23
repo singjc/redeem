@@ -8,7 +8,7 @@ pub mod acquisition_context;
 pub mod andes;
 mod auxiliary_supervision;
 pub mod batch_prediction;
-mod causal;
+pub mod causal;
 pub mod ccs_alignment;
 pub mod ccs_physics;
 pub mod chemistry;
@@ -95,14 +95,10 @@ pub use dataset::{
 };
 
 pub use diffusion::{
-    foundation_diffusion_is_open_modification_token, foundation_diffusion_length_loss,
-    foundation_diffusion_open_ptm_mass_loss, foundation_diffusion_open_ptm_mass_mae_da,
-    foundation_diffusion_residue_ptm_valid, foundation_diffusion_reverse_probabilities,
+    foundation_diffusion_is_open_modification_token, foundation_diffusion_residue_ptm_valid,
     foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    foundation_diffusion_x0_loss, foundation_spectrum_peptide_alignment_loss,
-    FoundationDiffusionBatch, FoundationDiffusionCollator, FoundationDiffusionConfig,
-    FoundationDiffusionOutput, FoundationDiffusionVocabulary, FoundationOpenPtmTokenRow,
-    FoundationSpectrumEncoder, FoundationSpectrumEncoding, PeptideSpectrumDiffusionModel,
+    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
+    FoundationSpectrumEncoding, SpectrumConditionedDiffusionBlock,
     FOUNDATION_DIFFUSION_CARBAMIDOMETHYL, FOUNDATION_DIFFUSION_DEAMIDATED,
     FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_FIRST_RESIDUE, FOUNDATION_DIFFUSION_MASK,
     FOUNDATION_DIFFUSION_NTERM_ACETYL, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,

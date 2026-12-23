@@ -1,0 +1,24 @@
+[package]
+name = "redeem-dquartic"
+version = "0.1.0"
+authors = ["Justin Sing <justincsing@gmail.com>"]
+edition = "2021"
+rust-version = "1.76"
+description = "ReDeeM spectrum-conditioned de novo peptide diffusion"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+redeem-core.workspace = true
+redeem-nn.workspace = true
+redeem-foundation.workspace = true
+serde.workspace = true
+
+[dependencies.candle-core]
+workspace = true
+
+[dependencies.candle-nn]
+workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true

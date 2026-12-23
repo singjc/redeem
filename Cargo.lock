@@ -2982,6 +2982,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "redeem-dquartic"
+version = "0.1.0"
+dependencies = [
+ "candle-core 0.8.4",
+ "candle-nn 0.8.4",
+ "env_logger",
+ "redeem-core",
+ "redeem-foundation",
+ "redeem-nn",
+ "serde",
+]
+
+[[package]]
 name = "redeem-foundation"
 version = "0.1.0"
 dependencies = [

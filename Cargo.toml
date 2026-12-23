@@ -3,6 +3,7 @@ members = [
     "redeem-classifiers",
     "redeem-cli",
     "redeem-core",
+    "redeem-dquartic",
     "redeem-foundation",
     "redeem-foundation-featurizer",
     "redeem-io",
@@ -16,6 +17,7 @@ resolver = "2"
 
 [workspace.dependencies]
 redeem-core = { path = "redeem-core", version = "0.1.0" }
+redeem-dquartic = { path = "redeem-dquartic", version = "0.1.0" }
 redeem-nn = { path = "redeem-nn", version = "0.1.0" }
 redeem-io = { path = "redeem-io", version = "0.1.0" }
 redeem-foundation-featurizer = { path = "redeem-foundation-featurizer", version = "0.1.3" }

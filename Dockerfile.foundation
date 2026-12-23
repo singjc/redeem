@@ -51,6 +51,7 @@ COPY redeem-classifiers ./redeem-classifiers
 COPY redeem-cli ./redeem-cli
 COPY redeem-core ./redeem-core
 COPY redeem-foundation ./redeem-foundation
+COPY redeem-dquartic ./redeem-dquartic
 COPY redeem-foundation-featurizer ./redeem-foundation-featurizer
 COPY redeem-io ./redeem-io
 COPY redeem-nn ./redeem-nn
