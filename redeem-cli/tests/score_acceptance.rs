@@ -84,8 +84,9 @@ fn score_lda_writes_valid_output() {
         .args(["classifiers", "score"])
         .arg(data_path("svm_ref.pin"))
         .arg(&cfg)
-        .args(["-o", "--no-report"])
+        .args(["-o"])
         .arg(&out)
+        .arg("--no-report")
         .assert()
         .success();
     let text = fs::read_to_string(out).unwrap();
