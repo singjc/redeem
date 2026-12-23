@@ -254,7 +254,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     }
 
     let start_time = std::time::Instant::now();
-    let inference_results: Vec<PeptideData> = model.inference_peptides(&inference_data)?;
+    let inference_results: Vec<PeptideData> = model.inference_peptides(&inference_data, config.batch_size)?;
     log::info!("Inference completed in {:?}", start_time.elapsed());
 
     log::info!("Predictions saved to: {}", config.output_file);

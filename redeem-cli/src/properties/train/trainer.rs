@@ -442,7 +442,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         // intentionally disabled to avoid generating files during normal training runs.
         // If you need these diagnostics again, re-enable them manually.
 
-        let inference_results: Vec<PeptideData> = model.inference_peptides(&val_peptides)?;
+        let inference_results: Vec<PeptideData> = model.inference_peptides(&val_peptides, config.batch_size)?;
 
         // (suppressed) Trainer raw predictions are no longer written to `analysis/`.
         // The predictions remain available in `inference_results` for report generation

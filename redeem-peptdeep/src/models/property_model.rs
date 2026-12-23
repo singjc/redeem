@@ -50,8 +50,11 @@ impl PropertyModel {
         macro_rules! build {
             ($ty:ty) => {{
                 let model = <$ty>::new(model_path, constants_path, 0, 8, 4, true, device.clone())?;
-                let norm = crate::models::common::stored_output_normalization(Architecture::varmap(&model), arch)
-                    .unwrap_or(TargetNormalization::None);
+                let norm = crate::models::common::stored_output_normalization(
+                    Architecture::varmap(&model),
+                    arch,
+                )
+                .unwrap_or(TargetNormalization::None);
                 return Ok(Self::new(Box::new(model), encoder.clone(), kind, norm));
             }};
         }
@@ -121,48 +124,110 @@ impl PropertyModel {
         self.predict_batch(inputs)
     }
 
-    pub fn inference_peptides(&self, peptides: &[PeptideData]) -> Result<Vec<PeptideData>> {
-        let mut outputs = Vec::with_capacity(peptides.len());
-        for peptide in peptides {
-            let encoded = self.encoder.encode(
-                &peptide.naked_sequence,
-                &peptide.mods,
-                &peptide.mod_sites,
-                peptide.charge,
-                peptide.nce,
-                peptide.instrument.as_ref(),
-            )?;
-            let mut output = peptide.clone();
-            match self.kind {
-                PropertyKind::RT => output.retention_time = Some(self.scalar(&encoded)?),
-                PropertyKind::CCS => output.ccs = Some(self.scalar(&encoded)?),
-                PropertyKind::MS2 => {
-                    let mut rows = self.ms2(&encoded)?;
-                    rows.truncate(peptide.naked_sequence.len().saturating_sub(1));
-                    output.ms2_intensities = Some(rows)
+    /// Predict all `peptides` in one zero-padded batch. MS2 matrices keep the
+    /// padded `[max_len - 1][8]` shape (Python `predict` semantics).
+    pub fn predict_peptides(&self, peptides: &[PeptideData]) -> Result<Vec<PeptideData>> {
+        self.run_batch(peptides, false)
+    }
+
+    /// Predict in zero-padded chunks of `batch_size`. MS2 matrices are
+    /// truncated to `len - 1` positions (CLI inference semantics).
+    pub fn inference_peptides(
+        &self,
+        peptides: &[PeptideData],
+        batch_size: usize,
+    ) -> Result<Vec<PeptideData>> {
+        use rayon::prelude::*;
+        log::info!(
+            "Performing inference on {} peptide features ({} batches)",
+            peptides.len(),
+            peptides.len().div_ceil(batch_size)
+        );
+        let progress = redeem_nn::progress::Progress::new(peptides.len(), "[inference] Batch:");
+        let batches = peptides
+            .par_chunks(batch_size)
+            .map(|chunk| {
+                let mut out = self.run_batch(chunk, true)?;
+                for peptide in &mut out {
+                    let len = peptide.naked_sequence.len().saturating_sub(1);
+                    if let Some(rows) = &mut peptide.ms2_intensities {
+                        rows.truncate(len);
+                    }
                 }
-            }
-            outputs.push(output);
-        }
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let outputs: Vec<PeptideData> = batches
+            .into_iter()
+            .flatten()
+            .inspect(|_| progress.inc())
+            .collect();
+        progress.finish();
         Ok(outputs)
     }
+
+    /// One padded forward pass. Charges, NCEs and (if `gate_instruments`)
+    /// instruments are only encoded when every peptide in the batch has one.
+    fn run_batch(
+        &self,
+        peptides: &[PeptideData],
+        gate_instruments: bool,
+    ) -> Result<Vec<PeptideData>> {
+        let b = crate::utils::data_handling::PeptideBatchData::from(peptides);
+        let charges: Option<Vec<i32>> = b.charges.iter().copied().collect();
+        let nces: Option<Vec<i32>> = b.nces.iter().copied().collect();
+        let all_instruments = b.instruments.iter().all(Option::is_some);
+        let instruments = (!gate_instruments || all_instruments).then_some(&b.instruments[..]);
+        let input = self.encoder.encode_batch(
+            &b.naked_sequence,
+            &b.mods,
+            &b.mod_sites,
+            charges.as_deref(),
+            nces.as_deref(),
+            instruments,
+        )?;
+        let output = self.forward_t(&input, false)?;
+        let mut out = peptides.to_vec();
+        match self.kind {
+            PropertyKind::RT | PropertyKind::CCS => {
+                for (p, v) in out.iter_mut().zip(output.flatten_all()?.to_vec1::<f32>()?) {
+                    let v = Some(self.denormalize(v));
+                    if self.kind == PropertyKind::RT {
+                        p.retention_time = v;
+                    } else {
+                        p.ccs = v;
+                    }
+                }
+            }
+            PropertyKind::MS2 => {
+                for (p, rows) in out.iter_mut().zip(self.ms2(&output)?) {
+                    p.ms2_intensities = Some(rows);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn scalar(&self, encoded: &Tensor) -> Result<f32> {
-        let values = self.forward_t(encoded, false)?.flatten_all()?.to_vec1::<f32>()?;
+        let values = self
+            .forward_t(encoded, false)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         Ok(self.denormalize(values[0]))
     }
 
-    /// Apex-scaled, min-intensity-clamped [position][8] MS2 matrix.
-    fn ms2(&self, encoded: &Tensor) -> Result<Vec<Vec<f32>>> {
-        let output = self.forward_t(encoded, false)?;
+    /// Apex-scaled, min-intensity-clamped, denormalized [batch][position][8] MS2 matrices.
+    fn ms2(&self, output: &Tensor) -> Result<Vec<Vec<Vec<f32>>>> {
         let processed = crate::models::common::process_ms2_predictions(
-            &output,
+            output,
             self.architecture.min_pred_intensity(),
         )?;
-        let mut rows = processed.to_vec3::<f32>()?.swap_remove(0);
-        rows.iter_mut()
+        let mut out = processed.to_vec3::<f32>()?;
+        out.iter_mut()
+            .flatten()
             .flatten()
             .for_each(|v| *v = self.denormalize(*v));
-        Ok(rows)
+        Ok(out)
     }
 
     fn denormalize(&self, value: f32) -> f32 {
@@ -228,8 +293,7 @@ impl Trainable for PropertyModel {
                 // Huber, delta = 1: 0.5 d² if |d| <= 1 else |d| - 0.5.
                 let quadratic = abs.le(1.0)?.to_dtype(candle_core::DType::F32)?;
                 let linear = abs.gt(1.0)?.to_dtype(candle_core::DType::F32)?;
-                ((diff.sqr()? * 0.5)?.mul(&quadratic)? + (abs - 0.5)?.mul(&linear)?)?
-                    .mean_all()?
+                ((diff.sqr()? * 0.5)?.mul(&quadratic)? + (abs - 0.5)?.mul(&linear)?)?.mean_all()?
             }
             _ => abs.mean_all()?,
         };
@@ -283,7 +347,10 @@ impl PredictionModel for PropertyModel {
             match self.kind {
                 PropertyKind::RT => prediction.rt = Some(self.scalar(&encoded)?),
                 PropertyKind::CCS => prediction.ccs = Some(self.scalar(&encoded)?),
-                PropertyKind::MS2 => prediction.ms2 = Some(self.ms2(&encoded)?),
+                PropertyKind::MS2 => {
+                    prediction.ms2 =
+                        Some(self.ms2(&self.forward_t(&encoded, false)?)?.swap_remove(0))
+                }
             }
             outputs.push(prediction);
         }

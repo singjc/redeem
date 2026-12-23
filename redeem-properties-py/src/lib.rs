@@ -312,7 +312,7 @@ impl RTModel {
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let outputs = self
             .inner
-            .inference_peptides(&peptide_data(&peptides, None, None, None))
+            .predict_peptides(&peptide_data(&peptides, None, None, None))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let values = outputs
             .into_iter()
@@ -470,7 +470,7 @@ impl CCSModel {
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let outputs = self
             .inner
-            .inference_peptides(&peptide_data(&peptides, Some(&charges), None, None))
+            .predict_peptides(&peptide_data(&peptides, Some(&charges), None, None))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let mut out = Vec::with_capacity(outputs.len());
         for (output, charge) in outputs.into_iter().zip(charges) {
@@ -669,7 +669,7 @@ impl MS2Model {
         let data = peptide_data(&peptides, Some(&charges), Some(&nces), instruments.as_deref());
         let outputs = self
             .inner
-            .inference_peptides(&data)
+            .predict_peptides(&data)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         // Fixed column metadata for all 8 fragment type columns
