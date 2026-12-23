@@ -1,7 +1,7 @@
 use candle_core::{DType, Device};
 use candle_nn::{VarBuilder, VarMap};
 use redeem_foundation::{
-    foundation_fragment_likelihood_score, FoundationConfig, FoundationSpectrum,
+    foundation_fragment_likelihood_score, Config, FoundationSpectrum,
     PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform, PrecursorContextBatch,
 };
 
@@ -57,15 +57,15 @@ fn complete_candidate_score_is_deterministic() {
 #[test]
 fn v0230_batch128_ms2_only_forward_uses_cuda_safe_projection_shape() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         // Keep the exact v0.23 checkpoint geometry seen by the CUDA smoke:
         // 64 positions, 96 model dimensions -> 2*96 + 21 = 213 cleavage
-        // features and 63 cleavages. FoundationConfig::default() uses a
+        // features and 63 cleavages. Config::default() uses a
         // wider model, so pin model_dim explicitly for this regression.
         model_dim: 96,
         transformer_layers: 1,
         dropout: 0.0,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     assert_eq!(config.max_sequence_len, 64);
     assert_eq!(config.model_dim * 2 + 21, 213);

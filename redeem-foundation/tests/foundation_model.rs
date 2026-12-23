@@ -2,18 +2,18 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::{Module, VarBuilder, VarMap};
 use redeem_foundation::model::{apply_ms2_output_activation, gradient_scaled_identity};
 use redeem_foundation::{
-    FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationMs2OutputActivation,
-    PeptideFoundationEncoder, PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform,
-    PrecursorContextBatch, FOUNDATION_MS2_SOFTPLUS_BETA,
+    CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, PeptideFoundationEncoder,
+    PeptideFoundationMultiTaskModel, PeptideGraphFeaturizer, Peptidoform, PrecursorContextBatch,
+    FOUNDATION_MS2_SOFTPLUS_BETA,
 };
 
 #[test]
 fn foundation_encoder_returns_global_and_residue_embeddings() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 16,
         transformer_layers: 2,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -34,10 +34,10 @@ fn foundation_encoder_returns_global_and_residue_embeddings() {
 #[test]
 fn multi_task_heads_have_expected_shapes() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -68,18 +68,15 @@ fn multi_task_heads_have_expected_shapes() {
 
 #[test]
 fn historical_foundation_config_defaults_ms2_activation_to_relu() {
-    let config: FoundationConfig = serde_yaml::from_str("{}").unwrap();
-    assert_eq!(
-        config.ms2_output_activation,
-        FoundationMs2OutputActivation::Relu
-    );
+    let config: Config = serde_yaml::from_str("{}").unwrap();
+    assert_eq!(config.ms2_output_activation, Ms2OutputActivation::Relu);
 }
 
 #[test]
 fn ms2_activation_change_is_parameter_compatible_but_semantically_distinct() {
-    let relu = FoundationConfig::default();
+    let relu = Config::default();
     let mut softplus = relu.clone();
-    softplus.ms2_output_activation = FoundationMs2OutputActivation::Softplus;
+    softplus.ms2_output_activation = Ms2OutputActivation::Softplus;
     assert_ne!(relu, softplus);
     assert!(relu.parameter_compatible_with(&softplus));
 }
@@ -88,7 +85,7 @@ fn ms2_activation_change_is_parameter_compatible_but_semantically_distinct() {
 fn ms2_softplus_is_positive_and_restores_negative_logit_gradient() {
     let device = Device::Cpu;
     let logits = Tensor::from_vec(vec![-0.5f32, 0.0, 0.5], 3, &device).unwrap();
-    let activated = apply_ms2_output_activation(&logits, FoundationMs2OutputActivation::Softplus)
+    let activated = apply_ms2_output_activation(&logits, Ms2OutputActivation::Softplus)
         .unwrap()
         .to_vec1::<f32>()
         .unwrap();
@@ -104,8 +101,7 @@ fn ms2_softplus_is_positive_and_restores_negative_logit_gradient() {
         vb.get_with_hints(1, "negative_logit", candle_nn::Init::Const(-0.5))
             .unwrap()
     };
-    let softplus =
-        apply_ms2_output_activation(&tracked, FoundationMs2OutputActivation::Softplus).unwrap();
+    let softplus = apply_ms2_output_activation(&tracked, Ms2OutputActivation::Softplus).unwrap();
     let gradients = softplus.sum_all().unwrap().backward().unwrap();
     let gradient = gradients
         .get(&tracked)
@@ -118,11 +114,11 @@ fn ms2_softplus_is_positive_and_restores_negative_logit_gradient() {
 #[test]
 fn normalized_regression_heads_start_from_zero_prediction() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
         dropout: 0.0,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -165,9 +161,9 @@ fn batched_default_length_attention_handles_contiguous_qkv() {
     // default 64-residue, four-head model while keeping the regression test
     // inexpensive. With batch size two this produces Q/K/V tensors shaped
     // `[2, 4, 64, 48]`, matching the layout that exposed the CPU matmul bug.
-    let config = FoundationConfig {
+    let config = Config {
         transformer_layers: 1,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
 
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
@@ -196,10 +192,10 @@ fn batched_default_length_attention_handles_contiguous_qkv() {
 #[test]
 fn all_unknown_acquisition_context_is_a_valid_forward_path() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -229,11 +225,11 @@ fn all_unknown_acquisition_context_is_a_valid_forward_path() {
 #[test]
 fn rt_encoder_gradient_gate_preserves_forward_values() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
         dropout: 0.0,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -356,11 +352,11 @@ fn rt_encoder_gradient_gate_scales_encoder_but_not_rt_head_gradients() {
 #[test]
 fn ccs_encoder_gradient_gate_preserves_forward_values() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
         dropout: 0.0,
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -396,18 +392,18 @@ fn ccs_encoder_gradient_gate_scales_encoder_but_not_ccs_head_gradients() {
 #[test]
 fn ccs_physics_baseline_initializes_a_native_physics_prior_plus_zero_residual() {
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
         dropout: 0.0,
-        ccs_physics_baseline: Some(FoundationCcsPhysicsBaselineConfig {
+        ccs_physics_baseline: Some(CcsPhysicsBaselineConfig {
             // Make the expected native baseline easy to compute:
             // 100 + 40 * (charge/4) + 30 * (mz/1000) + 60 * (len/30).
             coefficients_native: [100.0, 40.0, 0.0, 30.0, 0.0, 60.0, 0.0, 0.0],
             target_mean_native: 200.0,
             target_std_native: 50.0,
         }),
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer
@@ -447,15 +443,15 @@ fn ccs_physics_baseline_initializes_a_native_physics_prior_plus_zero_residual() 
 
 #[test]
 fn neutral_mass_charge_ccs_context_uses_precursor_mz_without_changing_head_width() {
-    use redeem_foundation::FoundationCcsContextMode;
+    use redeem_foundation::CcsContextMode;
 
     let device = Device::Cpu;
-    let config = FoundationConfig {
+    let config = Config {
         max_sequence_len: 12,
         transformer_layers: 1,
         dropout: 0.0,
-        ccs_context_mode: FoundationCcsContextMode::NeutralMassCharge,
-        ..FoundationConfig::default()
+        ccs_context_mode: CcsContextMode::NeutralMassCharge,
+        ..Config::default()
     };
     let featurizer = PeptideGraphFeaturizer::new(config.clone()).unwrap();
     let batch = featurizer

@@ -1,5 +1,5 @@
 //! Versioned YAML boundary for subprocess callers. No transport dependencies.
-use super::{runtime::prediction_record, FoundationModel, ObservedSpectrumPeak};
+use super::{runtime::prediction_record, Model, ObservedSpectrumPeak};
 use anyhow::{ensure, Context, Result};
 use redeem_core::{
     ModificationSite, PredictionInput, PredictionModel, PredictionModification, PredictionOutput,
@@ -199,7 +199,7 @@ impl BatchPredictionRequest {
     pub fn predict(
         &self,
         predictor: Option<&(dyn PredictionModel + Sync)>,
-        inverse: Option<&FoundationModel>,
+        inverse: Option<&Model>,
         batch_size: usize,
     ) -> Result<BatchPredictionResponse> {
         self.validate()?;
@@ -337,7 +337,7 @@ impl BatchPredictionRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FoundationModelConfig, FoundationPeptideBackbone};
+    use crate::{ModelConfig, PeptideBackbone};
     use redeem_core::PredictionOutput;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -480,10 +480,10 @@ mod tests {
         assert!(response.rows[0].inverse_score.is_none());
     }
 
-    fn tiny_inverse_model() -> FoundationModel {
+    fn tiny_inverse_model() -> Model {
         // Random tiny weights test wiring only, not scientific checkpoint quality.
-        let mut config = FoundationModelConfig::default();
-        config.peptide_backbone = FoundationPeptideBackbone::ResidueTransformer;
+        let mut config = ModelConfig::default();
+        config.peptide_backbone = PeptideBackbone::ResidueTransformer;
         config.peptide.max_sequence_len = 12;
         config.peptide.graph_hidden_dim = 16;
         config.peptide.graph_layers = 1;
@@ -500,7 +500,7 @@ mod tests {
         config.inverse.decoder_layers = 1;
         config.inverse.dropout = 0.;
         config.inverse.spectrum.max_peaks = 8;
-        FoundationModel::new(config, Default::default(), vec![], candle_core::Device::Cpu).unwrap()
+        Model::new(config, Default::default(), vec![], candle_core::Device::Cpu).unwrap()
     }
 
     #[test]
@@ -556,11 +556,8 @@ mod tests {
         let outcome = (|| -> Result<()> {
             let model = tiny_inverse_model();
             let checkpoint = root.join("checkpoint");
-            let metadata = crate::FoundationCheckpointMetadata::new(
-                model.config().clone(),
-                Default::default(),
-                vec![],
-            );
+            let metadata =
+                crate::CheckpointMetadata::new(model.config().clone(), Default::default(), vec![]);
             model.save_checkpoint(&checkpoint, &metadata)?;
             let yaml = REQUEST.replace("peaks: []", "peaks: [{mz: 150, intensity: 100}]");
             let request = root.join("request.yaml");

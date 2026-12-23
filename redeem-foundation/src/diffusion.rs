@@ -60,7 +60,7 @@ pub const FOUNDATION_OPEN_PTM_MASS_SCALE_DA: f64 = 500.0;
 /// Configuration for the first spectrum-conditioned peptide diffusion model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationDiffusionConfig {
+pub struct DiffusionConfig {
     /// Maximum number of residue/PTM/EOS tokens.
     pub max_tokens: usize,
     /// Shared spectrum/decoder hidden width.
@@ -87,7 +87,7 @@ pub struct FoundationDiffusionConfig {
     pub precursor_mass_tolerance_da: f64,
 }
 
-impl Default for FoundationDiffusionConfig {
+impl Default for DiffusionConfig {
     fn default() -> Self {
         Self {
             max_tokens: 80,
@@ -106,7 +106,7 @@ impl Default for FoundationDiffusionConfig {
     }
 }
 
-impl FoundationDiffusionConfig {
+impl DiffusionConfig {
     /// Validate model/schedule dimensions.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.max_tokens < 3 {
@@ -193,7 +193,7 @@ impl FoundationDiffusionConfig {
 /// attachment site while `modification_mass_scaled` preserves arbitrary signed
 /// mass shifts without expanding the discrete vocabulary.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationOpenPtmTokenRow {
+pub struct OpenPtmTokenRow {
     /// Padded token row.
     pub tokens: Vec<u32>,
     /// Signed mass delta / `mass_scale_da` at generic modification positions.
@@ -304,7 +304,7 @@ impl FoundationDiffusionVocabulary {
         peptide: &Peptidoform,
         max_tokens: usize,
         mass_scale_da: f64,
-    ) -> std::result::Result<FoundationOpenPtmTokenRow, String> {
+    ) -> std::result::Result<OpenPtmTokenRow, String> {
         if !(mass_scale_da > 0.0 && mass_scale_da.is_finite()) {
             return Err("open-PTM mass scale must be positive and finite".into());
         }
@@ -388,7 +388,7 @@ impl FoundationDiffusionVocabulary {
         tokens.resize(max_tokens, FOUNDATION_DIFFUSION_PAD);
         masses.resize(max_tokens, 0.0);
         masks.resize(max_tokens, 0.0);
-        Ok(FoundationOpenPtmTokenRow {
+        Ok(OpenPtmTokenRow {
             tokens,
             modification_mass_scaled: masses,
             modification_mask: masks,
@@ -741,7 +741,7 @@ pub struct FoundationSpectrumEncoder {
 
 impl FoundationSpectrumEncoder {
     /// Build the spectrum encoder.
-    pub fn new(config: &FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: &DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         let mut layers = Vec::with_capacity(config.spectrum_layers);
         for index in 0..config.spectrum_layers {
             layers.push(PeptideTransformerBlock::new(
@@ -805,7 +805,7 @@ pub struct SpectrumConditionedDiffusionBlock {
 }
 
 impl SpectrumConditionedDiffusionBlock {
-    pub fn new(config: &FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: &DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
             self_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("self_norm"))?,
             self_attention: MultiHeadSelfAttention::new(

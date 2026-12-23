@@ -8,22 +8,20 @@
 //! modules; this module owns only the current production implementation.
 
 use super::chemistry::ATOM_FEATURE_DIM;
-use super::config::{FoundationCcsContextMode, FoundationConfig};
+use super::config::{CcsContextMode, Config};
 use super::featurize::FoundationBatch;
 use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
 use super::model::{
-    apply_ms2_output_activation, standardized_ccs_physics_baseline, FoundationMultiTaskOutput,
-    FoundationOutput, PrecursorContextBatch,
+    apply_ms2_output_activation, standardized_ccs_physics_baseline, MultiTaskOutput, Output,
+    PrecursorContextBatch,
 };
-use super::runtime::FoundationSpecialistConfig;
+use super::runtime::SpecialistConfig;
 use candle_core::{DType, Module, ModuleT, Result, Tensor, D};
 use candle_nn::{self as nn, ops, Dropout, Embedding, Linear, VarBuilder};
 use redeem_nn::layers::LayerNorm;
 
 #[cfg(feature = "onnx-export")]
-use super::onnx::{
-    FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable,
-};
+use super::onnx::{FoundationEncoderExportOutputs, FoundationExportContext, FoundationTensorTable};
 #[cfg(feature = "onnx-export")]
 use redeem_onnx::OnnxGraph;
 
@@ -32,7 +30,7 @@ const TASK_RT: usize = 0;
 const TASK_CCS: usize = 1;
 const TASK_MS2: usize = 2;
 const TASK_GLOBAL: usize = 3;
-// Pair widths come from `FoundationConfig::pair_dim()` / `pair_ff_dim()` (default 128 / 512).
+// Pair widths come from `Config::pair_dim()` / `pair_ff_dim()` (default 128 / 512).
 const RELATIVE_FEATURE_DIM: usize = 6;
 const CCS_TASK_CONTEXT_DIM: usize = 6;
 const MS2_TASK_INSTRUMENT_DIM: usize = 32;
@@ -59,7 +57,7 @@ pub(crate) struct PairEncoderExportBoundary {
 
 #[derive(Debug, Clone)]
 struct PairRepresentation {
-    foundation: FoundationOutput,
+    foundation: Output,
     rt_embedding: Tensor,
     ccs_embedding: Tensor,
     ms2_embedding: Tensor,
@@ -207,7 +205,7 @@ struct ResiduePairInteractionBlock {
 }
 
 impl ResiduePairInteractionBlock {
-    fn new(config: &FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(config: &Config, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
             residue_attention_norm: LayerNorm::new(
                 config.model_dim,
@@ -458,7 +456,7 @@ impl ResiduePairInteractionBlock {
 /// model. Positions currently use the fixed initializer `[0, 1, ..., L - 1]`
 /// for every batch item, where `L` is `max_sequence_len`.
 struct ProductionPairEncoder {
-    config: FoundationConfig,
+    config: Config,
     atom_input: Linear,
     graph_layers: Vec<GraphMessageLayer>,
     graph_to_residue: Linear,
@@ -481,7 +479,7 @@ struct ProductionPairEncoder {
 }
 
 impl ProductionPairEncoder {
-    fn new(config: FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(config: Config, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let atom_input = nn::linear(
             ATOM_FEATURE_DIM,
@@ -642,7 +640,7 @@ impl ProductionPairEncoder {
             .contiguous()?;
 
         Ok(PairRepresentation {
-            foundation: FoundationOutput {
+            foundation: Output {
                 residue_embeddings,
                 peptide_embedding: global_embedding,
                 residue_mask: batch.residue_mask.clone(),
@@ -933,7 +931,7 @@ struct Ms2FragmentTokenHead {
 const MS2_TOKEN_PRECURSOR_CHARGE_CLASSES: usize = 8;
 
 impl Ms2FragmentTokenHead {
-    fn new(config: &FoundationConfig, residual_blend: bool, vb: VarBuilder<'_>) -> Result<Self> {
+    fn new(config: &Config, residual_blend: bool, vb: VarBuilder<'_>) -> Result<Self> {
         let d = config.model_dim;
         Ok(Self {
             channel_embedding: nn::embedding(
@@ -968,7 +966,7 @@ impl Ms2FragmentTokenHead {
         tokens: &Tensor,
         cleavage_mask: &Tensor,
         context: &PrecursorContextBatch,
-        activation: super::config::FoundationMs2OutputActivation,
+        activation: super::config::Ms2OutputActivation,
         channels: usize,
         train: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
@@ -1027,7 +1025,7 @@ impl Ms2FragmentTokenHead {
 
 impl NativeMs2Specialist {
     fn new(
-        config: &FoundationConfig,
+        config: &Config,
         residual_blend: bool,
         fragment_tokens: bool,
         context_layers: usize,
@@ -1106,7 +1104,7 @@ impl NativeMs2Specialist {
         representation: &PairRepresentation,
         batch: &FoundationBatch,
         context: &PrecursorContextBatch,
-        activation: super::config::FoundationMs2OutputActivation,
+        activation: super::config::Ms2OutputActivation,
         base_ms2: Option<&Tensor>,
         train: bool,
     ) -> Result<Tensor> {
@@ -1256,10 +1254,10 @@ const MOBILITY_LENGTH_MASS_FEATURES: usize = 6;
 
 impl PairAwareMobilitySpecialist {
     fn new(
-        config: &FoundationConfig,
+        config: &Config,
         auxiliary_heads: bool,
         length_mass: bool,
-        sizes: &FoundationSpecialistConfig,
+        sizes: &SpecialistConfig,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
         let (hidden, bottleneck) = (sizes.mlp_hidden_dim, sizes.mlp_bottleneck_dim);
@@ -1544,8 +1542,8 @@ pub(crate) struct PairTaskPeptideModel {
     rt_specialist: Option<NativeRtSpecialist>,
     ms2_specialist: Option<NativeMs2Specialist>,
     mobility_specialist: Option<PairAwareMobilitySpecialist>,
-    specialist_config: FoundationSpecialistConfig,
-    config: FoundationConfig,
+    specialist_config: SpecialistConfig,
+    config: Config,
 }
 
 impl PairTaskPeptideModel {
@@ -1591,8 +1589,8 @@ impl PairTaskPeptideModel {
     }
 
     pub(crate) fn new(
-        config: FoundationConfig,
-        specialist_config: FoundationSpecialistConfig,
+        config: Config,
+        specialist_config: SpecialistConfig,
         auxiliary_heads: bool,
         vb: VarBuilder<'_>,
     ) -> Result<Self> {
@@ -1907,7 +1905,7 @@ impl PairTaskPeptideModel {
         batch: &FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<FoundationMultiTaskOutput> {
+    ) -> Result<MultiTaskOutput> {
         self.forward_impl(batch, context, train, false)
             .map(|(main, _)| main)
     }
@@ -1916,10 +1914,7 @@ impl PairTaskPeptideModel {
         batch: &FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<(
-        FoundationMultiTaskOutput,
-        Option<PairTaskAuxiliaryPredictions>,
-    )> {
+    ) -> Result<(MultiTaskOutput, Option<PairTaskAuxiliaryPredictions>)> {
         self.forward_impl(batch, context, train, true)
     }
 
@@ -1929,10 +1924,7 @@ impl PairTaskPeptideModel {
         context: &PrecursorContextBatch,
         train: bool,
         need_auxiliary: bool,
-    ) -> Result<(
-        FoundationMultiTaskOutput,
-        Option<PairTaskAuxiliaryPredictions>,
-    )> {
+    ) -> Result<(MultiTaskOutput, Option<PairTaskAuxiliaryPredictions>)> {
         let representation = self.encoder.forward_t(batch, context, train)?;
         // Acquisition-invariant CCS: the RT and CCS paths read a context with NCE and instrument
         // hidden (the trunk is already isolated by the attention mask); MS2 keeps `context`.
@@ -1959,10 +1951,10 @@ impl PairTaskPeptideModel {
 
         let scaled_charge = context.charge.affine(1.0 / 6.0, 0.0)?.unsqueeze(1)?;
         let ccs_scalar_context = match self.config.ccs_context_mode {
-            FoundationCcsContextMode::ChargePresence => {
+            CcsContextMode::ChargePresence => {
                 Tensor::cat(&[&scaled_charge, &context.charge_present.unsqueeze(1)?], 1)?
             }
-            FoundationCcsContextMode::NeutralMassCharge => {
+            CcsContextMode::NeutralMassCharge => {
                 let neutral_mass = context.precursor_mz.broadcast_mul(&context.charge)?;
                 let physical_present = context
                     .precursor_mz_present
@@ -2058,7 +2050,7 @@ impl PairTaskPeptideModel {
             None
         };
         Ok((
-            FoundationMultiTaskOutput {
+            MultiTaskOutput {
                 foundation: representation.foundation,
                 rt,
                 ccs,
@@ -2192,8 +2184,8 @@ mod tests {
     use candle_core::Device;
     use candle_nn::{VarBuilder, VarMap};
 
-    fn smoke_config() -> FoundationConfig {
-        let mut config = FoundationConfig::default();
+    fn smoke_config() -> Config {
+        let mut config = Config::default();
         config.max_sequence_len = 12;
         config.graph_hidden_dim = 32;
         config.graph_layers = 1;
@@ -2279,8 +2271,7 @@ mod tests {
     fn blended_specialist_matches_pair_ms2_head_at_initialization() -> Result<()> {
         let device = Device::Cpu;
         let mut config = smoke_config();
-        config.ms2_output_activation =
-            super::super::config::FoundationMs2OutputActivation::Softplus;
+        config.ms2_output_activation = super::super::config::Ms2OutputActivation::Softplus;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(&[Peptidoform::unmodified("PEPTIDE")], &device)?;
         let context = PrecursorContextBatch::unknown(1, &device)?;
@@ -2290,15 +2281,15 @@ mod tests {
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
         let blended = PairTaskPeptideModel::new(
             config.clone(),
-            FoundationSpecialistConfig::default(),
+            SpecialistConfig::default(),
             false,
             vb.clone(),
         )?;
         let baseline = PairTaskPeptideModel::new(
             config,
-            FoundationSpecialistConfig {
+            SpecialistConfig {
                 ms2: false,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
             false,
             vb,
@@ -2320,8 +2311,7 @@ mod tests {
     fn fragment_token_specialist_matches_pair_ms2_head_at_initialization() -> Result<()> {
         let device = Device::Cpu;
         let mut config = smoke_config();
-        config.ms2_output_activation =
-            super::super::config::FoundationMs2OutputActivation::Softplus;
+        config.ms2_output_activation = super::super::config::Ms2OutputActivation::Softplus;
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let batch = featurizer.featurize(
             &[
@@ -2335,18 +2325,18 @@ mod tests {
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
         let tokens = PairTaskPeptideModel::new(
             config.clone(),
-            FoundationSpecialistConfig {
+            SpecialistConfig {
                 ms2_fragment_tokens: true,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
             false,
             vb.clone(),
         )?;
         let baseline = PairTaskPeptideModel::new(
             config,
-            FoundationSpecialistConfig {
+            SpecialistConfig {
                 ms2: false,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
             false,
             vb,
@@ -2403,15 +2393,14 @@ mod tests {
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
         let prior = PairTaskPeptideModel::new(
             config.clone(),
-            FoundationSpecialistConfig {
+            SpecialistConfig {
                 mobility_length_mass: true,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
             false,
             vb.clone(),
         )?;
-        let base =
-            PairTaskPeptideModel::new(config, FoundationSpecialistConfig::default(), false, vb)?;
+        let base = PairTaskPeptideModel::new(config, SpecialistConfig::default(), false, vb)?;
         let out = prior.forward_t(&batch, &context, false)?;
         let reference = base.forward_t(&batch, &context, false)?;
         let difference = (&out.ccs - &reference.ccs)?
@@ -2437,8 +2426,8 @@ mod tests {
 
     #[test]
     fn default_specialist_config_keeps_length_mass_prior_off() -> Result<()> {
-        assert!(!FoundationSpecialistConfig::default().mobility_length_mass);
-        let old: FoundationSpecialistConfig = serde_yaml::from_str(
+        assert!(!SpecialistConfig::default().mobility_length_mass);
+        let old: SpecialistConfig = serde_yaml::from_str(
             "{enabled: true, rt: true, ms2: true, mobility_ccs: true, ms2_residual_blend: true}",
         )
         .unwrap();
@@ -2446,12 +2435,7 @@ mod tests {
         let device = Device::Cpu;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        PairTaskPeptideModel::new(
-            smoke_config(),
-            FoundationSpecialistConfig::default(),
-            false,
-            vb,
-        )?;
+        PairTaskPeptideModel::new(smoke_config(), SpecialistConfig::default(), false, vb)?;
         let vars = varmap.data().lock().unwrap();
         assert!(
             !vars.keys().any(|k| k.contains("length_mass")),
@@ -2462,8 +2446,8 @@ mod tests {
 
     #[test]
     fn default_specialist_config_keeps_fragment_tokens_off() {
-        assert!(!FoundationSpecialistConfig::default().ms2_fragment_tokens);
-        let old: FoundationSpecialistConfig = serde_yaml::from_str(
+        assert!(!SpecialistConfig::default().ms2_fragment_tokens);
+        let old: SpecialistConfig = serde_yaml::from_str(
             "{enabled: true, rt: true, ms2: true, mobility_ccs: true, ms2_residual_blend: true}",
         )
         .unwrap();
@@ -2489,7 +2473,7 @@ mod tests {
     /// Max |RT| and |CCS| change between an absent context and a full charge-3 context.
     fn context_sensitivity(
         charge_invariant_rt: bool,
-        specialists: FoundationSpecialistConfig,
+        specialists: SpecialistConfig,
     ) -> Result<(f32, f32)> {
         let device = Device::Cpu;
         let mut config = smoke_config();
@@ -2527,10 +2511,10 @@ mod tests {
     #[test]
     fn charge_invariant_rt_ignores_precursor_context_but_ccs_does_not() -> Result<()> {
         for specialists in [
-            FoundationSpecialistConfig::default(),
-            FoundationSpecialistConfig {
+            SpecialistConfig::default(),
+            SpecialistConfig {
                 enabled: false,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
         ] {
             let (rt, ccs) = context_sensitivity(true, specialists.clone())?;
@@ -2551,7 +2535,7 @@ mod tests {
     /// Max |RT|, |CCS| and |MS2| change when only NCE and instrument change (charge and m/z fixed).
     fn acquisition_sensitivity(
         acquisition_invariant_ccs: bool,
-        specialists: FoundationSpecialistConfig,
+        specialists: SpecialistConfig,
     ) -> Result<(f32, f32, f32)> {
         let device = Device::Cpu;
         let mut config = smoke_config();
@@ -2590,10 +2574,10 @@ mod tests {
     #[test]
     fn acquisition_invariant_ccs_ignores_nce_and_instrument_but_ms2_does_not() -> Result<()> {
         for specialists in [
-            FoundationSpecialistConfig::default(),
-            FoundationSpecialistConfig {
+            SpecialistConfig::default(),
+            SpecialistConfig {
                 enabled: false,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
         ] {
             let (rt, ccs, ms2) = acquisition_sensitivity(true, specialists.clone())?;
@@ -2648,14 +2632,14 @@ mod tests {
         let mut invariant = base.clone();
         invariant.charge_invariant_rt = true;
         assert!(base.parameter_compatible_with(&invariant));
-        let legacy: FoundationConfig = serde_yaml::from_str("{}").unwrap();
+        let legacy: Config = serde_yaml::from_str("{}").unwrap();
         assert!(!legacy.charge_invariant_rt);
         // Legacy configs serialize exactly as before: the field is omitted while false.
         let serialized = serde_yaml::to_string(&base).unwrap();
         assert!(!serialized.contains("charge_invariant_rt"), "{serialized}");
         let serialized = serde_yaml::to_string(&invariant).unwrap();
         assert!(serialized.contains("charge_invariant_rt: true"));
-        let round_trip: FoundationConfig = serde_yaml::from_str(&serialized).unwrap();
+        let round_trip: Config = serde_yaml::from_str(&serialized).unwrap();
         assert_eq!(round_trip, invariant);
     }
 
@@ -2687,7 +2671,7 @@ mod tests {
 
     fn deterministic_pair_model(
         charge_invariant_rt: bool,
-        specialists: FoundationSpecialistConfig,
+        specialists: SpecialistConfig,
     ) -> Result<(PairTaskPeptideModel, VarMap)> {
         let mut config = smoke_config();
         config.charge_invariant_rt = charge_invariant_rt;
@@ -2727,7 +2711,7 @@ mod tests {
         ])
     }
 
-    fn context_test_batch(config: &FoundationConfig) -> Result<FoundationBatch> {
+    fn context_test_batch(config: &Config) -> Result<FoundationBatch> {
         let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
         let mut modified = Peptidoform::unmodified("PEPTMIDEK");
         modified
@@ -2751,10 +2735,10 @@ mod tests {
     #[test]
     fn charge_invariant_rt_is_bit_identical_across_precursor_contexts() -> Result<()> {
         for specialists in [
-            FoundationSpecialistConfig::default(),
-            FoundationSpecialistConfig {
+            SpecialistConfig::default(),
+            SpecialistConfig {
                 enabled: false,
-                ..FoundationSpecialistConfig::default()
+                ..SpecialistConfig::default()
             },
         ] {
             let (model, _varmap) = deterministic_pair_model(true, specialists)?;
@@ -2806,8 +2790,7 @@ mod tests {
     fn legacy_pair_model_rt_still_depends_on_context() -> Result<()> {
         // Guards the test above against passing vacuously: with the flag off the historical
         // trunk leaks charge into RT and the residue embeddings.
-        let (model, _varmap) =
-            deterministic_pair_model(false, FoundationSpecialistConfig::default())?;
+        let (model, _varmap) = deterministic_pair_model(false, SpecialistConfig::default())?;
         let batch = context_test_batch(&model.config)?;
         let contexts = invariance_contexts()?;
         let first = model.forward_t(&batch, &contexts[1], false)?;
@@ -2827,8 +2810,7 @@ mod tests {
     /// differences between machines; any semantic change to the legacy path breaks it.
     #[test]
     fn legacy_pair_model_matches_pre_flag_golden_outputs() -> Result<()> {
-        let (model, _varmap) =
-            deterministic_pair_model(false, FoundationSpecialistConfig::default())?;
+        let (model, _varmap) = deterministic_pair_model(false, SpecialistConfig::default())?;
         let batch = context_test_batch(&model.config)?;
         let mut observed = Vec::new();
         for context in invariance_contexts()? {
@@ -2882,12 +2864,8 @@ mod tests {
         let context = PrecursorContextBatch::unknown(2, &device)?;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let model = PairTaskPeptideModel::new(
-            config.clone(),
-            FoundationSpecialistConfig::default(),
-            true,
-            vb,
-        )?;
+        let model =
+            PairTaskPeptideModel::new(config.clone(), SpecialistConfig::default(), true, vb)?;
         let (output, auxiliaries) = model.forward_with_auxiliaries_t(&batch, &context, false)?;
         let auxiliaries = auxiliaries.expect("enabled pair/chemistry heads");
         assert_eq!(

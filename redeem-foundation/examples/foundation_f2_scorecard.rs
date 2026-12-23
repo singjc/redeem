@@ -1,5 +1,5 @@
 //! F2-A unified scorecard: fixed, source-stratified Validation cohort with per-record
-//! RT / CCS / MS2 predictions for unified FoundationModel checkpoints.
+//! RT / CCS / MS2 predictions for unified Model checkpoints.
 //!
 //! The cohort excludes the first 2,048 Validation ordinals (used by F1 and unified selection).
 //! Per source and per task, up to PER_TASK labelled records are drawn with a fixed seed.
@@ -64,8 +64,8 @@ use redeem_foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
 use redeem_foundation::rng::SplitMix64;
 use redeem_foundation::{
     blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
-    FoundationCorpusConfig, FoundationModel, FoundationPartition,
-    FoundationRtHarmonizationTransform, FoundationTrainingRecord, RetentionTimeObjective,
+    FoundationCorpusConfig, FoundationPartition, FoundationRtHarmonizationTransform,
+    FoundationTrainingRecord, Model, RetentionTimeObjective,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -545,7 +545,7 @@ fn score(args: &[String]) -> Result<()> {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let (model, objective) = {
             let load_start = std::time::Instant::now();
-            let m = match FoundationModel::load(ckpt, Device::Cpu) {
+            let m = match Model::load(ckpt, Device::Cpu) {
                 Ok(m) => m,
                 Err(e) if skip_unloadable() => {
                     let msg = format!("{e:#}").replace(['\t', '\n'], " ");

@@ -12,7 +12,7 @@ use redeem_cli::properties::inference::inference;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::train::trainer;
-use redeem_foundation::FoundationSplitMode;
+use redeem_foundation::SplitMode;
 
 fn main() -> Result<()> {
     env_logger::Builder::default()
@@ -467,12 +467,12 @@ fn handle_properties(matches: &ArgMatches) -> Result<()> {
                 .map(String::as_str)
                 .unwrap_or("sequence")
             {
-                "sequence" => FoundationSplitMode::Sequence,
-                "peptidoform" => FoundationSplitMode::Peptidoform,
-                "run" => FoundationSplitMode::Run,
-                "instrument" => FoundationSplitMode::Instrument,
-                "modification-signature" => FoundationSplitMode::ModificationSignature,
-                "modification-family" => FoundationSplitMode::ModificationFamily,
+                "sequence" => SplitMode::Sequence,
+                "peptidoform" => SplitMode::Peptidoform,
+                "run" => SplitMode::Run,
+                "instrument" => SplitMode::Instrument,
+                "modification-signature" => SplitMode::ModificationSignature,
+                "modification-family" => SplitMode::ModificationFamily,
                 other => unreachable!("clap restricts split-mode values: {other}"),
             };
             let options = PrepareOptions {

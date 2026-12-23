@@ -31,7 +31,7 @@ use super::data::FoundationTrainingRecord;
 /// Task shares and dataset temperature for the balanced epoch sampler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FoundationEpochSamplingConfig {
+pub struct EpochSamplingConfig {
     /// Share of drawn records whose primary label is MS2 (non-empty fragments).
     pub ms2: f64,
     /// Share of drawn records whose primary label is CCS (no fragments, finite CCS).
@@ -42,7 +42,7 @@ pub struct FoundationEpochSamplingConfig {
     pub family_temperature: f64,
 }
 
-impl Default for FoundationEpochSamplingConfig {
+impl Default for EpochSamplingConfig {
     fn default() -> Self {
         Self {
             ms2: 0.5,
@@ -53,7 +53,7 @@ impl Default for FoundationEpochSamplingConfig {
     }
 }
 
-impl FoundationEpochSamplingConfig {
+impl EpochSamplingConfig {
     pub fn validate(&self) -> Result<()> {
         for (name, value) in [("ms2", self.ms2), ("ccs", self.ccs), ("rt", self.rt)] {
             if !(value.is_finite() && value >= 0.0) {
@@ -128,7 +128,7 @@ struct Bucket {
     families: Vec<Vec<usize>>,
 }
 
-/// Precomputed TRAIN buckets for [`FoundationEpochSamplingConfig`].
+/// Precomputed TRAIN buckets for [`EpochSamplingConfig`].
 pub struct FoundationEpochSampler {
     cumulative_bucket_weight: Vec<f64>,
     buckets: Vec<Bucket>,
@@ -138,7 +138,7 @@ pub struct FoundationEpochSampler {
 
 impl FoundationEpochSampler {
     pub fn new(
-        config: &FoundationEpochSamplingConfig,
+        config: &EpochSamplingConfig,
         train_indices: &[usize],
         records: &[FoundationTrainingRecord],
         provenance: &[FoundationRecordProvenance],
@@ -303,7 +303,7 @@ mod tests {
     fn draws_follow_task_shares_and_family_temperature() -> Result<()> {
         let (records, provenance) = corpus();
         let train: Vec<usize> = (0..records.len()).collect();
-        let config = FoundationEpochSamplingConfig {
+        let config = EpochSamplingConfig {
             ms2: 0.5,
             ccs: 0.2,
             rt: 0.3,
@@ -351,7 +351,7 @@ mod tests {
     fn proportional_temperature_and_family_cycling() -> Result<()> {
         let (records, provenance) = corpus();
         let train: Vec<usize> = (0..records.len()).collect();
-        let config = FoundationEpochSamplingConfig {
+        let config = EpochSamplingConfig {
             ms2: 0.0,
             ccs: 1.0,
             rt: 0.0,
@@ -390,28 +390,28 @@ mod tests {
 
     #[test]
     fn invalid_configs_are_rejected() {
-        let ok = FoundationEpochSamplingConfig::default();
+        let ok = EpochSamplingConfig::default();
         assert!(ok.validate().is_ok());
         for bad in [
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: -1.0,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: 0.0,
                 ccs: 0.0,
                 rt: 0.0,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 family_temperature: 1.5,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 rt: f64::NAN,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: 1e308,
                 ccs: 1e308,
                 rt: 0.0,
@@ -420,9 +420,8 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
-        let parsed: FoundationEpochSamplingConfig =
-            serde_yaml::from_str("ms2: 0.6\nccs: 0.1").unwrap();
+        let parsed: EpochSamplingConfig = serde_yaml::from_str("ms2: 0.6\nccs: 0.1").unwrap();
         assert_eq!(parsed.rt, 0.3);
-        assert!(serde_yaml::from_str::<FoundationEpochSamplingConfig>("msx: 1").is_err());
+        assert!(serde_yaml::from_str::<EpochSamplingConfig>("msx: 1").is_err());
     }
 }

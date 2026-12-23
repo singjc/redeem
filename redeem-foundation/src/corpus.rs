@@ -7,13 +7,12 @@
 //! sequence cannot leak across sources.
 
 use super::acquisition_context::{
-    apply_acquisition_context, AcquisitionContextApplyStats, AcquisitionContextTable,
-    FoundationAcquisitionContextConfig, FoundationInstrumentContextSpec,
-    InstrumentContextVocabulary,
+    apply_acquisition_context, AcquisitionContextApplyStats, AcquisitionContextConfig,
+    AcquisitionContextTable, FoundationInstrumentContextSpec, InstrumentContextVocabulary,
 };
 use super::dataset::{
-    FoundationCcsDerivationMode, FoundationDatasetLoader, FoundationTableLoadStats,
-    FoundationTableLoaderConfig,
+    FoundationCcsDerivationMode, FoundationDatasetLoader, FoundationTableLoaderConfig,
+    TableLoadStats,
 };
 use super::experiment::{
     build_foundation_benchmark_manifest, foundation_dataset_fingerprint,
@@ -25,7 +24,7 @@ use super::rt_harmonization::{
     apply_foundation_rt_harmonization, FoundationRtHarmonizationTransform,
 };
 use super::spectrum::foundation_diffusion_dataset_fingerprint;
-use super::split::FoundationSplitConfig;
+use super::split::SplitConfig;
 use super::FoundationTrainingRecord;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -156,7 +155,7 @@ pub struct FoundationCorpusConfig {
     /// dataset metadata. When set, instrument ids come from its fixed vocabulary instead of the
     /// first-come free-text vocabulary, and `instrument_vocab_size` is the vocabulary length.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub acquisition_context: Option<FoundationAcquisitionContextConfig>,
+    pub acquisition_context: Option<AcquisitionContextConfig>,
 }
 
 impl Default for FoundationCorpusConfig {
@@ -197,7 +196,7 @@ pub struct FoundationCorpusSourceSummary {
     /// Content fingerprint over source records.
     pub dataset_fingerprint: u64,
     /// Source table parse/coverage statistics in source-native coordinates.
-    pub stats: FoundationTableLoadStats,
+    pub stats: TableLoadStats,
     /// Records carrying the train-calibrated harmonized RT target.
     pub harmonized_rt_records: usize,
     /// Minimum harmonized RT among finite records.
@@ -290,7 +289,7 @@ impl FoundationCorpus {
     /// automatically sequence-disjoint across all sources.
     pub fn build_benchmark_manifest(
         &self,
-        split_config: FoundationSplitConfig,
+        split_config: SplitConfig,
         modified_only: bool,
     ) -> Result<FoundationBenchmarkManifest> {
         build_foundation_benchmark_manifest(&self.records, split_config, modified_only)
@@ -473,7 +472,7 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
 struct FoundationSourceLoadReport {
     records: Vec<FoundationTrainingRecord>,
     profile: String,
-    stats: FoundationTableLoadStats,
+    stats: TableLoadStats,
 }
 
 fn load_source(
@@ -674,7 +673,7 @@ mod tests {
             ..FoundationCorpusConfig::default()
         };
         let plain = load_foundation_corpus(&config).unwrap();
-        config.acquisition_context = Some(FoundationAcquisitionContextConfig {
+        config.acquisition_context = Some(AcquisitionContextConfig {
             table,
             vocabulary,
             fill_missing_nce: true,

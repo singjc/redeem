@@ -1,8 +1,8 @@
 use redeem_foundation::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
     fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
-    FoundationCcsPhysicsFitConfig, FoundationRecordProvenance, FoundationTrainingRecord,
-    Peptidoform, RetentionTimeLabels, TrainingContext,
+    CcsPhysicsFitConfig, FoundationRecordProvenance, FoundationTrainingRecord, Peptidoform,
+    RetentionTimeLabels, TrainingContext,
 };
 use std::collections::BTreeMap;
 
@@ -102,7 +102,7 @@ fn full_train_ccs_physics_fit_recovers_a_synthetic_linear_prior_without_validati
     let fit = fit_foundation_ccs_physics_baseline(
         &records,
         &train_indices,
-        FoundationCcsPhysicsFitConfig { ridge_lambda: 1e-8 },
+        CcsPhysicsFitConfig { ridge_lambda: 1e-8 },
     )
     .unwrap();
     assert_eq!(fit.train_label_count, 96);
@@ -174,7 +174,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
     let uniform = fit_foundation_ccs_physics_baseline(
         &records,
         &train_indices,
-        FoundationCcsPhysicsFitConfig { ridge_lambda: 1e-8 },
+        CcsPhysicsFitConfig { ridge_lambda: 1e-8 },
     )
     .unwrap();
     let source_weights =
@@ -184,7 +184,7 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
         &provenance,
         &train_indices,
         &source_weights,
-        FoundationCcsPhysicsFitConfig { ridge_lambda: 1e-8 },
+        CcsPhysicsFitConfig { ridge_lambda: 1e-8 },
     )
     .unwrap();
 
@@ -236,12 +236,12 @@ fn source_weighted_full_train_fit_matches_the_training_source_objective() {
 fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normalization() {
     use candle_core::Device;
     use redeem_foundation::{
-        FoundationCcsPhysicsBaselineConfig, FoundationConfig, FoundationModel,
-        FoundationModelConfig, FoundationRegressionNormalization,
-        FoundationRegressionNormalizationStrategy, FoundationTargetNormalizationConfig,
+        CcsPhysicsBaselineConfig, Config, FoundationRegressionNormalization,
+        FoundationRegressionNormalizationStrategy, FoundationTargetNormalizationConfig, Model,
+        ModelConfig,
     };
 
-    let model = FoundationConfig {
+    let model = Config {
         max_sequence_len: 16,
         graph_hidden_dim: 16,
         graph_layers: 1,
@@ -251,12 +251,12 @@ fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normali
         transformer_layers: 1,
         contrastive_dim: 16,
         dropout: 0.0,
-        ccs_physics_baseline: Some(FoundationCcsPhysicsBaselineConfig {
+        ccs_physics_baseline: Some(CcsPhysicsBaselineConfig {
             coefficients_native: [0.0; 8],
             target_mean_native: 450.0,
             target_std_native: 90.0,
         }),
-        ..FoundationConfig::default()
+        ..Config::default()
     };
     let normalization = FoundationTargetNormalizationConfig {
         ccs: FoundationRegressionNormalization {
@@ -269,10 +269,10 @@ fn trainer_rejects_a_physics_prior_whose_target_space_does_not_match_ccs_normali
         ..FoundationTargetNormalizationConfig::default()
     };
 
-    let error = match FoundationModel::new(
-        FoundationModelConfig {
+    let error = match Model::new(
+        ModelConfig {
             peptide: model,
-            ..FoundationModelConfig::default()
+            ..ModelConfig::default()
         },
         normalization,
         Vec::new(),

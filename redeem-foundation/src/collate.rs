@@ -6,7 +6,7 @@
 //! only the labels it actually contains.  The same collator creates masked
 //! sequence/chemistry views for self-supervised pretraining.
 
-use super::config::FoundationConfig;
+use super::config::Config;
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::featurize::{residue_token_id, FoundationBatch, PeptideGraphFeaturizer};
 use super::loss::FoundationTargets;
@@ -125,14 +125,14 @@ pub struct FoundationTrainingViews {
 /// Converts heterogeneous CPU records into Candle tensors.
 #[derive(Debug, Clone)]
 pub struct FoundationCollator {
-    model_config: FoundationConfig,
+    model_config: Config,
     config: FoundationCollatorConfig,
     featurizer: PeptideGraphFeaturizer,
 }
 
 impl FoundationCollator {
     /// Construct a collator using the same shape configuration as the model.
-    pub fn new(model_config: FoundationConfig, config: FoundationCollatorConfig) -> Result<Self> {
+    pub fn new(model_config: Config, config: FoundationCollatorConfig) -> Result<Self> {
         config.corruption.validate()?;
         model_config.validate().map_err(candle_core::Error::Msg)?;
         let featurizer = PeptideGraphFeaturizer::new(model_config.clone())?;
@@ -543,10 +543,10 @@ mod tests {
 
     #[test]
     fn heterogeneous_labels_create_masks_instead_of_dropping_batch() {
-        let config = FoundationConfig {
+        let config = Config {
             max_sequence_len: 12,
             transformer_layers: 1,
-            ..FoundationConfig::default()
+            ..Config::default()
         };
         let collator = FoundationCollator::new(
             config.clone(),
@@ -621,10 +621,10 @@ mod tests {
 
     #[test]
     fn harmonized_rt_objective_uses_train_calibrated_label_without_overwriting_raw_rt() {
-        let config = FoundationConfig {
+        let config = Config {
             max_sequence_len: 12,
             transformer_layers: 1,
-            ..FoundationConfig::default()
+            ..Config::default()
         };
         let collator = FoundationCollator::new(
             config,
@@ -702,12 +702,12 @@ mod tests {
 
     /// (instrument ids, nce_present) for 400 copies of a model-level record with NCE 27.
     fn dropout_context(corruption: FoundationCorruptionConfig, spec: bool) -> (Vec<u32>, Vec<f32>) {
-        let config = FoundationConfig {
+        let config = Config {
             max_sequence_len: 12,
             transformer_layers: 1,
             instrument_vocab_size: 5,
             instrument_context: spec.then(chain_spec),
-            ..FoundationConfig::default()
+            ..Config::default()
         };
         let collator = FoundationCollator::new(
             config,

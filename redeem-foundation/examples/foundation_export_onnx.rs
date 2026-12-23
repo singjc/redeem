@@ -9,7 +9,7 @@
 //! aliased to their trained parent inside the graph when the checkpoint carries a fallback table.
 use anyhow::{bail, Context, Result};
 use candle_core::Device;
-use redeem_foundation::FoundationModel;
+use redeem_foundation::Model;
 use std::{fs, path::PathBuf, time::Instant};
 
 fn main() -> Result<()> {
@@ -21,7 +21,7 @@ fn main() -> Result<()> {
     fs::create_dir_all(&out)?;
 
     let started = Instant::now();
-    let model = FoundationModel::load(checkpoint, Device::Cpu)
+    let model = Model::load(checkpoint, Device::Cpu)
         .with_context(|| format!("load Foundation checkpoint {checkpoint}"))?;
     let manifest = model.export_manifest()?;
     model

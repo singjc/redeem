@@ -8,9 +8,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use super::normalization::FoundationRegressionNormalization;
-use super::{
-    FoundationCheckpointMetadata, FoundationModelConfig, FoundationTargetNormalizationConfig,
-};
+use super::{CheckpointMetadata, FoundationTargetNormalizationConfig, ModelConfig};
 
 pub const FOUNDATION_EXPORT_SCHEMA_VERSION: u32 = 2;
 pub const FOUNDATION_EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
@@ -115,7 +113,7 @@ pub struct FoundationExportManifest {
 }
 
 impl FoundationExportManifest {
-    pub fn for_model(config: &FoundationModelConfig) -> Self {
+    pub fn for_model(config: &ModelConfig) -> Self {
         Self {
             schema_version: FOUNDATION_EXPORT_SCHEMA_VERSION,
             model_family: FOUNDATION_EXPORT_MODEL_FAMILY.to_string(),
@@ -139,7 +137,7 @@ impl FoundationExportManifest {
 
     /// Build the deployment manifest for a checkpoint, including the RT/CCS target
     /// normalization consumers need to denormalize outputs. Fails closed when it is missing.
-    pub fn for_checkpoint(metadata: &FoundationCheckpointMetadata) -> Result<Self> {
+    pub fn for_checkpoint(metadata: &CheckpointMetadata) -> Result<Self> {
         let mut manifest = Self::for_model(&metadata.model);
         manifest.target_normalization = Some(FoundationExportTargetNormalization::from_checkpoint(
             &metadata.target_normalization,
@@ -147,7 +145,7 @@ impl FoundationExportManifest {
         Ok(manifest)
     }
 
-    pub fn validate_against(&self, metadata: &FoundationCheckpointMetadata) -> Result<()> {
+    pub fn validate_against(&self, metadata: &CheckpointMetadata) -> Result<()> {
         let expected = Self::for_model(&metadata.model);
         if self.schema_version != expected.schema_version {
             bail!(
@@ -212,7 +210,7 @@ impl FoundationExportManifest {
 /// The returned manifest is the checked hand-off to the local Candle ONNX graph builder.
 /// Keeping this step metadata-only avoids duplicating model execution or training code.
 pub fn prepare_foundation_forward_export(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> Result<FoundationExportManifest> {
     let manifest = FoundationExportManifest::for_model(&metadata.model);
     manifest.validate_against(metadata)?;
@@ -222,11 +220,11 @@ pub fn prepare_foundation_forward_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use crate::{FoundationTargetNormalizationConfig, ModelConfig};
 
-    fn metadata() -> FoundationCheckpointMetadata {
-        FoundationCheckpointMetadata::new(
-            FoundationModelConfig::default(),
+    fn metadata() -> CheckpointMetadata {
+        CheckpointMetadata::new(
+            ModelConfig::default(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".to_string()],
         )
@@ -269,7 +267,7 @@ mod tests {
             metadata().model.peptide.atom_feature_dim
         );
     }
-    fn standardized_metadata() -> FoundationCheckpointMetadata {
+    fn standardized_metadata() -> CheckpointMetadata {
         let mut metadata = metadata();
         for (target, mean, sd) in [
             (&mut metadata.target_normalization.rt, 51.75, 22.0),

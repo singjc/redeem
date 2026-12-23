@@ -1,8 +1,8 @@
 use redeem_foundation::{
     build_foundation_benchmark_manifest, foundation_record_fingerprint, split_foundation_records,
-    FoundationBenchmarkManifest, FoundationPartition, FoundationSplitConfig, FoundationSplitMode,
-    FoundationTrainingRecord, Modification, ModificationSite, ObservedSpectrumPeak, Peptidoform,
-    RetentionTimeLabels, TrainingContext,
+    FoundationBenchmarkManifest, FoundationPartition, FoundationTrainingRecord, Modification,
+    ModificationSite, ObservedSpectrumPeak, Peptidoform, RetentionTimeLabels, SplitConfig,
+    SplitMode, TrainingContext,
 };
 
 fn record(sequence: &str) -> FoundationTrainingRecord {
@@ -65,10 +65,10 @@ fn sequence_manifest_is_materialized_and_round_trips() {
     ];
     let manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.2,
             test_fraction: 0.2,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )
@@ -113,10 +113,10 @@ fn manifest_detects_source_record_changes() {
     let records = vec![record("PEPTIDEK"), record("AAAAAAK"), record("CCCCCCK")];
     let manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.0,
             test_fraction: 0.34,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )
@@ -138,8 +138,8 @@ fn modification_family_split_uses_connected_components() {
         with_unimod(record("NPEPTIDEK"), 0, 7, 0.984_016),
         with_unimod(record("KPEPTIDEK"), 0, 1, 42.010_565),
     ];
-    let split_config = FoundationSplitConfig {
-        mode: FoundationSplitMode::ModificationFamily,
+    let split_config = SplitConfig {
+        mode: SplitMode::ModificationFamily,
         validation_fraction: 0.2,
         test_fraction: 0.2,
         seed: 123,
@@ -168,9 +168,9 @@ fn modification_family_manifest_requires_modified_only_selection() {
     ];
     let error = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
-            mode: FoundationSplitMode::ModificationFamily,
-            ..FoundationSplitConfig::default()
+        SplitConfig {
+            mode: SplitMode::ModificationFamily,
+            ..SplitConfig::default()
         },
         false,
     )
@@ -183,10 +183,10 @@ fn benchmark_manifest_fingerprint_changes_when_partition_assignment_changes() {
     let records = vec![record("PEPTIDEK"), record("AAAAAAK"), record("CCCCCCK")];
     let mut manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.0,
             test_fraction: 0.34,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )

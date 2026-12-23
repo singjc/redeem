@@ -1,5 +1,5 @@
+use crate::{CheckpointMetadata, FoundationTargetNormalizationConfig, ModelConfig};
 use redeem_onnx::OnnxGraph;
-use crate::{FoundationCheckpointMetadata, FoundationModelConfig, FoundationTargetNormalizationConfig};
 /// Checkpoint tensors needed by the export head contract.
 ///
 /// The complete model exporter can fill this record from a checkpoint tensor table. Keeping the
@@ -79,7 +79,7 @@ pub fn v3_pair_encoder_decomposition() -> PairEncoderGraphDecomposition {
 }
 
 impl FoundationExportInitializers {
-    pub fn with_zero_heads(config: &crate::FoundationModelConfig) -> Self {
+    pub fn with_zero_heads(config: &crate::ModelConfig) -> Self {
         let rt_inputs = config.peptide.model_dim;
         let ccs_inputs = rt_inputs + 2;
         let ms2_inputs = rt_inputs * 2 + 21;
@@ -100,13 +100,13 @@ impl FoundationExportInitializers {
 /// without exposing the model's private Candle layers to runtime callers.
 #[derive(Debug, Clone)]
 pub struct FoundationExportContext<'a> {
-    pub metadata: &'a FoundationCheckpointMetadata,
+    pub metadata: &'a CheckpointMetadata,
     pub initializers: &'a FoundationExportInitializers,
 }
 
 impl<'a> FoundationExportContext<'a> {
     pub fn new(
-        metadata: &'a FoundationCheckpointMetadata,
+        metadata: &'a CheckpointMetadata,
         initializers: &'a FoundationExportInitializers,
     ) -> Self {
         Self {
@@ -131,7 +131,7 @@ impl<'a> FoundationExportContext<'a> {
 
 /// Model-owned boundary for exporting the complete forward contract.
 ///
-/// The implementation lives with `FoundationModel`, which owns the native backbone and
+/// The implementation lives with `Model`, which owns the native backbone and
 /// specialist configuration. The current implementation deliberately delegates to the checked
 /// composition gate instead of assembling disconnected graph slices or inventing parameters.
 pub trait FoundationModelExport {
@@ -140,4 +140,3 @@ pub trait FoundationModelExport {
         context: FoundationExportContext<'_>,
     ) -> redeem_onnx::Result<OnnxGraph>;
 }
-

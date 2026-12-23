@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Identity boundary that must remain disjoint across train/validation/test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FoundationSplitMode {
+pub enum SplitMode {
     /// Keep every occurrence/charge/run of the same naked peptide sequence in
     /// one partition.  This is the recommended default benchmark.
     #[default]
@@ -49,9 +49,9 @@ pub enum FoundationSplitMode {
 /// Deterministic split configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationSplitConfig {
+pub struct SplitConfig {
     /// Grouping boundary that must not cross partitions.
-    pub mode: FoundationSplitMode,
+    pub mode: SplitMode,
     /// Fraction of records targeted for validation.
     pub validation_fraction: f64,
     /// Fraction of records targeted for final test evaluation.
@@ -60,10 +60,10 @@ pub struct FoundationSplitConfig {
     pub seed: u64,
 }
 
-impl Default for FoundationSplitConfig {
+impl Default for SplitConfig {
     fn default() -> Self {
         Self {
-            mode: FoundationSplitMode::Sequence,
+            mode: SplitMode::Sequence,
             validation_fraction: 0.1,
             test_fraction: 0.1,
             seed: 2026_08_31,
@@ -71,7 +71,7 @@ impl Default for FoundationSplitConfig {
     }
 }
 
-impl FoundationSplitConfig {
+impl SplitConfig {
     /// Validate split fractions before assigning any records.
     pub fn validate(&self) -> Result<()> {
         for (name, value) in [
@@ -113,7 +113,7 @@ pub struct FoundationSplitSummary {
 /// Index-only split preserving the original record collection without cloning
 /// large MS2 target vectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundationSplitIndices {
+pub struct SplitIndices {
     /// Original indices assigned to training.
     pub train: Vec<usize>,
     /// Original indices assigned to validation.
@@ -141,8 +141,8 @@ struct SplitGroup {
 /// than others.
 pub fn split_foundation_records(
     records: &[FoundationTrainingRecord],
-    config: &FoundationSplitConfig,
-) -> Result<FoundationSplitIndices> {
+    config: &SplitConfig,
+) -> Result<SplitIndices> {
     let indices: Vec<usize> = (0..records.len()).collect();
     split_foundation_record_indices(records, &indices, config)
 }
@@ -155,11 +155,11 @@ pub fn split_foundation_records(
 pub fn split_foundation_record_indices(
     records: &[FoundationTrainingRecord],
     selected_indices: &[usize],
-    config: &FoundationSplitConfig,
-) -> Result<FoundationSplitIndices> {
+    config: &SplitConfig,
+) -> Result<SplitIndices> {
     config.validate()?;
     if selected_indices.is_empty() {
-        return Ok(FoundationSplitIndices {
+        return Ok(SplitIndices {
             train: Vec::new(),
             validation: Vec::new(),
             test: Vec::new(),
@@ -175,7 +175,7 @@ pub fn split_foundation_record_indices(
         }
     }
 
-    let grouped = if config.mode == FoundationSplitMode::ModificationFamily {
+    let grouped = if config.mode == SplitMode::ModificationFamily {
         modification_family_connected_groups(records, selected_indices)?
     } else {
         let mut grouped = BTreeMap::<String, Vec<usize>>::new();
@@ -245,7 +245,7 @@ pub fn split_foundation_record_indices(
         test_groups: group_counts[2],
     };
 
-    Ok(FoundationSplitIndices {
+    Ok(SplitIndices {
         train,
         validation,
         test,
@@ -291,20 +291,20 @@ fn best_partition(
 /// families so an individual UniMod family can never cross partitions.
 pub fn foundation_split_group_key(
     record: &FoundationTrainingRecord,
-    mode: FoundationSplitMode,
+    mode: SplitMode,
     record_index: usize,
 ) -> Result<String> {
     match mode {
-        FoundationSplitMode::Sequence => Ok(record.peptidoform.sequence.clone()),
-        FoundationSplitMode::Peptidoform => Ok(canonical_peptidoform_label(&record.peptidoform)),
-        FoundationSplitMode::Run => record
+        SplitMode::Sequence => Ok(record.peptidoform.sequence.clone()),
+        SplitMode::Peptidoform => Ok(canonical_peptidoform_label(&record.peptidoform)),
+        SplitMode::Run => record
             .run_id
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .ok_or_else(|| anyhow!("record {record_index} has no run id for run-disjoint split")),
-        FoundationSplitMode::Instrument => record
+        SplitMode::Instrument => record
             .context
             .instrument_name
             .as_deref()
@@ -316,8 +316,8 @@ pub fn foundation_split_group_key(
                     "record {record_index} has no instrument name for instrument-disjoint split"
                 )
             }),
-        FoundationSplitMode::ModificationSignature => Ok(modification_signature(record)),
-        FoundationSplitMode::ModificationFamily => modification_family(record, record_index),
+        SplitMode::ModificationSignature => Ok(modification_signature(record)),
+        SplitMode::ModificationFamily => modification_family(record, record_index),
     }
 }
 
@@ -508,10 +508,10 @@ mod tests {
         ];
         let split = split_foundation_records(
             &records,
-            &FoundationSplitConfig {
+            &SplitConfig {
                 validation_fraction: 0.2,
                 test_fraction: 0.2,
-                ..FoundationSplitConfig::default()
+                ..SplitConfig::default()
             },
         )
         .unwrap();
@@ -534,9 +534,9 @@ mod tests {
         records[0].run_id = None;
         let error = split_foundation_records(
             &records,
-            &FoundationSplitConfig {
-                mode: FoundationSplitMode::Run,
-                ..FoundationSplitConfig::default()
+            &SplitConfig {
+                mode: SplitMode::Run,
+                ..SplitConfig::default()
             },
         )
         .unwrap_err();

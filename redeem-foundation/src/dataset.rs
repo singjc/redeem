@@ -154,7 +154,7 @@ impl InstrumentVocabulary {
 
 /// One inferred semantic field in a transition/spectral-library table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationSchemaField {
+pub struct SchemaField {
     /// Zero-based source-column index.
     pub index: usize,
     /// Original source-column header.
@@ -163,7 +163,7 @@ pub struct FoundationSchemaField {
 
 /// One source column claimed by more than one inferred semantic field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationSchemaCollision {
+pub struct SchemaCollision {
     /// Zero-based source-column index.
     pub index: usize,
     /// Original source-column header.
@@ -187,49 +187,49 @@ pub struct FoundationTableSchemaReport {
     /// All source headers in input order.
     pub headers: Vec<String>,
     /// Peptide or modified-peptide column.
-    pub sequence: FoundationSchemaField,
+    pub sequence: SchemaField,
     /// Precursor charge column.
-    pub charge: Option<FoundationSchemaField>,
+    pub charge: Option<SchemaField>,
     /// Normalized RT/iRT column.
-    pub normalized_rt: Option<FoundationSchemaField>,
+    pub normalized_rt: Option<SchemaField>,
     /// Observed chromatographic RT column.
-    pub observed_rt: Option<FoundationSchemaField>,
+    pub observed_rt: Option<SchemaField>,
     /// Collision cross section column.
-    pub ccs: Option<FoundationSchemaField>,
+    pub ccs: Option<SchemaField>,
     /// Precursor m/z column.
-    pub precursor_mz: Option<FoundationSchemaField>,
+    pub precursor_mz: Option<SchemaField>,
     /// Ion-mobility column.
-    pub ion_mobility: Option<FoundationSchemaField>,
+    pub ion_mobility: Option<SchemaField>,
     /// NCE/collision-energy column.
-    pub nce: Option<FoundationSchemaField>,
+    pub nce: Option<SchemaField>,
     /// Instrument column.
-    pub instrument: Option<FoundationSchemaField>,
+    pub instrument: Option<SchemaField>,
     /// Run/file identifier column.
-    pub run_id: Option<FoundationSchemaField>,
+    pub run_id: Option<SchemaField>,
     /// LC-gradient-duration column.
-    pub gradient_seconds: Option<FoundationSchemaField>,
+    pub gradient_seconds: Option<SchemaField>,
     /// Fragment ion-series/type column.
-    pub fragment_type: Option<FoundationSchemaField>,
+    pub fragment_type: Option<SchemaField>,
     /// Fragment ordinal/series-number column.
-    pub fragment_series: Option<FoundationSchemaField>,
+    pub fragment_series: Option<SchemaField>,
     /// Product/fragment charge column.
-    pub fragment_charge: Option<FoundationSchemaField>,
+    pub fragment_charge: Option<SchemaField>,
     /// Packed fragment annotation column used by library dialects such as PHL/DPHL.
-    pub fragment_annotation: Option<FoundationSchemaField>,
+    pub fragment_annotation: Option<SchemaField>,
     /// Observed/library product-ion m/z column.
-    pub fragment_mz: Option<FoundationSchemaField>,
+    pub fragment_mz: Option<SchemaField>,
     /// Fragment intensity column.
-    pub fragment_intensity: Option<FoundationSchemaField>,
+    pub fragment_intensity: Option<SchemaField>,
     /// Fragment neutral-loss column.
-    pub fragment_loss: Option<FoundationSchemaField>,
+    pub fragment_loss: Option<SchemaField>,
     /// Source columns claimed by multiple semantic fields.  Non-empty output
     /// should be reviewed before using the table for training.
-    pub collisions: Vec<FoundationSchemaCollision>,
+    pub collisions: Vec<SchemaCollision>,
 }
 
 /// Parse/load statistics emitted while inspecting a real training table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct FoundationTableLoadStats {
+pub struct TableLoadStats {
     /// Number of physical data rows read after the header.
     pub input_rows: usize,
     /// Number of rows that produced a valid precursor observation.
@@ -348,13 +348,13 @@ pub struct FoundationTableLoadReport {
     /// Input delimiter used by the CSV reader.
     pub delimiter: u8,
     /// Parse and label-coverage statistics.
-    pub stats: FoundationTableLoadStats,
+    pub stats: TableLoadStats,
 }
 
 /// Loaded foundation records plus the instrument vocabulary inferred from the
 /// same table(s).
 #[derive(Debug, Clone)]
-pub struct FoundationDataset {
+pub struct Dataset {
     /// One grouped training record per precursor observation.
     pub records: Vec<FoundationTrainingRecord>,
     /// Instrument id mapping used by the records.
@@ -441,7 +441,7 @@ impl FoundationDatasetLoader {
         let mut group_to_index = HashMap::<String, usize>::new();
         let mut explicit_ccs_groups = BTreeSet::<String>::new();
         let mut derived_ccs_groups = BTreeSet::<String>::new();
-        let mut stats = FoundationTableLoadStats::default();
+        let mut stats = TableLoadStats::default();
 
         for row_result in csv.records() {
             stats.input_rows += 1;
@@ -559,8 +559,8 @@ impl FoundationDatasetLoader {
     }
 
     /// Consume the loader and package records with the inferred vocabulary.
-    pub fn finish(self, records: Vec<FoundationTrainingRecord>) -> FoundationDataset {
-        FoundationDataset {
+    pub fn finish(self, records: Vec<FoundationTrainingRecord>) -> Dataset {
+        Dataset {
             records,
             instruments: self.instruments,
         }
@@ -939,7 +939,7 @@ impl TableSchema {
         FoundationTableSchemaReport {
             profile: self.profile.to_string(),
             headers: headers.iter().map(ToOwned::to_owned).collect(),
-            sequence: FoundationSchemaField {
+            sequence: SchemaField {
                 index: self.sequence,
                 header: headers.get(self.sequence).unwrap_or_default().to_string(),
             },
@@ -1046,19 +1046,16 @@ fn infer_delimiter(path: &Path, config: &FoundationTableLoaderConfig) -> u8 {
     })
 }
 
-fn schema_field(headers: &StringRecord, index: Option<usize>) -> Option<FoundationSchemaField> {
+fn schema_field(headers: &StringRecord, index: Option<usize>) -> Option<SchemaField> {
     index.and_then(|index| {
-        headers.get(index).map(|header| FoundationSchemaField {
+        headers.get(index).map(|header| SchemaField {
             index,
             header: header.to_string(),
         })
     })
 }
 
-fn schema_collisions(
-    schema: &TableSchema,
-    headers: &StringRecord,
-) -> Vec<FoundationSchemaCollision> {
+fn schema_collisions(schema: &TableSchema, headers: &StringRecord) -> Vec<SchemaCollision> {
     let fields = [
         ("sequence", Some(schema.sequence)),
         ("charge", schema.charge),
@@ -1091,7 +1088,7 @@ fn schema_collisions(
     by_index
         .into_iter()
         .filter_map(|(index, semantics)| {
-            (semantics.len() > 1).then(|| FoundationSchemaCollision {
+            (semantics.len() > 1).then(|| SchemaCollision {
                 index,
                 header: headers.get(index).unwrap_or_default().to_string(),
                 semantics,
@@ -1101,7 +1098,7 @@ fn schema_collisions(
 }
 
 pub(crate) fn finalize_load_stats(
-    stats: &mut FoundationTableLoadStats,
+    stats: &mut TableLoadStats,
     records: &[FoundationTrainingRecord],
 ) {
     stats.precursor_records = records.len();
@@ -1593,7 +1590,7 @@ fn parse_packed_fragment_annotation(
 /// incremental rather than all-or-nothing: the default of 8 leaves 8..=11 inert
 /// (backward-compatible with b/y-only checkpoints), and raising the count turns
 /// on c/z one channel at a time (9 adds `c+`, 10 adds `c2+`, 11 adds `z+`, 12
-/// adds `z2+` for the full ETD/EThcD family). `FoundationConfig::validate`
+/// adds `z2+` for the full ETD/EThcD family). `Config::validate`
 /// accepts the intermediate counts 9..=11 for partial c/z supervision.
 fn fragment_channel(fragment_type: &str, charge: usize, loss: &str) -> Result<Option<usize>> {
     // ETD z-radical is annotated `z.` / `z\u{2022}`; it shares the z channel family.
@@ -1830,7 +1827,7 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
 
     #[test]
     fn loader_and_featurizer_carry_exact_corpus_ptms_end_to_end() {
-        use crate::{FoundationConfig, PeptideGraphFeaturizer};
+        use crate::{Config, PeptideGraphFeaturizer};
 
         let supported = [
             "AAVVK[UNIMOD:121]FHPIQGHR",
@@ -1886,7 +1883,7 @@ PEPTIDEK\t2\t31.5\t229.1\t100\tc\t2\t1\t\n";
             );
         }
 
-        let featurizer = PeptideGraphFeaturizer::new(FoundationConfig::default()).unwrap();
+        let featurizer = PeptideGraphFeaturizer::new(Config::default()).unwrap();
         for record in &report.records {
             let batch = featurizer
                 .featurize_data(std::slice::from_ref(&record.peptidoform))

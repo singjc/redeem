@@ -6,7 +6,7 @@
 //! mandatory. Missing metadata is a first-class state and never causes a load
 //! or inference failure.
 
-use super::dataset::FoundationDataset;
+use super::dataset::Dataset;
 use serde::{Deserialize, Serialize};
 
 /// Optional metadata that applies to a whole imported source/table.
@@ -35,7 +35,7 @@ pub enum FoundationMetadataMergePolicy {
 
 /// Counts describing an optional metadata application operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationMetadataApplicationStats {
+pub struct MetadataApplicationStats {
     /// Number of records visited.
     pub records: usize,
     /// NCE fields assigned by the source metadata.
@@ -53,13 +53,13 @@ pub struct FoundationMetadataApplicationStats {
 /// An empty/default metadata value is a valid no-op. This makes source
 /// manifests additive rather than a prerequisite for training or inference.
 pub fn apply_source_metadata(
-    dataset: &mut FoundationDataset,
+    dataset: &mut Dataset,
     metadata: &FoundationSourceMetadata,
     policy: FoundationMetadataMergePolicy,
-) -> FoundationMetadataApplicationStats {
-    let mut stats = FoundationMetadataApplicationStats {
+) -> MetadataApplicationStats {
+    let mut stats = MetadataApplicationStats {
         records: dataset.records.len(),
-        ..FoundationMetadataApplicationStats::default()
+        ..MetadataApplicationStats::default()
     };
 
     for record in &mut dataset.records {

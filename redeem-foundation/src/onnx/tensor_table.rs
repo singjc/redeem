@@ -4,20 +4,23 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use redeem_onnx::graph::*;
+use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
 use candle_core::{DType, Device, Tensor};
+use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
+use crate::config::Ms2OutputActivation;
 use crate::FoundationExportManifest;
 
 use super::*;
-use super::{chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, transformer::*};
+use super::{
+    chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*,
+    transformer::*,
+};
 
 pub(crate) const FOUNDATION_PAIR_FF_DIM: usize = 512;
 /// Number of pair interaction blocks the ONNX interaction chain composes.
@@ -68,7 +71,7 @@ pub(crate) struct FoundationEncoderExportOutputs {
     pub(crate) token_mask: Value,
 }
 
-/// Map a native `FoundationModel` VarMap/checkpoint name to the exporter namespace.
+/// Map a native `Model` VarMap/checkpoint name to the exporter namespace.
 ///
 /// Returns `None` for tensors outside the `peptide` scope (e.g. inverse or alignment heads).
 pub(crate) fn native_checkpoint_export_name(name: &str) -> Option<String> {
@@ -113,7 +116,9 @@ impl FoundationTensorTable {
     }
 
     pub fn from_tensors(tensors: HashMap<String, Tensor>) -> Self {
-        Self { inner: redeem_onnx::TensorTable::from_tensors(tensors) }
+        Self {
+            inner: redeem_onnx::TensorTable::from_tensors(tensors),
+        }
     }
 
     /// Fold factorized structured instrument-context tables into the plain embedding tables the
@@ -161,7 +166,12 @@ impl FoundationTensorTable {
             boundary.checkpoint_prefix
         };
         let required = format!("{prefix}.graph");
-        if !self.inner.cloned_tensors().keys().any(|name| name.starts_with(&required)) {
+        if !self
+            .inner
+            .cloned_tensors()
+            .keys()
+            .any(|name| name.starts_with(&required))
+        {
             return Err(candle_core::Error::Msg(format!(
                 "missing Foundation encoder checkpoint namespace `{required}`"
             )));
@@ -273,4 +283,3 @@ impl FoundationTensorTable {
         Ok(())
     }
 }
-

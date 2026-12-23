@@ -8,8 +8,8 @@
 use super::data::FoundationTrainingRecord;
 use super::dataset::canonical_peptidoform_label;
 use super::split::{
-    foundation_split_group_key, split_foundation_record_indices, FoundationSplitConfig,
-    FoundationSplitIndices, FoundationSplitMode, FoundationSplitSummary,
+    foundation_split_group_key, split_foundation_record_indices, FoundationSplitSummary,
+    SplitConfig, SplitIndices, SplitMode,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ pub struct FoundationBenchmarkManifest {
     /// distinct canonical PTM family.
     pub excluded_mixed_family_records: usize,
     /// Split parameters used to create the assignment.
-    pub split_config: FoundationSplitConfig,
+    pub split_config: SplitConfig,
     /// Realized partition/group counts.
     pub summary: FoundationSplitSummary,
     /// Materialized assignments.
@@ -269,7 +269,7 @@ impl FoundationBenchmarkManifest {
         let fingerprint = required_meta(&metadata, "dataset_fingerprint")?
             .strip_prefix("fnv1a64:")
             .ok_or_else(|| anyhow!("unsupported dataset fingerprint encoding"))?;
-        let split_config = FoundationSplitConfig {
+        let split_config = SplitConfig {
             mode: parse_split_mode(required_meta(&metadata, "split_mode")?)?,
             validation_fraction: required_meta(&metadata, "validation_fraction")?.parse()?,
             test_fraction: required_meta(&metadata, "test_fraction")?.parse()?,
@@ -325,7 +325,7 @@ impl FoundationBenchmarkManifest {
     pub fn validate_against_records(
         &self,
         records: &[FoundationTrainingRecord],
-    ) -> Result<FoundationSplitIndices> {
+    ) -> Result<SplitIndices> {
         if self.format_version != FOUNDATION_BENCHMARK_MANIFEST_VERSION {
             return Err(anyhow!(
                 "unsupported foundation benchmark manifest version {}",
@@ -389,7 +389,7 @@ impl FoundationBenchmarkManifest {
         train.sort_unstable();
         validation.sort_unstable();
         test.sort_unstable();
-        Ok(FoundationSplitIndices {
+        Ok(SplitIndices {
             train,
             validation,
             test,
@@ -418,16 +418,15 @@ fn round_trip_f64(value: f64) -> String {
 /// Build a reusable benchmark manifest from loaded records.
 pub fn build_foundation_benchmark_manifest(
     records: &[FoundationTrainingRecord],
-    split_config: FoundationSplitConfig,
+    split_config: SplitConfig,
     modified_only: bool,
 ) -> Result<FoundationBenchmarkManifest> {
-    if split_config.mode == FoundationSplitMode::ModificationFamily && !modified_only {
+    if split_config.mode == SplitMode::ModificationFamily && !modified_only {
         return Err(anyhow!(
             "modification-family benchmarks must set modified_only=true so the unmodified corpus does not become one dominant identity group"
         ));
     }
-    let single_modification_family_only =
-        split_config.mode == FoundationSplitMode::ModificationFamily;
+    let single_modification_family_only = split_config.mode == SplitMode::ModificationFamily;
     let mut excluded_mixed_family_records = 0usize;
     let mut selected = Vec::<usize>::new();
     for (index, record) in records.iter().enumerate() {
@@ -611,7 +610,7 @@ fn canonical_modification_families(
 
 fn validate_manifest_leakage(manifest: &FoundationBenchmarkManifest) -> Result<()> {
     match manifest.split_config.mode {
-        FoundationSplitMode::ModificationFamily => {
+        SplitMode::ModificationFamily => {
             let mut family_partition = BTreeMap::<String, FoundationPartition>::new();
             for entry in &manifest.entries {
                 for family in entry
@@ -655,25 +654,25 @@ fn validate_manifest_leakage(manifest: &FoundationBenchmarkManifest) -> Result<(
     Ok(())
 }
 
-fn split_mode_name(mode: FoundationSplitMode) -> &'static str {
+fn split_mode_name(mode: SplitMode) -> &'static str {
     match mode {
-        FoundationSplitMode::Sequence => "sequence",
-        FoundationSplitMode::Peptidoform => "peptidoform",
-        FoundationSplitMode::Run => "run",
-        FoundationSplitMode::Instrument => "instrument",
-        FoundationSplitMode::ModificationSignature => "modification-signature",
-        FoundationSplitMode::ModificationFamily => "modification-family",
+        SplitMode::Sequence => "sequence",
+        SplitMode::Peptidoform => "peptidoform",
+        SplitMode::Run => "run",
+        SplitMode::Instrument => "instrument",
+        SplitMode::ModificationSignature => "modification-signature",
+        SplitMode::ModificationFamily => "modification-family",
     }
 }
 
-fn parse_split_mode(value: &str) -> Result<FoundationSplitMode> {
+fn parse_split_mode(value: &str) -> Result<SplitMode> {
     match value {
-        "sequence" => Ok(FoundationSplitMode::Sequence),
-        "peptidoform" => Ok(FoundationSplitMode::Peptidoform),
-        "run" => Ok(FoundationSplitMode::Run),
-        "instrument" => Ok(FoundationSplitMode::Instrument),
-        "modification-signature" => Ok(FoundationSplitMode::ModificationSignature),
-        "modification-family" => Ok(FoundationSplitMode::ModificationFamily),
+        "sequence" => Ok(SplitMode::Sequence),
+        "peptidoform" => Ok(SplitMode::Peptidoform),
+        "run" => Ok(SplitMode::Run),
+        "instrument" => Ok(SplitMode::Instrument),
+        "modification-signature" => Ok(SplitMode::ModificationSignature),
+        "modification-family" => Ok(SplitMode::ModificationFamily),
         other => Err(anyhow!("unknown foundation split mode '{other}'")),
     }
 }

@@ -1,16 +1,21 @@
 #[cfg(test)]
 mod tests {
-    use crate::onnx::*;
-    use crate::{FoundationCheckpointMetadata, FoundationExportManifest, FoundationModelConfig, FoundationTargetNormalizationConfig};
-    use candle_core::{DType, Device, Tensor};
-    use redeem_onnx::{Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value};
-    use redeem_onnx::graph::*;
     use crate::onnx::context::v3_pair_encoder_decomposition;
+    use crate::onnx::*;
+    use crate::{
+        CheckpointMetadata, FoundationExportManifest, FoundationTargetNormalizationConfig,
+        ModelConfig,
+    };
+    use candle_core::{DType, Device, Tensor};
+    use redeem_onnx::graph::*;
+    use redeem_onnx::{
+        Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
+    };
     use std::collections::HashMap;
 
-    fn metadata() -> FoundationCheckpointMetadata {
-        FoundationCheckpointMetadata::new(
-            FoundationModelConfig::default(),
+    fn metadata() -> CheckpointMetadata {
+        CheckpointMetadata::new(
+            ModelConfig::default(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".to_string()],
         )

@@ -2,9 +2,9 @@ use crate::properties::inference::input::PropertyInferenceConfig;
 use crate::properties::train::input::PropertyTrainConfig;
 use anyhow::{Context, Result};
 use redeem_foundation::{
-    FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationModel, FoundationPartition,
-    FoundationSpectrum, FoundationSplitConfig, FoundationSplitMode, FoundationTrainingConfig,
-    load_foundation_corpus, load_foundation_records_from_run_partition, train_foundation_model,
+    FoundationBenchmarkManifest, FoundationCorpusConfig, FoundationPartition, FoundationSpectrum,
+    FoundationTrainingConfig, Model, SplitConfig, SplitMode, load_foundation_corpus,
+    load_foundation_records_from_run_partition, train_foundation_model,
 };
 use redeem_nn::device::get_device;
 use serde::Deserialize;
@@ -87,7 +87,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
         anyhow::bail!("foundation inference max records must be positive");
     }
 
-    let model = FoundationModel::load(&config.model_path, device)?;
+    let model = Model::load(&config.model_path, device)?;
     let mut records =
         load_foundation_records_from_run_partition(&config.inference_data, partition)?;
     if config.foundation_spectra_only {
@@ -183,7 +183,7 @@ struct PrepareSource {
 pub struct PrepareOptions<'a> {
     pub run_yaml: &'a str,
     pub output: &'a str,
-    pub split_mode: FoundationSplitMode,
+    pub split_mode: SplitMode,
     pub validation_fraction: f64,
     pub test_fraction: f64,
     pub seed: u64,
@@ -205,7 +205,7 @@ pub fn run_prepare(options: &PrepareOptions<'_>) -> Result<()> {
     if options.output.trim().is_empty() {
         anyhow::bail!("foundation prepare requires an --output manifest path");
     }
-    let split_config = FoundationSplitConfig {
+    let split_config = SplitConfig {
         mode: options.split_mode,
         validation_fraction: options.validation_fraction,
         test_fraction: options.test_fraction,

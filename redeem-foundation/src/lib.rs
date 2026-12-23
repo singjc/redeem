@@ -1,6 +1,6 @@
 //! Production foundation-model surface.
 //!
-//! [`FoundationModel`] is the stable train-from-scratch and inference path for the
+//! [`Model`] is the stable train-from-scratch and inference path for the
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
@@ -54,10 +54,9 @@ pub use ccs_physics::{
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
     fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
     foundation_ccs_physics_features_from_values, predict_foundation_ccs_physics_native,
-    FoundationCcsPhysicsFeatureSummary, FoundationCcsPhysicsFitConfig,
-    FoundationCcsPhysicsFitResult, FoundationCcsPhysicsMetrics,
-    FoundationCcsPhysicsSourceWeightSummary, FOUNDATION_CCS_PHYSICS_FEATURE_COUNT,
-    FOUNDATION_CCS_PHYSICS_FEATURE_NAMES,
+    CcsPhysicsFitConfig, CcsPhysicsFitResult, FoundationCcsPhysicsFeatureSummary,
+    FoundationCcsPhysicsMetrics, FoundationCcsPhysicsSourceWeightSummary,
+    FOUNDATION_CCS_PHYSICS_FEATURE_COUNT, FOUNDATION_CCS_PHYSICS_FEATURE_NAMES,
 };
 
 pub use chemistry::{
@@ -67,8 +66,8 @@ pub use chemistry::{
 };
 
 pub use config::{
-    FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA, FOUNDATION_V3_FIXTURE_SHAPE,
+    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation,
+    FOUNDATION_MS2_SOFTPLUS_BETA, FOUNDATION_V3_FIXTURE_SHAPE,
 };
 
 pub use collate::{
@@ -88,24 +87,24 @@ pub use data::{
 };
 
 pub use dataset::{
-    parse_modified_peptide, FoundationCcsDerivationMode, FoundationDataset,
-    FoundationDatasetLoader, FoundationSchemaCollision, FoundationSchemaField,
-    FoundationTableLoadReport, FoundationTableLoadStats, FoundationTableLoaderConfig,
-    FoundationTableSchemaReport, FragmentIntensityNormalization, InstrumentVocabulary,
+    parse_modified_peptide, Dataset, FoundationCcsDerivationMode, FoundationDatasetLoader,
+    FoundationTableLoadReport, FoundationTableLoaderConfig, FoundationTableSchemaReport,
+    FragmentIntensityNormalization, InstrumentVocabulary, SchemaCollision, SchemaField,
+    TableLoadStats,
 };
 
 pub use diffusion::{
     foundation_diffusion_is_open_modification_token, foundation_diffusion_residue_ptm_valid,
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
-    FoundationSpectrumEncoding, SpectrumConditionedDiffusionBlock,
-    FOUNDATION_DIFFUSION_CARBAMIDOMETHYL, FOUNDATION_DIFFUSION_DEAMIDATED,
-    FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_FIRST_RESIDUE, FOUNDATION_DIFFUSION_MASK,
-    FOUNDATION_DIFFUSION_NTERM_ACETYL, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
-    FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-    FOUNDATION_DIFFUSION_OXIDATION, FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_PHOSPHO,
-    FOUNDATION_DIFFUSION_RESIDUE_ACETYL, FOUNDATION_DIFFUSION_VOCAB_SIZE,
-    FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
+    FoundationDiffusionVocabulary, FoundationSpectrumEncoder, FoundationSpectrumEncoding,
+    SpectrumConditionedDiffusionBlock, FOUNDATION_DIFFUSION_CARBAMIDOMETHYL,
+    FOUNDATION_DIFFUSION_DEAMIDATED, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_FIRST_RESIDUE,
+    FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_NTERM_ACETYL,
+    FOUNDATION_DIFFUSION_OPEN_CTERM_MOD, FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
+    FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD, FOUNDATION_DIFFUSION_OXIDATION,
+    FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_PHOSPHO, FOUNDATION_DIFFUSION_RESIDUE_ACETYL,
+    FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+    FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
 
 pub use experiment::{
@@ -119,6 +118,11 @@ pub use export::{
     FoundationExportTargetNormalization, FoundationExportTargetStandardization,
     FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY,
     FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE, FOUNDATION_EXPORT_SCHEMA_VERSION,
+};
+pub use featurize::{
+    exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
+    FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
+    PrecursorContext,
 };
 #[cfg(feature = "onnx-export")]
 pub use onnx::{
@@ -136,11 +140,6 @@ pub use onnx::{
     build_foundation_specialist_context_graph, export_foundation_atom_input_graph,
     export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
     FoundationModelExport, FoundationTensorTable,
-};
-pub use featurize::{
-    exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
-    FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
-    PrecursorContext,
 };
 
 pub use fragment_likelihood::{
@@ -192,20 +191,19 @@ pub use identifier_core::{
 
 pub use loss::{
     contrastive_info_nce_loss, foundation_ms2_loss, multi_task_loss,
-    multi_task_loss_with_distillation, multi_task_loss_with_ms2_config,
-    FoundationDistillationConfig, FoundationDistillationLosses, FoundationLossWeights,
-    FoundationLosses, FoundationMs2LossConfig, FoundationMs2Losses, FoundationTargets,
-    FoundationTeacherOutputs,
+    multi_task_loss_with_distillation, multi_task_loss_with_ms2_config, DistillationConfig,
+    DistillationLosses, FoundationTargets, FoundationTeacherOutputs, LossWeights, Losses,
+    Ms2LossConfig, Ms2Losses,
 };
 
 pub use metadata::{
-    apply_source_metadata, FoundationMetadataApplicationStats, FoundationMetadataMergePolicy,
-    FoundationSourceMetadata,
+    apply_source_metadata, FoundationMetadataMergePolicy, FoundationSourceMetadata,
+    MetadataApplicationStats,
 };
 
 pub use model::{
-    FoundationMultiTaskOutput, FoundationOutput, PeptideFoundationEncoder,
-    PeptideFoundationMultiTaskModel, PrecursorContextBatch,
+    MultiTaskOutput, Output, PeptideFoundationEncoder, PeptideFoundationMultiTaskModel,
+    PrecursorContextBatch,
 };
 
 pub use msp::{load_foundation_msp_reader, FoundationMspLoadReport};
@@ -217,15 +215,14 @@ pub use normalization::{
 
 pub use runtime::{
     blind_prediction_record, read_foundation_checkpoint_metadata, theoretical_precursor_mz,
-    FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
-    FoundationPeptideBackbone, FoundationRecordEmbeddings, FoundationRecordPrediction,
-    FoundationSpecialistConfig,
+    CheckpointMetadata, FoundationRecordEmbeddings, FoundationRecordPrediction, Model, ModelConfig,
+    PeptideBackbone, SpecialistConfig,
 };
 
 pub use training::{
     load_foundation_records_from_run, load_foundation_records_from_run_partition,
-    train_foundation_model, FoundationEpochLosses, FoundationEvaluationMetrics,
-    FoundationTrainingConfig, FoundationTrainingStrategy, FoundationTrainingSummary,
+    train_foundation_model, EpochLosses, FoundationEvaluationMetrics, FoundationTrainingConfig,
+    FoundationTrainingStrategy, FoundationTrainingSummary,
 };
 
 pub use rt_harmonization::{
@@ -243,7 +240,7 @@ pub use spectrum::{
 
 pub use split::{
     foundation_split_group_key, split_foundation_record_indices, split_foundation_records,
-    FoundationSplitConfig, FoundationSplitIndices, FoundationSplitMode, FoundationSplitSummary,
+    FoundationSplitSummary, SplitConfig, SplitIndices, SplitMode,
 };
 
 // Stable production names; historical schema and provenance values remain unchanged.

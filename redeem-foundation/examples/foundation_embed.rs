@@ -26,8 +26,8 @@ use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_foundation::acquisition_context::pride_accession;
 use redeem_foundation::{
-    blind_prediction_record, load_foundation_corpus, FoundationCorpusConfig, FoundationModel,
-    FoundationTrainingRecord,
+    blind_prediction_record, load_foundation_corpus, FoundationCorpusConfig,
+    FoundationTrainingRecord, Model,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,7 +107,7 @@ struct Embedded {
     kinds: Vec<(&'static str, Vec<Vec<f32>>)>,
 }
 
-fn embed(model: &FoundationModel, records: &[FoundationTrainingRecord]) -> Result<Embedded> {
+fn embed(model: &Model, records: &[FoundationTrainingRecord]) -> Result<Embedded> {
     let mut peptide = Vec::with_capacity(records.len());
     let mut tasks: [Vec<Vec<f32>>; 3] = Default::default();
     for chunk in records.chunks(BATCH) {
@@ -130,7 +130,7 @@ fn embed(model: &FoundationModel, records: &[FoundationTrainingRecord]) -> Resul
 }
 
 fn predict(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
 ) -> Result<Vec<redeem_core::PredictionOutput>> {
     let mut out = Vec::with_capacity(records.len());
@@ -235,7 +235,7 @@ fn main() -> Result<()> {
     for spec in &args[4..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let start = std::time::Instant::now();
-        let model = FoundationModel::load(ckpt, device.clone())?;
+        let model = Model::load(ckpt, device.clone())?;
         let names = model.instrument_names().to_vec();
         let structured = model.config().peptide.instrument_context.is_some();
         let cohort = match (structured, &context_cohort) {

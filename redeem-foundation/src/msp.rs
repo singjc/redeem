@@ -13,8 +13,7 @@ use super::data::{
     FoundationTrainingRecord, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
 };
 use super::dataset::{
-    finalize_load_stats, FoundationDatasetLoader, FoundationTableLoadStats,
-    FoundationTableLoaderConfig,
+    finalize_load_stats, FoundationDatasetLoader, FoundationTableLoaderConfig, TableLoadStats,
 };
 use super::featurize::{Modification, ModificationSite, Peptidoform};
 use anyhow::{anyhow, Context, Result};
@@ -28,7 +27,7 @@ pub struct FoundationMspLoadReport {
     /// One training record per successfully parsed MSP entry.
     pub records: Vec<FoundationTrainingRecord>,
     /// Coverage/error statistics using the common corpus audit structure.
-    pub stats: FoundationTableLoadStats,
+    pub stats: TableLoadStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,7 +59,7 @@ pub fn load_foundation_msp_reader<R: BufRead>(
     config: &FoundationTableLoaderConfig,
 ) -> Result<FoundationMspLoadReport> {
     let mut records = Vec::<FoundationTrainingRecord>::new();
-    let mut stats = FoundationTableLoadStats::default();
+    let mut stats = TableLoadStats::default();
     let mut entry = MspEntry::default();
     let mut remaining_peak_lines = 0usize;
 
@@ -183,7 +182,7 @@ fn finish_entry(
     loader: &mut FoundationDatasetLoader,
     config: &FoundationTableLoaderConfig,
     records: &mut Vec<FoundationTrainingRecord>,
-    stats: &mut FoundationTableLoadStats,
+    stats: &mut TableLoadStats,
 ) -> Result<()> {
     if entry.is_empty() {
         return Ok(());

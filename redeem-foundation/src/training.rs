@@ -1,4 +1,4 @@
-//! Minimal end-to-end training loop for [`FoundationModel`](super::runtime::FoundationModel).
+//! Minimal end-to-end training loop for [`Model`](super::runtime::Model).
 //!
 //! This is intentionally one training regime rather than another experiment ladder:
 //! random initialization (or optional same-architecture warm start), one optimizer,
@@ -17,12 +17,11 @@ use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCor
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
 use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
 use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
-use super::epoch_sampling::{FoundationEpochSampler, FoundationEpochSamplingConfig};
+use super::epoch_sampling::{EpochSamplingConfig, FoundationEpochSampler};
 use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
-    FoundationDistillationConfig, FoundationLossWeights, FoundationMs2LossConfig,
-    FoundationTargets, FoundationTeacherOutputs,
+    DistillationConfig, FoundationTargets, FoundationTeacherOutputs, LossWeights, Ms2LossConfig,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
@@ -32,10 +31,7 @@ use super::normalization::{
     FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
     FoundationTargetNormalizationConfig,
 };
-use super::runtime::{
-    FoundationCheckpointMetadata, FoundationInverseDecodeConfig, FoundationModel,
-    FoundationModelConfig,
-};
+use super::runtime::{CheckpointMetadata, FoundationInverseDecodeConfig, Model, ModelConfig};
 use super::spectrum::FoundationSpectrum;
 use super::telemetry::{
     FoundationTelemetryConfig, FoundationTelemetryWriter, TelemetryEpochContext,
@@ -78,7 +74,7 @@ fn legacy_max_gradient_norm() -> Option<f64> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FoundationTrainingConfig {
-    pub model: FoundationModelConfig,
+    pub model: ModelConfig,
     pub batch_size: usize,
     pub learning_rate: f64,
     /// Update schedule. Historical configs deserialize as `joint`.
@@ -144,7 +140,7 @@ pub struct FoundationTrainingConfig {
     /// Opt-in task- and dataset-balanced TRAIN epoch order (see `epoch_sampling`).
     /// `None` = uniform shuffle of every TRAIN record (all historical runs).
     #[serde(default)]
-    pub epoch_sampling: Option<FoundationEpochSamplingConfig>,
+    pub epoch_sampling: Option<EpochSamplingConfig>,
     /// PRIDE accessions (`PXD…`) whose records are removed from TRAIN, so their Validation
     /// records measure unseen datasets (and, under the sequence split, unseen peptides). The
     /// accession is read from each source's id/path. Empty = no holdout (all historical runs).
@@ -193,8 +189,8 @@ pub struct FoundationTrainingConfig {
     /// Maximum number of spectrum-bearing Validation records decoded greedily per epoch.
     /// Set to zero to disable free-generation metrics while retaining teacher-forced inverse metrics.
     pub generation_evaluation_records: usize,
-    pub forward_loss_weights: FoundationLossWeights,
-    pub ms2_loss: FoundationMs2LossConfig,
+    pub forward_loss_weights: LossWeights,
+    pub ms2_loss: Ms2LossConfig,
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
@@ -205,10 +201,10 @@ pub struct FoundationTrainingConfig {
     pub teacher_initialization_checkpoint: Option<PathBuf>,
     /// Architecture of the frozen teacher. When omitted, the student architecture is used.
     #[serde(default)]
-    pub teacher_model: Option<FoundationModelConfig>,
+    pub teacher_model: Option<ModelConfig>,
     /// Weights for optional frozen-teacher distillation terms.
     #[serde(default)]
-    pub distillation: FoundationDistillationConfig,
+    pub distillation: DistillationConfig,
     pub peptide_contrastive_weight: f64,
     pub inverse_weight: f64,
     pub inverse_ptm_mass_weight: f64,
@@ -232,7 +228,7 @@ pub struct FoundationTrainingConfig {
 impl Default for FoundationTrainingConfig {
     fn default() -> Self {
         Self {
-            model: FoundationModelConfig::default(),
+            model: ModelConfig::default(),
             batch_size: 32,
             learning_rate: 2.0e-5,
             strategy: FoundationTrainingStrategy::ResearchCurriculum,
@@ -265,7 +261,7 @@ impl Default for FoundationTrainingConfig {
             max_validation_batches: None,
             inverse_evaluation_records: 256,
             generation_evaluation_records: 16,
-            forward_loss_weights: FoundationLossWeights {
+            forward_loss_weights: LossWeights {
                 rt: 1.0,
                 ccs: 1.0,
                 ms2: 1.0,
@@ -273,7 +269,7 @@ impl Default for FoundationTrainingConfig {
                 chemistry: 0.10,
                 contrastive: 0.0,
             },
-            ms2_loss: FoundationMs2LossConfig {
+            ms2_loss: Ms2LossConfig {
                 pointwise_weight: 1.0,
                 cosine_weight: 0.25,
                 pearson_weight: 0.25,
@@ -282,7 +278,7 @@ impl Default for FoundationTrainingConfig {
             teacher_checkpoint: None,
             teacher_initialization_checkpoint: None,
             teacher_model: None,
-            distillation: FoundationDistillationConfig::default(),
+            distillation: DistillationConfig::default(),
             peptide_contrastive_weight: 0.10,
             inverse_weight: 1.0,
             inverse_ptm_mass_weight: 0.10,
@@ -366,7 +362,7 @@ impl FoundationTrainingConfig {
                 || self.conformation_proxy_weight > 0.0)
             && (!self.model.auxiliary_supervision_heads
                 || self.model.peptide_backbone
-                    != super::runtime::FoundationPeptideBackbone::ResiduePairTaskTokens)
+                    != super::runtime::PeptideBackbone::ResiduePairTaskTokens)
         {
             anyhow::bail!(
                 "research auxiliary losses require a residue-pair backbone with auxiliary supervision heads"
@@ -503,7 +499,7 @@ fn load_foundation_run(
 
 /// One epoch's aggregate optimization/evaluation losses.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FoundationEpochLosses {
+pub struct EpochLosses {
     pub total: f64,
     pub forward: f64,
     pub inverse: f64,
@@ -513,7 +509,7 @@ pub struct FoundationEpochLosses {
     pub batches: usize,
 }
 
-impl FoundationEpochLosses {
+impl EpochLosses {
     fn add(&mut self, value: BatchLossScalars) {
         self.total += f64::from(value.total);
         self.forward += f64::from(value.forward);
@@ -793,7 +789,7 @@ pub fn train_foundation_model(
         }
         device.set_seed(init_seed)?;
     }
-    let mut model = FoundationModel::new(
+    let mut model = Model::new(
         model_config.clone(),
         normalization,
         corpus.instrument_names.clone(),
@@ -825,7 +821,7 @@ pub fn train_foundation_model(
             &source.corpus,
             &corpus,
         );
-        let mut teacher = FoundationModel::new(
+        let mut teacher = Model::new(
             teacher_model_config,
             normalization,
             corpus.instrument_names.clone(),
@@ -857,7 +853,7 @@ pub fn train_foundation_model(
                 "foundation resume_from_epoch requires the epoch checkpoint as checkpoint_file",
             )?;
             let path = checkpoint.join("metadata.yaml");
-            let metadata: super::runtime::FoundationCheckpointMetadata = serde_yaml::from_str(
+            let metadata: super::runtime::CheckpointMetadata = serde_yaml::from_str(
                 &fs::read_to_string(&path)
                     .with_context(|| format!("read resume metadata {}", path.display()))?,
             )?;
@@ -1347,18 +1343,15 @@ fn early_stopping_step(
 }
 
 fn checkpoint_metadata(
-    model_config: FoundationModelConfig,
+    model_config: ModelConfig,
     normalization: FoundationTargetNormalizationConfig,
     corpus: &super::corpus::FoundationCorpus,
     benchmark: &FoundationBenchmarkManifest,
     completed_epochs: usize,
     validation_loss: f64,
-) -> FoundationCheckpointMetadata {
-    let mut metadata = FoundationCheckpointMetadata::new(
-        model_config,
-        normalization,
-        corpus.instrument_names.clone(),
-    );
+) -> CheckpointMetadata {
+    let mut metadata =
+        CheckpointMetadata::new(model_config, normalization, corpus.instrument_names.clone());
     metadata.completed_epochs = completed_epochs;
     metadata.best_validation_loss = Some(validation_loss);
     metadata.corpus_fingerprint = Some(format!("fnv1a64:{:016x}", corpus.corpus_fingerprint));
@@ -1377,7 +1370,7 @@ fn forward_balanced_score(metrics: FoundationEvaluationMetrics) -> Option<f64> {
 }
 
 fn run_epoch_joint(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     collator: &FoundationCollator,
@@ -1388,9 +1381,9 @@ fn run_epoch_joint(
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
-    teacher: Option<&FoundationModel>,
-) -> Result<FoundationEpochLosses> {
-    let mut aggregate = FoundationEpochLosses::default();
+    teacher: Option<&Model>,
+) -> Result<EpochLosses> {
+    let mut aggregate = EpochLosses::default();
     for (batch_index, chunk) in indices
         .chunks(config.batch_size)
         .take(max_batches.unwrap_or(usize::MAX))
@@ -1443,7 +1436,7 @@ enum FoundationCurriculumStage {
 /// Size the model's instrument vocabulary from the corpus. A structured acquisition-context corpus
 /// fixes the vocabulary (one id per instrument context) and supplies its factorization.
 fn apply_corpus_instrument_vocabulary(
-    peptide: &mut super::config::FoundationConfig,
+    peptide: &mut super::config::Config,
     corpus_config: &FoundationCorpusConfig,
     corpus: &super::corpus::FoundationCorpus,
 ) {
@@ -1555,7 +1548,7 @@ fn write_research_exposure(
 }
 
 fn run_epoch_research_curriculum(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     collator: &FoundationCollator,
@@ -1569,9 +1562,9 @@ fn run_epoch_research_curriculum(
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
-    teacher: Option<&FoundationModel>,
-) -> Result<FoundationEpochLosses> {
-    let mut aggregate = FoundationEpochLosses::default();
+    teacher: Option<&Model>,
+) -> Result<EpochLosses> {
+    let mut aggregate = EpochLosses::default();
     let mut stage_loss_sums = [0.0f64; 5];
     // Log-only gradient diagnostics per stage: sum of pre-clip norms, max norm, clipped count.
     let mut stage_grad = [(0.0f64, 0.0f64, 0usize); 5];
@@ -1768,7 +1761,7 @@ fn probe_term_gradients(
 }
 
 fn mobility_consensus_batch_loss(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
     examples: &[MobilityConsensusExample],
     ccs_weight: f64,
@@ -1908,7 +1901,7 @@ fn staged_training_config(
     stage: FoundationCurriculumStage,
 ) -> FoundationTrainingConfig {
     let mut config = base.clone();
-    config.forward_loss_weights = FoundationLossWeights {
+    config.forward_loss_weights = LossWeights {
         rt: 0.0,
         ccs: 0.0,
         ms2: 0.0,
@@ -1974,14 +1967,14 @@ fn scheduled_learning_rate(
 }
 
 fn batch_loss(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
     collator: &FoundationCollator,
     config: &FoundationTrainingConfig,
     seed: u64,
     train: bool,
     device: &Device,
-    teacher: Option<&FoundationModel>,
+    teacher: Option<&Model>,
 ) -> Result<BatchLoss> {
     let views = collator.collate_views(records, device, seed)?;
     let use_auxiliary = train
@@ -2535,7 +2528,7 @@ fn blind_record(record: FoundationTrainingRecord) -> FoundationTrainingRecord {
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_partition(
-    model: &FoundationModel,
+    model: &Model,
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     ccs_only: &std::collections::HashSet<usize>,
@@ -2992,8 +2985,8 @@ fn tsv_metric(value: Option<f64>) -> String {
 fn append_history(
     path: &Path,
     epoch: usize,
-    train: FoundationEpochLosses,
-    validation: FoundationEpochLosses,
+    train: EpochLosses,
+    validation: EpochLosses,
 ) -> Result<()> {
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
@@ -3166,8 +3159,8 @@ mod tests {
     fn training_config_distillation_fields_round_trip() {
         let mut config = FoundationTrainingConfig::default();
         config.teacher_checkpoint = Some(PathBuf::from("teacher/checkpoint"));
-        config.teacher_model = Some(FoundationModelConfig::default());
-        config.distillation = FoundationDistillationConfig {
+        config.teacher_model = Some(ModelConfig::default());
+        config.distillation = DistillationConfig {
             rt_weight: 0.2,
             ccs_weight: 0.3,
             ms2_weight: 0.4,
@@ -3229,13 +3222,13 @@ mod tests {
 
     #[test]
     fn property_stage_terms_sum_to_total_value_and_gradient() {
-        use super::super::config::FoundationConfig;
+        use super::super::config::Config;
         use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
         use super::super::featurize::Peptidoform;
         use super::super::normalization::FoundationRegressionNormalization;
 
-        let mut model_config = FoundationModelConfig::default();
-        model_config.peptide = FoundationConfig {
+        let mut model_config = ModelConfig::default();
+        model_config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers: 1,
@@ -3264,8 +3257,7 @@ mod tests {
             rt: standardize(30.0, 10.0),
             ccs: standardize(450.0, 90.0),
         };
-        let model =
-            FoundationModel::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap();
+        let model = Model::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap();
         let record = |sequence: &str, rt: f32| FoundationTrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels {
@@ -3568,20 +3560,20 @@ mod tests {
         assert_eq!(epoch_records_consumed(1_000, &training), 80);
     }
 
-    fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> FoundationModel {
+    fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> Model {
         tiny_distillation_model_with(transformer_layers, graph_layers, |_| {})
     }
 
     fn tiny_distillation_model_with(
         transformer_layers: usize,
         graph_layers: usize,
-        customize: impl FnOnce(&mut FoundationModelConfig),
-    ) -> FoundationModel {
-        use super::super::config::FoundationConfig;
+        customize: impl FnOnce(&mut ModelConfig),
+    ) -> Model {
+        use super::super::config::Config;
         use super::super::normalization::FoundationRegressionNormalization;
 
-        let mut model_config = FoundationModelConfig::default();
-        model_config.peptide = FoundationConfig {
+        let mut model_config = ModelConfig::default();
+        model_config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers,
@@ -3611,7 +3603,7 @@ mod tests {
             rt: standardize(30.0, 10.0),
             ccs: standardize(450.0, 90.0),
         };
-        FoundationModel::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap()
+        Model::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap()
     }
 
     fn spectrum_records() -> Vec<FoundationTrainingRecord> {
@@ -3704,10 +3696,10 @@ mod tests {
         );
         let run = |ms2_weight: f64| {
             let mut staged = base.clone();
-            staged.distillation = FoundationDistillationConfig {
+            staged.distillation = DistillationConfig {
                 rt_weight: 0.5,
                 ms2_weight,
-                ..FoundationDistillationConfig::default()
+                ..DistillationConfig::default()
             };
             batch_loss(
                 &student,
@@ -3737,13 +3729,13 @@ mod tests {
         let teacher = tiny_distillation_model(2, 1);
         let records = spectrum_records();
         let mut config = FoundationTrainingConfig::default();
-        config.distillation = FoundationDistillationConfig {
+        config.distillation = DistillationConfig {
             inverse_token_weight: 0.25,
-            ..FoundationDistillationConfig::default()
+            ..DistillationConfig::default()
         };
         let staged = staged_training_config(&config, FoundationCurriculumStage::Inverse);
         assert!(staged.inverse_weight > 0.0);
-        let run = |teacher: Option<&FoundationModel>, weight: f64| {
+        let run = |teacher: Option<&Model>, weight: f64| {
             let mut staged = staged.clone();
             staged.distillation.inverse_token_weight = weight;
             batch_loss(
@@ -3820,7 +3812,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("redeem_compat_warm_start_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let metadata = FoundationCheckpointMetadata {
+        let metadata = CheckpointMetadata {
             schema: "redeem.foundation.model".into(),
             model: teacher.config().clone(),
             target_normalization: teacher.target_normalization(),
@@ -3879,7 +3871,7 @@ mod tests {
     fn distillation_weights_reject_negative_and_non_finite_values() {
         for bad in [-0.1, f64::NAN, f64::INFINITY] {
             for field in 0..4 {
-                let mut config = FoundationDistillationConfig::default();
+                let mut config = DistillationConfig::default();
                 match field {
                     0 => config.rt_weight = bad,
                     1 => config.ccs_weight = bad,
@@ -3889,7 +3881,7 @@ mod tests {
                 assert!(config.validate().is_err(), "field {field} value {bad}");
             }
         }
-        assert!(FoundationDistillationConfig::default().validate().is_ok());
+        assert!(DistillationConfig::default().validate().is_ok());
     }
 
     /// The forward RT/CCS/MS2 teacher term must appear only with a teacher, be zero
@@ -3903,9 +3895,9 @@ mod tests {
             &FoundationTrainingConfig::default(),
             FoundationCurriculumStage::Property,
         );
-        let run = |teacher: Option<&FoundationModel>, weight: f64| {
+        let run = |teacher: Option<&Model>, weight: f64| {
             let mut staged = base.clone();
-            staged.distillation = FoundationDistillationConfig {
+            staged.distillation = DistillationConfig {
                 rt_weight: weight,
                 ccs_weight: weight,
                 ms2_weight: weight,

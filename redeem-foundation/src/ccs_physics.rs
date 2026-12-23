@@ -6,7 +6,7 @@
 //! owns the scalar feature contract used by offline fitting/auditing so production
 //! coefficients cannot silently drift away from the model-side feature definition.
 
-use super::config::FoundationCcsPhysicsBaselineConfig;
+use super::config::CcsPhysicsBaselineConfig;
 use super::corpus::FoundationRecordProvenance;
 use super::data::{FoundationTrainingRecord, TrainingContext};
 use super::featurize::Peptidoform;
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 /// Number of scalar features in the frozen CCS physical prior.
 pub const FOUNDATION_CCS_PHYSICS_FEATURE_COUNT: usize = 8;
 
-/// Stable feature names/order for [`FoundationCcsPhysicsBaselineConfig::coefficients_native`].
+/// Stable feature names/order for [`CcsPhysicsBaselineConfig::coefficients_native`].
 pub const FOUNDATION_CCS_PHYSICS_FEATURE_NAMES: [&str; FOUNDATION_CCS_PHYSICS_FEATURE_COUNT] = [
     "intercept",
     "charge_over_4",
@@ -32,7 +32,7 @@ pub const FOUNDATION_CCS_PHYSICS_FEATURE_NAMES: [&str; FOUNDATION_CCS_PHYSICS_FE
 /// Configuration for fitting the frozen train-derived physical CCS prior.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationCcsPhysicsFitConfig {
+pub struct CcsPhysicsFitConfig {
     /// L2 penalty applied to non-intercept coefficients.
     ///
     /// The current corpus has charge/mz present for essentially every CCS label,
@@ -42,13 +42,13 @@ pub struct FoundationCcsPhysicsFitConfig {
     pub ridge_lambda: f64,
 }
 
-impl Default for FoundationCcsPhysicsFitConfig {
+impl Default for CcsPhysicsFitConfig {
     fn default() -> Self {
         Self { ridge_lambda: 1e-4 }
     }
 }
 
-impl FoundationCcsPhysicsFitConfig {
+impl CcsPhysicsFitConfig {
     fn validate(self) -> Result<Self> {
         if !self.ridge_lambda.is_finite() || self.ridge_lambda < 0.0 {
             bail!("CCS physics ridge_lambda must be finite and non-negative");
@@ -112,9 +112,9 @@ pub struct FoundationCcsPhysicsMetrics {
 
 /// Result of fitting a frozen CCS physical prior on one training partition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationCcsPhysicsFitResult {
+pub struct CcsPhysicsFitResult {
     /// Fitted production baseline ready for `model.ccs_physics_baseline`.
-    pub baseline: FoundationCcsPhysicsBaselineConfig,
+    pub baseline: CcsPhysicsBaselineConfig,
     /// Number of finite training CCS labels used by the fit.
     pub train_label_count: usize,
     /// Ridge regularization used by the fit.
@@ -174,7 +174,7 @@ pub fn foundation_ccs_physics_features_from_values(
 
 /// Predict native CCS from a frozen physical prior for one record.
 pub fn predict_foundation_ccs_physics_native(
-    baseline: &FoundationCcsPhysicsBaselineConfig,
+    baseline: &CcsPhysicsBaselineConfig,
     record: &FoundationTrainingRecord,
 ) -> f64 {
     let features = foundation_ccs_physics_features(&record.peptidoform, &record.context);
@@ -189,8 +189,8 @@ pub fn predict_foundation_ccs_physics_native(
 pub fn fit_foundation_ccs_physics_baseline(
     records: &[FoundationTrainingRecord],
     indices: &[usize],
-    config: FoundationCcsPhysicsFitConfig,
-) -> Result<FoundationCcsPhysicsFitResult> {
+    config: CcsPhysicsFitConfig,
+) -> Result<CcsPhysicsFitResult> {
     fit_foundation_ccs_physics_baseline_internal(records, indices, None, config)
 }
 
@@ -212,8 +212,8 @@ pub fn fit_foundation_ccs_physics_baseline_source_weighted(
     provenance: &[FoundationRecordProvenance],
     indices: &[usize],
     source_weights: &BTreeMap<String, f64>,
-    config: FoundationCcsPhysicsFitConfig,
-) -> Result<FoundationCcsPhysicsFitResult> {
+    config: CcsPhysicsFitConfig,
+) -> Result<CcsPhysicsFitResult> {
     if provenance.len() != records.len() {
         bail!(
             "CCS physics source-weighted fit requires provenance for every record ({} records, {} provenance rows)",
@@ -318,8 +318,8 @@ fn fit_foundation_ccs_physics_baseline_internal(
     records: &[FoundationTrainingRecord],
     indices: &[usize],
     weights: Option<&[f64]>,
-    config: FoundationCcsPhysicsFitConfig,
-) -> Result<FoundationCcsPhysicsFitResult> {
+    config: CcsPhysicsFitConfig,
+) -> Result<CcsPhysicsFitResult> {
     let config = config.validate()?;
     if indices.is_empty() {
         bail!("CCS physics fit requires at least one training record index");
@@ -410,7 +410,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
         bail!("CCS physics training labels require a finite positive standard deviation");
     }
 
-    let baseline = FoundationCcsPhysicsBaselineConfig {
+    let baseline = CcsPhysicsBaselineConfig {
         coefficients_native,
         target_mean_native,
         target_std_native,
@@ -429,7 +429,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
         })
         .collect();
 
-    Ok(FoundationCcsPhysicsFitResult {
+    Ok(CcsPhysicsFitResult {
         baseline,
         train_label_count: labelled_indices.len(),
         ridge_lambda: config.ridge_lambda,
@@ -444,7 +444,7 @@ fn fit_foundation_ccs_physics_baseline_internal(
 pub fn evaluate_foundation_ccs_physics_baseline(
     records: &[FoundationTrainingRecord],
     indices: &[usize],
-    baseline: &FoundationCcsPhysicsBaselineConfig,
+    baseline: &CcsPhysicsBaselineConfig,
 ) -> Result<FoundationCcsPhysicsMetrics> {
     let mut target_stats = RunningStats::default();
     let mut prediction_stats = RunningStats::default();

@@ -5,23 +5,26 @@
 //! learned projection aligns both modalities in one contrastive space.
 
 use super::causal::{
-    foundation_causal_sequence_mean_nlls, FoundationCausalBatch, FoundationCausalInputBatch,
-    FoundationCausalOutput, PeptideSpectrumCausalModel,
+    foundation_causal_sequence_mean_nlls, CausalBatch, CausalInputBatch, CausalOutput,
+    PeptideSpectrumCausalModel,
 };
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
-use super::config::{FoundationCcsContextMode, FoundationConfig, FoundationMs2OutputActivation};
+use super::config::{CcsContextMode, Config, Ms2OutputActivation};
 use super::data::{
     FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
 };
 use super::diffusion::{
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS,
-    FOUNDATION_DIFFUSION_MASK, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
-    FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
+    FoundationDiffusionVocabulary, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK,
+    FOUNDATION_DIFFUSION_OPEN_CTERM_MOD, FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
+    FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD, FOUNDATION_DIFFUSION_PAD,
+    FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
 };
 #[cfg(feature = "onnx-export")]
 use super::export::FoundationExportManifest;
+use super::featurize::Peptidoform;
+use super::model::{MultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch};
+use super::normalization::FoundationTargetNormalizationConfig;
 #[cfg(feature = "onnx-export")]
 use super::onnx::{
     build_foundation_forward_graph_from_tensors, export_foundation_forward_graph,
@@ -29,11 +32,6 @@ use super::onnx::{
     FoundationExportContext, FoundationExportInitializers, FoundationModelExport,
     FoundationTensorTable,
 };
-use super::featurize::Peptidoform;
-use super::model::{
-    FoundationMultiTaskOutput, PeptideFoundationMultiTaskModel, PrecursorContextBatch,
-};
-use super::normalization::FoundationTargetNormalizationConfig;
 use super::pair_encoder::{PairTaskAuxiliaryPredictions, PairTaskPeptideModel};
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator};
 use anyhow::{Context, Result};
@@ -58,14 +56,14 @@ const CHECKPOINT_SCHEMA: &str = "redeem.foundation.model";
 /// deserialize as `ResidueTransformer`, preserving those checkpoints exactly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FoundationPeptideBackbone {
+pub enum PeptideBackbone {
     #[default]
     ResidueTransformer,
     ResiduePairTaskTokens,
 }
 
-fn legacy_peptide_backbone() -> FoundationPeptideBackbone {
-    FoundationPeptideBackbone::ResidueTransformer
+fn legacy_peptide_backbone() -> PeptideBackbone {
+    PeptideBackbone::ResidueTransformer
 }
 
 /// Native specialist heads distilled from the successful v0.51/v0.52 research
@@ -73,7 +71,7 @@ fn legacy_peptide_backbone() -> FoundationPeptideBackbone {
 /// model; they do not depend on historical teacher or parent checkpoints.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
-pub struct FoundationSpecialistConfig {
+pub struct SpecialistConfig {
     pub enabled: bool,
     pub rt: bool,
     pub ms2: bool,
@@ -128,7 +126,7 @@ fn default_specialist_mlp_bottleneck() -> usize {
     320
 }
 
-impl Default for FoundationSpecialistConfig {
+impl Default for SpecialistConfig {
     fn default() -> Self {
         Self {
             enabled: true,
@@ -147,8 +145,8 @@ impl Default for FoundationSpecialistConfig {
     }
 }
 
-fn legacy_foundation_specialists() -> FoundationSpecialistConfig {
-    FoundationSpecialistConfig {
+fn legacy_foundation_specialists() -> SpecialistConfig {
+    SpecialistConfig {
         enabled: false,
         rt: false,
         ms2: false,
@@ -156,40 +154,40 @@ fn legacy_foundation_specialists() -> FoundationSpecialistConfig {
         ms2_residual_blend: false,
         ms2_fragment_tokens: false,
         mobility_length_mass: false,
-        ..FoundationSpecialistConfig::default()
+        ..SpecialistConfig::default()
     }
 }
 
 /// One stable architecture config shared by training and inference.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationModelConfig {
+pub struct ModelConfig {
     /// Peptide encoder plus RT/CCS/MS2 and self-supervision heads.
-    pub peptide: FoundationConfig,
+    pub peptide: Config,
     /// Peptide representation used by the production property model.
     #[serde(default = "legacy_peptide_backbone")]
-    pub peptide_backbone: FoundationPeptideBackbone,
+    pub peptide_backbone: PeptideBackbone,
     /// Native best-of-research specialist heads. Historical checkpoints that
     /// predate these heads deserialize with them disabled.
     #[serde(default = "legacy_foundation_specialists")]
-    pub specialists: FoundationSpecialistConfig,
+    pub specialists: SpecialistConfig,
     /// Adds supervised pair, chemistry-summary and conformation heads for new
     /// from-scratch models. Missing in older checkpoint metadata => disabled.
     #[serde(default)]
     pub auxiliary_supervision_heads: bool,
     /// Spectrum encoder plus autoregressive peptide decoder.
-    pub inverse: FoundationDiffusionConfig,
+    pub inverse: DiffusionConfig,
     /// Intrinsic RT label the RT head predicts. Older checkpoints omit this field and
     /// keep the source-native `IntrinsicAndObserved` target.
     #[serde(default)]
     pub rt_objective: RetentionTimeObjective,
 }
 
-impl Default for FoundationModelConfig {
+impl Default for ModelConfig {
     fn default() -> Self {
         // Preserve the deep widths/depth that survived the architecture search,
         // without preserving experiment-version types in the production API.
-        let mut peptide = FoundationConfig::default();
+        let mut peptide = Config::default();
         peptide.max_sequence_len = 64;
         peptide.max_atoms_per_residue = 24;
         peptide.graph_hidden_dim = 128;
@@ -200,11 +198,11 @@ impl Default for FoundationModelConfig {
         peptide.transformer_layers = 8;
         peptide.dropout = 0.05;
         peptide.contrastive_dim = 128;
-        peptide.ms2_output_activation = FoundationMs2OutputActivation::Softplus;
-        peptide.ccs_context_mode = FoundationCcsContextMode::NeutralMassCharge;
+        peptide.ms2_output_activation = Ms2OutputActivation::Softplus;
+        peptide.ccs_context_mode = CcsContextMode::NeutralMassCharge;
         peptide.ccs_physics_baseline = None;
 
-        let mut inverse = FoundationDiffusionConfig::default();
+        let mut inverse = DiffusionConfig::default();
         inverse.max_tokens = 80;
         inverse.model_dim = 320;
         inverse.num_attention_heads = 8;
@@ -215,8 +213,8 @@ impl Default for FoundationModelConfig {
 
         Self {
             peptide,
-            peptide_backbone: FoundationPeptideBackbone::ResiduePairTaskTokens,
-            specialists: FoundationSpecialistConfig::default(),
+            peptide_backbone: PeptideBackbone::ResiduePairTaskTokens,
+            specialists: SpecialistConfig::default(),
             auxiliary_supervision_heads: true,
             inverse,
             rt_objective: RetentionTimeObjective::IntrinsicAndObserved,
@@ -224,7 +222,7 @@ impl Default for FoundationModelConfig {
     }
 }
 
-impl FoundationModelConfig {
+impl ModelConfig {
     /// Whether weights saved under `saved` may warm-start a model built from `self`.
     ///
     /// The architectures must match exactly, except for `peptide.charge_invariant_rt`: that
@@ -250,14 +248,14 @@ impl FoundationModelConfig {
             anyhow::bail!("foundation instrument vocabulary must be non-zero");
         }
         if self.peptide.charge_invariant_rt
-            && self.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens
+            && self.peptide_backbone != PeptideBackbone::ResiduePairTaskTokens
         {
             anyhow::bail!(
                 "peptide.charge_invariant_rt is implemented only for the residue_pair_task_tokens backbone"
             );
         }
         if self.peptide.acquisition_invariant_ccs
-            && self.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens
+            && self.peptide_backbone != PeptideBackbone::ResiduePairTaskTokens
         {
             anyhow::bail!(
                 "peptide.acquisition_invariant_ccs is implemented only for the residue_pair_task_tokens backbone"
@@ -269,9 +267,9 @@ impl FoundationModelConfig {
 
 /// Serializable checkpoint metadata required for inference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FoundationCheckpointMetadata {
+pub struct CheckpointMetadata {
     pub schema: String,
-    pub model: FoundationModelConfig,
+    pub model: ModelConfig,
     pub target_normalization: FoundationTargetNormalizationConfig,
     pub completed_epochs: usize,
     pub best_validation_loss: Option<f64>,
@@ -290,9 +288,9 @@ pub struct FoundationCompatibleWarmStartReport {
     pub ignored_teacher_variables: usize,
 }
 
-impl FoundationCheckpointMetadata {
+impl CheckpointMetadata {
     pub fn new(
-        model: FoundationModelConfig,
+        model: ModelConfig,
         target_normalization: FoundationTargetNormalizationConfig,
         instrument_names: Vec<String>,
     ) -> Self {
@@ -329,7 +327,7 @@ impl FoundationCheckpointMetadata {
     }
 }
 
-/// Pooled per-record representations returned by [`FoundationModel::record_embeddings`].
+/// Pooled per-record representations returned by [`Model::record_embeddings`].
 #[derive(Debug, Clone)]
 pub struct FoundationRecordEmbeddings {
     /// Shared peptide embedding: the global token (pair backbone) or residue mean.
@@ -404,18 +402,18 @@ pub struct FoundationEncoderParitySnapshot {
 /// learned representation space through the alignment projection/loss. This is
 /// intentional: the two modalities need different input encoders while still
 /// being forced to describe the same peptidoform identity.
-enum FoundationPeptideModel {
+enum PeptideModel {
     ResidueTransformer(PeptideFoundationMultiTaskModel),
     ResiduePairTaskTokens(PairTaskPeptideModel),
 }
 
-impl FoundationPeptideModel {
+impl PeptideModel {
     fn forward_t(
         &self,
         batch: &super::featurize::FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<FoundationMultiTaskOutput> {
+    ) -> candle_core::Result<MultiTaskOutput> {
         match self {
             Self::ResidueTransformer(model) => model.forward_t(batch, context, train),
             Self::ResiduePairTaskTokens(model) => model.forward_t(batch, context, train),
@@ -427,10 +425,7 @@ impl FoundationPeptideModel {
         batch: &super::featurize::FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<(
-        FoundationMultiTaskOutput,
-        Option<PairTaskAuxiliaryPredictions>,
-    )> {
+    ) -> candle_core::Result<(MultiTaskOutput, Option<PairTaskAuxiliaryPredictions>)> {
         match self {
             Self::ResidueTransformer(model) => Ok((model.forward_t(batch, context, train)?, None)),
             Self::ResiduePairTaskTokens(model) => {
@@ -488,11 +483,11 @@ impl FoundationInverseDecodeConfig {
     }
 }
 
-pub struct FoundationModel {
-    config: FoundationModelConfig,
+pub struct Model {
+    config: ModelConfig,
     device: Device,
     variables: VarMap,
-    peptide: FoundationPeptideModel,
+    peptide: PeptideModel,
     inverse: PeptideSpectrumCausalModel,
     spectrum_alignment: Linear,
     peptide_collator: FoundationCollator,
@@ -503,10 +498,10 @@ pub struct FoundationModel {
     inverse_decode: FoundationInverseDecodeConfig,
 }
 
-impl FoundationModel {
+impl Model {
     /// Randomly initialize the complete trainable model.
     pub fn new(
-        config: FoundationModelConfig,
+        config: ModelConfig,
         normalization: FoundationTargetNormalizationConfig,
         instrument_names: Vec<String>,
         device: Device,
@@ -548,14 +543,11 @@ impl FoundationModel {
         let variables = VarMap::new();
         let vb = VarBuilder::from_varmap(&variables, DType::F32, &device);
         let peptide = match config.peptide_backbone {
-            FoundationPeptideBackbone::ResidueTransformer => {
-                FoundationPeptideModel::ResidueTransformer(PeptideFoundationMultiTaskModel::new(
-                    config.peptide.clone(),
-                    vb.pp("peptide"),
-                )?)
-            }
-            FoundationPeptideBackbone::ResiduePairTaskTokens => {
-                FoundationPeptideModel::ResiduePairTaskTokens(PairTaskPeptideModel::new(
+            PeptideBackbone::ResidueTransformer => PeptideModel::ResidueTransformer(
+                PeptideFoundationMultiTaskModel::new(config.peptide.clone(), vb.pp("peptide"))?,
+            ),
+            PeptideBackbone::ResiduePairTaskTokens => {
+                PeptideModel::ResiduePairTaskTokens(PairTaskPeptideModel::new(
                     config.peptide.clone(),
                     config.specialists,
                     config.auxiliary_supervision_heads,
@@ -623,7 +615,7 @@ impl FoundationModel {
         Ok(model)
     }
 
-    pub fn config(&self) -> &FoundationModelConfig {
+    pub fn config(&self) -> &ModelConfig {
         &self.config
     }
 
@@ -655,7 +647,7 @@ impl FoundationModel {
     /// checkpoint's RT/CCS mean and standard deviation. Fails closed when either is missing.
     #[cfg(feature = "onnx-export")]
     pub fn export_manifest(&self) -> Result<FoundationExportManifest> {
-        FoundationExportManifest::for_checkpoint(&FoundationCheckpointMetadata::new(
+        FoundationExportManifest::for_checkpoint(&CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
@@ -673,7 +665,7 @@ impl FoundationModel {
         &self,
         initializers: &FoundationExportInitializers,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        let metadata = FoundationCheckpointMetadata::new(
+        let metadata = CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
@@ -695,7 +687,7 @@ impl FoundationModel {
         &self,
         tensors: &FoundationTensorTable,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        let metadata = FoundationCheckpointMetadata::new(
+        let metadata = CheckpointMetadata::new(
             self.config.clone(),
             self.normalization,
             self.instrument_names.clone(),
@@ -762,7 +754,7 @@ impl FoundationModel {
                 "Foundation encoder export context does not match the model instance".into(),
             ));
         }
-        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+        let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
             return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation encoder export boundary requires the production pair/task-token backbone".into(),
             ));
@@ -806,7 +798,7 @@ impl FoundationModel {
         tensors: &FoundationTensorTable,
     ) -> redeem_onnx::Result<FoundationEncoderExportOutputs> {
         let _ = self.encoder_export_boundary(context)?;
-        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+        let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
             return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation encoder graph emission requires the production pair/task-token backbone".into(),
             ));
@@ -829,7 +821,7 @@ impl FoundationModel {
         }
         let batch = self.peptide_collator.collate(records, &self.device, 0)?;
         match &self.peptide {
-            FoundationPeptideModel::ResiduePairTaskTokens(model) => {
+            PeptideModel::ResiduePairTaskTokens(model) => {
                 let (rt, ccs, ms2, peptide, _, _) =
                     model.forward_representation_t(&batch.input, &batch.context, false)?;
                 Ok(FoundationRecordEmbeddings {
@@ -841,7 +833,7 @@ impl FoundationModel {
                     ]),
                 })
             }
-            FoundationPeptideModel::ResidueTransformer(_) => {
+            PeptideModel::ResidueTransformer(_) => {
                 let output = self.forward_properties_t(&batch.input, &batch.context, false)?;
                 Ok(FoundationRecordEmbeddings {
                     peptide: output
@@ -1010,7 +1002,7 @@ impl FoundationModel {
     pub(crate) fn save_checkpoint(
         &self,
         checkpoint: impl AsRef<Path>,
-        metadata: &FoundationCheckpointMetadata,
+        metadata: &CheckpointMetadata,
     ) -> Result<()> {
         let checkpoint = checkpoint.as_ref();
         fs::create_dir_all(checkpoint)
@@ -1043,7 +1035,7 @@ impl FoundationModel {
         batch: &super::featurize::FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<FoundationMultiTaskOutput> {
+    ) -> candle_core::Result<MultiTaskOutput> {
         self.peptide.forward_t(batch, context, train)
     }
 
@@ -1052,21 +1044,18 @@ impl FoundationModel {
         batch: &super::featurize::FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<(
-        FoundationMultiTaskOutput,
-        Option<PairTaskAuxiliaryPredictions>,
-    )> {
+    ) -> candle_core::Result<(MultiTaskOutput, Option<PairTaskAuxiliaryPredictions>)> {
         self.peptide
             .forward_with_auxiliaries_t(batch, context, train)
     }
 
     pub(crate) fn inverse_forward_t(
         &self,
-        batch: &FoundationCausalBatch,
+        batch: &CausalBatch,
         spectrum: &FoundationSpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
-    ) -> candle_core::Result<FoundationCausalOutput> {
+    ) -> candle_core::Result<CausalOutput> {
         self.inverse
             .forward_t(&batch.input, spectrum, precursor, train)
     }
@@ -1082,13 +1071,13 @@ impl FoundationModel {
     /// `seed`. The returned logits are what the token loss is computed against.
     pub(crate) fn inverse_scheduled_sampling_forward(
         &self,
-        batch: &FoundationCausalBatch,
+        batch: &CausalBatch,
         spectrum: &FoundationSpectrumBatch,
         precursor: &PrecursorContextBatch,
-        teacher_output: &FoundationCausalOutput,
+        teacher_output: &CausalOutput,
         substitution_probability: f64,
         seed: u64,
-    ) -> candle_core::Result<FoundationCausalOutput> {
+    ) -> candle_core::Result<CausalOutput> {
         let logits = teacher_output.token_logits.to_vec3::<f32>()?;
         let true_tokens = batch.input.input_tokens.to_vec2::<u32>()?;
         let rows = true_tokens.len();
@@ -1122,7 +1111,7 @@ impl FoundationModel {
         let flat: Vec<u32> = mixed.into_iter().flatten().collect();
         let mixed_tokens =
             Tensor::from_vec(flat, (rows, width), &self.device)?.to_dtype(DType::U32)?;
-        let mixed_input = FoundationCausalInputBatch {
+        let mixed_input = CausalInputBatch {
             input_tokens: mixed_tokens,
             token_mask: batch.input.token_mask.clone(),
             modification_features: batch.input.modification_features.clone(),
@@ -1133,8 +1122,8 @@ impl FoundationModel {
 
     pub(crate) fn inverse_mass_loss(
         &self,
-        output: &FoundationCausalOutput,
-        batch: &FoundationCausalBatch,
+        output: &CausalOutput,
+        batch: &CausalBatch,
     ) -> candle_core::Result<Tensor> {
         self.inverse.open_ptm_mass_loss(output, batch)
     }
@@ -1166,7 +1155,7 @@ impl FoundationModel {
             anyhow::bail!("foundation parity snapshot requires at least one record");
         }
         let batch = self.peptide_collator.collate(records, &self.device, 0)?;
-        let FoundationPeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
+        let PeptideModel::ResiduePairTaskTokens(model) = &self.peptide else {
             anyhow::bail!(
                 "foundation parity snapshot requires the production pair/task-token backbone"
             );
@@ -1283,7 +1272,7 @@ impl FoundationModel {
             .clamp(2, full);
         let crop = matches!(
             self.config.peptide_backbone,
-            FoundationPeptideBackbone::ResidueTransformer
+            PeptideBackbone::ResidueTransformer
         ) && width < full;
         if crop {
             let i = &mut batch.input;
@@ -1666,12 +1655,12 @@ impl FoundationModel {
 }
 
 #[cfg(feature = "onnx-export")]
-impl FoundationModelExport for FoundationModel {
+impl FoundationModelExport for Model {
     fn export_forward(
         &self,
         context: FoundationExportContext<'_>,
     ) -> redeem_onnx::Result<redeem_onnx::OnnxGraph> {
-        if self.config.peptide_backbone != FoundationPeptideBackbone::ResiduePairTaskTokens {
+        if self.config.peptide_backbone != PeptideBackbone::ResiduePairTaskTokens {
             return Err(redeem_onnx::Error::InvalidGraph(
                 "Foundation ONNX export requires the pair-task-token peptide backbone".to_string(),
             ));
@@ -1697,7 +1686,7 @@ impl FoundationModelExport for FoundationModel {
     }
 }
 
-impl PredictionModel for FoundationModel {
+impl PredictionModel for Model {
     fn predict_batch(&self, inputs: &[PredictionInput]) -> Result<Vec<PredictionOutput>> {
         let rt_only_without_charge = self.config.peptide.charge_invariant_rt;
         let records = inputs
@@ -1732,7 +1721,7 @@ impl PredictionModel for FoundationModel {
 
 pub fn read_foundation_checkpoint_metadata(
     checkpoint: impl AsRef<Path>,
-) -> Result<FoundationCheckpointMetadata> {
+) -> Result<CheckpointMetadata> {
     read_metadata(checkpoint.as_ref())
 }
 
@@ -1753,9 +1742,9 @@ fn ensure_warm_start_target_space(
     Ok(())
 }
 
-fn read_metadata(checkpoint: &Path) -> Result<FoundationCheckpointMetadata> {
+fn read_metadata(checkpoint: &Path) -> Result<CheckpointMetadata> {
     let path = checkpoint.join("metadata.yaml");
-    let metadata: FoundationCheckpointMetadata = serde_yaml::from_str(
+    let metadata: CheckpointMetadata = serde_yaml::from_str(
         &fs::read_to_string(&path)
             .with_context(|| format!("read foundation metadata {}", path.display()))?,
     )
@@ -1765,7 +1754,7 @@ fn read_metadata(checkpoint: &Path) -> Result<FoundationCheckpointMetadata> {
 }
 
 fn outputs_to_predictions(
-    output: &FoundationMultiTaskOutput,
+    output: &MultiTaskOutput,
     normalization: FoundationTargetNormalizationConfig,
     expected: usize,
 ) -> Result<Vec<PredictionOutput>> {
@@ -1796,7 +1785,7 @@ fn compact_open_prefix(
     tokens: &[u32],
     masses: &[f32],
     device: &Device,
-) -> Result<FoundationCausalInputBatch> {
+) -> Result<CausalInputBatch> {
     if tokens.len() != masses.len() {
         anyhow::bail!("foundation inverse prefix token/mass lengths differ");
     }
@@ -1817,7 +1806,7 @@ fn compact_open_prefix(
             0.0
         };
     }
-    Ok(FoundationCausalInputBatch {
+    Ok(CausalInputBatch {
         input_tokens: Tensor::from_vec(shifted, (1, width), device)?.to_dtype(DType::U32)?,
         token_mask: Tensor::ones((1, width), DType::F32, device)?,
         modification_features: Tensor::from_vec(modification_features, (1, width, 2), device)?,
@@ -1888,7 +1877,7 @@ pub fn theoretical_precursor_mz(peptide: &Peptidoform, charge: i32) -> Result<f3
 }
 
 /// The record as a caller that knows only the peptide and charge sends it: no instrument, no
-/// NCE, and the theoretical precursor m/z (as [`FoundationModel`] prediction fills it) in place
+/// NCE, and the theoretical precursor m/z (as [`Model`] prediction fills it) in place
 /// of the measured one. Without a usable charge or peptide mass the m/z is dropped.
 pub fn blind_prediction_record(mut record: FoundationTrainingRecord) -> FoundationTrainingRecord {
     record.context.instrument_id = Some(0);
@@ -1970,9 +1959,9 @@ mod tests {
     }
 
     /// Small production-shaped pair model (all specialists on) with reproducible weights.
-    pub(crate) fn deterministic_pair_model(charge_invariant_rt: bool) -> FoundationModel {
-        let mut config = FoundationModelConfig::default();
-        config.peptide_backbone = FoundationPeptideBackbone::ResiduePairTaskTokens;
+    pub(crate) fn deterministic_pair_model(charge_invariant_rt: bool) -> Model {
+        let mut config = ModelConfig::default();
+        config.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
         config.peptide.max_sequence_len = 16;
         config.peptide.graph_hidden_dim = 32;
         config.peptide.graph_layers = 1;
@@ -1994,7 +1983,7 @@ mod tests {
         config.inverse.spectrum_layers = 1;
         config.inverse.decoder_layers = 1;
         config.inverse.dropout = 0.0;
-        let model = FoundationModel::new(
+        let model = Model::new(
             config,
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2046,7 +2035,7 @@ mod tests {
         assert!(explicit_model.warm_start_compatible_with(base.config()));
         assert!(base.config().warm_start_compatible_with(&explicit_model));
         assert!(!config.warm_start_compatible_with(base.config()));
-        let model = FoundationModel::new(
+        let model = Model::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2064,7 +2053,7 @@ mod tests {
         }
         // Slim widths warm-start every non-pair tensor from the full-width model.
         let root = std::env::temp_dir().join(format!("redeem_slim_pair_{}", std::process::id()));
-        let metadata = |model: &FoundationModel| FoundationCheckpointMetadata {
+        let metadata = |model: &Model| CheckpointMetadata {
             schema: "redeem.foundation.model".into(),
             model: model.config().clone(),
             target_normalization: FoundationTargetNormalizationConfig::default(),
@@ -2085,7 +2074,7 @@ mod tests {
             .unwrap();
         let saved = std::fs::read_to_string(root.join("slim/metadata.yaml")).unwrap();
         assert!(saved.contains("pair_dim: 16") && saved.contains("pair_ff_dim: 24"));
-        let loaded = FoundationModel::load(root.join("slim"), Device::Cpu).unwrap();
+        let loaded = Model::load(root.join("slim"), Device::Cpu).unwrap();
         let after = loaded.predict_batch(&inputs[1..]).unwrap();
         for (a, b) in before.iter().zip(&after) {
             assert!(a.rt.unwrap().is_finite());
@@ -2119,7 +2108,7 @@ mod tests {
         if let Ok(v) = std::env::var("SLIM_TRANSFORMER_FF_DIM") {
             metadata.model.peptide.transformer_ff_dim = v.parse().unwrap();
         }
-        let mut model = FoundationModel::new(
+        let mut model = Model::new(
             metadata.model.clone(),
             metadata.target_normalization.clone(),
             metadata.instrument_names.clone(),
@@ -2157,7 +2146,7 @@ mod tests {
 
     #[test]
     fn record_embeddings_expose_instrument_dependence() {
-        let records = |model: &FoundationModel, instrument: u32| {
+        let records = |model: &Model, instrument: u32| {
             let mut input = PredictionInput::unmodified("PEPTMIDEK");
             input.charge = Some(2);
             input.nce = Some(28.0);
@@ -2219,7 +2208,7 @@ mod tests {
             std::process::id()
         ));
         let legacy = deterministic_pair_model(false);
-        let metadata = FoundationCheckpointMetadata::new(
+        let metadata = CheckpointMetadata::new(
             legacy.config().clone(),
             legacy.normalization,
             legacy.instrument_names.clone(),
@@ -2230,7 +2219,7 @@ mod tests {
 
         let mut config = legacy.config().clone();
         config.peptide.charge_invariant_rt = true;
-        let mut invariant = FoundationModel::new(
+        let mut invariant = Model::new(
             config.clone(),
             legacy.normalization,
             legacy.instrument_names.clone(),
@@ -2238,7 +2227,7 @@ mod tests {
         )
         .unwrap();
         invariant.load_weights(&root).unwrap();
-        let weights = |model: &FoundationModel| {
+        let weights = |model: &Model| {
             let data = model.varmap().data().lock().unwrap();
             let mut names = data.keys().cloned().collect::<Vec<_>>();
             names.sort();
@@ -2258,7 +2247,7 @@ mod tests {
 
         // Any real architecture difference is still rejected.
         config.peptide.transformer_layers += 1;
-        let mut different = FoundationModel::new(
+        let mut different = Model::new(
             config,
             legacy.normalization,
             legacy.instrument_names.clone(),
@@ -2272,15 +2261,15 @@ mod tests {
 
     #[test]
     fn charge_invariant_rt_requires_pair_backbone() {
-        let mut config = FoundationModelConfig::default();
+        let mut config = ModelConfig::default();
         config.peptide.charge_invariant_rt = true;
-        config.peptide_backbone = FoundationPeptideBackbone::ResidueTransformer;
+        config.peptide_backbone = PeptideBackbone::ResidueTransformer;
         assert!(config
             .validate()
             .unwrap_err()
             .to_string()
             .contains("residue_pair_task_tokens"));
-        config.peptide_backbone = FoundationPeptideBackbone::ResiduePairTaskTokens;
+        config.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
         config.validate().unwrap();
     }
 
@@ -2505,8 +2494,8 @@ mod tests {
     #[test]
     fn specialist_size_fields_default_to_historical_values() {
         let legacy = "enabled: true\nrt: true\nms2: true\nmobility_ccs: true\nms2_residual_blend: true\nms2_fragment_tokens: false\nmobility_length_mass: false\n";
-        let parsed: FoundationSpecialistConfig = serde_yaml::from_str(legacy).unwrap();
-        assert_eq!(parsed, FoundationSpecialistConfig::default());
+        let parsed: SpecialistConfig = serde_yaml::from_str(legacy).unwrap();
+        assert_eq!(parsed, SpecialistConfig::default());
         assert_eq!(
             (
                 parsed.ms2_context_layers,
@@ -2525,7 +2514,7 @@ mod tests {
     #[cfg(feature = "onnx-export")]
     #[test]
     fn forward_export_bytes_are_stable() {
-        let model = FoundationModel::new(
+        let model = Model::new(
             compact_v4_config(),
             standardized_export_normalization(),
             vec!["unknown".into()],
@@ -2577,7 +2566,7 @@ mod tests {
     #[test]
     fn model_owned_export_manifest_matches_model_configuration() {
         let config = compact_v4_config();
-        let unresolved = FoundationModel::new(
+        let unresolved = Model::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2586,7 +2575,7 @@ mod tests {
         .unwrap();
         assert!(unresolved.export_manifest().is_err());
         assert!(unresolved.export_forward_onnx_from_weights().is_err());
-        let model = FoundationModel::new(
+        let model = Model::new(
             config.clone(),
             standardized_export_normalization(),
             vec!["unknown".into()],
@@ -2611,7 +2600,7 @@ mod tests {
     #[test]
     fn model_owned_export_rejects_uncomposed_forward_graph_without_placeholders() {
         let config = compact_v4_config();
-        let model = FoundationModel::new(
+        let model = Model::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2631,7 +2620,7 @@ mod tests {
     #[test]
     fn model_owned_weight_export_builds_rt_ccs_ms2_graph() {
         let config = compact_v4_config();
-        let model = FoundationModel::new(
+        let model = Model::new(
             config,
             standardized_export_normalization(),
             vec!["unknown".into()],
@@ -2701,14 +2690,14 @@ mod tests {
     #[test]
     fn encoder_graph_hook_is_model_owned_and_fails_closed_without_mutation() {
         let config = compact_v4_config();
-        let model = FoundationModel::new(
+        let model = Model::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
             Device::Cpu,
         )
         .unwrap();
-        let metadata = FoundationCheckpointMetadata::new(
+        let metadata = CheckpointMetadata::new(
             config.clone(),
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2745,8 +2734,8 @@ mod tests {
         assert!(graph.initializers().is_empty());
     }
 
-    fn parameter_breakdown(config: FoundationModelConfig) -> BTreeMap<String, usize> {
-        let model = FoundationModel::new(
+    fn parameter_breakdown(config: ModelConfig) -> BTreeMap<String, usize> {
+        let model = Model::new(
             config,
             FoundationTargetNormalizationConfig::default(),
             vec!["unknown".into()],
@@ -2768,8 +2757,8 @@ mod tests {
 
     /// v2 compact student: half the specialist blocks and half the inverse layers.
     /// Layer-count reductions keep every remaining tensor shape-compatible with the teacher.
-    pub(crate) fn compact_v2_config() -> FoundationModelConfig {
-        let mut config = FoundationModelConfig::default();
+    pub(crate) fn compact_v2_config() -> ModelConfig {
+        let mut config = ModelConfig::default();
         config.peptide.graph_layers = 3;
         config.peptide.transformer_layers = 4;
         config.specialists.ms2_context_layers = 1;
@@ -2782,8 +2771,8 @@ mod tests {
 
     #[test]
     fn compact_specialists_and_inverse_shrink_parameter_count() {
-        let teacher = parameter_breakdown(FoundationModelConfig::default());
-        let mut v1 = FoundationModelConfig::default();
+        let teacher = parameter_breakdown(ModelConfig::default());
+        let mut v1 = ModelConfig::default();
         v1.peptide.graph_layers = 3;
         v1.peptide.transformer_layers = 4;
         let v1 = parameter_breakdown(v1);
@@ -2814,7 +2803,7 @@ mod tests {
 
     /// v3 feasibility candidate: halve the remaining peptide interaction depth while
     /// retaining every width and all v2 specialist/inverse settings.
-    pub(crate) fn compact_v3_config() -> FoundationModelConfig {
+    pub(crate) fn compact_v3_config() -> ModelConfig {
         let mut config = compact_v2_config();
         config.peptide.graph_layers = 2;
         config.peptide.transformer_layers = 2;
@@ -2824,7 +2813,7 @@ mod tests {
     /// v4 compact candidate: retain both forward and inverse paths while using
     /// the requested narrow inverse width/depth. The peptide path stays at v3
     /// widths so forward-head and encoder warm starts remain shape-compatible.
-    pub(crate) fn compact_v4_config() -> FoundationModelConfig {
+    pub(crate) fn compact_v4_config() -> ModelConfig {
         let mut config = compact_v3_config();
         config.inverse.model_dim = 128;
         config.inverse.num_attention_heads = 8;
@@ -2901,13 +2890,13 @@ mod tests {
 
     #[test]
     fn default_model_is_deep_and_cross_modal_dimensions_are_valid() {
-        let config = FoundationModelConfig::default();
+        let config = ModelConfig::default();
         config.validate().unwrap();
         assert_eq!(config.peptide.model_dim, 320);
         assert_eq!(config.peptide.transformer_layers, 8);
         assert_eq!(
             config.peptide_backbone,
-            FoundationPeptideBackbone::ResiduePairTaskTokens
+            PeptideBackbone::ResiduePairTaskTokens
         );
         assert_eq!(config.inverse.model_dim, 320);
         assert_eq!(config.inverse.decoder_layers, 6);
@@ -2915,26 +2904,26 @@ mod tests {
 
     #[test]
     fn historical_model_config_without_backbone_defaults_to_residue_transformer() {
-        let mut value = serde_yaml::to_value(FoundationModelConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(ModelConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("peptide_backbone".into()));
-        let restored: FoundationModelConfig = serde_yaml::from_value(value).unwrap();
+        let restored: ModelConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(
             restored.peptide_backbone,
-            FoundationPeptideBackbone::ResidueTransformer
+            PeptideBackbone::ResidueTransformer
         );
     }
 
     #[test]
     fn historical_model_config_without_specialists_keeps_old_parameter_tree() {
-        let mut value = serde_yaml::to_value(FoundationModelConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(ModelConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("specialists".into()));
-        let restored: FoundationModelConfig = serde_yaml::from_value(value).unwrap();
+        let restored: ModelConfig = serde_yaml::from_value(value).unwrap();
         assert!(!restored.specialists.enabled);
         assert!(!restored.specialists.rt);
         assert!(!restored.specialists.ms2);
@@ -2943,7 +2932,7 @@ mod tests {
 
     #[test]
     fn native_ms2_blend_is_new_default_but_missing_field_keeps_old_checkpoint_mode() {
-        let defaults = FoundationSpecialistConfig::default();
+        let defaults = SpecialistConfig::default();
         assert!(defaults.ms2);
         assert!(defaults.ms2_residual_blend);
         let mut value = serde_yaml::to_value(defaults).unwrap();
@@ -2951,14 +2940,14 @@ mod tests {
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("ms2_residual_blend".into()));
-        let old: FoundationSpecialistConfig = serde_yaml::from_value(value).unwrap();
+        let old: SpecialistConfig = serde_yaml::from_value(value).unwrap();
         assert!(old.ms2);
         assert!(!old.ms2_residual_blend);
     }
 
     #[test]
     fn missing_auxiliary_heads_preserves_older_checkpoint_parameter_tree() {
-        let defaults = FoundationModelConfig::default();
+        let defaults = ModelConfig::default();
         assert!(defaults.auxiliary_supervision_heads);
         let mut value = serde_yaml::to_value(defaults).unwrap();
         value
@@ -2967,18 +2956,18 @@ mod tests {
             .remove(&serde_yaml::Value::String(
                 "auxiliary_supervision_heads".into(),
             ));
-        let legacy: FoundationModelConfig = serde_yaml::from_value(value).unwrap();
+        let legacy: ModelConfig = serde_yaml::from_value(value).unwrap();
         assert!(!legacy.auxiliary_supervision_heads);
     }
 
     #[test]
     fn missing_rt_objective_keeps_source_native_target_and_harmonized_is_opt_in() {
-        let mut value = serde_yaml::to_value(FoundationModelConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(ModelConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("rt_objective".into()));
-        let legacy: FoundationModelConfig = serde_yaml::from_value(value).unwrap();
+        let legacy: ModelConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(
             legacy.rt_objective,
             RetentionTimeObjective::IntrinsicAndObserved
@@ -2993,28 +2982,26 @@ mod tests {
             RetentionTimeObjective::Harmonized.target(&labels),
             Some(50.0)
         );
-        let harmonized: FoundationModelConfig =
-            serde_yaml::from_str("rt_objective: Harmonized").unwrap();
+        let harmonized: ModelConfig = serde_yaml::from_str("rt_objective: Harmonized").unwrap();
         assert_eq!(harmonized.rt_objective, RetentionTimeObjective::Harmonized);
     }
 
     #[test]
     fn rt_objective_override_requires_full_model_block() {
         // A partial block falls back to legacy field defaults (different architecture).
-        let partial: FoundationModelConfig =
-            serde_yaml::from_str("rt_objective: Harmonized").unwrap();
+        let partial: ModelConfig = serde_yaml::from_str("rt_objective: Harmonized").unwrap();
         assert_ne!(
             partial.peptide_backbone,
-            FoundationModelConfig::default().peptide_backbone
+            ModelConfig::default().peptide_backbone
         );
         // The full default block with only rt_objective changed keeps the architecture.
-        let mut value = serde_yaml::to_value(FoundationModelConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(ModelConfig::default()).unwrap();
         value.as_mapping_mut().unwrap().insert(
             serde_yaml::Value::String("rt_objective".into()),
             serde_yaml::Value::String("Harmonized".into()),
         );
-        let full: FoundationModelConfig = serde_yaml::from_value(value).unwrap();
-        let mut expected = FoundationModelConfig::default();
+        let full: ModelConfig = serde_yaml::from_value(value).unwrap();
+        let mut expected = ModelConfig::default();
         expected.rt_objective = RetentionTimeObjective::Harmonized;
         assert_eq!(full, expected);
     }
@@ -3047,8 +3034,8 @@ mod tests {
         };
         use super::super::featurize::Modification;
 
-        let mut config = FoundationModelConfig::default();
-        config.peptide = FoundationConfig {
+        let mut config = ModelConfig::default();
+        config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers: 1,
@@ -3066,7 +3053,7 @@ mod tests {
         config.inverse.spectrum_layers = 1;
         config.inverse.decoder_layers = 2;
         config.inverse.dropout = 0.0;
-        let model = FoundationModel::new(
+        let model = Model::new(
             config,
             FoundationTargetNormalizationConfig::default(),
             Vec::new(),
@@ -3241,9 +3228,9 @@ mod tests {
         assert!(!inverse_mass_overshoots(1000.04, 1000.0, 0.05));
     }
 
-    fn tiny_inverse_model() -> FoundationModel {
-        let mut config = FoundationModelConfig::default();
-        config.peptide = FoundationConfig {
+    fn tiny_inverse_model() -> Model {
+        let mut config = ModelConfig::default();
+        config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers: 1,
@@ -3261,7 +3248,7 @@ mod tests {
         config.inverse.spectrum_layers = 1;
         config.inverse.decoder_layers = 2;
         config.inverse.dropout = 0.0;
-        FoundationModel::new(
+        Model::new(
             config,
             FoundationTargetNormalizationConfig::default(),
             Vec::new(),

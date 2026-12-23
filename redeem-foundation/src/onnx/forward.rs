@@ -5,18 +5,21 @@
 //! names inspectable in tests and downstream exporters.
 
 use super::*;
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use super::{chemistry::*, composed::*, context::*, heads::*, lowering::*, pair::*, tensor_table::*, transformer::*};
+use super::{
+    chemistry::*, composed::*, context::*, heads::*, lowering::*, pair::*, tensor_table::*,
+    transformer::*,
+};
+use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
 
-use redeem_onnx::graph::*;
 use candle_core::{DType, Device, Tensor};
+use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
+use crate::config::Ms2OutputActivation;
 use crate::FoundationExportManifest;
 
 pub fn export_foundation_forward_graph(
@@ -42,15 +45,15 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 /// but the remaining exact checkpoint-backed slices are required before an artifact can be returned.
 /// No identity, zero-weight, or placeholder substitution is permitted here.
 ///
-/// Precise ownership/API blocker: `FoundationModel.peptide` owns the production backbone behind the
-/// private `FoundationPeptideModel` enum, while `PairTaskPeptideModel.encoder` and its Candle
+/// Precise ownership/API blocker: `Model.peptide` owns the production backbone behind the
+/// private `PeptideModel` enum, while `PairTaskPeptideModel.encoder` and its Candle
 /// `GraphMessageLayer`/`PeptideTransformerBlock` fields are private. The existing specialist
 /// builders accept already-produced tensors and checkpoint tables, not those native Candle layers,
 /// and `candle_onnx_export` has no native Candle-module lowering or graph splice API. Connecting
 /// them here without changing that ownership boundary would require reimplementing the encoder and
 /// risking namespace, mask, shape, or operation-order drift, so the checked rejection is retained.
 pub fn build_foundation_forward_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     _initializers: &FoundationExportInitializers,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
@@ -85,7 +88,7 @@ pub(crate) const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolve
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_instrument_present_resolution(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> redeem_onnx::Result<()> {
     let vocab = metadata.model.peptide.instrument_vocab_size;
     let spec = metadata.model.peptide.instrument_context.as_ref();
@@ -165,7 +168,7 @@ pub(crate) fn splice_resolved_context(
 /// emits only the three deployment outputs.
 #[cfg(feature = "onnx-export")]
 pub fn build_foundation_forward_graph_from_tensors(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
@@ -420,7 +423,7 @@ pub fn build_foundation_forward_graph_from_tensors(
 }
 
 /// Builds the named input boundary for the Foundation forward graph.
-pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> OnnxGraph {
+pub fn build_foundation_input_graph(metadata: &CheckpointMetadata) -> OnnxGraph {
     let manifest = FoundationExportManifest::for_model(&metadata.model);
     let mut graph = OnnxGraph::new("redeem_foundation_forward");
     let batch = Dim::from("batch");
@@ -476,7 +479,7 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
 /// relative features are emitted as an ONNX `Constant` using the same six-column construction as
 /// `pair_encoder::relative_pair_features`.
 pub fn build_foundation_derived_pair_inputs_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     let features = metadata.model.peptide.atom_feature_dim;
@@ -752,7 +755,7 @@ pub fn build_foundation_derived_pair_inputs_graph(
 /// inventing a second context convention. Cleavage validity is derived from adjacent residue
 /// mask rows, matching the native `L - 1` cleavage contract.
 pub fn build_foundation_specialist_context_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     if sequence < 2 {
@@ -985,7 +988,7 @@ pub fn build_foundation_specialist_context_graph(
 
 /// Build the checkpoint-backed contextual task-token slice over the native 13-input boundary.
 pub fn build_foundation_contextual_task_tokens_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
@@ -1247,4 +1250,3 @@ pub fn build_foundation_contextual_task_tokens_graph(
     ));
     Ok(graph)
 }
-

@@ -4,23 +4,26 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use redeem_onnx::graph::*;
+use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
 use candle_core::{DType, Device, Tensor};
+use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
+use crate::config::Ms2OutputActivation;
 use crate::FoundationExportManifest;
 
 use super::*;
-use super::{chemistry::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*, transformer::*};
+use super::{
+    chemistry::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*,
+    transformer::*,
+};
 
 pub fn build_foundation_post_encoder_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let pair_chain = build_foundation_pair_interaction_chain_graph(metadata, tensors)?;
@@ -99,7 +102,7 @@ pub fn build_foundation_post_encoder_graph(
 /// the MS2 task representation at this boundary. No placeholder tensors or fabricated weights are
 /// introduced.
 pub fn build_foundation_ms2_composed_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
@@ -691,8 +694,8 @@ pub fn build_foundation_ms2_composed_graph(
         ]),
     );
     let base = match metadata.model.peptide.ms2_output_activation {
-        FoundationMs2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
-        FoundationMs2OutputActivation::Softplus => {
+        Ms2OutputActivation::Relu => ops::relu(&mut graph, base_logits, "base_output")?,
+        Ms2OutputActivation::Softplus => {
             add_stable_softplus(&mut graph, "base", "base_logits", "base_output")?;
             Value::new(
                 "base_output",
@@ -832,7 +835,7 @@ pub fn build_foundation_ms2_composed_graph(
 /// post-encoder's normalized hidden state, rather than re-exposing or fabricating an upstream
 /// hidden input.
 pub fn build_foundation_rt_composed_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
@@ -927,7 +930,7 @@ pub fn build_foundation_rt_composed_graph(
 
 /// Compose the post-encoder boundary with the complete native mobility/CCS specialist path.
 pub fn build_foundation_ccs_composed_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
@@ -1158,4 +1161,3 @@ pub(crate) fn compose_fragment(
         });
     }
 }
-

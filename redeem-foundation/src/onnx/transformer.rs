@@ -4,23 +4,26 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use redeem_onnx::graph::*;
+use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
 use candle_core::{DType, Device, Tensor};
+use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
+use crate::config::Ms2OutputActivation;
 use crate::FoundationExportManifest;
 
 use super::*;
-use super::{chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*};
+use super::{
+    chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*,
+    tensor_table::*,
+};
 
 pub fn build_foundation_transformer_feed_forward_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     namespace: &str,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -121,7 +124,7 @@ pub fn build_foundation_transformer_feed_forward_graph(
 /// call it, and model internals remain private.
 
 pub fn build_foundation_mobility_transformer_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -138,7 +141,7 @@ pub fn build_foundation_mobility_transformer_graph(
 /// The namespace is selected from the serialized specialist configuration. No block is emitted
 /// for a disabled path, and every parameter is required from the matching checkpoint namespace.
 pub fn build_foundation_ms2_transformer_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     context: bool,
     index: usize,
@@ -174,7 +177,7 @@ pub fn build_foundation_ms2_transformer_graph(
 /// `ccs_input_norm`.  Every parameter is loaded from that exact checkpoint namespace and the
 /// graph preserves the masked `[B,L,D]` contract.
 pub(crate) fn build_foundation_transformer_graph_with_namespace(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     namespace: &str,
     index: usize,
@@ -521,4 +524,3 @@ pub(crate) fn build_foundation_transformer_graph_with_namespace(
     ));
     Ok(graph)
 }
-

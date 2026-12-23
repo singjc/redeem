@@ -30,7 +30,7 @@ use super::data::FoundationTrainingRecord;
 
 /// Corpus-level acquisition-context configuration (`corpus.acquisition_context` in YAML).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct FoundationAcquisitionContextConfig {
+pub struct AcquisitionContextConfig {
     /// `acquisition_context.tsv`: `key`, `context_key` and `nce` columns.
     pub table: PathBuf,
     /// `instrument_context_vocab.tsv`: fixed context ids, component ids and parent ids.

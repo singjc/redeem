@@ -20,7 +20,7 @@
 use super::data::FoundationTrainingRecord;
 use super::dataset::canonical_peptidoform_label;
 use super::featurize::{ModificationSite, Peptidoform};
-use super::runtime::FoundationModel;
+use super::runtime::Model;
 use super::spectrum::FoundationSpectrum;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
@@ -259,7 +259,7 @@ impl FoundationTelemetryWriter {
     /// Write one epoch file. Failures are returned so the caller can warn and continue.
     pub(crate) fn write_epoch(
         &self,
-        model: &FoundationModel,
+        model: &Model,
         records: &[FoundationTrainingRecord],
         context: TelemetryEpochContext,
         device: &Device,
@@ -310,7 +310,7 @@ impl FoundationTelemetryWriter {
 
     fn forward_cases(
         &self,
-        model: &FoundationModel,
+        model: &Model,
         records: &[FoundationTrainingRecord],
         device: &Device,
     ) -> Result<(Vec<ForwardCase>, Option<EmbeddingSet>)> {
@@ -369,7 +369,7 @@ impl FoundationTelemetryWriter {
 
     fn inverse_cases(
         &self,
-        model: &FoundationModel,
+        model: &Model,
         records: &[FoundationTrainingRecord],
         device: &Device,
     ) -> Result<(Vec<InverseCase>, Option<EmbeddingSet>)> {
@@ -686,7 +686,7 @@ fn il_equivalent(left: &str, right: &str) -> bool {
             .all(|(a, b)| canonical(a) == canonical(b))
 }
 
-fn weight_summaries(model: &FoundationModel, bins: usize) -> Result<Vec<WeightSummary>> {
+fn weight_summaries(model: &Model, bins: usize) -> Result<Vec<WeightSummary>> {
     let variables = model.varmap().data().lock().unwrap();
     let mut names = variables.keys().cloned().collect::<Vec<_>>();
     names.sort();

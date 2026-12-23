@@ -4,23 +4,26 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use redeem_onnx::graph::*;
+use crate::{CheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
 use candle_core::{DType, Device, Tensor};
+use redeem_onnx::graph::*;
 use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
+use crate::config::Ms2OutputActivation;
 use crate::FoundationExportManifest;
 
 use super::*;
-use super::{composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*, transformer::*};
+use super::{
+    composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*,
+    transformer::*,
+};
 
 pub fn build_foundation_atom_input_gemm_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let features = metadata.model.peptide.atom_feature_dim;
@@ -73,7 +76,7 @@ pub fn build_foundation_atom_input_gemm_graph(
 /// `chemistry.atom_input`. This slice restores the public four-dimensional atom-hidden
 /// boundary and uses ONNX broadcasting for `hidden * atom_mask[..., None]`.
 pub fn build_foundation_atom_mask_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let atom_count = metadata.model.peptide.max_atoms_per_residue;
     let hidden = metadata.model.peptide.graph_hidden_dim;
@@ -113,7 +116,7 @@ pub fn build_foundation_atom_mask_graph(
 }
 
 pub(crate) fn build_foundation_flat_atom_mask_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let atom_count = metadata.model.peptide.max_atoms_per_residue;
     let hidden = metadata.model.peptide.graph_hidden_dim;
@@ -155,7 +158,7 @@ pub(crate) fn build_foundation_flat_atom_mask_graph(
 /// namespace supplied by the caller. Keeping the flattened boundary avoids inventing dynamic
 /// reshape metadata while still making the residual and masking semantics testable.
 pub fn build_foundation_masked_linear_residual_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     weight_name: &str,
     bias_name: &str,
@@ -217,7 +220,7 @@ pub fn build_foundation_masked_linear_residual_graph(
 /// The emitted graph performs degree-normalized adjacency aggregation, learned self and
 /// neighbor projections, ReLU, learned output projection, residual LayerNorm, and atom masking.
 pub fn build_foundation_graph_message_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
     layer: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -403,7 +406,7 @@ pub fn build_foundation_graph_message_graph(
 /// Candle, then adds the checkpoint-backed `chemistry.graph_to_residue` and
 /// `chemistry.raw_to_residue` projections. The public 13-input forward graph remains unchanged.
 pub fn build_foundation_graph_to_residue_pooling_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let atoms = metadata.model.peptide.max_atoms_per_residue;
@@ -551,7 +554,7 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
 /// and masking, before task tokens, pair blocks, and specialist heads. Those later components
 /// are not exported here, so this function must not be read as full model parity.
 pub fn build_foundation_residue_embedding_graph(
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     tensors: &FoundationTensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
@@ -751,4 +754,3 @@ pub fn build_foundation_residue_embedding_graph(
     ));
     Ok(graph)
 }
-

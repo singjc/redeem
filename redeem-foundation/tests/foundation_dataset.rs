@@ -2,7 +2,7 @@ use redeem_core::mass::ion_mobility_to_ccs_bruker;
 use redeem_foundation::{
     apply_source_metadata, split_foundation_records, FoundationCcsDerivationMode,
     FoundationDatasetLoader, FoundationMetadataMergePolicy, FoundationSourceMetadata,
-    FoundationSplitConfig, FoundationSplitMode, FoundationTableLoaderConfig,
+    FoundationTableLoaderConfig, SplitConfig, SplitMode,
 };
 
 fn inspection_table() -> &'static [u8] {
@@ -71,8 +71,8 @@ fn public_run_split_keeps_complete_runs_disjoint() {
         .unwrap();
     let split = split_foundation_records(
         &records,
-        &FoundationSplitConfig {
-            mode: FoundationSplitMode::Run,
+        &SplitConfig {
+            mode: SplitMode::Run,
             validation_fraction: 0.25,
             test_fraction: 0.25,
             seed: 11,
@@ -269,8 +269,8 @@ fn modification_family_split_groups_same_unimod_across_sequences() {
         .unwrap();
     let split = split_foundation_records(
         &records,
-        &FoundationSplitConfig {
-            mode: FoundationSplitMode::ModificationFamily,
+        &SplitConfig {
+            mode: SplitMode::ModificationFamily,
             validation_fraction: 0.2,
             test_fraction: 0.2,
             seed: 19,
@@ -308,8 +308,8 @@ fn modification_family_split_rejects_numeric_only_open_modifications() {
         .unwrap();
     let error = split_foundation_records(
         &records,
-        &FoundationSplitConfig {
-            mode: FoundationSplitMode::ModificationFamily,
+        &SplitConfig {
+            mode: SplitMode::ModificationFamily,
             validation_fraction: 0.2,
             test_fraction: 0.2,
             seed: 19,
