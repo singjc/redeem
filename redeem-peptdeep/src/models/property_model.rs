@@ -181,3 +181,68 @@ impl<A: Architecture> PredictionModel for PropertyModel<A> {
         Ok(outputs)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{Device, IndexOp};
+    use candle_nn::VarMap;
+    use redeem_core::predict::{PredictionInput, PredictionModel};
+    use std::collections::HashMap;
+
+    struct IdentityArchitecture {
+        varmap: VarMap,
+    }
+
+    impl Architecture for IdentityArchitecture {
+        fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
+            Ok(input.i((.., .., 0))?.mean(1)?)
+        }
+
+        fn varmap(&self) -> &VarMap {
+            &self.varmap
+        }
+
+        fn architecture_name(&self) -> &'static str {
+            "identity"
+        }
+    }
+
+    #[test]
+    fn prediction_model_returns_property_output() {
+        let device = Device::Cpu;
+        let model = PropertyModel::new(
+            IdentityArchitecture {
+                varmap: VarMap::new(),
+            },
+            PeptideEncoder::new(device, 0, HashMap::new()),
+            PropertyKind::RT,
+            TargetNormalization::None,
+        );
+        let input = PredictionInput::unmodified("ACD");
+        let output = model.predict_batch(&[input]).unwrap();
+        assert_eq!(output.len(), 1);
+        assert!(output[0].rt.is_some());
+    }
+
+    #[test]
+    fn property_batch_loss_is_finite() {
+        let device = Device::Cpu;
+        let model = PropertyModel::new(
+            IdentityArchitecture {
+                varmap: VarMap::new(),
+            },
+            PeptideEncoder::new(device.clone(), 0, HashMap::new()),
+            PropertyKind::RT,
+            TargetNormalization::None,
+        );
+        let input = Tensor::zeros((1, 3, 1), candle_core::DType::F32, &device).unwrap();
+        let target = Tensor::zeros((1,), candle_core::DType::F32, &device).unwrap();
+        let loss = model
+            .loss(&PropertyBatch { input, target }, true)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(loss.is_finite());
+    }
+}
