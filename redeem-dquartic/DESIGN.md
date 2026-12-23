@@ -545,13 +545,24 @@ training is cheap relative to waiting).
 |---|---|
 | 60903446 | D1: teacher-forced diffusion, `60235674`, t in {0.1, 0.25, 0.5, 1} -> teacher.tsv |
 | 60903447 | D2: plain `60235673` on the 20-batch sweep set -> sweep.tsv |
-| 60903448 / 60903449 | A train (R = 3) / sweep at passes 0..6 |
-| 60903450 / 60903454 | A discovery at passes 0 / 3 |
-| 60903455 / 60903456 | B train (R = 3, sigma_max 1) / deterministic sweep at passes 0..6 |
-| 60903457 / 60903458 | B discovery at passes 0 / 3 |
-| 60903459 | B chains: K = 8, S = 4, writes `*.uncertainty.tsv` (spectrum_cv, agreement) + PIN |
+| 60903448 / 60903449 | A train (R = 3) / sweep at passes 0..6: **failed** at warm start (`TensorNotFound recycle.track.weight`; loader only tolerated missing `diffusion_*`), dependents cancelled |
+| 60903450 / 60903454 | A discovery at passes 0 / 3 (cancelled) |
+| 60903455 / 60903456 | B train / sweep: **failed** the same way, dependents cancelled |
+| 60903457 / 60903458 | B discovery at passes 0 / 3 (cancelled) |
+| 60903459 | B chains (cancelled) |
 
-B1 and B2 are then post hoc on 60903459's outputs: filter on spectrum_cv / agreement, and
+Resubmitted after the loader fix from pinned `experiments/56e3defd` (build `60912974`,
+`SKIP_DIAG=1`):
+
+| Job | What |
+|---|---|
+| 60912975 / 60912976 | A train (R = 3) / sweep at passes 0..6 |
+| 60912977 / 60912979 | A discovery at passes 0 / 3 |
+| 60912980 / 60912981 | B train (R = 3, sigma_max 1) / deterministic sweep at passes 0..6 |
+| 60912982 / 60912983 | B discovery at passes 0 / 3 |
+| 60912985 | B chains: K = 8, S = 4, writes `*.uncertainty.tsv` (spectrum_cv, agreement) + PIN |
+
+B1 and B2 are then post hoc on 60912985's outputs: filter on spectrum_cv / agreement, and
 rescore with and without the two columns (`scripts/join_uncertainty_psms.py`, joined on Sage
 `scannr` = MGF TITLE = precursor id). Stochastic chains are seed-reproducible on CUDA only
 (candle cannot seed its CPU generator).
