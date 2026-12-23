@@ -1,38 +1,14 @@
-//! Integration tests for model_interface types and the CosineWithWarmup scheduler.
+//! Integration tests for redeem-core prediction types and the CosineWithWarmup scheduler.
 
-use redeem_nn::schedule::CosineWithWarmup;
-use redeem_nn::schedule::LRScheduler;
-use redeem_peptdeep::models::model_interface::PredictionResult;
-
-// ---------------------------------------------------------------------------
-// PredictionResult
-// ---------------------------------------------------------------------------
+use redeem_core::predict::PredictionOutput;
+use redeem_nn::schedule::{CosineWithWarmup, LRScheduler};
 
 #[test]
-fn rt_result_len() {
-    let r = PredictionResult::RTResult(vec![1.0, 2.0, 3.0]);
-    assert_eq!(r.len(), 3);
-}
-
-#[test]
-fn ccs_result_len() {
-    let r = PredictionResult::CCSResult(vec![400.0, 500.0]);
-    assert_eq!(r.len(), 2);
-}
-
-#[test]
-fn ms2_result_len() {
-    let inner = vec![vec![0.1, 0.2], vec![0.3, 0.4]];
-    let r = PredictionResult::MS2Result(vec![inner.clone(), inner]);
-    assert_eq!(r.len(), 2);
-}
-
-#[test]
-fn prediction_result_len_zero() {
-    let empty = PredictionResult::RTResult(vec![]);
-    assert_eq!(empty.len(), 0);
-    let non_empty = PredictionResult::CCSResult(vec![1.0]);
-    assert_eq!(non_empty.len(), 1);
+fn prediction_output_defaults_empty() {
+    let output = PredictionOutput::default();
+    assert!(output.rt.is_none());
+    assert!(output.ccs.is_none());
+    assert!(output.ms2.is_none());
 }
 
 // ---------------------------------------------------------------------------

@@ -3,16 +3,13 @@ use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarBuilder, VarMap};
 use std::fmt;
 use std::path::Path;
-use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     building_blocks::building_blocks::{
         DecoderLinear, HiddenHfaceTransformer, Input26aaModPositionalEncoding, MetaEmbedding,
         MOD_FEATURE_SIZE,
     },
-    models::model_interface::{
-        create_var_map, load_tensors_from_model, ModelInterface, PropertyType,
-    },
+    models::common::{create_var_map, load_tensors_from_model},
     utils::peptdeep_utils::{load_mod_to_feature_arc, parse_model_constants, ModelConstants},
 };
 
@@ -21,15 +18,12 @@ use crate::{
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct MS2BertModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
     // Number of fragment types of a fragmentation position to predict, by default 0
     num_modloss_types: usize,
     // If True, the modloss layer will be disabled, by default True
     mask_modloss: bool,
     min_inten: f32,
     device: Device,
-    is_training: bool,
     dropout: Dropout,
     input_nn: Input26aaModPositionalEncoding,
     meta_nn: MetaEmbedding,
@@ -38,6 +32,19 @@ pub struct MS2BertModel {
 }
 
 impl MS2BertModel {
+    /// Randomly initialized model with default constants.
+    pub fn new_untrained(device: Device) -> Result<Self> {
+        Self::from_varmap(
+            VarMap::new(),
+            ModelConstants::default(),
+            0,
+            8,
+            4,
+            true,
+            device,
+        )
+    }
+
     fn from_varmap(
         varmap: VarMap,
         constants: ModelConstants,
@@ -46,10 +53,9 @@ impl MS2BertModel {
         num_modloss_types: usize,
         mask_modloss: bool,
         device: Device,
-        is_training: bool,
     ) -> Result<Self> {
         let var_store = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
         let dropout = Dropout::new(0.1);
 
         let meta_dim = 8;
@@ -95,13 +101,10 @@ impl MS2BertModel {
 
         Ok(Self {
             varmap,
-            constants,
-            mod_to_feature,
             num_modloss_types,
             mask_modloss,
             min_inten: 1e-4,
             device,
-            is_training,
             dropout,
             input_nn,
             meta_nn,
@@ -116,61 +119,8 @@ unsafe impl Send for MS2BertModel {}
 unsafe impl Sync for MS2BertModel {}
 
 // Code Model Implementation
-impl ModelInterface for MS2BertModel {
-    fn property_type(&self) -> PropertyType {
-        PropertyType::MS2
-    }
-
-    fn model_arch(&self) -> &'static str {
-        "ms2_bert"
-    }
-
-    fn new_untrained(device: Device) -> Result<Self> {
-        Self::from_varmap(
-            VarMap::new(),
-            ModelConstants::default(),
-            0,
-            8,
-            4,
-            true,
-            device,
-            true,
-        )
-    }
-
-    /// Create a new MS2BERT model from the given model and constants files.
-    fn new<P: AsRef<Path>>(
-        model_path: P,
-        constants_path: Option<P>,
-        fixed_sequence_len: usize,
-        num_frag_types: usize,
-        num_modloss_types: usize,
-        mask_modloss: bool,
-        device: Device,
-    ) -> Result<Self> {
-        let tensor_data = load_tensors_from_model(model_path.as_ref(), &device)?;
-
-        let mut varmap = VarMap::new();
-        create_var_map(&mut varmap, tensor_data, &device)?;
-
-        let constants = match constants_path {
-            Some(path) => parse_model_constants(path.as_ref().to_str().unwrap())?,
-            None => ModelConstants::default(),
-        };
-
-        Self::from_varmap(
-            varmap,
-            constants,
-            fixed_sequence_len,
-            num_frag_types,
-            num_modloss_types,
-            mask_modloss,
-            device,
-            false,
-        )
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
+impl MS2BertModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
         let (_batch_size, seq_len, _) = xs.shape().dims3()?;
 
         // Separate the input tensor into the different parts
@@ -222,10 +172,9 @@ impl ModelInterface for MS2BertModel {
         );
 
         // Forward pass through input_nn with dropout
-        let in_x = self.dropout.forward(
-            &self.input_nn.forward(&aa_indices_out, &mod_x_out)?,
-            self.is_training,
-        )?;
+        let in_x = self
+            .dropout
+            .forward(&self.input_nn.forward(&aa_indices_out, &mod_x_out)?, train)?;
 
         log::trace!(
             "[MS2BertModel::forward] in_x shape (post dropout-input_nn): {:?}, device: {:?}",
@@ -270,7 +219,7 @@ impl ModelInterface for MS2BertModel {
 
         // Apply dropout and combine with input
         let x_tmp = (hidden_x + combined_input * 0.2)?;
-        let hidden_output = self.dropout.forward(&x_tmp, self.is_training)?;
+        let hidden_output = self.dropout.forward(&x_tmp, train)?;
         log::trace!(
             "[MS2BertModel::forward] hidden_output shape: {:?}, device: {:?}",
             hidden_output.shape(),
@@ -321,65 +270,44 @@ impl ModelInterface for MS2BertModel {
 
         out_x.i((.., 3.., ..))
     }
+}
 
-    /// Set model to evaluation mode for inference
-    /// This disables dropout and other training-specific layers.
-    fn set_evaluation_mode(&mut self) {
-        // println!("Setting evaluation mode");
-        self.is_training = false;
-    }
+impl MS2BertModel {
+    /// Create a new MS2BERT model from the given model and constants files.
+    pub fn new<P: AsRef<Path>>(
+        model_path: P,
+        constants_path: Option<P>,
+        fixed_sequence_len: usize,
+        num_frag_types: usize,
+        num_modloss_types: usize,
+        mask_modloss: bool,
+        device: Device,
+    ) -> Result<Self> {
+        let tensor_data = load_tensors_from_model(model_path.as_ref(), &device)?;
 
-    /// Set model to training mode for training
-    /// This enables dropout and other training-specific layers.
-    fn set_training_mode(&mut self) {
-        self.is_training = true;
-    }
+        let mut varmap = VarMap::new();
+        create_var_map(&mut varmap, tensor_data, &device)?;
 
-    fn get_property_type(&self) -> String {
-        self.property_type().clone().as_str().to_string()
-    }
+        let constants = match constants_path {
+            Some(path) => parse_model_constants(path.as_ref().to_str().unwrap())?,
+            None => ModelConstants::default(),
+        };
 
-    fn get_model_arch(&self) -> String {
-        self.model_arch().to_string()
-    }
-
-    fn get_device(&self) -> &Device {
-        &self.device
-    }
-
-    fn get_mod_element_count(&self) -> usize {
-        self.constants.mod_elements.len()
-    }
-
-    fn get_mod_to_feature(&self) -> &HashMap<Arc<[u8]>, Vec<f32>> {
-        &self.mod_to_feature
-    }
-
-    fn get_min_pred_intensity(&self) -> f32 {
-        self.min_inten
-    }
-
-    fn get_varmap(&self) -> &VarMap {
-        &self.varmap
-    }
-
-    fn get_mut_varmap(&mut self) -> &mut VarMap {
-        &mut self.varmap
-    }
-
-    fn print_summary(&self) {
-        todo!()
-    }
-
-    fn print_weights(&self) {
-        todo!()
+        Self::from_varmap(
+            varmap,
+            constants,
+            fixed_sequence_len,
+            num_frag_types,
+            num_modloss_types,
+            mask_modloss,
+            device,
+        )
     }
 }
 
 // // Module Trait Implementation
 // impl Module for MS2BertModel {
 //     fn forward(&self, input: &Tensor) -> Result<Tensor, candle_core::Error> {
-//         ModelInterface::forward(self, input)
 //     }
 // }
 
@@ -429,122 +357,20 @@ impl fmt::Debug for MS2BertModel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::model_interface::ModelInterface;
-    use crate::models::ms2_bert_model::MS2BertModel;
-    use crate::pretrained::{locate_pretrained_model, PretrainedModel};
-    use candle_core::Device;
-    use std::path::PathBuf;
-
-    /// Ensure pretrained models are downloaded before tests that need them.
-    fn ensure_models() {
-        crate::utils::peptdeep_utils::download_pretrained_models_exist()
-            .expect("Failed to download pretrained models");
+impl crate::models::architecture::Architecture for MS2BertModel {
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        MS2BertModel::forward_t(self, input, train)
     }
 
-    fn resolved_model_and_constants() -> (PathBuf, PathBuf) {
-        let model_path = locate_pretrained_model(PretrainedModel::AlphapeptdeepMs2Bert)
-            .expect("Failed to locate MS2 pretrained model");
-        let constants_path = model_path.with_extension("pth.model_const.yaml");
-        (model_path, constants_path)
+    fn varmap(&self) -> &VarMap {
+        &self.varmap
     }
 
-    #[test]
-    fn test_parse_model_constants() {
-        ensure_models();
-        let (_, constants_path) = resolved_model_and_constants();
-        let result = parse_model_constants(constants_path.to_str().unwrap());
-        assert!(result.is_ok());
-        let constants = result.unwrap();
-        assert_eq!(constants.aa_embedding_size.unwrap(), 27);
-        // assert_eq!(constants.charge_factor, 0.1);
-        assert_eq!(constants.instruments.len(), 5);
-        assert_eq!(constants.max_instrument_num, 8);
-        assert_eq!(constants.mod_elements.len(), 109);
-        // assert_eq!(constants.nce_factor, 0.01);
+    fn architecture_name(&self) -> &'static str {
+        "ms2_bert"
     }
 
-    #[test]
-    fn test_load_pretrained_ms2_bert_model() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-        let model =
-            MS2BertModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        println!("{:?}", model);
-    }
-
-    #[test]
-    fn test_encode_peptides() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-        let model =
-            MS2BertModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        let seq = Arc::from(b"AGHCEWQMKYR".to_vec().into_boxed_slice());
-        let mods = Arc::from(
-            b"Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
-                .to_vec()
-                .into_boxed_slice(),
-        );
-        let mod_sites = Arc::from(b"0;4;8".to_vec().into_boxed_slice());
-        let charge = Some(2);
-        let nce = Some(20);
-        let instrument = Some(Arc::from(b"QE".to_vec().into_boxed_slice()));
-
-        let result =
-            model.encode_peptide(&seq, &mods, &mod_sites, charge, nce, instrument.as_ref());
-
-        println!("{:?}", result);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_forward() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-        let model =
-            MS2BertModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        let seq: Arc<[u8]> = Arc::from(b"AGHCEWQMKYR".to_vec().into_boxed_slice());
-        let mods: Arc<[u8]> = Arc::from(
-            b"Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
-                .to_vec()
-                .into_boxed_slice(),
-        );
-        let mod_sites: Arc<[u8]> = Arc::from(b"0;4;8".to_vec().into_boxed_slice());
-        let charge = Some(vec![2, 2]);
-        let nce = Some(vec![20, 20]);
-        let instrument = vec![
-            Arc::from(b"QE".to_vec().into_boxed_slice()),
-            Arc::from(b"QE".to_vec().into_boxed_slice()),
-        ];
-
-        let peptide_sequences = vec![seq.clone(), seq];
-        let mods = vec![mods.clone(), mods];
-        let mod_sites = vec![mod_sites.clone(), mod_sites];
-
-        let input_tensor = model
-            .encode_peptides(
-                &peptide_sequences,
-                &mods,
-                &mod_sites,
-                charge,
-                nce,
-                Some(instrument.into_iter().map(Some).collect()),
-            )
-            .unwrap();
-
-        let output = model.forward(&input_tensor).unwrap();
-        println!("{:?}", output);
-
-        let prediction: Vec<Vec<Vec<f32>>> = output.to_vec3().unwrap();
-        println!("{:?}", prediction);
-        assert_eq!(prediction.len(), 2);
+    fn min_pred_intensity(&self) -> f32 {
+        self.min_inten
     }
 }

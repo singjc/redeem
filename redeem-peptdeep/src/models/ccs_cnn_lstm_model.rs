@@ -2,18 +2,14 @@ use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Dropout, Module, VarMap};
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::{fmt, vec};
 
 use crate::building_blocks::building_blocks::{
     DecoderLinear, Encoder26aaModChargeCnnLstmAttnSum, MOD_FEATURE_SIZE,
 };
 use crate::{
-    models::model_interface::{
-        create_var_map, load_tensors_from_model, ModelInterface, PropertyType,
-    },
+    models::common::{create_var_map, load_tensors_from_model},
     utils::peptdeep_utils::{load_mod_to_feature_arc, parse_model_constants, ModelConstants},
 };
 
@@ -22,10 +18,6 @@ use crate::{
 /// Represents an AlphaPeptDeep MS2BERT model.
 pub struct CCSCNNLSTMModel {
     varmap: VarMap,
-    constants: ModelConstants,
-    mod_to_feature: HashMap<Arc<[u8]>, Vec<f32>>,
-    device: Device,
-    is_training: bool,
     dropout: Dropout,
     ccs_encoder: Encoder26aaModChargeCnnLstmAttnSum,
     ccs_decoder: DecoderLinear,
@@ -35,22 +27,34 @@ pub struct CCSCNNLSTMModel {
 unsafe impl Send for CCSCNNLSTMModel {}
 unsafe impl Sync for CCSCNNLSTMModel {}
 
+impl CCSCNNLSTMModel {
+    fn forward_t(&self, xs: &Tensor, train: bool) -> Result<Tensor, candle_core::Error> {
+        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
+
+        let start_mod_x = 1;
+        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
+
+        let aa_indices_out = xs.i((.., .., 0))?;
+        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
+        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?;
+        let charge_out = charge_out.squeeze(2)?;
+
+        let x = self
+            .ccs_encoder
+            .forward(&aa_indices_out, &mod_x_out, &charge_out)?;
+        let x = self.dropout.forward(&x, train)?;
+        let x = Tensor::cat(&[x, charge_out], 1)?;
+        let x = self.ccs_decoder.forward(&x)?;
+
+        x.squeeze(1)
+    }
+}
+
 // Code Model Implementation
-impl ModelInterface for CCSCNNLSTMModel {
-    fn property_type(&self) -> PropertyType {
-        PropertyType::CCS
-    }
 
-    fn model_arch(&self) -> &'static str {
-        "ccs_cnn_lstm"
-    }
-
-    fn new_untrained(_device: Device) -> Result<Self> {
-        unimplemented!("Untrained model creation is not implemented for this architecture.");
-    }
-
+impl CCSCNNLSTMModel {
     /// Create a new CCSCNNLSTMModel instance model from the given model and constants files.
-    fn new<P: AsRef<Path>>(
+    pub fn new<P: AsRef<Path>>(
         model_path: P,
         constants_path: Option<P>,
         _fixed_sequence_len: usize,
@@ -71,8 +75,7 @@ impl ModelInterface for CCSCNNLSTMModel {
             None => ModelConstants::default(),
         };
 
-        // Load the mod_to_feature mapping
-        let mod_to_feature = load_mod_to_feature_arc(&constants)?;
+        load_mod_to_feature_arc(&constants)?; // validates the constants
 
         let dropout = Dropout::new(0.1);
 
@@ -112,100 +115,16 @@ impl ModelInterface for CCSCNNLSTMModel {
 
         Ok(CCSCNNLSTMModel {
             varmap,
-            constants,
-            mod_to_feature,
-            device,
-            is_training: false,
             dropout,
             ccs_encoder,
             ccs_decoder,
         })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, candle_core::Error> {
-        let (_batch_size, _seq_len, _) = xs.shape().dims3()?;
-
-        // Separate input into aa_indices, mod_x, charge
-        let start_mod_x = 1;
-        let start_charge = start_mod_x + MOD_FEATURE_SIZE;
-
-        let aa_indices_out = xs.i((.., .., 0))?;
-        let mod_x_out = xs.i((.., .., start_mod_x..start_mod_x + MOD_FEATURE_SIZE))?;
-        let charge_out = xs.i((.., 0..1, start_charge..start_charge + 1))?;
-        let charge_out = charge_out.squeeze(2)?;
-
-        let x = self
-            .ccs_encoder
-            .forward(&aa_indices_out, &mod_x_out, &charge_out)?;
-        // Respect training/eval mode when applying dropout.
-        let x = self.dropout.forward(&x, self.is_training)?;
-        let x = Tensor::cat(&[x, charge_out], 1)?;
-        let x = self.ccs_decoder.forward(&x)?;
-
-        x.squeeze(1)
-    }
-
-    /// Set model to evaluation mode for inference
-    /// This disables dropout and other training-specific layers.
-    fn set_evaluation_mode(&mut self) {
-        // println!("Setting evaluation mode");
-        self.is_training = false;
-    }
-
-    /// Set model to training mode for training
-    /// This enables dropout and other training-specific layers.
-    fn set_training_mode(&mut self) {
-        self.is_training = true;
-    }
-
-    fn get_property_type(&self) -> String {
-        self.property_type().clone().as_str().to_string()
-    }
-
-    fn get_model_arch(&self) -> String {
-        self.model_arch().to_string()
-    }
-
-    fn get_device(&self) -> &Device {
-        &self.device
-    }
-
-    fn get_mod_element_count(&self) -> usize {
-        self.constants.mod_elements.len()
-    }
-
-    fn get_mod_to_feature(&self) -> &HashMap<Arc<[u8]>, Vec<f32>> {
-        &self.mod_to_feature
-    }
-
-    fn get_min_pred_intensity(&self) -> f32 {
-        unimplemented!(
-            "Method not implemented for architecture: {}",
-            self.model_arch()
-        )
-    }
-
-    fn get_varmap(&self) -> &VarMap {
-        &self.varmap
-    }
-
-    fn get_mut_varmap(&mut self) -> &mut VarMap {
-        &mut self.varmap
-    }
-
-    fn print_summary(&self) {
-        todo!()
-    }
-
-    fn print_weights(&self) {
-        todo!()
     }
 }
 
 // // Forward Module Trait Implementation
 // impl  Module for CCSCNNLSTMModel {
 //     fn forward(&self, input: &Tensor) -> Result<Tensor, candle_core::Error> {
-//         ModelInterface::forward(self, input)
 //     }
 // }
 
@@ -280,101 +199,16 @@ impl fmt::Debug for CCSCNNLSTMModel {
     }
 }
 
-#[cfg(all(test, feature = "legacy-peptdeep-models"))]
-mod tests {
-    use super::*;
-    use crate::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
-    use crate::models::model_interface::ModelInterface;
-    use crate::pretrained::{locate_pretrained_model, PretrainedModel};
-    use candle_core::Device;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    /// Ensure pretrained models are downloaded before tests that need them.
-    fn ensure_models() {
-        crate::utils::peptdeep_utils::download_pretrained_models_exist()
-            .expect("Failed to download pretrained models");
+impl crate::models::architecture::Architecture for CCSCNNLSTMModel {
+    fn forward_t(&self, input: &Tensor, train: bool) -> candle_core::Result<Tensor> {
+        self.forward_t(input, train)
     }
 
-    fn resolved_model_and_constants() -> (PathBuf, PathBuf) {
-        let model_path = locate_pretrained_model(PretrainedModel::AlphapeptdeepCcsCnnLstm)
-            .expect("Failed to locate CCS pretrained model");
-        let constants_path = model_path.with_extension("pth.model_const.yaml");
-        (model_path, constants_path)
+    fn varmap(&self) -> &VarMap {
+        &self.varmap
     }
 
-    #[test]
-    fn test_load_pretrained_ccs_cnn_lstm_model() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-        let model =
-            CCSCNNLSTMModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        println!("{:?}", model);
-    }
-
-    #[test]
-    fn test_encode_peptides() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-        let model =
-            CCSCNNLSTMModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        let peptide_sequences = Arc::from("AGHCEWQMKYR".as_bytes().to_vec().into_boxed_slice());
-        let mods = Arc::from(
-            "Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
-                .as_bytes()
-                .to_vec()
-                .into_boxed_slice(),
-        );
-        let mod_sites = Arc::from("0;4;8".as_bytes().to_vec().into_boxed_slice());
-        let charge = Some(2);
-        let nce = Some(20);
-        let instrument = Some(Arc::from("QE".as_bytes().to_vec().into_boxed_slice()));
-
-        let result = model.encode_peptide(
-            &peptide_sequences,
-            &mods,
-            &mod_sites,
-            charge,
-            nce,
-            instrument.as_ref(),
-        );
-
-        println!("{:?}", result);
-
-        // assert!(result.is_ok());
-        // let encoded_peptides = result.unwrap();
-        // assert_eq!(encoded_peptides.shape().dims2().unwrap(), (1, 27 + 109 + 1 + 1 + 1));
-    }
-
-    #[test]
-    fn test_predict() {
-        ensure_models();
-        let (model_path, constants_path) = resolved_model_and_constants();
-        let device = Device::Cpu;
-
-        let model =
-            CCSCNNLSTMModel::new(model_path, Some(constants_path), 0, 8, 4, true, device).unwrap();
-
-        let seq: Arc<[u8]> = Arc::from(b"AGHCEWQMKYR".to_vec().into_boxed_slice());
-        let mods: Arc<[u8]> = Arc::from(
-            b"Acetyl@Protein N-term;Carbamidomethyl@C;Oxidation@M"
-                .to_vec()
-                .into_boxed_slice(),
-        );
-        let mod_sites: Arc<[u8]> = Arc::from(b"0;4;8".to_vec().into_boxed_slice());
-
-        let peptide_sequences = vec![seq.clone(), seq];
-        let mods = vec![mods.clone(), mods];
-        let mod_sites = vec![mod_sites.clone(), mod_sites];
-        let charge = Some(vec![2, 2]);
-
-        let result = model.predict(&peptide_sequences, &mods, &mod_sites, charge, None, None);
-        println!("{:?}", result);
-
-        assert!(result.is_ok());
+    fn architecture_name(&self) -> &'static str {
+        "ccs_cnn_lstm"
     }
 }

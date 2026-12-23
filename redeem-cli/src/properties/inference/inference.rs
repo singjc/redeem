@@ -4,10 +4,11 @@ use crate::properties::train::plot::{
 use anyhow::{Context, Result};
 use maud::{PreEscaped, html};
 use redeem_nn::device::get_device;
+use redeem_peptdeep::models::architecture::Architecture;
 use redeem_peptdeep::models::ccs_cnn_lstm_model::CCSCNNLSTMModel;
 use redeem_peptdeep::models::ccs_cnn_tf_model::CCSCNNTFModel;
-use redeem_peptdeep::models::model_interface::ModelInterface;
 use redeem_peptdeep::models::ms2_bert_model::MS2BertModel;
+use redeem_peptdeep::models::property_model::{PropertyKind, PropertyModel};
 use redeem_peptdeep::models::rt_cnn_lstm_model::RTCNNLSTMModel;
 use redeem_peptdeep::models::rt_cnn_transformer_model::RTCNNTFModel;
 use redeem_peptdeep::utils::data_handling::{PeptideData, TargetNormalization};
@@ -117,52 +118,56 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     let model_arch = config.model_arch.as_str();
     let device = get_device(&config.device)?;
 
-    let mut model: Box<dyn ModelInterface + Send + Sync> = match model_arch {
-        "rt_cnn_lstm" => Box::new(RTCNNLSTMModel::new(
-            &config.model_path,
-            None,
-            0,
-            8,
-            4,
-            true,
+    fn wrap<A: Architecture + Send + Sync + 'static>(
+        model: A,
+        device: &candle_core::Device,
+        kind: PropertyKind,
+        normalization: TargetNormalization,
+    ) -> PropertyModel {
+        let encoder = redeem_peptdeep::models::peptide_encoder::PeptideEncoder::from_constants(
             device.clone(),
-        )?),
-        "rt_cnn_tf" => Box::new(RTCNNTFModel::new(
-            &config.model_path,
-            None,
-            0,
-            8,
-            4,
-            true,
-            device.clone(),
-        )?),
-        "ccs_cnn_lstm" => Box::new(CCSCNNLSTMModel::new(
-            &config.model_path,
-            None,
-            0,
-            8,
-            4,
-            true,
-            device.clone(),
-        )?),
-        "ccs_cnn_tf" => Box::new(CCSCNNTFModel::new(
-            &config.model_path,
-            None,
-            0,
-            8,
-            4,
-            true,
-            device.clone(),
-        )?),
-        "ms2_bert" => Box::new(MS2BertModel::new(
-            &config.model_path,
-            None,
-            0,
-            8,
-            4,
-            true,
-            device.clone(),
-        )?),
+            &redeem_peptdeep::utils::peptdeep_utils::ModelConstants::default(),
+        )
+        .expect("default model constants");
+        let normalization = redeem_peptdeep::models::common::stored_output_normalization(
+            model.varmap(),
+            model.architecture_name(),
+        )
+        .unwrap_or(normalization);
+        PropertyModel::new(Box::new(model), encoder, kind, normalization)
+    }
+
+    let model: PropertyModel = match model_arch {
+        "rt_cnn_lstm" => wrap(
+            RTCNNLSTMModel::new(&config.model_path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            PropertyKind::RT,
+            norm_factor,
+        ),
+        "rt_cnn_tf" => wrap(
+            RTCNNTFModel::new(&config.model_path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            PropertyKind::RT,
+            norm_factor,
+        ),
+        "ccs_cnn_lstm" => wrap(
+            CCSCNNLSTMModel::new(&config.model_path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            PropertyKind::CCS,
+            norm_factor,
+        ),
+        "ccs_cnn_tf" => wrap(
+            CCSCNNTFModel::new(&config.model_path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            PropertyKind::CCS,
+            norm_factor,
+        ),
+        "ms2_bert" => wrap(
+            MS2BertModel::new(&config.model_path, None, 0, 8, 4, true, device.clone())?,
+            &device,
+            PropertyKind::MS2,
+            norm_factor,
+        ),
         _ => {
             return Err(anyhow::anyhow!(
                 "Unsupported property model architecture: {}",
@@ -176,10 +181,7 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     // the generated inference report when appropriate.
 
     // Dump tensors from the model for parity/debugging (match trainer behavior)
-    match redeem_peptdeep::models::model_interface::load_tensors_from_model(
-        &config.model_path,
-        &device,
-    ) {
+    match redeem_peptdeep::models::common::load_tensors_from_model(&config.model_path, &device) {
         Ok(tensors) => {
             let mut list_lines: Vec<String> = Vec::new();
             for (name, tensor) in tensors.iter() {
@@ -252,13 +254,8 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
     }
 
     let start_time = std::time::Instant::now();
-    model.set_evaluation_mode();
-    let inference_results: Vec<PeptideData> = model.inference(
-        &inference_data,
-        config.batch_size,
-        modifications.clone(),
-        norm_factor,
-    )?;
+    let inference_results: Vec<PeptideData> =
+        model.inference_peptides(&inference_data, config.batch_size)?;
     log::info!("Inference completed in {:?}", start_time.elapsed());
 
     log::info!("Predictions saved to: {}", config.output_file);

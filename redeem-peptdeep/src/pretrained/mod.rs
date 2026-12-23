@@ -138,82 +138,36 @@ impl std::str::FromStr for PretrainedModel {
     }
 }
 
-/// Load a pretrained model as a `Box<dyn ModelInterface + Send + Sync>` using the crate's
-/// high-level loaders. This requires the `redeem-properties::models` types to be available.
+/// Load a pretrained property model using the crate's high-level loaders.
 pub fn load_pretrained_model(
     model: PretrainedModel,
     device: candle_core::Device,
-) -> Result<Box<dyn crate::models::model_interface::ModelInterface + Send + Sync>> {
-    // Copy to cache and get stable path
+) -> Result<crate::models::property_model::PropertyModel> {
     let cached = cache_pretrained_model(model.clone())?;
-
-    use crate::models::model_interface::ModelInterface as _ModelInterface;
-    match model {
+    let (arch, kind) = match model {
         #[cfg(feature = "legacy-peptdeep-models")]
-        PretrainedModel::AlphapeptdeepRtCnnLstm => {
-            let m =
-                <crate::models::rt_cnn_transformer_model::RTCNNTFModel as _ModelInterface>::new(
-                    cached.clone(),
-                    None::<PathBuf>,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device,
-                )?;
-            Ok(Box::new(m))
-        }
+        PretrainedModel::AlphapeptdeepRtCnnLstm => (
+            "rt_cnn_lstm",
+            crate::models::property_model::PropertyKind::RT,
+        ),
         #[cfg(feature = "legacy-peptdeep-models")]
-        PretrainedModel::AlphapeptdeepCcsCnnLstm => {
-            let m = <crate::models::ccs_cnn_tf_model::CCSCNNTFModel as _ModelInterface>::new(
-                cached.clone(),
-                None::<PathBuf>,
-                0,
-                8,
-                4,
-                true,
-                device,
-            )?;
-            Ok(Box::new(m))
-        }
+        PretrainedModel::AlphapeptdeepCcsCnnLstm => (
+            "ccs_cnn_lstm",
+            crate::models::property_model::PropertyKind::CCS,
+        ),
+        #[cfg(feature = "legacy-peptdeep-models")]
         PretrainedModel::AlphapeptdeepMs2Bert => {
-            let m = <crate::models::ms2_bert_model::MS2BertModel as _ModelInterface>::new(
-                cached.clone(),
-                None::<PathBuf>,
-                0,
-                0,
-                0,
-                true,
-                device,
-            )?;
-            Ok(Box::new(m))
+            ("ms2_bert", crate::models::property_model::PropertyKind::MS2)
         }
         PretrainedModel::RedeemRtCnnTf => {
-            let m =
-                <crate::models::rt_cnn_transformer_model::RTCNNTFModel as _ModelInterface>::new(
-                    cached.clone(),
-                    None::<PathBuf>,
-                    0,
-                    8,
-                    4,
-                    true,
-                    device,
-                )?;
-            Ok(Box::new(m))
+            ("rt_cnn_tf", crate::models::property_model::PropertyKind::RT)
         }
-        PretrainedModel::RedeemCcsCnnTf => {
-            let m = <crate::models::ccs_cnn_tf_model::CCSCNNTFModel as _ModelInterface>::new(
-                cached.clone(),
-                None::<PathBuf>,
-                0,
-                8,
-                4,
-                true,
-                device,
-            )?;
-            Ok(Box::new(m))
-        }
-    }
+        PretrainedModel::RedeemCcsCnnTf => (
+            "ccs_cnn_tf",
+            crate::models::property_model::PropertyKind::CCS,
+        ),
+    };
+    crate::models::property_model::PropertyModel::load(kind, &cached, None, arch, device)
 }
 
 impl PretrainedModel {

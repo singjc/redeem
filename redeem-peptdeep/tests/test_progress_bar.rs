@@ -56,7 +56,6 @@ fn test_progress_bar_with_batch_processing() {
 
 #[test]
 fn test_progress_bar_training_simulation() {
-    // Simulate the exact pattern used in model_interface.rs training loop
     let context = "train";
     let num_epochs = 2;
     let batches_per_epoch = 20;
@@ -71,7 +70,6 @@ fn test_progress_bar_training_simulation() {
             // Simulate loss computation
             let loss_val = 1.5 - (epoch as f32 * 0.1) - (batch_idx as f32 * 0.02);
 
-            // This is the exact pattern from model_interface.rs line 1008
             progress.update_description(&format!(
                 "[{}] Epoch {}: Loss: {:.4}",
                 context, epoch, loss_val
@@ -88,7 +86,6 @@ fn test_progress_bar_training_simulation() {
 
 #[test]
 fn test_progress_bar_inference_simulation() {
-    // Simulate the inference pattern from model_interface.rs line 1255
     let context = "inference";
     let total_items = 100;
     let batch_size = 10;

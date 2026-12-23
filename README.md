@@ -99,17 +99,17 @@ See the [Python bindings README](redeem-properties-py/README.md) for full usage,
 
 ```rust
 use redeem_properties::pretrained::{locate_pretrained_model, PretrainedModel};
-use redeem_properties::models::rt_model::RTModelWrapper;
+use redeem_properties::models::property_model::{PropertyKind, PropertyModel};
 use candle_core::Device;
 use std::sync::Arc;
 
 let model_path = locate_pretrained_model(PretrainedModel::RedeemRtCnnTf)?;
-let model = RTModelWrapper::new(&model_path, None::<&str>, "rt_cnn_tf", Device::Cpu)?;
+let model = PropertyModel::load(PropertyKind::RT, &model_path, None, "rt_cnn_tf", Device::Cpu)?;
 
 let sequences = vec![Arc::from(b"PEPTIDEK".as_slice())];
 let mods = vec![Arc::from(b"".as_slice())];
 let mod_sites = vec![Arc::from(b"".as_slice())];
-let result = model.predict(&sequences, &mods, &mod_sites)?;
+let result = model.predict(&[redeem_core::predict::PredictionInput::unmodified("PEPTIDEK")])?;
 ```
 
 See each crate's README for detailed API documentation and examples.
