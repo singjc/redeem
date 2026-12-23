@@ -158,7 +158,7 @@ pub fn write_results(
     file_names: &[String],
     res: &Results,
 ) -> Result<(), String> {
-    let order = psm_order(meta, res.rows, res.scores, |i| {
+    let order = psm_order(meta, &res.rows, &res.scores, |i| {
         texts.get(i).map(|t| t.psm_id)
     })?;
     write_ordered(target, decoy, meta, texts, file_names, res, &order)
@@ -175,8 +175,8 @@ pub(crate) fn write_ordered(
     res: &Results,
     order: &[usize],
 ) -> Result<(), String> {
-    let (rows, scores) = (res.rows, res.scores);
-    let cols = [scores, res.q, res.pep];
+    let rows = &res.rows;
+    let cols = [&res.scores[..], &res.q[..], &res.pep[..]];
     let with_charge = meta.iter().any(|m| m.charge > 0);
     write_one(
         target,
