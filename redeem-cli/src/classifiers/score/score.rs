@@ -6,6 +6,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScoreConfig {
+    pub model: serde_json::Value,
     pub model_type: String,
     pub train_fdr: f32,
     pub folds: usize,
@@ -20,6 +21,7 @@ pub struct ScoreConfig {
 impl Default for ScoreConfig {
     fn default() -> Self {
         Self {
+            model: serde_json::json!({}),
             model_type: "svm".into(),
             train_fdr: 0.01,
             folds: 3,
