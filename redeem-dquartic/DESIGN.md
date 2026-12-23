@@ -556,13 +556,18 @@ Resubmitted after the loader fix from pinned `experiments/56e3defd` (build `6091
 
 | Job | What |
 |---|---|
-| 60912975 / 60912976 | A train (R = 3) / sweep at passes 0..6 |
-| 60912977 / 60912979 | A discovery at passes 0 / 3 |
-| 60912980 / 60912981 | B train (R = 3, sigma_max 1) / deterministic sweep at passes 0..6 |
-| 60912982 / 60912983 | B discovery at passes 0 / 3 |
-| 60912985 | B chains: K = 8, S = 4, writes `*.uncertainty.tsv` (spectrum_cv, agreement) + PIN |
+| 60926601 / 60926602 | A train (R = 3) / sweep at passes 0..6 |
+| 60926603 / 60926604 | A discovery at passes 0 / 3 |
+| 60926605 / 60926606 | B train (R = 3, sigma_max 1) / deterministic sweep at passes 0..6 |
+| 60926607 / 60926608 | B discovery at passes 0 / 3 |
+| 60926609 | B chains: K = 8, S = 4, writes `*.uncertainty.tsv` (spectrum_cv, agreement) + PIN |
 
-B1 and B2 are then post hoc on 60912985's outputs: filter on spectrum_cv / agreement, and
+(The first resubmission, `60912975`-`60912985`, was cancelled 36 min into training: it had a
+1-day limit, recycling trains at ~0.3 steps/s so one epoch takes ~26-28 h (the self-cond arm took
+27.5 h), checkpoints are only written at epoch end, and the limit cannot be raised on a
+submitted job. Resubmitted with 2 days, same pinned binaries.)
+
+B1 and B2 are then post hoc on 60926609's outputs: filter on spectrum_cv / agreement, and
 rescore with and without the two columns (`scripts/join_uncertainty_psms.py`, joined on Sage
 `scannr` = MGF TITLE = precursor id). Stochastic chains are seed-reproducible on CUDA only
 (candle cannot seed its CPU generator).
