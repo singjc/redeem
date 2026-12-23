@@ -103,8 +103,6 @@ impl RTCNNTFModel {
 }
 
 impl RTCNNTFModel {
-    /// Create a new RTCNNTFModel to train
-
     /// Create a new RTCNNTFModel from the given pretrained model and constants files.
     pub fn new<P: AsRef<Path>>(
         model_path: P,

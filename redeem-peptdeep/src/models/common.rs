@@ -2,7 +2,6 @@ use crate::utils::data_handling::TargetNormalization;
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor, Var};
 use candle_nn::VarMap;
-use std::ops::Index;
 use std::path::Path;
 
 const OUTPUT_NORM_KIND_TENSOR: &str = "__redeem_metadata.output_normalization.kind";
@@ -49,93 +48,6 @@ pub fn load_tensors_from_model<P: AsRef<Path>>(
             Ok(tensors)
         }
         _ => Err(anyhow::anyhow!("Unsupported model format: {:?}", path)),
-    }
-}
-
-/// Represents the type of property to predict.
-#[derive(Clone)]
-pub enum PropertyType {
-    RT,
-    CCS,
-    MS2,
-}
-
-impl PropertyType {
-    pub fn as_str(&self) -> &str {
-        match self {
-            PropertyType::RT => "RT",
-            PropertyType::CCS => "CCS",
-            PropertyType::MS2 => "MS2",
-        }
-    }
-}
-
-/// Represents a single prediction value or a matrix of prediction values.
-///
-/// This enum is used to store the output of a model prediction, which can be a single value or a matrix of values. For example, retention time (RT) and collision cross-section (CCS) predictions are single values, while MS2 intensity predictions are matrices.
-#[derive(Clone)]
-pub enum PredictionValue {
-    Single(f32),
-    Matrix(Vec<Vec<f32>>),
-}
-
-impl PredictionValue {
-    // Returns a reference to the element at position (i, j) if it exists
-    pub fn get(&self, i: usize, j: usize) -> Option<&f32> {
-        match self {
-            PredictionValue::Single(_) => None,
-            PredictionValue::Matrix(vec) => vec.get(i).and_then(|row| row.get(j)),
-        }
-    }
-}
-
-impl Index<usize> for PredictionValue {
-    type Output = f32;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        match self {
-            PredictionValue::Single(val) => val,
-            PredictionValue::Matrix(matrix) => &matrix[index][0], // Single index for Matrix (first element of each row)
-        }
-    }
-}
-
-impl Index<(usize, usize)> for PredictionValue {
-    type Output = f32;
-
-    fn index(&self, index: (usize, usize)) -> &Self::Output {
-        match self {
-            PredictionValue::Single(val) => val, // Single variant does not support multi-indexing
-            PredictionValue::Matrix(matrix) => &matrix[index.0][index.1], // Multi-index for Matrix
-        }
-    }
-}
-
-/// Represents the output of a model prediction.
-///
-/// This enum is used to store the output of a model prediction, which can be a vector of retention times (RT), collision cross-sections (CCS), or a vector matrices of MS2 intensities.
-#[derive(Debug, Clone)]
-pub enum PredictionResult {
-    RTResult(Vec<f32>),
-    CCSResult(Vec<f32>),
-    MS2Result(Vec<Vec<Vec<f32>>>),
-}
-
-impl PredictionResult {
-    pub fn len(&self) -> usize {
-        match self {
-            PredictionResult::RTResult(vec) => vec.len(),
-            PredictionResult::CCSResult(vec) => vec.len(),
-            PredictionResult::MS2Result(vec) => vec.len(),
-        }
-    }
-
-    pub fn get_prediction_entry(&self, index: usize) -> PredictionValue {
-        match self {
-            PredictionResult::RTResult(vec) => PredictionValue::Single(vec[index]),
-            PredictionResult::CCSResult(vec) => PredictionValue::Single(vec[index]),
-            PredictionResult::MS2Result(vec) => PredictionValue::Matrix(vec[index].clone()),
-        }
     }
 }
 
