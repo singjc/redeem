@@ -1,5 +1,8 @@
 //! Reusable training primitives for Candle models.
-use crate::{optim::{AdamW, AdamWConfig}, schedule::{CosineWithWarmup, LRScheduler}};
+use crate::{
+    optim::{AdamW, AdamWConfig},
+    schedule::{CosineWithWarmup, LRScheduler},
+};
 use anyhow::{Context, Result};
 use candle_core::Tensor;
 use candle_nn::VarMap;
@@ -65,21 +68,21 @@ where
         .unwrap_or(0);
     let mut optimizer = AdamW::new(
         model.varmap(),
-        AdamWConfig { learning_rate: config.learning_rate, ..Default::default() },
+        AdamWConfig {
+            learning_rate: config.learning_rate,
+            ..Default::default()
+        },
     )?;
-    let mut scheduler = CosineWithWarmup::new(
-        config.learning_rate,
-        warmup_steps,
-        total_steps,
-        0.5,
-    );
+    let mut scheduler = CosineWithWarmup::new(config.learning_rate, warmup_steps, total_steps, 0.5);
     let mut report = TrainReport::default();
     let mut best = f64::INFINITY;
     let mut stale = 0usize;
 
     for epoch in 0..config.epochs {
         let batches = if epoch == 0 {
-            first_batches.take().expect("first epoch batches unavailable")
+            first_batches
+                .take()
+                .expect("first epoch batches unavailable")
         } else {
             train_batches(epoch)
         };
@@ -92,14 +95,17 @@ where
             optimizer.set_learning_rate(scheduler.get_last_lr())?;
         }
         let train_loss = train_sum / batches.len().max(1) as f64;
-        let val_loss = val_batches.as_mut().map(|make_batches| -> Result<f64> {
-            let batches = make_batches(epoch);
-            let mut sum = 0.0;
-            for batch in &batches {
-                sum += model.loss(batch, false)?.to_scalar::<f32>()? as f64;
-            }
-            Ok(sum / batches.len().max(1) as f64)
-        }).transpose()?;
+        let val_loss = val_batches
+            .as_mut()
+            .map(|make_batches| -> Result<f64> {
+                let batches = make_batches(epoch);
+                let mut sum = 0.0;
+                for batch in &batches {
+                    sum += model.loss(batch, false)?.to_scalar::<f32>()? as f64;
+                }
+                Ok(sum / batches.len().max(1) as f64)
+            })
+            .transpose()?;
 
         if let Some(value) = val_loss {
             if value < best {
@@ -111,21 +117,32 @@ where
             } else {
                 stale += 1;
                 if stale >= config.early_stopping_patience {
-                    report.epochs.push(EpochReport { epoch, train_loss, val_loss });
+                    report.epochs.push(EpochReport {
+                        epoch,
+                        train_loss,
+                        val_loss,
+                    });
                     break;
                 }
             }
         } else {
             save_checkpoint(model.varmap(), config, epoch, "train")?;
         }
-        report.epochs.push(EpochReport { epoch, train_loss, val_loss });
+        report.epochs.push(EpochReport {
+            epoch,
+            train_loss,
+            val_loss,
+        });
     }
     Ok(report)
 }
 
 fn save_checkpoint(varmap: &VarMap, config: &TrainConfig, epoch: usize, kind: &str) -> Result<()> {
-    let Some(dir) = &config.checkpoint_dir else { return Ok(()) };
-    std::fs::create_dir_all(dir).with_context(|| format!("creating checkpoint directory {}", dir.display()))?;
+    let Some(dir) = &config.checkpoint_dir else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating checkpoint directory {}", dir.display()))?;
     let context = match kind {
         "train" => "",
         "val" => "_best_val",
@@ -134,20 +151,28 @@ fn save_checkpoint(varmap: &VarMap, config: &TrainConfig, epoch: usize, kind: &s
     if epoch > 0 {
         let previous = dir.join(format!(
             "{}{}_ckpt_model_epoch_{}.safetensors",
-            config.checkpoint_prefix, context, epoch - 1
+            config.checkpoint_prefix,
+            context,
+            epoch - 1
         ));
-        if previous.exists() { std::fs::remove_file(&previous)?; }
+        if previous.exists() {
+            std::fs::remove_file(&previous)?;
+        }
     }
     let path = dir.join(format!(
         "{}{}_ckpt_model_epoch_{}.safetensors",
         config.checkpoint_prefix, context, epoch
     ));
-    varmap.save(&path).with_context(|| format!("saving checkpoint {}", path.display()))?;
+    varmap
+        .save(&path)
+        .with_context(|| format!("saving checkpoint {}", path.display()))?;
     Ok(())
 }
 
 /// Load a VarMap checkpoint from disk.
 pub fn load_checkpoint(varmap: &mut VarMap, path: impl AsRef<Path>) -> Result<()> {
-    varmap.load(path.as_ref()).with_context(|| format!("loading checkpoint {}", path.as_ref().display()))?;
+    varmap
+        .load(path.as_ref())
+        .with_context(|| format!("loading checkpoint {}", path.as_ref().display()))?;
     Ok(())
 }
