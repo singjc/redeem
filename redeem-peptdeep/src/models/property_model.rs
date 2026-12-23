@@ -1,4 +1,6 @@
 use anyhow::Result;
+use std::path::Path;
+
 use candle_core::Tensor;
 use candle_nn::VarMap;
 use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
@@ -29,6 +31,48 @@ pub struct PropertyModel {
 }
 
 impl PropertyModel {
+    pub fn load(
+        kind: PropertyKind,
+        model_path: &Path,
+        constants_path: Option<&Path>,
+        arch: &str,
+        device: candle_core::Device,
+    ) -> Result<Self> {
+        use crate::models::model_interface::ModelInterface;
+        macro_rules! build {
+            ($ty:ty) => {{
+                let model = <$ty as ModelInterface>::new(
+                    model_path,
+                    constants_path,
+                    0,
+                    8,
+                    4,
+                    true,
+                    device.clone(),
+                )?;
+                let encoder = PeptideEncoder::new(
+                    device.clone(),
+                    model.get_mod_element_count(),
+                    model.get_mod_to_feature().clone(),
+                );
+                return Ok(Self::new(
+                    Box::new(model),
+                    encoder,
+                    kind,
+                    TargetNormalization::None,
+                ));
+            }};
+        }
+        match arch {
+            "rt_cnn_lstm" => build!(crate::models::rt_cnn_lstm_model::RTCNNLSTMModel),
+            "rt_cnn_tf" => build!(crate::models::rt_cnn_transformer_model::RTCNNTFModel),
+            "ccs_cnn_lstm" => build!(crate::models::ccs_cnn_lstm_model::CCSCNNLSTMModel),
+            "ccs_cnn_tf" => build!(crate::models::ccs_cnn_tf_model::CCSCNNTFModel),
+            "ms2_bert" => build!(crate::models::ms2_bert_model::MS2BertModel),
+            _ => anyhow::bail!("unsupported model architecture: {arch}"),
+        }
+    }
+
     pub fn new(
         architecture: Box<dyn Architecture + Send + Sync>,
         encoder: PeptideEncoder,
