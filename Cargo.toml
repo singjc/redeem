@@ -52,6 +52,11 @@ candle-core = { version = "0.8.4", default-features = false }
 candle-nn = { version = "0.8.4", default-features = false }
 candle-transformers = { version = "0.8.4", default-features = false }
 
+# The rescoring engine trains SVMs on 50k-PSM fixtures in its tests; unoptimised that takes
+# ~30 min. Optimising only this crate keeps `cargo test` fast (no float semantics change).
+[profile.dev.package.redeem-scoring]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
