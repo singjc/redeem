@@ -7,26 +7,19 @@
 //! sequence cannot leak across sources.
 
 use super::acquisition_context::{
-    apply_acquisition_context, AcquisitionContextApplyStats, AcquisitionContextTable,
-    FoundationAcquisitionContextConfig, FoundationInstrumentContextSpec,
-    InstrumentContextVocabulary,
+    apply_acquisition_context, AcquisitionContextApplyStats, AcquisitionContextConfig,
+    AcquisitionContextTable, InstrumentContextSpec, InstrumentContextVocabulary,
 };
-use super::dataset::{
-    FoundationCcsDerivationMode, FoundationDatasetLoader, FoundationTableLoadStats,
-    FoundationTableLoaderConfig,
-};
+use super::dataset::{CcsDerivationMode, DatasetLoader, TableLoadStats, TableLoaderConfig};
 use super::experiment::{
-    build_foundation_benchmark_manifest, foundation_dataset_fingerprint,
-    FoundationBenchmarkManifest,
+    build_foundation_benchmark_manifest, dataset_fingerprint, BenchmarkManifest,
 };
-use super::metadata::FoundationSourceMetadata;
+use super::metadata::SourceMetadata;
 use super::msp::load_foundation_msp_reader;
-use super::rt_harmonization::{
-    apply_foundation_rt_harmonization, FoundationRtHarmonizationTransform,
-};
-use super::spectrum::foundation_diffusion_dataset_fingerprint;
-use super::split::FoundationSplitConfig;
-use super::FoundationTrainingRecord;
+use super::rt_harmonization::{apply_foundation_rt_harmonization, RtHarmonizationTransform};
+use super::spectrum::diffusion_dataset_fingerprint;
+use super::split::SplitConfig;
+use super::TrainingRecord;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -37,7 +30,7 @@ use std::process::{Command, Stdio};
 /// Human-readable delimiter selector for YAML corpus configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationCorpusDelimiter {
+pub enum CorpusDelimiter {
     /// Infer from extension; `.tsv`, `.tsv.zst`, and `.tsv.gz` use tab, otherwise comma.
     #[default]
     Auto,
@@ -49,7 +42,7 @@ pub enum FoundationCorpusDelimiter {
     Semicolon,
 }
 
-impl FoundationCorpusDelimiter {
+impl CorpusDelimiter {
     fn byte(self, path: &Path) -> u8 {
         match self {
             Self::Auto => {
@@ -71,7 +64,7 @@ impl FoundationCorpusDelimiter {
 /// Physical source format for one foundation-corpus entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationCorpusSourceFormat {
+pub enum CorpusSourceFormat {
     /// Infer MSP from `.msp`, `.msp.gz`, or `.msp.zst`; otherwise use the
     /// long-form transition/spectral-library table loader.
     #[default]
@@ -82,7 +75,7 @@ pub enum FoundationCorpusSourceFormat {
     Msp,
 }
 
-impl FoundationCorpusSourceFormat {
+impl CorpusSourceFormat {
     fn resolve(self, path: &Path) -> Self {
         if self != Self::Auto {
             return self;
@@ -99,7 +92,7 @@ impl FoundationCorpusSourceFormat {
 /// One source table or spectral library in a multi-source foundation corpus.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationCorpusSourceSpec {
+pub struct CorpusSourceSpec {
     /// Stable logical source identifier used in provenance/fingerprints.
     ///
     /// YAML accepts either the canonical `id:` spelling or the friendlier
@@ -110,31 +103,31 @@ pub struct FoundationCorpusSourceSpec {
     /// `zstd -dc` / `gzip -dc` commands respectively.
     pub path: PathBuf,
     /// Physical source format. `auto` recognizes MSP by extension.
-    pub format: FoundationCorpusSourceFormat,
+    pub format: CorpusSourceFormat,
     /// Source delimiter for tabular inputs. Ignored for MSP.
-    pub delimiter: FoundationCorpusDelimiter,
+    pub delimiter: CorpusDelimiter,
     /// Optional source-level acquisition metadata. Every field may be absent.
-    pub metadata: FoundationSourceMetadata,
+    pub metadata: SourceMetadata,
     /// Optional per-source strictness override.
     pub strict: Option<bool>,
     /// Optional per-source override for CCS derivation from ion mobility.
     ///
     /// This is useful for mixed corpora where only some sources contain
     /// Bruker/timsTOF inverse reduced mobility (`1/K0`).
-    pub ccs_derivation: Option<FoundationCcsDerivationMode>,
+    pub ccs_derivation: Option<CcsDerivationMode>,
     /// Optional TRAIN-fit affine transform from this source's native normalized RT
     /// coordinate into the common harmonized intrinsic RT coordinate.
-    pub rt_harmonization: Option<FoundationRtHarmonizationTransform>,
+    pub rt_harmonization: Option<RtHarmonizationTransform>,
 }
 
-impl Default for FoundationCorpusSourceSpec {
+impl Default for CorpusSourceSpec {
     fn default() -> Self {
         Self {
             id: String::new(),
             path: PathBuf::new(),
-            format: FoundationCorpusSourceFormat::Auto,
-            delimiter: FoundationCorpusDelimiter::Auto,
-            metadata: FoundationSourceMetadata::default(),
+            format: CorpusSourceFormat::Auto,
+            delimiter: CorpusDelimiter::Auto,
+            metadata: SourceMetadata::default(),
             strict: None,
             ccs_derivation: None,
             rt_harmonization: None,
@@ -145,25 +138,25 @@ impl Default for FoundationCorpusSourceSpec {
 /// YAML-friendly corpus assembly configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationCorpusConfig {
+pub struct CorpusConfig {
     /// Maximum instrument vocabulary size used by the model.
     pub instrument_vocab_size: usize,
     /// Shared loader defaults. Source metadata is applied as missing-value defaults.
-    pub loader: FoundationTableLoaderConfig,
+    pub loader: TableLoaderConfig,
     /// Source tables in deterministic configuration order.
-    pub sources: Vec<FoundationCorpusSourceSpec>,
+    pub sources: Vec<CorpusSourceSpec>,
     /// Optional structured acquisition context (instrument/activation/FAIMS + NCE) derived from
     /// dataset metadata. When set, instrument ids come from its fixed vocabulary instead of the
     /// first-come free-text vocabulary, and `instrument_vocab_size` is the vocabulary length.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub acquisition_context: Option<FoundationAcquisitionContextConfig>,
+    pub acquisition_context: Option<AcquisitionContextConfig>,
 }
 
-impl Default for FoundationCorpusConfig {
+impl Default for CorpusConfig {
     fn default() -> Self {
         Self {
             instrument_vocab_size: 16,
-            loader: FoundationTableLoaderConfig::default(),
+            loader: TableLoaderConfig::default(),
             sources: Vec::new(),
             acquisition_context: None,
         }
@@ -172,8 +165,8 @@ impl Default for FoundationCorpusConfig {
 
 /// Provenance for one record in the combined corpus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationRecordProvenance {
-    /// Index into [`FoundationCorpus::sources`].
+pub struct RecordProvenance {
+    /// Index into [`Corpus::sources`].
     pub source_index: usize,
     /// Logical source id.
     pub source_id: String,
@@ -183,7 +176,7 @@ pub struct FoundationRecordProvenance {
 
 /// Audit summary for one loaded source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FoundationCorpusSourceSummary {
+pub struct CorpusSourceSummary {
     /// Logical source id.
     pub id: String,
     /// Input path as configured.
@@ -197,7 +190,7 @@ pub struct FoundationCorpusSourceSummary {
     /// Content fingerprint over source records.
     pub dataset_fingerprint: u64,
     /// Source table parse/coverage statistics in source-native coordinates.
-    pub stats: FoundationTableLoadStats,
+    pub stats: TableLoadStats,
     /// Records carrying the train-calibrated harmonized RT target.
     pub harmonized_rt_records: usize,
     /// Minimum harmonized RT among finite records.
@@ -212,20 +205,20 @@ pub struct FoundationCorpusSourceSummary {
 
 /// Combined records plus source provenance and one shared instrument vocabulary.
 #[derive(Debug, Clone)]
-pub struct FoundationCorpus {
+pub struct Corpus {
     /// All grouped precursor records in source configuration order.
-    pub records: Vec<FoundationTrainingRecord>,
+    pub records: Vec<TrainingRecord>,
     /// One provenance entry per record.
-    pub provenance: Vec<FoundationRecordProvenance>,
+    pub provenance: Vec<RecordProvenance>,
     /// Per-source audit summaries.
-    pub sources: Vec<FoundationCorpusSourceSummary>,
+    pub sources: Vec<CorpusSourceSummary>,
     /// Shared instrument labels in model-id order.
     pub instrument_names: Vec<String>,
     /// Factorized structure of `instrument_names` when the corpus uses structured acquisition context.
-    pub instrument_context: Option<FoundationInstrumentContextSpec>,
+    pub instrument_context: Option<InstrumentContextSpec>,
     /// Stable fingerprint over content plus source assignment.
     pub corpus_fingerprint: u64,
-    /// Parsed acquisition-context sidecar, applied by [`FoundationCorpus::apply_acquisition_context`].
+    /// Parsed acquisition-context sidecar, applied by [`Corpus::apply_acquisition_context`].
     pending_acquisition: Option<PendingAcquisitionContext>,
 }
 
@@ -236,7 +229,7 @@ struct PendingAcquisitionContext {
     table: AcquisitionContextTable,
 }
 
-impl FoundationCorpus {
+impl Corpus {
     /// Annotate records with the configured structured acquisition context and switch the
     /// instrument vocabulary to the context keys. A no-op without `corpus.acquisition_context`.
     ///
@@ -290,9 +283,9 @@ impl FoundationCorpus {
     /// automatically sequence-disjoint across all sources.
     pub fn build_benchmark_manifest(
         &self,
-        split_config: FoundationSplitConfig,
+        split_config: SplitConfig,
         modified_only: bool,
-    ) -> Result<FoundationBenchmarkManifest> {
+    ) -> Result<BenchmarkManifest> {
         build_foundation_benchmark_manifest(&self.records, split_config, modified_only)
     }
 
@@ -328,7 +321,7 @@ impl FoundationCorpus {
 }
 
 /// Load all configured sources using one shared instrument vocabulary.
-pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<FoundationCorpus> {
+pub fn load_foundation_corpus(config: &CorpusConfig) -> Result<Corpus> {
     if config.instrument_vocab_size == 0 {
         anyhow::bail!("foundation corpus instrument_vocab_size must be greater than zero");
     }
@@ -356,7 +349,7 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
         }
     }
 
-    let mut loader = FoundationDatasetLoader::new(config.instrument_vocab_size);
+    let mut loader = DatasetLoader::new(config.instrument_vocab_size);
     let acquisition = config
         .acquisition_context
         .as_ref()
@@ -375,9 +368,9 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
             })
         })
         .transpose()?;
-    let mut records = Vec::<FoundationTrainingRecord>::new();
-    let mut provenance = Vec::<FoundationRecordProvenance>::new();
-    let mut summaries = Vec::<FoundationCorpusSourceSummary>::new();
+    let mut records = Vec::<TrainingRecord>::new();
+    let mut provenance = Vec::<RecordProvenance>::new();
+    let mut summaries = Vec::<CorpusSourceSummary>::new();
 
     for (source_index, source) in config.sources.iter().enumerate() {
         let mut loader_config = config.loader.clone();
@@ -427,19 +420,19 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
             .iter()
             .any(|record| !record.observed_spectrum_peaks.is_empty())
         {
-            foundation_diffusion_dataset_fingerprint(&report.records, &local_indices)?
+            diffusion_dataset_fingerprint(&report.records, &local_indices)?
         } else {
-            foundation_dataset_fingerprint(&report.records, &local_indices)?
+            dataset_fingerprint(&report.records, &local_indices)?
         };
         for source_record_index in 0..record_count {
-            provenance.push(FoundationRecordProvenance {
+            provenance.push(RecordProvenance {
                 source_index,
                 source_id: source.id.clone(),
                 source_record_index,
             });
         }
         records.extend(report.records);
-        summaries.push(FoundationCorpusSourceSummary {
+        summaries.push(CorpusSourceSummary {
             id: source.id.clone(),
             path: source.path.clone(),
             profile: report.profile,
@@ -459,7 +452,7 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
     }
 
     let corpus_fingerprint = corpus_fingerprint(&records, &provenance, &summaries)?;
-    Ok(FoundationCorpus {
+    Ok(Corpus {
         records,
         provenance,
         sources: summaries,
@@ -470,36 +463,36 @@ pub fn load_foundation_corpus(config: &FoundationCorpusConfig) -> Result<Foundat
     })
 }
 
-struct FoundationSourceLoadReport {
-    records: Vec<FoundationTrainingRecord>,
+struct SourceLoadReport {
+    records: Vec<TrainingRecord>,
     profile: String,
-    stats: FoundationTableLoadStats,
+    stats: TableLoadStats,
 }
 
 fn load_source(
-    loader: &mut FoundationDatasetLoader,
-    source: &FoundationCorpusSourceSpec,
-    config: &FoundationTableLoaderConfig,
-) -> Result<FoundationSourceLoadReport> {
+    loader: &mut DatasetLoader,
+    source: &CorpusSourceSpec,
+    config: &TableLoaderConfig,
+) -> Result<SourceLoadReport> {
     match source.format.resolve(&source.path) {
-        FoundationCorpusSourceFormat::Auto => {
+        CorpusSourceFormat::Auto => {
             unreachable!("source format must resolve before load")
         }
-        FoundationCorpusSourceFormat::Table => with_source_reader(source, |reader| {
+        CorpusSourceFormat::Table => with_source_reader(source, |reader| {
             let report = loader.load_reader_with_report(
                 reader,
                 source.delimiter.byte(&source.path),
                 config,
             )?;
-            Ok(FoundationSourceLoadReport {
+            Ok(SourceLoadReport {
                 records: report.records,
                 profile: report.schema.profile,
                 stats: report.stats,
             })
         }),
-        FoundationCorpusSourceFormat::Msp => with_source_reader(source, |reader| {
+        CorpusSourceFormat::Msp => with_source_reader(source, |reader| {
             let report = load_foundation_msp_reader(reader, loader, config)?;
-            Ok(FoundationSourceLoadReport {
+            Ok(SourceLoadReport {
                 records: report.records,
                 profile: "msp_spectral_library".to_string(),
                 stats: report.stats,
@@ -510,7 +503,7 @@ fn load_source(
 }
 
 fn with_source_reader<T>(
-    source: &FoundationCorpusSourceSpec,
+    source: &CorpusSourceSpec,
     parse: impl FnOnce(Box<dyn BufRead>) -> Result<T>,
 ) -> Result<T> {
     let path_text = source.path.to_string_lossy().to_ascii_lowercase();
@@ -530,7 +523,7 @@ fn with_source_reader<T>(
 }
 
 fn with_decompressor<T>(
-    source: &FoundationCorpusSourceSpec,
+    source: &CorpusSourceSpec,
     command: &str,
     args: &[&str],
     parse: impl FnOnce(Box<dyn BufRead>) -> Result<T>,
@@ -567,15 +560,15 @@ fn with_decompressor<T>(
 }
 
 fn corpus_fingerprint(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
-    sources: &[FoundationCorpusSourceSummary],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
+    sources: &[CorpusSourceSummary],
 ) -> Result<u64> {
     if records.len() != provenance.len() {
         anyhow::bail!("foundation corpus record/provenance lengths differ");
     }
     let all_indices: Vec<usize> = (0..records.len()).collect();
-    let dataset_fingerprint = foundation_dataset_fingerprint(records, &all_indices)?;
+    let dataset_fingerprint = dataset_fingerprint(records, &all_indices)?;
     let mut hash = StableFnv64::new();
     hash.u64(dataset_fingerprint);
     hash.usize(records.len());
@@ -664,17 +657,17 @@ mod tests {
             "key\tcontext_key\tnce\nrun_a\tQ Exactive HF|hcd\t28\npxd000001\tunknown|hcd\t\n",
         )
         .unwrap();
-        let spec = FoundationCorpusSourceSpec {
+        let spec = CorpusSourceSpec {
             id: "lib".into(),
             path: source,
-            ..FoundationCorpusSourceSpec::default()
+            ..CorpusSourceSpec::default()
         };
-        let mut config = FoundationCorpusConfig {
+        let mut config = CorpusConfig {
             sources: vec![spec],
-            ..FoundationCorpusConfig::default()
+            ..CorpusConfig::default()
         };
         let plain = load_foundation_corpus(&config).unwrap();
-        config.acquisition_context = Some(FoundationAcquisitionContextConfig {
+        config.acquisition_context = Some(AcquisitionContextConfig {
             table,
             vocabulary,
             fill_missing_nce: true,

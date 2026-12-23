@@ -13,7 +13,7 @@
 use super::chemistry::common_unimod_definition;
 use super::featurize::{exact_graph_modification_for, Modification, ModificationSite, Peptidoform};
 use super::layers::PeptideTransformerBlock;
-use super::spectrum::{FoundationSpectrumBatch, FoundationSpectrumConfig};
+use super::spectrum::{SpectrumBatch, SpectrumConfig};
 use candle_core::{Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, Dropout, Linear, VarBuilder};
 use redeem_core::mass::residue_mass;
@@ -21,46 +21,46 @@ use redeem_nn::layers::{LayerNorm, MultiHeadCrossAttention, MultiHeadSelfAttenti
 use serde::{Deserialize, Serialize};
 
 /// Padding token; never diffused or scored.
-pub const FOUNDATION_DIFFUSION_PAD: u32 = 0;
+pub const DIFFUSION_PAD: u32 = 0;
 /// Explicit unknown/noise token available to the multinomial corruption process.
-pub const FOUNDATION_DIFFUSION_MASK: u32 = 1;
+pub const DIFFUSION_MASK: u32 = 1;
 /// End-of-peptidoform token.
-pub const FOUNDATION_DIFFUSION_EOS: u32 = 2;
+pub const DIFFUSION_EOS: u32 = 2;
 /// First amino-acid token id.
-pub const FOUNDATION_DIFFUSION_FIRST_RESIDUE: u32 = 3;
+pub const DIFFUSION_FIRST_RESIDUE: u32 = 3;
 /// Peptide N-terminal UniMod:1 acetyl marker.
-pub const FOUNDATION_DIFFUSION_NTERM_ACETYL: u32 = 23;
+pub const DIFFUSION_NTERM_ACETYL: u32 = 23;
 /// Residue-local UniMod:1 acetyl marker.
-pub const FOUNDATION_DIFFUSION_RESIDUE_ACETYL: u32 = 24;
+pub const DIFFUSION_RESIDUE_ACETYL: u32 = 24;
 /// Residue-local UniMod:4 carbamidomethyl marker.
-pub const FOUNDATION_DIFFUSION_CARBAMIDOMETHYL: u32 = 25;
+pub const DIFFUSION_CARBAMIDOMETHYL: u32 = 25;
 /// Residue-local UniMod:7 deamidated marker.
-pub const FOUNDATION_DIFFUSION_DEAMIDATED: u32 = 26;
+pub const DIFFUSION_DEAMIDATED: u32 = 26;
 /// Residue-local UniMod:35 oxidation marker.
-pub const FOUNDATION_DIFFUSION_OXIDATION: u32 = 27;
+pub const DIFFUSION_OXIDATION: u32 = 27;
 /// Legacy dedicated UniMod:21 phosphorylation marker. Retained only for
 /// backwards-compatible closed-lane checkpoints; v0.26.1 open-PTM training
 /// does not emit this token.
-pub const FOUNDATION_DIFFUSION_PHOSPHO: u32 = 28;
+pub const DIFFUSION_PHOSPHO: u32 = 28;
 /// Generic peptide N-terminal modification marker used by the open-PTM lane.
-pub const FOUNDATION_DIFFUSION_OPEN_NTERM_MOD: u32 = 29;
+pub const DIFFUSION_OPEN_NTERM_MOD: u32 = 29;
 /// Generic residue-local modification marker used by the open-PTM lane.
-pub const FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD: u32 = 30;
+pub const DIFFUSION_OPEN_RESIDUE_MOD: u32 = 30;
 /// Generic peptide C-terminal modification marker used by the open-PTM lane.
-pub const FOUNDATION_DIFFUSION_OPEN_CTERM_MOD: u32 = 31;
+pub const DIFFUSION_OPEN_CTERM_MOD: u32 = 31;
 /// Legacy fixed-PTM vocabulary size, retained for closed-lane checkpoint compatibility.
-pub const FOUNDATION_DIFFUSION_VOCAB_SIZE: usize = 29;
+pub const DIFFUSION_VOCAB_SIZE: usize = 29;
 /// v0.26.1 open-PTM vocabulary size. The three additional classes encode only
 /// modification attachment scope; signed mass identity is continuous.
-pub const FOUNDATION_OPEN_PTM_VOCAB_SIZE: usize = 32;
+pub const OPEN_PTM_VOCAB_SIZE: usize = 32;
 /// Scale used to normalize signed modification masses for neural regression.
 /// This is a scale, not a bound: arbitrary finite mass shifts remain encodable.
-pub const FOUNDATION_OPEN_PTM_MASS_SCALE_DA: f64 = 500.0;
+pub const OPEN_PTM_MASS_SCALE_DA: f64 = 500.0;
 
 /// Configuration for the first spectrum-conditioned peptide diffusion model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationDiffusionConfig {
+pub struct DiffusionConfig {
     /// Maximum number of residue/PTM/EOS tokens.
     pub max_tokens: usize,
     /// Shared spectrum/decoder hidden width.
@@ -82,12 +82,12 @@ pub struct FoundationDiffusionConfig {
     /// Final-step categorical replacement probability.
     pub beta_end: f64,
     /// Observed-spectrum packing configuration.
-    pub spectrum: FoundationSpectrumConfig,
+    pub spectrum: SpectrumConfig,
     /// Default hard precursor neutral-mass tolerance for candidate filtering.
     pub precursor_mass_tolerance_da: f64,
 }
 
-impl Default for FoundationDiffusionConfig {
+impl Default for DiffusionConfig {
     fn default() -> Self {
         Self {
             max_tokens: 80,
@@ -100,13 +100,13 @@ impl Default for FoundationDiffusionConfig {
             diffusion_steps: 20,
             beta_start: 0.02,
             beta_end: 0.35,
-            spectrum: FoundationSpectrumConfig::default(),
+            spectrum: SpectrumConfig::default(),
             precursor_mass_tolerance_da: 0.05,
         }
     }
 }
 
-impl FoundationDiffusionConfig {
+impl DiffusionConfig {
     /// Validate model/schedule dimensions.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.max_tokens < 3 {
@@ -193,7 +193,7 @@ impl FoundationDiffusionConfig {
 /// attachment site while `modification_mass_scaled` preserves arbitrary signed
 /// mass shifts without expanding the discrete vocabulary.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationOpenPtmTokenRow {
+pub struct OpenPtmTokenRow {
     /// Padded token row.
     pub tokens: Vec<u32>,
     /// Signed mass delta / `mass_scale_da` at generic modification positions.
@@ -203,17 +203,17 @@ pub struct FoundationOpenPtmTokenRow {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FoundationDiffusionVocabulary;
+pub struct DiffusionVocabulary;
 
-impl FoundationDiffusionVocabulary {
+impl DiffusionVocabulary {
     /// Vocabulary size.
     pub const fn size(self) -> usize {
-        FOUNDATION_DIFFUSION_VOCAB_SIZE
+        DIFFUSION_VOCAB_SIZE
     }
 
     /// Vocabulary size for the open-PTM representation.
     pub const fn open_ptm_size(self) -> usize {
-        FOUNDATION_OPEN_PTM_VOCAB_SIZE
+        OPEN_PTM_VOCAB_SIZE
     }
 
     /// Encode one peptidoform and append EOS/padding to `max_tokens`.
@@ -236,7 +236,7 @@ impl FoundationDiffusionVocabulary {
         nterm_mods.sort_by_key(|modification| modification.unimod_id.unwrap_or(u32::MAX));
         for modification in nterm_mods {
             match modification.unimod_id {
-                Some(1) => tokens.push(FOUNDATION_DIFFUSION_NTERM_ACETYL),
+                Some(1) => tokens.push(DIFFUSION_NTERM_ACETYL),
                 _ => {
                     return Err(format!(
                         "diffusion vocabulary does not yet support N-terminal {}",
@@ -284,7 +284,7 @@ impl FoundationDiffusionVocabulary {
             ));
         }
 
-        tokens.push(FOUNDATION_DIFFUSION_EOS);
+        tokens.push(DIFFUSION_EOS);
         if tokens.len() > max_tokens {
             return Err(format!(
                 "diffusion token length {} exceeds configured maximum {} for {}",
@@ -293,7 +293,7 @@ impl FoundationDiffusionVocabulary {
                 peptide.sequence
             ));
         }
-        tokens.resize(max_tokens, FOUNDATION_DIFFUSION_PAD);
+        tokens.resize(max_tokens, DIFFUSION_PAD);
         Ok(tokens)
     }
 
@@ -304,7 +304,7 @@ impl FoundationDiffusionVocabulary {
         peptide: &Peptidoform,
         max_tokens: usize,
         mass_scale_da: f64,
-    ) -> std::result::Result<FoundationOpenPtmTokenRow, String> {
+    ) -> std::result::Result<OpenPtmTokenRow, String> {
         if !(mass_scale_da > 0.0 && mass_scale_da.is_finite()) {
             return Err("open-PTM mass scale must be positive and finite".into());
         }
@@ -337,10 +337,7 @@ impl FoundationDiffusionVocabulary {
             .collect();
         sort_open_modifications(&mut nterm);
         for modification in nterm {
-            push(
-                FOUNDATION_DIFFUSION_OPEN_NTERM_MOD,
-                Some(modification.mass_delta),
-            )?;
+            push(DIFFUSION_OPEN_NTERM_MOD, Some(modification.mass_delta))?;
         }
 
         for (residue_index, residue) in residues.iter().copied().enumerate() {
@@ -357,10 +354,7 @@ impl FoundationDiffusionVocabulary {
                 .collect();
             sort_open_modifications(&mut modifications);
             for modification in modifications {
-                push(
-                    FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-                    Some(modification.mass_delta),
-                )?;
+                push(DIFFUSION_OPEN_RESIDUE_MOD, Some(modification.mass_delta))?;
             }
         }
 
@@ -371,12 +365,9 @@ impl FoundationDiffusionVocabulary {
             .collect();
         sort_open_modifications(&mut cterm);
         for modification in cterm {
-            push(
-                FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
-                Some(modification.mass_delta),
-            )?;
+            push(DIFFUSION_OPEN_CTERM_MOD, Some(modification.mass_delta))?;
         }
-        push(FOUNDATION_DIFFUSION_EOS, None)?;
+        push(DIFFUSION_EOS, None)?;
         if tokens.len() > max_tokens {
             return Err(format!(
                 "open-PTM diffusion token length {} exceeds configured maximum {} for {}",
@@ -385,10 +376,10 @@ impl FoundationDiffusionVocabulary {
                 peptide.sequence
             ));
         }
-        tokens.resize(max_tokens, FOUNDATION_DIFFUSION_PAD);
+        tokens.resize(max_tokens, DIFFUSION_PAD);
         masses.resize(max_tokens, 0.0);
         masks.resize(max_tokens, 0.0);
-        Ok(FoundationOpenPtmTokenRow {
+        Ok(OpenPtmTokenRow {
             tokens,
             modification_mass_scaled: masses,
             modification_mask: masks,
@@ -414,15 +405,13 @@ impl FoundationDiffusionVocabulary {
             tokens.iter().zip(modification_mass_scaled).enumerate()
         {
             match token {
-                FOUNDATION_DIFFUSION_PAD => break,
-                FOUNDATION_DIFFUSION_MASK => {
-                    return Err("cannot decode MASK in open-PTM row".into())
-                }
-                FOUNDATION_DIFFUSION_EOS => {
+                DIFFUSION_PAD => break,
+                DIFFUSION_MASK => return Err("cannot decode MASK in open-PTM row".into()),
+                DIFFUSION_EOS => {
                     saw_eos = true;
                     break;
                 }
-                FOUNDATION_DIFFUSION_OPEN_NTERM_MOD => {
+                DIFFUSION_OPEN_NTERM_MOD => {
                     if !sequence.is_empty() {
                         return Err("open N-terminal modification must precede residues".into());
                     }
@@ -432,7 +421,7 @@ impl FoundationDiffusionVocabulary {
                         (f64::from(scaled_mass) * mass_scale_da) as f32,
                     ));
                 }
-                FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD => {
+                DIFFUSION_OPEN_RESIDUE_MOD => {
                     let residue_index =
                         sequence.chars().count().checked_sub(1).ok_or_else(|| {
                             "open residue modification appeared before a residue".to_string()
@@ -442,7 +431,7 @@ impl FoundationDiffusionVocabulary {
                         (f64::from(scaled_mass) * mass_scale_da) as f32,
                     ));
                 }
-                FOUNDATION_DIFFUSION_OPEN_CTERM_MOD => {
+                DIFFUSION_OPEN_CTERM_MOD => {
                     let residue_index =
                         sequence.chars().count().checked_sub(1).ok_or_else(|| {
                             "open C-terminal modification appeared before a residue".to_string()
@@ -481,15 +470,15 @@ impl FoundationDiffusionVocabulary {
 
         for &token in tokens {
             match token {
-                FOUNDATION_DIFFUSION_PAD => break,
-                FOUNDATION_DIFFUSION_MASK => {
+                DIFFUSION_PAD => break,
+                DIFFUSION_MASK => {
                     return Err("cannot decode a peptide containing MASK tokens".into())
                 }
-                FOUNDATION_DIFFUSION_EOS => {
+                DIFFUSION_EOS => {
                     saw_eos = true;
                     break;
                 }
-                FOUNDATION_DIFFUSION_NTERM_ACETYL => {
+                DIFFUSION_NTERM_ACETYL => {
                     if !sequence.is_empty() {
                         return Err("N-terminal acetyl token must precede residues".into());
                     }
@@ -502,21 +491,21 @@ impl FoundationDiffusionVocabulary {
                         definition.mass_delta,
                     ));
                 }
-                FOUNDATION_DIFFUSION_RESIDUE_ACETYL
-                | FOUNDATION_DIFFUSION_CARBAMIDOMETHYL
-                | FOUNDATION_DIFFUSION_DEAMIDATED
-                | FOUNDATION_DIFFUSION_OXIDATION
-                | FOUNDATION_DIFFUSION_PHOSPHO => {
+                DIFFUSION_RESIDUE_ACETYL
+                | DIFFUSION_CARBAMIDOMETHYL
+                | DIFFUSION_DEAMIDATED
+                | DIFFUSION_OXIDATION
+                | DIFFUSION_PHOSPHO => {
                     let residue_index =
                         sequence.chars().count().checked_sub(1).ok_or_else(|| {
                             "residue PTM token appeared before any residue".to_string()
                         })?;
                     let unimod_id = match token {
-                        FOUNDATION_DIFFUSION_RESIDUE_ACETYL => 1,
-                        FOUNDATION_DIFFUSION_CARBAMIDOMETHYL => 4,
-                        FOUNDATION_DIFFUSION_DEAMIDATED => 7,
-                        FOUNDATION_DIFFUSION_OXIDATION => 35,
-                        FOUNDATION_DIFFUSION_PHOSPHO => 21,
+                        DIFFUSION_RESIDUE_ACETYL => 1,
+                        DIFFUSION_CARBAMIDOMETHYL => 4,
+                        DIFFUSION_DEAMIDATED => 7,
+                        DIFFUSION_OXIDATION => 35,
+                        DIFFUSION_PHOSPHO => 21,
                         _ => unreachable!(),
                     };
                     let definition = common_unimod_definition(unimod_id)
@@ -565,18 +554,18 @@ impl FoundationDiffusionVocabulary {
     /// Human-readable token label for diagnostics.
     pub fn token_label(self, token: u32) -> &'static str {
         match token {
-            FOUNDATION_DIFFUSION_PAD => "PAD",
-            FOUNDATION_DIFFUSION_MASK => "MASK",
-            FOUNDATION_DIFFUSION_EOS => "EOS",
-            FOUNDATION_DIFFUSION_NTERM_ACETYL => "[N-term UniMod:1]",
-            FOUNDATION_DIFFUSION_RESIDUE_ACETYL => "[UniMod:1]",
-            FOUNDATION_DIFFUSION_CARBAMIDOMETHYL => "[UniMod:4]",
-            FOUNDATION_DIFFUSION_DEAMIDATED => "[UniMod:7]",
-            FOUNDATION_DIFFUSION_OXIDATION => "[UniMod:35]",
-            FOUNDATION_DIFFUSION_PHOSPHO => "[UniMod:21]",
-            FOUNDATION_DIFFUSION_OPEN_NTERM_MOD => "[OPEN_NTERM_MOD]",
-            FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD => "[OPEN_RESIDUE_MOD]",
-            FOUNDATION_DIFFUSION_OPEN_CTERM_MOD => "[OPEN_CTERM_MOD]",
+            DIFFUSION_PAD => "PAD",
+            DIFFUSION_MASK => "MASK",
+            DIFFUSION_EOS => "EOS",
+            DIFFUSION_NTERM_ACETYL => "[N-term UniMod:1]",
+            DIFFUSION_RESIDUE_ACETYL => "[UniMod:1]",
+            DIFFUSION_CARBAMIDOMETHYL => "[UniMod:4]",
+            DIFFUSION_DEAMIDATED => "[UniMod:7]",
+            DIFFUSION_OXIDATION => "[UniMod:35]",
+            DIFFUSION_PHOSPHO => "[UniMod:21]",
+            DIFFUSION_OPEN_NTERM_MOD => "[OPEN_NTERM_MOD]",
+            DIFFUSION_OPEN_RESIDUE_MOD => "[OPEN_RESIDUE_MOD]",
+            DIFFUSION_OPEN_CTERM_MOD => "[OPEN_CTERM_MOD]",
             3 => "A",
             4 => "C",
             5 => "D",
@@ -626,7 +615,7 @@ pub fn residue_diffusion_token(residue: char) -> Option<u32> {
         'Y' => 19,
         _ => return None,
     };
-    Some(FOUNDATION_DIFFUSION_FIRST_RESIDUE + offset)
+    Some(DIFFUSION_FIRST_RESIDUE + offset)
 }
 
 pub fn diffusion_token_residue(token: u32) -> Option<char> {
@@ -634,13 +623,8 @@ pub fn diffusion_token_residue(token: u32) -> Option<char> {
         'A', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'K', 'L', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'V',
         'W', 'Y',
     ];
-    let offset = token.checked_sub(FOUNDATION_DIFFUSION_FIRST_RESIDUE)? as usize;
+    let offset = token.checked_sub(DIFFUSION_FIRST_RESIDUE)? as usize;
     RESIDUES.get(offset).copied()
-}
-
-/// Return the amino-acid residue represented by one diffusion token.
-pub fn foundation_diffusion_token_residue(token: u32) -> Option<char> {
-    diffusion_token_residue(token)
 }
 
 /// Monoisotopic neutral-mass contribution of one clean diffusion token.
@@ -648,31 +632,31 @@ pub fn foundation_diffusion_token_residue(token: u32) -> Option<char> {
 /// Residue tokens contribute residue masses, PTM markers contribute their
 /// UniMod mass deltas, and EOS contributes zero. PAD/MASK do not describe a
 /// clean peptide and therefore return `None`.
-pub fn foundation_diffusion_token_mass_da(token: u32) -> Option<f64> {
-    if token == FOUNDATION_DIFFUSION_EOS {
+pub fn diffusion_token_mass_da(token: u32) -> Option<f64> {
+    if token == DIFFUSION_EOS {
         return Some(0.0);
     }
     if let Some(residue) = diffusion_token_residue(token) {
         return residue_mass(residue);
     }
     match token {
-        FOUNDATION_DIFFUSION_NTERM_ACETYL | FOUNDATION_DIFFUSION_RESIDUE_ACETYL => Some(42.010_565),
-        FOUNDATION_DIFFUSION_CARBAMIDOMETHYL => Some(57.021_465),
-        FOUNDATION_DIFFUSION_DEAMIDATED => Some(0.984_016),
-        FOUNDATION_DIFFUSION_OXIDATION => Some(15.994_915),
-        FOUNDATION_DIFFUSION_PHOSPHO => Some(79.966_33),
+        DIFFUSION_NTERM_ACETYL | DIFFUSION_RESIDUE_ACETYL => Some(42.010_565),
+        DIFFUSION_CARBAMIDOMETHYL => Some(57.021_465),
+        DIFFUSION_DEAMIDATED => Some(0.984_016),
+        DIFFUSION_OXIDATION => Some(15.994_915),
+        DIFFUSION_PHOSPHO => Some(79.966_33),
         _ => None,
     }
 }
 
 /// Whether a residue-local PTM diffusion token is chemically valid on a residue.
-pub fn foundation_diffusion_residue_ptm_valid(token: u32, residue: char) -> bool {
+pub fn diffusion_residue_ptm_valid(token: u32, residue: char) -> bool {
     let unimod_id = match token {
-        FOUNDATION_DIFFUSION_RESIDUE_ACETYL => 1,
-        FOUNDATION_DIFFUSION_CARBAMIDOMETHYL => 4,
-        FOUNDATION_DIFFUSION_DEAMIDATED => 7,
-        FOUNDATION_DIFFUSION_OXIDATION => 35,
-        FOUNDATION_DIFFUSION_PHOSPHO => 21,
+        DIFFUSION_RESIDUE_ACETYL => 1,
+        DIFFUSION_CARBAMIDOMETHYL => 4,
+        DIFFUSION_DEAMIDATED => 7,
+        DIFFUSION_OXIDATION => 35,
+        DIFFUSION_PHOSPHO => 21,
         _ => return false,
     };
     let Some(definition) = common_unimod_definition(unimod_id) else {
@@ -689,12 +673,10 @@ pub fn foundation_diffusion_residue_ptm_valid(token: u32, residue: char) -> bool
 }
 
 /// Whether a token is one of the generic open-modification site markers.
-pub fn foundation_diffusion_is_open_modification_token(token: u32) -> bool {
+pub fn diffusion_is_open_modification_token(token: u32) -> bool {
     matches!(
         token,
-        FOUNDATION_DIFFUSION_OPEN_NTERM_MOD
-            | FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD
-            | FOUNDATION_DIFFUSION_OPEN_CTERM_MOD
+        DIFFUSION_OPEN_NTERM_MOD | DIFFUSION_OPEN_RESIDUE_MOD | DIFFUSION_OPEN_CTERM_MOD
     )
 }
 
@@ -709,11 +691,11 @@ pub fn sort_open_modifications(modifications: &mut Vec<&Modification>) {
 
 pub fn residue_modification_token(modification: &Modification) -> std::result::Result<u32, String> {
     match modification.unimod_id {
-        Some(1) => Ok(FOUNDATION_DIFFUSION_RESIDUE_ACETYL),
-        Some(4) => Ok(FOUNDATION_DIFFUSION_CARBAMIDOMETHYL),
-        Some(7) => Ok(FOUNDATION_DIFFUSION_DEAMIDATED),
-        Some(35) => Ok(FOUNDATION_DIFFUSION_OXIDATION),
-        Some(21) => Ok(FOUNDATION_DIFFUSION_PHOSPHO),
+        Some(1) => Ok(DIFFUSION_RESIDUE_ACETYL),
+        Some(4) => Ok(DIFFUSION_CARBAMIDOMETHYL),
+        Some(7) => Ok(DIFFUSION_DEAMIDATED),
+        Some(35) => Ok(DIFFUSION_OXIDATION),
+        Some(21) => Ok(DIFFUSION_PHOSPHO),
         _ => Err(format!(
             "diffusion vocabulary does not yet support residue {}",
             modification.identity_label()
@@ -724,7 +706,7 @@ pub fn residue_modification_token(modification: &Modification) -> std::result::R
 /// Tensorized noised/clean token batch for x0 denoising training.
 #[derive(Debug, Clone)]
 
-pub struct FoundationSpectrumEncoding {
+pub struct SpectrumEncoding {
     /// Per-peak contextual embeddings `[batch, peaks, model_dim]`.
     pub peak_embeddings: Tensor,
     /// Mask-aware pooled spectrum embedding `[batch, model_dim]`.
@@ -733,15 +715,15 @@ pub struct FoundationSpectrumEncoding {
 
 /// Transformer spectrum encoder for observed peak features.
 #[derive(Clone)]
-pub struct FoundationSpectrumEncoder {
+pub struct SpectrumEncoder {
     input_projection: Linear,
     layers: Vec<PeptideTransformerBlock>,
     output_norm: LayerNorm,
 }
 
-impl FoundationSpectrumEncoder {
+impl SpectrumEncoder {
     /// Build the spectrum encoder.
-    pub fn new(config: &FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: &DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         let mut layers = Vec::with_capacity(config.spectrum_layers);
         for index in 0..config.spectrum_layers {
             layers.push(PeptideTransformerBlock::new(
@@ -764,11 +746,7 @@ impl FoundationSpectrumEncoder {
     }
 
     /// Encode observed product-ion peaks and produce a pooled spectrum embedding.
-    pub fn forward_t(
-        &self,
-        batch: &FoundationSpectrumBatch,
-        train: bool,
-    ) -> Result<FoundationSpectrumEncoding> {
+    pub fn forward_t(&self, batch: &SpectrumBatch, train: bool) -> Result<SpectrumEncoding> {
         let mut hidden = self.input_projection.forward(&batch.peak_features)?;
         let (b, p, d) = hidden.dims3()?;
         let mask = batch.peak_mask.unsqueeze(2)?.broadcast_as((b, p, d))?;
@@ -784,7 +762,7 @@ impl FoundationSpectrumEncoder {
             .clamp(1.0, f64::INFINITY)?
             .unsqueeze(1)?;
         let spectrum_embedding = summed.broadcast_div(&denominator)?;
-        Ok(FoundationSpectrumEncoding {
+        Ok(SpectrumEncoding {
             peak_embeddings,
             spectrum_embedding,
         })
@@ -805,7 +783,7 @@ pub struct SpectrumConditionedDiffusionBlock {
 }
 
 impl SpectrumConditionedDiffusionBlock {
-    pub fn new(config: &FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: &DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Ok(Self {
             self_norm: LayerNorm::new(config.model_dim, 1e-5, vb.pp("self_norm"))?,
             self_attention: MultiHeadSelfAttention::new(

@@ -6,11 +6,11 @@
 //!
 //! `peptides.yaml` uses the batch-prediction request schema (rows of sequence,
 //! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. With
-//! `--teacher-checkpoint` a unified FoundationModel teacher labels the peptides live. With
+//! `--teacher-checkpoint` a unified Model teacher labels the peptides live. With
 //! `--labels`, a cached `foundation_batch_predict` response for the same request is used
 //! instead, so training can be re-run without the slow teacher. `--train-threads` caps
 //! training parallelism: the student's small matrices do not scale past a few threads.
-//! The student is a standard FoundationModel checkpoint for
+//! The student is a standard Model checkpoint for
 //! `foundation_batch_predict --checkpoint STUDENT_DIR`.
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
@@ -20,9 +20,9 @@ use redeem_foundation::batch_prediction::{
 };
 use redeem_foundation::distill::{
     distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
-    FoundationDistillConfig,
+    DistillConfig,
 };
-use redeem_foundation::FoundationModel;
+use redeem_foundation::Model;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {
@@ -49,9 +49,9 @@ fn main() -> Result<()> {
     let request: BatchPredictionRequest =
         serde_yaml::from_str(&std::fs::read_to_string(get("--peptides")?)?)?;
     let inputs = request.prediction_inputs()?;
-    let config: FoundationDistillConfig = match options.get("--config") {
+    let config: DistillConfig = match options.get("--config") {
         Some(p) => serde_yaml::from_str(&std::fs::read_to_string(p)?)?,
-        None => FoundationDistillConfig::default(),
+        None => DistillConfig::default(),
     };
     let mut student = small_student_config();
     match options.get("--size").map(String::as_str).unwrap_or("small") {
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?
         }
         None => {
-            let teacher = FoundationModel::load(get("--teacher-checkpoint")?, Device::Cpu)
+            let teacher = Model::load(get("--teacher-checkpoint")?, Device::Cpu)
                 .context("--teacher-checkpoint must be a FoundationModel checkpoint")?;
             teacher_labelled_records(&teacher, &inputs, config.teacher_batch_size)?
         }

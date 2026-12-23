@@ -1,5 +1,5 @@
 //! F2-A unified scorecard: fixed, source-stratified Validation cohort with per-record
-//! RT / CCS / MS2 predictions for unified FoundationModel checkpoints.
+//! RT / CCS / MS2 predictions for unified Model checkpoints.
 //!
 //! The cohort excludes the first 2,048 Validation ordinals (used by F1 and unified selection).
 //! Per source and per task, up to PER_TASK labelled records are drawn with a fixed seed.
@@ -57,15 +57,14 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_foundation::acquisition_context::{
-    apply_acquisition_context, AcquisitionContextTable, FoundationInstrumentContextSpec,
+    apply_acquisition_context, AcquisitionContextTable, InstrumentContextSpec,
     InstrumentContextVocabulary,
 };
 use redeem_foundation::ccs_alignment::{rescale_ccs_labels, CcsSourceAlignment};
 use redeem_foundation::rng::SplitMix64;
 use redeem_foundation::{
-    blind_prediction_record, load_foundation_corpus, FoundationBenchmarkManifest,
-    FoundationCorpusConfig, FoundationModel, FoundationPartition,
-    FoundationRtHarmonizationTransform, FoundationTrainingRecord, RetentionTimeObjective,
+    blind_prediction_record, load_foundation_corpus, BenchmarkManifest, CorpusConfig, Model,
+    Partition, RetentionTimeObjective, RtHarmonizationTransform, TrainingRecord,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,20 +76,16 @@ const MIN_MS2_FRAGMENTS: usize = 6;
 const BATCH: usize = 16;
 
 /// Validation (default) or TRAIN. Test (protected TRAIN-HOLDOUT) is not reachable.
-fn cohort_partition() -> (FoundationPartition, usize, &'static str) {
+fn cohort_partition() -> (Partition, usize, &'static str) {
     match std::env::var("F2_PARTITION").as_deref() {
-        Ok("train") => (FoundationPartition::Train, 0, "train"),
-        _ => (
-            FoundationPartition::Validation,
-            EXCLUDED_PREFIX,
-            "validation",
-        ),
+        Ok("train") => (Partition::Train, 0, "train"),
+        _ => (Partition::Validation, EXCLUDED_PREFIX, "validation"),
     }
 }
 
 #[derive(Deserialize)]
 struct Run {
-    corpus: FoundationCorpusConfig,
+    corpus: CorpusConfig,
     benchmark_manifest: PathBuf,
 }
 
@@ -196,11 +191,7 @@ impl Ablation {
     /// Coarsen/hide `r`'s acquisition context. `r.context.instrument_id` is already the
     /// checkpoint's id. Series/Vendor walk the context's parent chain until the dropped
     /// hierarchy components are unset, exactly as training-time coarsening does.
-    fn apply(
-        self,
-        r: &mut FoundationTrainingRecord,
-        spec: Option<&FoundationInstrumentContextSpec>,
-    ) {
+    fn apply(self, r: &mut TrainingRecord, spec: Option<&InstrumentContextSpec>) {
         let drop: &[&str] = match self {
             Ablation::Full => return,
             Ablation::NoNce => {
@@ -252,25 +243,25 @@ fn context_ablations() -> Result<Vec<Ablation>> {
         .collect()
 }
 
-fn has_rt(r: &FoundationTrainingRecord) -> bool {
+fn has_rt(r: &TrainingRecord) -> bool {
     r.retention_time.harmonized.is_some_and(f32::is_finite)
         && r.retention_time.normalized.is_some_and(f32::is_finite)
 }
-fn has_ccs(r: &FoundationTrainingRecord) -> bool {
+fn has_ccs(r: &TrainingRecord) -> bool {
     r.ccs.is_some_and(|v| v.is_finite() && v > 0.0) && r.context.charge.is_some()
 }
-fn ms2_fragments(r: &FoundationTrainingRecord) -> usize {
+fn ms2_fragments(r: &TrainingRecord) -> usize {
     r.fragments
         .iter()
         .filter(|f| f.channel < MS2_CHANNELS && f.intensity.is_finite())
         .count()
 }
-fn has_ms2(r: &FoundationTrainingRecord) -> bool {
+fn has_ms2(r: &TrainingRecord) -> bool {
     r.context.charge.is_some() && ms2_fragments(r) >= MIN_MS2_FRAGMENTS
 }
 
 /// Cosine on annotated fragments (channels 0..4) of one record; None if not computable.
-fn ms2_cosine(r: &FoundationTrainingRecord, predicted: &[Vec<f32>]) -> Option<(f64, usize)> {
+fn ms2_cosine(r: &TrainingRecord, predicted: &[Vec<f32>]) -> Option<(f64, usize)> {
     let (mut dot, mut pp, mut tt, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for f in &r.fragments {
         if f.channel >= MS2_CHANNELS || !f.intensity.is_finite() {
@@ -293,7 +284,7 @@ fn ms2_cosine(r: &FoundationTrainingRecord, predicted: &[Vec<f32>]) -> Option<(f
 fn to_harmonized(
     objective: RetentionTimeObjective,
     p: f32,
-    t: &FoundationRtHarmonizationTransform,
+    t: &RtHarmonizationTransform,
 ) -> Option<f64> {
     match objective {
         RetentionTimeObjective::Harmonized => Some(f64::from(p)),
@@ -315,9 +306,9 @@ fn sha256_file(path: &str) -> Result<String> {
 }
 
 struct Loaded {
-    corpus: redeem_foundation::FoundationCorpus,
-    benchmark: FoundationBenchmarkManifest,
-    transforms: BTreeMap<String, FoundationRtHarmonizationTransform>,
+    corpus: redeem_foundation::Corpus,
+    benchmark: BenchmarkManifest,
+    transforms: BTreeMap<String, RtHarmonizationTransform>,
     acquisition: Option<Acquisition>,
 }
 
@@ -358,7 +349,7 @@ fn load_acquisition(run: &Run) -> Result<Option<Acquisition>> {
 }
 
 /// Corpus record `i` with its structured acquisition context applied (as in training).
-fn with_acquisition_context(l: &Loaded, i: usize) -> Option<FoundationTrainingRecord> {
+fn with_acquisition_context(l: &Loaded, i: usize) -> Option<TrainingRecord> {
     let acq = l.acquisition.as_ref()?;
     let source = &l.corpus.sources[l.corpus.provenance[i].source_index];
     let mut record = [l.corpus.records[i].clone()];
@@ -386,7 +377,7 @@ fn load(args: &[String]) -> Result<Loaded> {
         .collect();
     let acquisition = load_acquisition(&run)?;
     let mut corpus = load_foundation_corpus(&run.corpus)?;
-    let benchmark = FoundationBenchmarkManifest::read_tsv(&run.benchmark_manifest)?;
+    let benchmark = BenchmarkManifest::read_tsv(&run.benchmark_manifest)?;
     benchmark.validate_against_records(&corpus.records)?;
     let c = format!("fnv1a64:{:016x}", corpus.corpus_fingerprint);
     let b = format!("fnv1a64:{:016x}", benchmark.manifest_fingerprint());
@@ -545,7 +536,7 @@ fn score(args: &[String]) -> Result<()> {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let (model, objective) = {
             let load_start = std::time::Instant::now();
-            let m = match FoundationModel::load(ckpt, Device::Cpu) {
+            let m = match Model::load(ckpt, Device::Cpu) {
                 Ok(m) => m,
                 Err(e) if skip_unloadable() => {
                     let msg = format!("{e:#}").replace(['\t', '\n'], " ");
@@ -829,7 +820,7 @@ fn self_test() {
         sample((0..3).collect(), 10, &mut SplitMix64(1)),
         vec![0, 1, 2]
     );
-    let t = FoundationRtHarmonizationTransform {
+    let t = RtHarmonizationTransform {
         scale: 0.5,
         offset: 30.0,
         calibration_id: "t".into(),
@@ -844,10 +835,10 @@ fn self_test() {
     );
     let saved = std::env::var("F2_PARTITION").ok();
     for (value, expected) in [
-        (Some("train"), FoundationPartition::Train),
-        (Some("test"), FoundationPartition::Validation),
-        (Some("Test"), FoundationPartition::Validation),
-        (None, FoundationPartition::Validation),
+        (Some("train"), Partition::Train),
+        (Some("test"), Partition::Validation),
+        (Some("Test"), Partition::Validation),
+        (None, Partition::Validation),
     ] {
         match value {
             Some(v) => std::env::set_var("F2_PARTITION", v),
@@ -860,7 +851,7 @@ fn self_test() {
         None => std::env::remove_var("F2_PARTITION"),
     }
     // unknown <- unknown|hcd <- vendor:thermo|hcd <- series:q_exactive|hcd <- Q Exactive HF|hcd
-    let spec = FoundationInstrumentContextSpec {
+    let spec = InstrumentContextSpec {
         component_names: vec![
             "instrument_model".into(),
             "series".into(),
@@ -878,7 +869,7 @@ fn self_test() {
         parents: vec![0, 0, 1, 2, 3],
         inference_ids: Vec::new(),
     };
-    let mut base = FoundationTrainingRecord {
+    let mut base = TrainingRecord {
         peptidoform: redeem_foundation::Peptidoform::unmodified("PEPTIDEK"),
         retention_time: Default::default(),
         ccs: None,

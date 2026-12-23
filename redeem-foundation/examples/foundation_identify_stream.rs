@@ -1,9 +1,8 @@
 use anyhow::{bail, Context, Result};
 use redeem_foundation::{
-    FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierCatalog,
-    FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
-    FoundationPracticalIdentifierSearchSpace, FoundationPracticalIdentifierService,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+    PracticalIdentifierBatchRequest, PracticalIdentifierCatalog, PracticalIdentifierPeak,
+    PracticalIdentifierRequest, PracticalIdentifierSearchSpace, PracticalIdentifierService,
+    PRACTICAL_IDENTIFIER_API_SCHEMA, PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +50,7 @@ struct PendingRequest {
     observed_precursor_mz: f64,
     observed_charge: i32,
     top_k: usize,
-    peaks: Vec<FoundationPracticalIdentifierPeak>,
+    peaks: Vec<PracticalIdentifierPeak>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +137,7 @@ fn ensure_output_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_batch_tsv<W: Write>(
-    batch: &FoundationPracticalIdentifierBatchRequest,
-    writer: W,
-) -> Result<()> {
+fn write_batch_tsv<W: Write>(batch: &PracticalIdentifierBatchRequest, writer: W) -> Result<()> {
     if batch.requests.is_empty() {
         bail!("v0.77.0 source batch must contain at least one request");
     }
@@ -187,12 +183,12 @@ fn write_batch_tsv<W: Write>(
 }
 
 fn finish_request<W: Write>(
-    service: &FoundationPracticalIdentifierService,
+    service: &PracticalIdentifierService,
     hits: &mut csv::Writer<W>,
     request: PendingRequest,
 ) -> Result<(usize, usize)> {
-    let response = service.identify(&FoundationPracticalIdentifierRequest {
-        schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
+    let response = service.identify(&PracticalIdentifierRequest {
+        schema: PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
         query_id: request.query_id,
         observed_precursor_mz: request.observed_precursor_mz,
         observed_charge: request.observed_charge,
@@ -215,7 +211,7 @@ fn finish_request<W: Write>(
 }
 
 fn identify_stream<R: Read, W: Write>(
-    service: &FoundationPracticalIdentifierService,
+    service: &PracticalIdentifierService,
     input: R,
     output: W,
 ) -> Result<StreamCounts> {
@@ -306,7 +302,7 @@ fn identify_stream<R: Read, W: Write>(
                 row.query_id
             );
         }
-        current.peaks.push(FoundationPracticalIdentifierPeak {
+        current.peaks.push(PracticalIdentifierPeak {
             mz: row.peak_mz,
             intensity: row.intensity,
         });
@@ -332,7 +328,7 @@ fn run_batch_to_tsv(batch_path: &Path, output_spectra: &Path) -> Result<()> {
     ensure_output_parent(output_spectra)?;
     let batch_yaml = fs::read_to_string(batch_path)
         .with_context(|| format!("failed to read batch {}", batch_path.display()))?;
-    let batch = FoundationPracticalIdentifierBatchRequest::from_yaml_str(&batch_yaml)?;
+    let batch = PracticalIdentifierBatchRequest::from_yaml_str(&batch_yaml)?;
     let file = File::create(output_spectra)
         .with_context(|| format!("failed to create spectra TSV {}", output_spectra.display()))?;
     write_batch_tsv(&batch, file)?;
@@ -368,8 +364,8 @@ fn run_identify_stream(
     ensure_output_parent(output_summary)?;
     let catalog_yaml = fs::read_to_string(catalog_path)
         .with_context(|| format!("failed to read catalog {}", catalog_path.display()))?;
-    let catalog = FoundationPracticalIdentifierCatalog::from_yaml_str(&catalog_yaml)?;
-    let service = FoundationPracticalIdentifierService::new(catalog)?;
+    let catalog = PracticalIdentifierCatalog::from_yaml_str(&catalog_yaml)?;
+    let service = PracticalIdentifierService::new(catalog)?;
     let input = File::open(spectra_path)
         .with_context(|| format!("failed to open spectra TSV {}", spectra_path.display()))?;
     let output = File::create(output_hits)
@@ -403,7 +399,7 @@ fn run_identify_stream(
             counts.candidates_scored,
             counts.returned_hits,
             elapsed,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
         ),
     )?;
     println!("v0770_version={STREAM_VERSION}");
@@ -415,7 +411,7 @@ fn run_identify_stream(
     println!("total_candidates_scored={}", counts.candidates_scored);
     println!("total_returned_hits={}", counts.returned_hits);
     println!("elapsed_seconds={elapsed:.6}");
-    println!("candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
+    println!("candidate_pool={PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
     println!("target_forcing=NO");
     println!("protected_data_required=NO");
     println!("output_hits={}", output_hits.display());
@@ -424,11 +420,10 @@ fn run_identify_stream(
 }
 
 fn self_test() -> Result<()> {
-    let search_space =
-        FoundationPracticalIdentifierSearchSpace::from_yaml_str(FIXTURE_SEARCH_SPACE)?;
+    let search_space = PracticalIdentifierSearchSpace::from_yaml_str(FIXTURE_SEARCH_SPACE)?;
     let catalog = search_space.materialize_catalog()?;
-    let service = FoundationPracticalIdentifierService::new(catalog)?;
-    let batch = FoundationPracticalIdentifierBatchRequest::from_yaml_str(FIXTURE_BATCH)?;
+    let service = PracticalIdentifierService::new(catalog)?;
+    let batch = PracticalIdentifierBatchRequest::from_yaml_str(FIXTURE_BATCH)?;
     let mut spectra = Vec::new();
     write_batch_tsv(&batch, &mut spectra)?;
     let mut hits = Vec::new();
@@ -450,7 +445,7 @@ fn main() -> Result<()> {
     if args.len() == 2 && args[1] == "--self-test" {
         self_test()?;
         println!("v0770_practical_identifier_stream_self_test=PASS");
-        println!("v0770_candidate_pool={FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
+        println!("v0770_candidate_pool={PRACTICAL_IDENTIFIER_CANDIDATE_POOL}");
         println!("v0770_protected_data_required=NO");
         return Ok(());
     }

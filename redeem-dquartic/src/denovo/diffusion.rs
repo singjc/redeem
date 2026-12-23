@@ -17,10 +17,10 @@ use redeem_foundation::featurize::Peptidoform;
 use redeem_foundation::loss::contrastive_info_nce_loss;
 use redeem_foundation::model::PrecursorContextBatch;
 use redeem_foundation::rng::XorShift64Star;
-use redeem_foundation::spectrum::FoundationSpectrumBatch;
+use redeem_foundation::spectrum::SpectrumBatch;
 use redeem_nn::layers::LayerNorm;
 
-pub struct FoundationDiffusionBatch {
+pub struct DiffusionBatch {
     /// Noised token ids `[batch, max_tokens]`.
     pub noisy_tokens: Tensor,
     /// CPU mirror of the exact noised token rows. This avoids device round-trips
@@ -55,29 +55,29 @@ pub struct FoundationDiffusionBatch {
 
 /// Deterministic multinomial forward-process collator.
 #[derive(Debug, Clone)]
-pub struct FoundationDiffusionCollator {
-    config: FoundationDiffusionConfig,
-    vocabulary: FoundationDiffusionVocabulary,
+pub struct DiffusionCollator {
+    config: DiffusionConfig,
+    vocabulary: DiffusionVocabulary,
     open_ptm: bool,
 }
 
-impl FoundationDiffusionCollator {
+impl DiffusionCollator {
     /// Construct the diffusion collator.
-    pub fn new(config: FoundationDiffusionConfig) -> Result<Self> {
+    pub fn new(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: false,
         })
     }
 
     /// Construct the open-PTM collator used by v0.26.1.
-    pub fn new_open_ptm(config: FoundationDiffusionConfig) -> Result<Self> {
+    pub fn new_open_ptm(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: true,
         })
     }
@@ -88,7 +88,7 @@ impl FoundationDiffusionCollator {
         peptides: &[Peptidoform],
         seed: u64,
         device: &Device,
-    ) -> Result<FoundationDiffusionBatch> {
+    ) -> Result<DiffusionBatch> {
         let mut rng = XorShift64Star(seed ^ 0xa076_1d64_78bd_642f);
         let timesteps: Vec<usize> = peptides
             .iter()
@@ -104,7 +104,7 @@ impl FoundationDiffusionCollator {
         timesteps: &[usize],
         seed: u64,
         device: &Device,
-    ) -> Result<FoundationDiffusionBatch> {
+    ) -> Result<DiffusionBatch> {
         self.collate_impl(peptides, timesteps, seed, false, device)
     }
 
@@ -118,7 +118,7 @@ impl FoundationDiffusionCollator {
         peptides: &[Peptidoform],
         timestep: usize,
         device: &Device,
-    ) -> Result<FoundationDiffusionBatch> {
+    ) -> Result<DiffusionBatch> {
         let timesteps = vec![timestep; peptides.len()];
         self.collate_impl(peptides, &timesteps, 0, true, device)
     }
@@ -135,7 +135,7 @@ impl FoundationDiffusionCollator {
         active_lengths: &[usize],
         timestep: usize,
         device: &Device,
-    ) -> Result<FoundationDiffusionBatch> {
+    ) -> Result<DiffusionBatch> {
         if noisy_token_rows.is_empty() || noisy_token_rows.len() != active_lengths.len() {
             candle_core::bail!(
                 "diffusion inference collation requires non-empty token/length arrays of equal size"
@@ -148,7 +148,7 @@ impl FoundationDiffusionCollator {
         let batch = noisy_token_rows.len();
         let width = self.config.max_tokens;
         let mut noisy = Vec::<u32>::with_capacity(batch * width);
-        let mut clean = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut clean = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
         let mut active_indices = Vec::<u32>::new();
         let mut target_classes = Vec::<u32>::new();
@@ -172,7 +172,7 @@ impl FoundationDiffusionCollator {
             }
             for (position, &token) in row.iter().enumerate() {
                 if position < active_length {
-                    if token == FOUNDATION_DIFFUSION_PAD {
+                    if token == DIFFUSION_PAD {
                         candle_core::bail!(
                             "diffusion inference active token position {position} contains PAD"
                         );
@@ -181,7 +181,7 @@ impl FoundationDiffusionCollator {
                     active_indices.push((batch_index * width + position) as u32);
                     target_classes.push(token);
                     clean[batch_index * width + position] = token;
-                } else if token != FOUNDATION_DIFFUSION_PAD {
+                } else if token != DIFFUSION_PAD {
                     candle_core::bail!(
                         "diffusion inference padded token position {position} must contain PAD"
                     );
@@ -199,7 +199,7 @@ impl FoundationDiffusionCollator {
 
         let active_count = active_indices.len();
         let noisy_token_rows = noisy.chunks(width).map(|row| row.to_vec()).collect();
-        Ok(FoundationDiffusionBatch {
+        Ok(DiffusionBatch {
             noisy_tokens: Tensor::from_vec(noisy, (batch, width), device)?.to_dtype(DType::U32)?,
             noisy_token_rows,
             active_lengths: active_lengths.to_vec(),
@@ -226,7 +226,7 @@ impl FoundationDiffusionCollator {
         seed: u64,
         force_all_masked: bool,
         device: &Device,
-    ) -> Result<FoundationDiffusionBatch> {
+    ) -> Result<DiffusionBatch> {
         if peptides.is_empty() || peptides.len() != timesteps.len() {
             candle_core::bail!(
                 "diffusion collation requires non-empty peptide/timestep arrays of equal length"
@@ -234,8 +234,8 @@ impl FoundationDiffusionCollator {
         }
         let b = peptides.len();
         let l = self.config.max_tokens;
-        let mut clean = vec![FOUNDATION_DIFFUSION_PAD; b * l];
-        let mut noisy = vec![FOUNDATION_DIFFUSION_PAD; b * l];
+        let mut clean = vec![DIFFUSION_PAD; b * l];
+        let mut noisy = vec![DIFFUSION_PAD; b * l];
         let mut mask = vec![0.0f32; b * l];
         let mut active_indices = Vec::<u32>::new();
         let mut target_classes = Vec::<u32>::new();
@@ -251,7 +251,7 @@ impl FoundationDiffusionCollator {
             let (tokens, modification_mass_scaled, modification_mask) = if self.open_ptm {
                 let row = self
                     .vocabulary
-                    .encode_open_ptm(peptide, l, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
+                    .encode_open_ptm(peptide, l, OPEN_PTM_MASS_SCALE_DA)
                     .map_err(candle_core::Error::Msg)?;
                 (
                     row.tokens,
@@ -282,8 +282,8 @@ impl FoundationDiffusionCollator {
             for (position, &token) in tokens.iter().enumerate() {
                 let flat = batch_idx * l + position;
                 clean[flat] = token;
-                if token == FOUNDATION_DIFFUSION_PAD {
-                    noisy[flat] = FOUNDATION_DIFFUSION_PAD;
+                if token == DIFFUSION_PAD {
+                    noisy[flat] = DIFFUSION_PAD;
                     continue;
                 }
                 active_length += 1;
@@ -293,7 +293,7 @@ impl FoundationDiffusionCollator {
                 clean_mod_mass[flat] = modification_mass_scaled[position];
                 clean_mod_mask[flat] = modification_mask[position];
                 let noisy_token = if force_all_masked {
-                    FOUNDATION_DIFFUSION_MASK
+                    DIFFUSION_MASK
                 } else if ((rng.next_u64() >> 11) as f64 / ((1u64 << 53) - 1) as f64) < alpha_bar {
                     token
                 } else {
@@ -301,9 +301,9 @@ impl FoundationDiffusionCollator {
                     // including MASK and EOS. Padding is structural and remains fixed.
                     {
                         let vocab_size = if self.open_ptm {
-                            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                            OPEN_PTM_VOCAB_SIZE
                         } else {
-                            FOUNDATION_DIFFUSION_VOCAB_SIZE
+                            DIFFUSION_VOCAB_SIZE
                         };
                         1 + (rng.next_u64() % (vocab_size as u64 - 1)) as u32
                     }
@@ -329,7 +329,7 @@ impl FoundationDiffusionCollator {
             .iter()
             .map(|&value| value as usize + 1)
             .collect();
-        Ok(FoundationDiffusionBatch {
+        Ok(DiffusionBatch {
             noisy_tokens: Tensor::from_vec(noisy, (b, l), device)?.to_dtype(DType::U32)?,
             noisy_token_rows,
             active_lengths,
@@ -360,29 +360,28 @@ impl FoundationDiffusionCollator {
 /// `x0_probabilities` must contain one value for every vocabulary id. PAD and
 /// MASK are ignored as clean targets because neither occurs in a clean active
 /// peptide sequence.
-pub fn foundation_diffusion_reverse_probabilities(
-    config: &FoundationDiffusionConfig,
+pub fn diffusion_reverse_probabilities(
+    config: &DiffusionConfig,
     xt_token: u32,
     x0_probabilities: &[f64],
     timestep: usize,
 ) -> std::result::Result<Vec<f64>, String> {
-    if x0_probabilities.len() != FOUNDATION_DIFFUSION_VOCAB_SIZE {
+    if x0_probabilities.len() != DIFFUSION_VOCAB_SIZE {
         return Err(format!(
             "reverse diffusion expected {} x0 probabilities, received {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
+            DIFFUSION_VOCAB_SIZE,
             x0_probabilities.len()
         ));
     }
-    if xt_token == FOUNDATION_DIFFUSION_PAD || xt_token as usize >= FOUNDATION_DIFFUSION_VOCAB_SIZE
-    {
+    if xt_token == DIFFUSION_PAD || xt_token as usize >= DIFFUSION_VOCAB_SIZE {
         return Err(format!(
             "reverse diffusion x_t token {xt_token} is not a valid non-padding category"
         ));
     }
 
-    let mut clean_probabilities = vec![0.0f64; FOUNDATION_DIFFUSION_VOCAB_SIZE];
+    let mut clean_probabilities = vec![0.0f64; DIFFUSION_VOCAB_SIZE];
     let mut clean_sum = 0.0f64;
-    for token in FOUNDATION_DIFFUSION_EOS as usize..FOUNDATION_DIFFUSION_VOCAB_SIZE {
+    for token in DIFFUSION_EOS as usize..DIFFUSION_VOCAB_SIZE {
         let probability = x0_probabilities[token];
         if !(probability.is_finite() && probability >= 0.0) {
             return Err("reverse diffusion x0 probabilities must be finite/non-negative".into());
@@ -405,19 +404,19 @@ pub fn foundation_diffusion_reverse_probabilities(
     } else {
         config.alpha_bar(timestep - 1)?
     };
-    let categories = (FOUNDATION_DIFFUSION_VOCAB_SIZE - 1) as f64;
+    let categories = (DIFFUSION_VOCAB_SIZE - 1) as f64;
     let uniform = 1.0 / categories;
     let xt = xt_token as usize;
 
-    let mut reverse = vec![0.0f64; FOUNDATION_DIFFUSION_VOCAB_SIZE];
-    for previous in 1..FOUNDATION_DIFFUSION_VOCAB_SIZE {
+    let mut reverse = vec![0.0f64; DIFFUSION_VOCAB_SIZE];
+    for previous in 1..DIFFUSION_VOCAB_SIZE {
         let step_probability = if previous == xt {
             alpha_t + beta_t * uniform
         } else {
             beta_t * uniform
         };
         let mut mixture = 0.0f64;
-        for clean in FOUNDATION_DIFFUSION_EOS as usize..FOUNDATION_DIFFUSION_VOCAB_SIZE {
+        for clean in DIFFUSION_EOS as usize..DIFFUSION_VOCAB_SIZE {
             let p_clean = clean_probabilities[clean];
             if p_clean == 0.0 {
                 continue;
@@ -459,7 +458,7 @@ fn diffusion_timestep_features(timestep: usize, total_steps: usize, alpha_bar: f
 
 /// Contextualized spectrum representation.
 #[derive(Debug, Clone)]
-pub struct FoundationDiffusionOutput {
+pub struct DiffusionOutput {
     /// Clean-token logits `[batch, max_tokens, vocabulary]`.
     pub token_logits: Tensor,
     /// Bidirectional decoder hidden state before the clean-token head.
@@ -479,8 +478,8 @@ pub struct FoundationDiffusionOutput {
 /// Bidirectional foundation-model inverse scaffold.
 #[derive(Clone)]
 pub struct PeptideSpectrumDiffusionModel {
-    config: FoundationDiffusionConfig,
-    spectrum_encoder: FoundationSpectrumEncoder,
+    config: DiffusionConfig,
+    spectrum_encoder: SpectrumEncoder,
     token_embedding: Embedding,
     position_embedding: Embedding,
     precursor_projection: Linear,
@@ -495,28 +494,28 @@ pub struct PeptideSpectrumDiffusionModel {
 
 impl PeptideSpectrumDiffusionModel {
     /// Construct the legacy fixed-PTM observed-spectrum diffusion model.
-    pub fn new(config: FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Self::new_with_open_ptm(config, vb, false)
     }
 
     /// Construct the v0.26.1 open-PTM model with generic site tokens and a
     /// continuous modification-mass sidecar/head.
-    pub fn new_open_ptm(config: FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new_open_ptm(config: DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Self::new_with_open_ptm(config, vb, true)
     }
 
     fn new_with_open_ptm(
-        config: FoundationDiffusionConfig,
+        config: DiffusionConfig,
         vb: VarBuilder<'_>,
         open_ptm: bool,
     ) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let vocab_size = if open_ptm {
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            OPEN_PTM_VOCAB_SIZE
         } else {
-            FOUNDATION_DIFFUSION_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE
         };
-        let spectrum_encoder = FoundationSpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
+        let spectrum_encoder = SpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
         let token_embedding = nn::embedding(
             vocab_size,
             config.model_dim,
@@ -580,11 +579,11 @@ impl PeptideSpectrumDiffusionModel {
     /// Predict the clean peptide/PTM token sequence from a noised sequence and observed spectrum.
     pub fn forward_t(
         &self,
-        diffusion: &FoundationDiffusionBatch,
-        spectrum: &FoundationSpectrumBatch,
+        diffusion: &DiffusionBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<FoundationDiffusionOutput> {
+    ) -> Result<DiffusionOutput> {
         let (batch, token_len) = diffusion.noisy_tokens.dims2()?;
         let (spectrum_batch, _, _) = spectrum.peak_features.dims3()?;
         if batch != spectrum_batch {
@@ -701,7 +700,7 @@ impl PeptideSpectrumDiffusionModel {
             .as_ref()
             .map(|head| head.forward(&hidden).and_then(|value| value.squeeze(2)))
             .transpose()?;
-        Ok(FoundationDiffusionOutput {
+        Ok(DiffusionOutput {
             token_logits,
             decoder_hidden: hidden,
             spectrum_memory,
@@ -712,16 +711,16 @@ impl PeptideSpectrumDiffusionModel {
     }
 
     /// Return the model configuration.
-    pub fn config(&self) -> &FoundationDiffusionConfig {
+    pub fn config(&self) -> &DiffusionConfig {
         &self.config
     }
 }
 
 /// Cross-entropy x0 reconstruction objective over all non-padding clean tokens.
 /// Masked MSE for open-PTM signed mass prediction in normalized mass units.
-pub fn foundation_diffusion_open_ptm_mass_loss(
-    output: &FoundationDiffusionOutput,
-    batch: &FoundationDiffusionBatch,
+pub fn diffusion_open_ptm_mass_loss(
+    output: &DiffusionOutput,
+    batch: &DiffusionBatch,
 ) -> Result<Tensor> {
     let Some(prediction) = &output.modification_mass_prediction else {
         return Tensor::new(0.0f32, batch.target_modification_mask.device());
@@ -738,9 +737,9 @@ pub fn foundation_diffusion_open_ptm_mass_loss(
 }
 
 /// Mean absolute open-PTM mass error in Daltons.
-pub fn foundation_diffusion_open_ptm_mass_mae_da(
-    output: &FoundationDiffusionOutput,
-    batch: &FoundationDiffusionBatch,
+pub fn diffusion_open_ptm_mass_mae_da(
+    output: &DiffusionOutput,
+    batch: &DiffusionBatch,
     mass_scale_da: f64,
 ) -> Result<Option<f64>> {
     let Some(prediction) = &output.modification_mass_prediction else {
@@ -761,16 +760,13 @@ pub fn foundation_diffusion_open_ptm_mass_mae_da(
     Ok(Some(absolute / count * mass_scale_da))
 }
 
-pub fn foundation_diffusion_x0_loss(
-    output: &FoundationDiffusionOutput,
-    batch: &FoundationDiffusionBatch,
-) -> Result<Tensor> {
+pub fn diffusion_x0_loss(output: &DiffusionOutput, batch: &DiffusionBatch) -> Result<Tensor> {
     let (b, l, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "diffusion logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let flat_logits = output.token_logits.reshape((b * l, classes))?;
@@ -783,10 +779,7 @@ pub fn foundation_diffusion_x0_loss(
 /// Class `k` corresponds to `k + 1` active residue/PTM/EOS tokens. The target is
 /// derived from the clean sequence during training but the prediction itself depends
 /// only on the observed spectrum and precursor context.
-pub fn foundation_diffusion_length_loss(
-    output: &FoundationDiffusionOutput,
-    batch: &FoundationDiffusionBatch,
-) -> Result<Tensor> {
+pub fn diffusion_length_loss(output: &DiffusionOutput, batch: &DiffusionBatch) -> Result<Tensor> {
     let (_, classes) = output.length_logits.dims2()?;
     if classes == 0 {
         candle_core::bail!("diffusion length head exposes zero classes");
@@ -800,7 +793,7 @@ pub fn foundation_diffusion_length_loss(
 /// This is the first explicit bridge by which the inverse spectrum lane can
 /// regularize the existing foundation representation. It is intentionally an
 /// optional objective rather than being baked into the denoising loss.
-pub fn foundation_spectrum_peptide_alignment_loss(
+pub fn spectrum_peptide_alignment_loss(
     spectrum_embedding: &Tensor,
     peptide_embedding: &Tensor,
     temperature: f64,
@@ -818,8 +811,8 @@ mod tests {
     };
     use redeem_foundation::chemistry::common_unimod_definition;
     use redeem_foundation::featurize::{Modification, ModificationSite};
-    use redeem_foundation::spectrum::FoundationSpectrumConfig;
-    use redeem_foundation::FoundationSpectrum;
+    use redeem_foundation::spectrum::SpectrumConfig;
+    use redeem_foundation::Spectrum;
 
     fn modified_peptide() -> Peptidoform {
         let oxidation = common_unimod_definition(35).unwrap();
@@ -835,11 +828,11 @@ mod tests {
 
     #[test]
     fn residue_ptm_vocabulary_round_trips_current_corpus_chemistry() {
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let peptide = modified_peptide();
         let tokens = vocabulary.encode(&peptide, 32).unwrap();
-        assert_eq!(tokens[0], FOUNDATION_DIFFUSION_NTERM_ACETYL);
-        assert!(tokens.contains(&FOUNDATION_DIFFUSION_OXIDATION));
+        assert_eq!(tokens[0], DIFFUSION_NTERM_ACETYL);
+        assert!(tokens.contains(&DIFFUSION_OXIDATION));
         let decoded = vocabulary.decode(&tokens).unwrap();
         assert_eq!(decoded, peptide);
     }
@@ -847,12 +840,12 @@ mod tests {
     #[test]
     fn multinomial_corruption_is_deterministic_and_schedule_adds_noise() {
         let device = Device::Cpu;
-        let config = FoundationDiffusionConfig {
+        let config = DiffusionConfig {
             max_tokens: 24,
-            ..FoundationDiffusionConfig::default()
+            ..DiffusionConfig::default()
         };
         assert!(config.alpha_bar(1).unwrap() > config.alpha_bar(20).unwrap());
-        let collator = FoundationDiffusionCollator::new(config).unwrap();
+        let collator = DiffusionCollator::new(config).unwrap();
         let peptide = Peptidoform::unmodified("PEPTIDEK");
         let early = collator
             .collate(&[peptide.clone()], &[1], 7, &device)
@@ -867,15 +860,15 @@ mod tests {
     #[test]
     fn inference_collator_accepts_predicted_length_without_clean_peptide() {
         let device = Device::Cpu;
-        let config = FoundationDiffusionConfig {
+        let config = DiffusionConfig {
             max_tokens: 8,
-            ..FoundationDiffusionConfig::default()
+            ..DiffusionConfig::default()
         };
-        let collator = FoundationDiffusionCollator::new(config.clone()).unwrap();
-        let mut row = vec![FOUNDATION_DIFFUSION_PAD; config.max_tokens];
-        row[0] = FOUNDATION_DIFFUSION_MASK;
-        row[1] = FOUNDATION_DIFFUSION_MASK;
-        row[2] = FOUNDATION_DIFFUSION_EOS;
+        let collator = DiffusionCollator::new(config.clone()).unwrap();
+        let mut row = vec![DIFFUSION_PAD; config.max_tokens];
+        row[0] = DIFFUSION_MASK;
+        row[1] = DIFFUSION_MASK;
+        row[2] = DIFFUSION_EOS;
         let batch = collator
             .collate_inference_tokens(&[row], &[3], config.diffusion_steps, &device)
             .unwrap();
@@ -889,54 +882,42 @@ mod tests {
 
     #[test]
     fn reverse_categorical_posterior_is_normalized_and_t1_returns_clean_distribution() {
-        let config = FoundationDiffusionConfig::default();
-        let mut x0 = vec![0.0f64; FOUNDATION_DIFFUSION_VOCAB_SIZE];
+        let config = DiffusionConfig::default();
+        let mut x0 = vec![0.0f64; DIFFUSION_VOCAB_SIZE];
         x0[3] = 0.7;
         x0[11] = 0.3;
 
-        let posterior =
-            foundation_diffusion_reverse_probabilities(&config, FOUNDATION_DIFFUSION_MASK, &x0, 1)
-                .unwrap();
+        let posterior = diffusion_reverse_probabilities(&config, DIFFUSION_MASK, &x0, 1).unwrap();
         let total: f64 = posterior.iter().sum();
         assert!((total - 1.0).abs() < 1e-10);
         assert!((posterior[3] - 0.7).abs() < 1e-10);
         assert!((posterior[11] - 0.3).abs() < 1e-10);
-        assert_eq!(posterior[FOUNDATION_DIFFUSION_MASK as usize], 0.0);
+        assert_eq!(posterior[DIFFUSION_MASK as usize], 0.0);
 
-        let later = foundation_diffusion_reverse_probabilities(
-            &config,
-            FOUNDATION_DIFFUSION_MASK,
-            &x0,
-            config.diffusion_steps,
-        )
-        .unwrap();
+        let later =
+            diffusion_reverse_probabilities(&config, DIFFUSION_MASK, &x0, config.diffusion_steps)
+                .unwrap();
         assert!((later.iter().sum::<f64>() - 1.0).abs() < 1e-10);
-        assert!(later[FOUNDATION_DIFFUSION_MASK as usize] > 0.0);
+        assert!(later[DIFFUSION_MASK as usize] > 0.0);
     }
 
     #[test]
     fn clean_diffusion_token_masses_match_decoded_peptidoform_mass() {
         let peptide = modified_peptide();
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let tokens = vocabulary.encode(&peptide, 32).unwrap();
         let token_mass: f64 = tokens
             .iter()
             .copied()
-            .take_while(|&token| token != FOUNDATION_DIFFUSION_PAD)
-            .map(|token| foundation_diffusion_token_mass_da(token).unwrap())
+            .take_while(|&token| token != DIFFUSION_PAD)
+            .map(|token| diffusion_token_mass_da(token).unwrap())
             .sum();
         let peptide_mass = peptidoform_neutral_mass(&peptide).unwrap();
         assert!((token_mass + WATER_MASS_DA - peptide_mass).abs() < 1e-5);
-        assert!(foundation_diffusion_residue_ptm_valid(
-            FOUNDATION_DIFFUSION_OXIDATION,
-            'M'
-        ));
-        assert!(!foundation_diffusion_residue_ptm_valid(
-            FOUNDATION_DIFFUSION_OXIDATION,
-            'A'
-        ));
-        assert_eq!(foundation_diffusion_token_residue(3), Some('A'));
-        assert_eq!(foundation_diffusion_token_residue(22), Some('Y'));
+        assert!(diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'M'));
+        assert!(!diffusion_residue_ptm_valid(DIFFUSION_OXIDATION, 'A'));
+        assert_eq!(diffusion_token_residue(3), Some('A'));
+        assert_eq!(diffusion_token_residue(22), Some('Y'));
     }
 
     #[test]
@@ -953,31 +934,31 @@ mod tests {
     #[test]
     fn spectrum_conditioned_diffusion_forward_and_loss_have_expected_shapes() {
         let device = Device::Cpu;
-        let config = FoundationDiffusionConfig {
+        let config = DiffusionConfig {
             max_tokens: 24,
             model_dim: 32,
             num_attention_heads: 4,
             feed_forward_dim: 64,
             spectrum_layers: 1,
             decoder_layers: 1,
-            spectrum: FoundationSpectrumConfig {
+            spectrum: SpectrumConfig {
                 max_peaks: 8,
-                ..FoundationSpectrumConfig::default()
+                ..SpectrumConfig::default()
             },
-            ..FoundationDiffusionConfig::default()
+            ..DiffusionConfig::default()
         };
         let spectra = vec![
-            FoundationSpectrum::from_pairs([(100.0, 10.0), (250.0, 30.0), (500.0, 20.0)]),
-            FoundationSpectrum::from_pairs([(120.0, 15.0), (330.0, 25.0), (700.0, 5.0)]),
+            Spectrum::from_pairs([(100.0, 10.0), (250.0, 30.0), (500.0, 20.0)]),
+            Spectrum::from_pairs([(120.0, 15.0), (330.0, 25.0), (700.0, 5.0)]),
         ];
         let spectrum_collator =
-            redeem_foundation::FoundationSpectrumCollator::new(config.spectrum.clone()).unwrap();
+            redeem_foundation::SpectrumCollator::new(config.spectrum.clone()).unwrap();
         let spectrum_batch = spectrum_collator.collate(&spectra, &device).unwrap();
         let peptides = vec![
             Peptidoform::unmodified("PEPTIDEK"),
             Peptidoform::unmodified("MELTQK"),
         ];
-        let diffusion_batch = FoundationDiffusionCollator::new(config.clone())
+        let diffusion_batch = DiffusionCollator::new(config.clone())
             .unwrap()
             .collate(&peptides, &[4, 17], 19, &device)
             .unwrap();
@@ -999,14 +980,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             output.token_logits.dims(),
-            &[2, config.max_tokens, FOUNDATION_DIFFUSION_VOCAB_SIZE]
+            &[2, config.max_tokens, DIFFUSION_VOCAB_SIZE]
         );
         assert_eq!(
             output.spectrum_memory.dims(),
             &[2, config.spectrum.max_peaks + 1, config.model_dim]
         );
         assert_eq!(output.spectrum_embedding.dims(), &[2, config.model_dim]);
-        let value = foundation_diffusion_x0_loss(&output, &diffusion_batch)
+        let value = diffusion_x0_loss(&output, &diffusion_batch)
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();
@@ -1030,18 +1011,16 @@ mod open_ptm_tests {
                 Modification::mass_delta_at_site(ModificationSite::NTerm, 0, -17.0265),
             ],
         };
-        let vocabulary = FoundationDiffusionVocabulary;
+        let vocabulary = DiffusionVocabulary;
         let encoded = vocabulary
-            .encode_open_ptm(&peptide, 32, FOUNDATION_OPEN_PTM_MASS_SCALE_DA)
+            .encode_open_ptm(&peptide, 32, OPEN_PTM_MASS_SCALE_DA)
             .unwrap();
-        assert!(encoded
-            .tokens
-            .contains(&FOUNDATION_DIFFUSION_OPEN_NTERM_MOD));
+        assert!(encoded.tokens.contains(&DIFFUSION_OPEN_NTERM_MOD));
         assert_eq!(
             encoded
                 .tokens
                 .iter()
-                .filter(|&&t| t == FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD)
+                .filter(|&&t| t == DIFFUSION_OPEN_RESIDUE_MOD)
                 .count(),
             2
         );
@@ -1049,7 +1028,7 @@ mod open_ptm_tests {
             .decode_open_ptm(
                 &encoded.tokens,
                 &encoded.modification_mass_scaled,
-                FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+                OPEN_PTM_MASS_SCALE_DA,
             )
             .unwrap();
         assert_eq!(decoded.sequence, peptide.sequence);

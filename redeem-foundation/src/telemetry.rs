@@ -1,6 +1,6 @@
 //! Opt-in per-epoch training telemetry for external dashboards.
 //!
-//! When `FoundationTrainingConfig::telemetry` is set, training writes one JSON file per
+//! When `TrainingConfig::telemetry` is set, training writes one JSON file per
 //! selected epoch to `<output>/telemetry/epoch_NNN.json`. Each file holds:
 //!
 //! - per-tensor weight statistics and histograms,
@@ -17,11 +17,11 @@
 //! and a failure is reported as a warning instead of stopping the run.
 //! `scripts/telemetry/foundation_trackio_sync.py` turns these files into Trackio dashboards.
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 use super::dataset::canonical_peptidoform_label;
 use super::featurize::{ModificationSite, Peptidoform};
-use super::runtime::FoundationModel;
-use super::spectrum::FoundationSpectrum;
+use super::runtime::Model;
+use super::spectrum::Spectrum;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
 use serde::{Deserialize, Serialize};
@@ -29,17 +29,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Schema identifier written into every telemetry file.
-pub const FOUNDATION_TELEMETRY_SCHEMA: &str = "redeem.foundation.telemetry/v1";
+pub const TELEMETRY_SCHEMA: &str = "redeem.foundation.telemetry/v1";
 
 /// Forward MS2 channel labels, in head channel order (see `dataset::fragment_channel`).
-pub const FOUNDATION_MS2_CHANNEL_LABELS: [&str; 8] =
+pub const MS2_CHANNEL_LABELS: [&str; 8] =
     ["b+", "b++", "y+", "y++", "b-H2O", "y-H2O", "b-NH3", "y-NH3"];
 
 /// Sizes of the fixed telemetry samples. Every field has a default, so `telemetry: {}`
 /// enables telemetry with the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationTelemetryConfig {
+pub struct TelemetryConfig {
     /// Write telemetry after every N-th completed epoch.
     pub every_n_epochs: usize,
     /// Validation records in the forward prediction sample.
@@ -60,7 +60,7 @@ pub struct FoundationTelemetryConfig {
     pub embeddings: bool,
 }
 
-impl Default for FoundationTelemetryConfig {
+impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             every_n_epochs: 1,
@@ -76,7 +76,7 @@ impl Default for FoundationTelemetryConfig {
     }
 }
 
-impl FoundationTelemetryConfig {
+impl TelemetryConfig {
     pub fn validate(&self) -> Result<()> {
         if self.every_n_epochs == 0 {
             anyhow::bail!("foundation telemetry.every_n_epochs must be positive");
@@ -102,9 +102,9 @@ pub(crate) struct TelemetryEpochContext {
 }
 
 /// Fixed Validation samples and the output directory.
-pub(crate) struct FoundationTelemetryWriter {
+pub(crate) struct TelemetryWriter {
     directory: PathBuf,
-    config: FoundationTelemetryConfig,
+    config: TelemetryConfig,
     forward: Vec<usize>,
     inverse: Vec<usize>,
     batch_size: usize,
@@ -214,12 +214,12 @@ struct EmbeddingSet {
     matrices: Vec<(String, Vec<Vec<f32>>)>,
 }
 
-impl FoundationTelemetryWriter {
+impl TelemetryWriter {
     /// Choose the fixed samples once from the Validation partition.
     pub(crate) fn new(
         output_dir: &Path,
-        config: FoundationTelemetryConfig,
-        records: &[FoundationTrainingRecord],
+        config: TelemetryConfig,
+        records: &[TrainingRecord],
         validation_indices: &[usize],
         batch_size: usize,
         cosine_epsilon: f64,
@@ -259,8 +259,8 @@ impl FoundationTelemetryWriter {
     /// Write one epoch file. Failures are returned so the caller can warn and continue.
     pub(crate) fn write_epoch(
         &self,
-        model: &FoundationModel,
-        records: &[FoundationTrainingRecord],
+        model: &Model,
+        records: &[TrainingRecord],
         context: TelemetryEpochContext,
         device: &Device,
     ) -> Result<PathBuf> {
@@ -284,12 +284,12 @@ impl FoundationTelemetryWriter {
             Vec::new()
         });
         let file = TelemetryFile {
-            schema: FOUNDATION_TELEMETRY_SCHEMA,
+            schema: TELEMETRY_SCHEMA,
             epoch: context.epoch,
             global_update: context.global_update,
             learning_rate: context.learning_rate,
             rt_objective: format!("{:?}", model.config().rt_objective),
-            ms2_channels: &FOUNDATION_MS2_CHANNEL_LABELS,
+            ms2_channels: &MS2_CHANNEL_LABELS,
             weights,
             forward,
             forward_embeddings,
@@ -310,8 +310,8 @@ impl FoundationTelemetryWriter {
 
     fn forward_cases(
         &self,
-        model: &FoundationModel,
-        records: &[FoundationTrainingRecord],
+        model: &Model,
+        records: &[TrainingRecord],
         device: &Device,
     ) -> Result<(Vec<ForwardCase>, Option<EmbeddingSet>)> {
         let rt_objective = model.config().rt_objective;
@@ -369,8 +369,8 @@ impl FoundationTelemetryWriter {
 
     fn inverse_cases(
         &self,
-        model: &FoundationModel,
-        records: &[FoundationTrainingRecord],
+        model: &Model,
+        records: &[TrainingRecord],
         device: &Device,
     ) -> Result<(Vec<InverseCase>, Option<EmbeddingSet>)> {
         if self.inverse.is_empty() {
@@ -387,7 +387,7 @@ impl FoundationTelemetryWriter {
             let spectra = owned
                 .iter()
                 .map(|record| {
-                    FoundationSpectrum::from_training_record(record)
+                    Spectrum::from_training_record(record)
                         .context("telemetry inverse record lost its spectrum")
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -401,11 +401,8 @@ impl FoundationTelemetryWriter {
             let inverse_output =
                 model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, false)?;
             nlls.extend(
-                super::causal::foundation_causal_sequence_mean_nlls(
-                    &inverse_output,
-                    &causal_batch,
-                )?
-                .to_vec1::<f32>()?,
+                super::causal::causal_sequence_mean_nlls(&inverse_output, &causal_batch)?
+                    .to_vec1::<f32>()?,
             );
             let peptide_output = model.forward_properties_t(&clean.input, &clean.context, false)?;
             peptide_projection.extend(peptide_output.contrastive_projection.to_vec2::<f32>()?);
@@ -443,7 +440,7 @@ impl FoundationTelemetryWriter {
                 .and_then(|result| result.as_ref().err())
                 .map(|error| format!("{error:#}"));
             let generated = attempt.and_then(Result::ok);
-            let spectrum = FoundationSpectrum::from_training_record(record)
+            let spectrum = Spectrum::from_training_record(record)
                 .context("telemetry inverse record lost its spectrum")?;
             let mut peaks = spectrum
                 .peaks
@@ -505,8 +502,8 @@ fn strided_sample(indices: &[usize], n: usize) -> Vec<usize> {
     (0..n).map(|i| indices[i * indices.len() / n]).collect()
 }
 
-/// Same rule as `FoundationSpectrum::from_training_record`, without building the spectrum.
-fn has_observed_spectrum(record: &FoundationTrainingRecord) -> bool {
+/// Same rule as `Spectrum::from_training_record`, without building the spectrum.
+fn has_observed_spectrum(record: &TrainingRecord) -> bool {
     record.observed_spectrum_peaks.iter().any(|peak| {
         peak.mz.is_finite() && peak.mz > 0.0 && peak.intensity.is_finite() && peak.intensity > 0.0
     }) || record.fragments.iter().any(|fragment| {
@@ -548,7 +545,7 @@ type Ms2Comparison = (
 
 /// Cosine over observed (cleavage, channel) targets, matching the Validation metric.
 fn ms2_comparison(
-    record: &FoundationTrainingRecord,
+    record: &TrainingRecord,
     predicted: Option<&[Vec<f32>]>,
     with_matrices: bool,
     cosine_epsilon: f64,
@@ -686,7 +683,7 @@ fn il_equivalent(left: &str, right: &str) -> bool {
             .all(|(a, b)| canonical(a) == canonical(b))
 }
 
-fn weight_summaries(model: &FoundationModel, bins: usize) -> Result<Vec<WeightSummary>> {
+fn weight_summaries(model: &Model, bins: usize) -> Result<Vec<WeightSummary>> {
     let variables = model.varmap().data().lock().unwrap();
     let mut names = variables.keys().cloned().collect::<Vec<_>>();
     names.sort();
@@ -816,7 +813,7 @@ mod tests {
     #[test]
     fn ms2_cosine_matches_validation_rule_for_zero_predictions() {
         use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -847,12 +844,12 @@ mod tests {
 
     #[test]
     fn telemetry_config_defaults_round_trip_and_validate() {
-        let config: FoundationTelemetryConfig = serde_yaml::from_str("{}").unwrap();
-        assert_eq!(config, FoundationTelemetryConfig::default());
+        let config: TelemetryConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(config, TelemetryConfig::default());
         config.validate().unwrap();
-        let bad = FoundationTelemetryConfig {
+        let bad = TelemetryConfig {
             every_n_epochs: 0,
-            ..FoundationTelemetryConfig::default()
+            ..TelemetryConfig::default()
         };
         assert!(bad.validate().is_err());
     }

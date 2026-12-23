@@ -3,12 +3,12 @@
 use candle_core::{DType, Module, ModuleT, Result, Tensor};
 use candle_nn::{self as nn, Dropout, VarBuilder};
 
-use super::acquisition_context::FoundationInstrumentContextSpec;
+use super::acquisition_context::InstrumentContextSpec;
 use redeem_nn::layers::{linear, LayerNorm, Linear, MultiHeadSelfAttention};
 
 /// Instrument embedding, optionally factorized over structured instrument-context components.
 ///
-/// Without a [`FoundationInstrumentContextSpec`] this is the historical `nn::embedding` with the
+/// Without a [`InstrumentContextSpec`] this is the historical `nn::embedding` with the
 /// same `weight` variable. With a spec, `weight` becomes a zero-initialized per-context residual
 /// and each component `k` (model, series, vendor, analyzer, ...) owns `factor{k}.weight`; the
 /// embedding of context `i` is `weight[i] + sum_k factor{k}.weight[components[i][k]]`. Related
@@ -25,7 +25,7 @@ impl InstrumentContextEmbedding {
     pub fn new(
         vocab_size: usize,
         dim: usize,
-        spec: Option<&FoundationInstrumentContextSpec>,
+        spec: Option<&InstrumentContextSpec>,
         vb: VarBuilder,
     ) -> Result<Self> {
         let Some(spec) = spec else {
@@ -88,7 +88,7 @@ pub const INSTRUMENT_CONTEXT_TABLE_SUFFIXES: [&str; 2] =
 /// RT-only context reaches the encoder's table but not the MS2 specialist's), so flags are kept
 /// per table, as `(table base name, flags)` in name order. Tables with no trained row are unused
 /// by the model and are left out. Returns `None` when no factorized table is present. Feed the
-/// flags to [`FoundationInstrumentContextSpec::trained_inference_ids_per_table`].
+/// flags to [`InstrumentContextSpec::trained_inference_ids_per_table`].
 pub fn trained_instrument_contexts(
     tensors: &std::collections::HashMap<String, Tensor>,
     vocab_size: usize,
@@ -143,7 +143,7 @@ pub fn trained_instrument_contexts(
 /// unless every table folds. Returns the number of folded tables.
 pub fn fold_instrument_context_tensors(
     tensors: &mut std::collections::HashMap<String, Tensor>,
-    spec: &FoundationInstrumentContextSpec,
+    spec: &InstrumentContextSpec,
     apply_inference_alias: bool,
 ) -> Result<usize> {
     let stem = |name: &str| name.strip_suffix(".weight").unwrap_or(name).to_owned();

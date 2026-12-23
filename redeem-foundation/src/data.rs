@@ -85,7 +85,7 @@ pub struct TrainingContext {
 
 /// Heterogeneous training example consumed by a future data collator.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FoundationTrainingRecord {
+pub struct TrainingRecord {
     /// Peptidoform identity and site-specific chemistry.
     pub peptidoform: Peptidoform,
     /// Retention labels, if present.

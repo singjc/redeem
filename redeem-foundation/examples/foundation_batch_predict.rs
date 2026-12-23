@@ -2,7 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::Device;
 use redeem_core::PredictionModel;
-use redeem_foundation::{batch_prediction::BatchPredictionRequest, FoundationModel};
+use redeem_foundation::{batch_prediction::BatchPredictionRequest, Model};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -75,18 +75,18 @@ fn run() -> Result<()> {
     request.validate()?;
     let batch_size: usize = options.get("--batch-size").map_or(Ok(32), |v| v.parse())?;
     ensure!(batch_size > 0, "batch-size must be positive");
-    // A single FoundationModel checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
+    // A single Model checkpoint (e.g. a distilled student) predicts RT/CCS/MS2.
     let predictor = options
         .get("--checkpoint")
         .map(|p| {
-            FoundationModel::load(p, Device::Cpu)
+            Model::load(p, Device::Cpu)
                 .map(|m| Box::new(m) as Box<dyn PredictionModel + Sync>)
                 .context("--checkpoint must be a FoundationModel checkpoint")
         })
         .transpose()?;
     let inverse = options
         .get("--inverse-checkpoint")
-        .map(|p| FoundationModel::load(p, Device::Cpu))
+        .map(|p| Model::load(p, Device::Cpu))
         .transpose()?;
     let response = serde_yaml::to_string(&request.predict(
         predictor.as_deref(),

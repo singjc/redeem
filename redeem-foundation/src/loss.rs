@@ -6,7 +6,7 @@
 //! masked-residue classification, masked chemistry reconstruction, and a
 //! symmetric InfoNCE objective between independently corrupted peptide views.
 
-use super::model::FoundationMultiTaskOutput;
+use super::model::MultiTaskOutput;
 use candle_core::{DType, Result, Tensor};
 use candle_nn::loss;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Any unavailable task remains `None`; partially observed tasks use a dense
 /// value tensor plus a binary mask of the same or broadcastable shape.
 #[derive(Debug, Clone, Default)]
-pub struct FoundationTargets {
+pub struct Targets {
     /// RT or normalized RT target `[batch, 1]`.
     pub rt: Option<Tensor>,
     /// Binary RT observation mask `[batch, 1]`.
@@ -41,7 +41,7 @@ pub struct FoundationTargets {
 
 /// Optional outputs from a frozen foundation-model teacher.
 #[derive(Debug, Clone, Default)]
-pub struct FoundationTeacherOutputs {
+pub struct TeacherOutputs {
     /// Teacher RT/iRT prediction `[batch, 1]`.
     pub rt: Option<Tensor>,
     /// Teacher CCS prediction `[batch, 1]`.
@@ -55,14 +55,14 @@ pub struct FoundationTeacherOutputs {
 /// Weights for combining frozen-teacher regression with native objectives.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationDistillationConfig {
+pub struct DistillationConfig {
     pub rt_weight: f64,
     pub ccs_weight: f64,
     pub ms2_weight: f64,
     pub inverse_token_weight: f64,
 }
 
-impl Default for FoundationDistillationConfig {
+impl Default for DistillationConfig {
     fn default() -> Self {
         Self {
             rt_weight: 0.0,
@@ -73,7 +73,7 @@ impl Default for FoundationDistillationConfig {
     }
 }
 
-impl FoundationDistillationConfig {
+impl DistillationConfig {
     pub fn validate(self) -> Result<Self> {
         for (name, value) in [
             ("RT", self.rt_weight),
@@ -93,9 +93,9 @@ impl FoundationDistillationConfig {
 
 /// Native loss plus optional RT, CCS, and MS2 teacher matching terms.
 #[derive(Debug, Clone)]
-pub struct FoundationDistillationLosses {
+pub struct DistillationLosses {
     pub total: Tensor,
-    pub native: FoundationLosses,
+    pub native: Losses,
     pub teacher_rt: Option<Tensor>,
     pub teacher_ccs: Option<Tensor>,
     pub teacher_ms2: Option<Tensor>,
@@ -104,13 +104,13 @@ pub struct FoundationDistillationLosses {
 
 /// Compose native supervised losses with available frozen-teacher predictions.
 pub fn multi_task_loss_with_distillation(
-    output: &FoundationMultiTaskOutput,
-    targets: &FoundationTargets,
-    teacher: &FoundationTeacherOutputs,
-    weights: FoundationLossWeights,
-    ms2_config: FoundationMs2LossConfig,
-    distillation: FoundationDistillationConfig,
-) -> Result<FoundationDistillationLosses> {
+    output: &MultiTaskOutput,
+    targets: &Targets,
+    teacher: &TeacherOutputs,
+    weights: LossWeights,
+    ms2_config: Ms2LossConfig,
+    distillation: DistillationConfig,
+) -> Result<DistillationLosses> {
     let distillation = distillation.validate()?;
     let native = multi_task_loss_with_ms2_config(output, targets, weights, ms2_config)?;
     // Only active terms reach the teacher shape check, so e.g. RT-only distillation works
@@ -136,7 +136,7 @@ pub fn multi_task_loss_with_distillation(
             total = (total + term.affine(weight, 0.0)?)?;
         }
     }
-    Ok(FoundationDistillationLosses {
+    Ok(DistillationLosses {
         total,
         native,
         teacher_rt,
@@ -201,7 +201,7 @@ fn legacy_ms2_pearson_weight() -> f64 {
 /// add a per-spectrum cosine term without changing the prediction head.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationMs2LossConfig {
+pub struct Ms2LossConfig {
     /// Weight multiplying the masked pointwise error.
     pub pointwise_weight: f64,
     /// Weight multiplying mean per-spectrum `(1 - cosine_similarity)`.
@@ -214,7 +214,7 @@ pub struct FoundationMs2LossConfig {
     pub cosine_epsilon: f64,
 }
 
-impl Default for FoundationMs2LossConfig {
+impl Default for Ms2LossConfig {
     fn default() -> Self {
         Self {
             pointwise_weight: 1.0,
@@ -225,7 +225,7 @@ impl Default for FoundationMs2LossConfig {
     }
 }
 
-impl FoundationMs2LossConfig {
+impl Ms2LossConfig {
     /// Controlled v0.13.7 first hypothesis: preserve raw calibrated MSE and add
     /// a shape term whose initial contribution is of comparable order.
     pub fn spectral_shape() -> Self {
@@ -262,7 +262,7 @@ impl FoundationMs2LossConfig {
 
 /// Unweighted component losses for one MS2 prediction tensor.
 #[derive(Debug, Clone)]
-pub struct FoundationMs2Losses {
+pub struct Ms2Losses {
     /// Configured weighted sum of pointwise and shape terms.
     pub total: Tensor,
     /// Historical raw max-normalized masked intensity MSE.
@@ -276,7 +276,7 @@ pub struct FoundationMs2Losses {
 /// Relative contributions of supervised and self-supervised objectives.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationLossWeights {
+pub struct LossWeights {
     /// Weight for RT/iRT regression.
     pub rt: f64,
     /// Weight for CCS regression.
@@ -291,7 +291,7 @@ pub struct FoundationLossWeights {
     pub contrastive: f64,
 }
 
-impl Default for FoundationLossWeights {
+impl Default for LossWeights {
     fn default() -> Self {
         Self {
             rt: 1.0,
@@ -306,7 +306,7 @@ impl Default for FoundationLossWeights {
 
 /// Individual loss terms and their weighted supervised/self-supervised total.
 #[derive(Debug, Clone)]
-pub struct FoundationLosses {
+pub struct Losses {
     /// Weighted sum excluding the optional contrastive term, which requires a
     /// second model view and is composed by the trainer.
     pub total: Tensor,
@@ -328,20 +328,20 @@ pub struct FoundationLosses {
 
 /// Compose all single-view losses while tolerating partially missing labels.
 pub fn multi_task_loss(
-    output: &FoundationMultiTaskOutput,
-    targets: &FoundationTargets,
-    weights: FoundationLossWeights,
-) -> Result<FoundationLosses> {
-    multi_task_loss_with_ms2_config(output, targets, weights, FoundationMs2LossConfig::default())
+    output: &MultiTaskOutput,
+    targets: &Targets,
+    weights: LossWeights,
+) -> Result<Losses> {
+    multi_task_loss_with_ms2_config(output, targets, weights, Ms2LossConfig::default())
 }
 
 /// Compose single-view losses with an explicit shape-aware MS2 objective.
 pub fn multi_task_loss_with_ms2_config(
-    output: &FoundationMultiTaskOutput,
-    targets: &FoundationTargets,
-    weights: FoundationLossWeights,
-    ms2_config: FoundationMs2LossConfig,
-) -> Result<FoundationLosses> {
+    output: &MultiTaskOutput,
+    targets: &Targets,
+    weights: LossWeights,
+    ms2_config: Ms2LossConfig,
+) -> Result<Losses> {
     let ms2_config = ms2_config.validate()?;
     let rt = paired_masked_mse(&output.rt, targets.rt.as_ref(), targets.rt_mask.as_ref())?;
     let ccs = paired_masked_mse(&output.ccs, targets.ccs.as_ref(), targets.ccs_mask.as_ref())?;
@@ -399,7 +399,7 @@ pub fn multi_task_loss_with_ms2_config(
         total = (total + term)?;
     }
 
-    Ok(FoundationLosses {
+    Ok(Losses {
         total,
         rt,
         ccs,
@@ -451,12 +451,12 @@ pub fn contrastive_info_nce_loss(
 }
 
 /// Compute the configured MS2 objective for one dense prediction/target/mask tensor.
-pub fn foundation_ms2_loss(
+pub fn ms2_loss(
     prediction: &Tensor,
     target: &Tensor,
     mask: &Tensor,
-    config: FoundationMs2LossConfig,
-) -> Result<FoundationMs2Losses> {
+    config: Ms2LossConfig,
+) -> Result<Ms2Losses> {
     let config = config.validate()?;
     if prediction.dims() != target.dims() {
         candle_core::bail!(
@@ -468,7 +468,7 @@ pub fn foundation_ms2_loss(
     let pointwise = masked_mse(prediction, target, mask)?;
     if config.cosine_weight == 0.0 && config.pearson_weight == 0.0 {
         let zero = pointwise.affine(0.0, 0.0)?;
-        return Ok(FoundationMs2Losses {
+        return Ok(Ms2Losses {
             total: pointwise.affine(config.pointwise_weight, 0.0)?,
             cosine: zero.clone(),
             pearson: zero,
@@ -519,7 +519,7 @@ pub fn foundation_ms2_loss(
     let total = ((pointwise.affine(config.pointwise_weight, 0.0)?
         + cosine_loss.affine(config.cosine_weight, 0.0)?)?
         + pearson_loss.affine(config.pearson_weight, 0.0)?)?;
-    Ok(FoundationMs2Losses {
+    Ok(Ms2Losses {
         total,
         pointwise,
         cosine: cosine_loss,
@@ -531,12 +531,10 @@ fn paired_ms2_loss(
     prediction: &Tensor,
     target: Option<&Tensor>,
     mask: Option<&Tensor>,
-    config: FoundationMs2LossConfig,
-) -> Result<Option<FoundationMs2Losses>> {
+    config: Ms2LossConfig,
+) -> Result<Option<Ms2Losses>> {
     match (target, mask) {
-        (Some(target), Some(mask)) => {
-            Ok(Some(foundation_ms2_loss(prediction, target, mask, config)?))
-        }
+        (Some(target), Some(mask)) => Ok(Some(ms2_loss(prediction, target, mask, config)?)),
         (None, None) => Ok(None),
         _ => candle_core::bail!(
             "foundation MS2 target and observation mask must be supplied together"
@@ -617,13 +615,8 @@ mod tests {
             &device,
         )
         .unwrap();
-        let losses = foundation_ms2_loss(
-            &prediction,
-            &target,
-            &mask,
-            FoundationMs2LossConfig::spectral_shape(),
-        )
-        .unwrap();
+        let losses =
+            ms2_loss(&prediction, &target, &mask, Ms2LossConfig::spectral_shape()).unwrap();
         let cosine = losses.cosine.to_scalar::<f32>().unwrap();
         // First spectrum cosine=1, second cosine=0 -> mean shape loss 0.5.
         assert!((cosine - 0.5).abs() < 1e-5);
@@ -641,13 +634,7 @@ mod tests {
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();
-        let configured = foundation_ms2_loss(
-            &prediction,
-            &target,
-            &mask,
-            FoundationMs2LossConfig::default(),
-        )
-        .unwrap();
+        let configured = ms2_loss(&prediction, &target, &mask, Ms2LossConfig::default()).unwrap();
         let total = configured.total.to_scalar::<f32>().unwrap();
         let pointwise = configured.pointwise.to_scalar::<f32>().unwrap();
         assert!((total - legacy).abs() < 1e-7);
@@ -656,7 +643,7 @@ mod tests {
 
     #[test]
     fn v0137_default_preserves_raw_pointwise_calibration() {
-        let config = FoundationMs2LossConfig::spectral_shape();
+        let config = Ms2LossConfig::spectral_shape();
         assert_eq!(config.pointwise_weight, 1.0);
         assert_eq!(config.cosine_weight, 0.25);
         assert_eq!(config.pearson_weight, 0.25);
@@ -664,9 +651,9 @@ mod tests {
 
     #[test]
     fn distillation_config_round_trips_and_defaults_to_disabled() {
-        let config = FoundationDistillationConfig::default();
+        let config = DistillationConfig::default();
         assert_eq!(config, serde_yaml::from_str("{}").unwrap());
-        let restored: FoundationDistillationConfig =
+        let restored: DistillationConfig =
             serde_yaml::from_str("rt_weight: 0.5\nccs_weight: 0.25\nms2_weight: 0.75\n").unwrap();
         assert_eq!(restored.rt_weight, 0.5);
         assert_eq!(restored.ccs_weight, 0.25);

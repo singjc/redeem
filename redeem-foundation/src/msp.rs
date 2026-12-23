@@ -9,13 +9,8 @@
 //! unsupervised unless a different source provides explicit fragment identity.
 
 use super::chemistry::common_unimod_definition;
-use super::data::{
-    FoundationTrainingRecord, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
-};
-use super::dataset::{
-    finalize_load_stats, FoundationDatasetLoader, FoundationTableLoadStats,
-    FoundationTableLoaderConfig,
-};
+use super::data::{ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext, TrainingRecord};
+use super::dataset::{finalize_load_stats, DatasetLoader, TableLoadStats, TableLoaderConfig};
 use super::featurize::{Modification, ModificationSite, Peptidoform};
 use anyhow::{anyhow, Context, Result};
 use std::io::BufRead;
@@ -24,11 +19,11 @@ const MAX_ERROR_EXAMPLES: usize = 8;
 
 /// Auditable result of loading one MSP spectral library.
 #[derive(Debug, Clone)]
-pub struct FoundationMspLoadReport {
+pub struct MspLoadReport {
     /// One training record per successfully parsed MSP entry.
-    pub records: Vec<FoundationTrainingRecord>,
+    pub records: Vec<TrainingRecord>,
     /// Coverage/error statistics using the common corpus audit structure.
-    pub stats: FoundationTableLoadStats,
+    pub stats: TableLoadStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,11 +51,11 @@ impl MspEntry {
 /// (`Mods=2(2,C,CAM)(7,M,Oxidation)`) are accepted.
 pub fn load_foundation_msp_reader<R: BufRead>(
     reader: R,
-    loader: &mut FoundationDatasetLoader,
-    config: &FoundationTableLoaderConfig,
-) -> Result<FoundationMspLoadReport> {
-    let mut records = Vec::<FoundationTrainingRecord>::new();
-    let mut stats = FoundationTableLoadStats::default();
+    loader: &mut DatasetLoader,
+    config: &TableLoaderConfig,
+) -> Result<MspLoadReport> {
+    let mut records = Vec::<TrainingRecord>::new();
+    let mut stats = TableLoadStats::default();
     let mut entry = MspEntry::default();
     let mut remaining_peak_lines = 0usize;
 
@@ -175,15 +170,15 @@ pub fn load_foundation_msp_reader<R: BufRead>(
     }
 
     finalize_load_stats(&mut stats, &records);
-    Ok(FoundationMspLoadReport { records, stats })
+    Ok(MspLoadReport { records, stats })
 }
 
 fn finish_entry(
     entry: &mut MspEntry,
-    loader: &mut FoundationDatasetLoader,
-    config: &FoundationTableLoaderConfig,
-    records: &mut Vec<FoundationTrainingRecord>,
-    stats: &mut FoundationTableLoadStats,
+    loader: &mut DatasetLoader,
+    config: &TableLoaderConfig,
+    records: &mut Vec<TrainingRecord>,
+    stats: &mut TableLoadStats,
 ) -> Result<()> {
     if entry.is_empty() {
         return Ok(());
@@ -207,9 +202,9 @@ fn finish_entry(
 
 fn build_record(
     entry: MspEntry,
-    loader: &mut FoundationDatasetLoader,
-    config: &FoundationTableLoaderConfig,
-) -> Result<FoundationTrainingRecord> {
+    loader: &mut DatasetLoader,
+    config: &TableLoaderConfig,
+) -> Result<TrainingRecord> {
     let name = entry
         .name
         .as_deref()
@@ -255,7 +250,7 @@ fn build_record(
         .or_else(|| comment_value(&comment, "Instrument_type").map(str::to_string));
     let instrument_id = loader.instrument_id_for(instrument_name.as_deref());
 
-    Ok(FoundationTrainingRecord {
+    Ok(TrainingRecord {
         peptidoform: Peptidoform {
             sequence,
             modifications,
@@ -553,11 +548,11 @@ mod tests {
             "86.097 12806.1\n",
             "175.119 1981.28\n\n",
         );
-        let mut loader = FoundationDatasetLoader::new(16);
+        let mut loader = DatasetLoader::new(16);
         let report = load_foundation_msp_reader(
             std::io::BufReader::new(input.as_bytes()),
             &mut loader,
-            &FoundationTableLoaderConfig::default(),
+            &TableLoaderConfig::default(),
         )
         .unwrap();
         assert_eq!(report.records.len(), 1);
@@ -581,11 +576,11 @@ mod tests {
             "100.0 10.0; 200.0 20.0\n",
             "300.0 30.0, 400.0 40.0\n\n",
         );
-        let mut loader = FoundationDatasetLoader::new(16);
+        let mut loader = DatasetLoader::new(16);
         let report = load_foundation_msp_reader(
             std::io::BufReader::new(input.as_bytes()),
             &mut loader,
-            &FoundationTableLoaderConfig::default(),
+            &TableLoaderConfig::default(),
         )
         .unwrap();
         assert_eq!(report.records.len(), 1);

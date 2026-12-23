@@ -1,6 +1,6 @@
 //! Production foundation-model surface.
 //!
-//! [`FoundationModel`] is the stable train-from-scratch and inference path for the
+//! [`Model`] is the stable train-from-scratch and inference path for the
 //! joint forward/inverse model. Historical checkpoint implementations remain
 //! private compatibility details.
 
@@ -46,18 +46,14 @@ pub mod split;
 pub mod telemetry;
 pub mod training;
 
-pub use andes::{
-    foundation_peptidoform_from_andes_form, AndesFoundationBridgeError, AndesPeptideForm,
-};
+pub use andes::{peptidoform_from_andes_form, AndesFoundationBridgeError, AndesPeptideForm};
 
 pub use ccs_physics::{
+    ccs_physics_features, ccs_physics_features_from_values,
     evaluate_foundation_ccs_physics_baseline, fit_foundation_ccs_physics_baseline,
-    fit_foundation_ccs_physics_baseline_source_weighted, foundation_ccs_physics_features,
-    foundation_ccs_physics_features_from_values, predict_foundation_ccs_physics_native,
-    FoundationCcsPhysicsFeatureSummary, FoundationCcsPhysicsFitConfig,
-    FoundationCcsPhysicsFitResult, FoundationCcsPhysicsMetrics,
-    FoundationCcsPhysicsSourceWeightSummary, FOUNDATION_CCS_PHYSICS_FEATURE_COUNT,
-    FOUNDATION_CCS_PHYSICS_FEATURE_NAMES,
+    fit_foundation_ccs_physics_baseline_source_weighted, predict_foundation_ccs_physics_native,
+    CcsPhysicsFeatureSummary, CcsPhysicsFitConfig, CcsPhysicsFitResult, CcsPhysicsMetrics,
+    CcsPhysicsSourceWeightSummary, CCS_PHYSICS_FEATURE_COUNT, CCS_PHYSICS_FEATURE_NAMES,
 };
 
 pub use chemistry::{
@@ -67,58 +63,52 @@ pub use chemistry::{
 };
 
 pub use config::{
-    FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA, FOUNDATION_V3_FIXTURE_SHAPE,
+    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, MS2_SOFTPLUS_BETA,
+    V3_FIXTURE_SHAPE,
 };
 
-pub use collate::{
-    FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig,
-    FoundationTrainingBatch, FoundationTrainingViews,
-};
+pub use collate::{Collator, CollatorConfig, CorruptionConfig, TrainingBatch, TrainingViews};
 
 pub use corpus::{
-    load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig, FoundationCorpusDelimiter,
-    FoundationCorpusSourceFormat, FoundationCorpusSourceSpec, FoundationCorpusSourceSummary,
-    FoundationRecordProvenance,
+    load_foundation_corpus, Corpus, CorpusConfig, CorpusDelimiter, CorpusSourceFormat,
+    CorpusSourceSpec, CorpusSourceSummary, RecordProvenance,
 };
 
 pub use data::{
-    FoundationTrainingRecord, FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels,
-    RetentionTimeObjective, TrainingContext,
+    FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels, RetentionTimeObjective,
+    TrainingContext, TrainingRecord,
 };
 
 pub use dataset::{
-    parse_modified_peptide, FoundationCcsDerivationMode, FoundationDataset,
-    FoundationDatasetLoader, FoundationSchemaCollision, FoundationSchemaField,
-    FoundationTableLoadReport, FoundationTableLoadStats, FoundationTableLoaderConfig,
-    FoundationTableSchemaReport, FragmentIntensityNormalization, InstrumentVocabulary,
+    parse_modified_peptide, CcsDerivationMode, Dataset, DatasetLoader,
+    FragmentIntensityNormalization, InstrumentVocabulary, SchemaCollision, SchemaField,
+    TableLoadReport, TableLoadStats, TableLoaderConfig, TableSchemaReport,
 };
 
 pub use diffusion::{
-    foundation_diffusion_is_open_modification_token, foundation_diffusion_residue_ptm_valid,
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
-    FoundationSpectrumEncoding, SpectrumConditionedDiffusionBlock,
-    FOUNDATION_DIFFUSION_CARBAMIDOMETHYL, FOUNDATION_DIFFUSION_DEAMIDATED,
-    FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_FIRST_RESIDUE, FOUNDATION_DIFFUSION_MASK,
-    FOUNDATION_DIFFUSION_NTERM_ACETYL, FOUNDATION_DIFFUSION_OPEN_CTERM_MOD,
-    FOUNDATION_DIFFUSION_OPEN_NTERM_MOD, FOUNDATION_DIFFUSION_OPEN_RESIDUE_MOD,
-    FOUNDATION_DIFFUSION_OXIDATION, FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_PHOSPHO,
-    FOUNDATION_DIFFUSION_RESIDUE_ACETYL, FOUNDATION_DIFFUSION_VOCAB_SIZE,
-    FOUNDATION_OPEN_PTM_MASS_SCALE_DA, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    diffusion_is_open_modification_token, diffusion_residue_ptm_valid, diffusion_token_mass_da,
+    diffusion_token_residue, DiffusionConfig, DiffusionVocabulary,
+    SpectrumConditionedDiffusionBlock, SpectrumEncoder, SpectrumEncoding,
+    DIFFUSION_CARBAMIDOMETHYL, DIFFUSION_DEAMIDATED, DIFFUSION_EOS, DIFFUSION_FIRST_RESIDUE,
+    DIFFUSION_MASK, DIFFUSION_NTERM_ACETYL, DIFFUSION_OPEN_CTERM_MOD, DIFFUSION_OPEN_NTERM_MOD,
+    DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_OXIDATION, DIFFUSION_PAD, DIFFUSION_PHOSPHO,
+    DIFFUSION_RESIDUE_ACETYL, DIFFUSION_VOCAB_SIZE, OPEN_PTM_MASS_SCALE_DA, OPEN_PTM_VOCAB_SIZE,
 };
 
 pub use experiment::{
-    build_foundation_benchmark_manifest, foundation_dataset_fingerprint,
-    foundation_record_fingerprint, FoundationBenchmarkEntry, FoundationBenchmarkManifest,
-    FoundationPartition, FOUNDATION_BENCHMARK_MANIFEST_VERSION,
+    build_foundation_benchmark_manifest, dataset_fingerprint, record_fingerprint, BenchmarkEntry,
+    BenchmarkManifest, Partition, BENCHMARK_MANIFEST_VERSION,
 };
 
 pub use export::{
-    prepare_foundation_forward_export, FoundationExportManifest,
-    FoundationExportTargetNormalization, FoundationExportTargetStandardization,
-    FOUNDATION_EXPORT_BACKEND, FOUNDATION_EXPORT_MODEL_FAMILY,
-    FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE, FOUNDATION_EXPORT_SCHEMA_VERSION,
+    prepare_foundation_forward_export, ExportManifest, ExportTargetNormalization,
+    ExportTargetStandardization, EXPORT_BACKEND, EXPORT_MODEL_FAMILY,
+    EXPORT_REGRESSION_OUTPUT_SPACE, EXPORT_SCHEMA_VERSION,
+};
+pub use featurize::{
+    exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
+    FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
+    PrecursorContext,
 };
 #[cfg(feature = "onnx-export")]
 pub use onnx::{
@@ -134,127 +124,107 @@ pub use onnx::{
     build_foundation_residue_embedding_graph, build_foundation_rt_composed_graph,
     build_foundation_rt_head_graph, build_foundation_rt_specialist_graph,
     build_foundation_specialist_context_graph, export_foundation_atom_input_graph,
-    export_foundation_forward_graph, FoundationExportContext, FoundationExportInitializers,
-    FoundationModelExport, FoundationTensorTable,
-};
-pub use featurize::{
-    exact_graph_modification_for, FeaturizerError, FoundationBatch, FoundationFeaturizerConfig,
-    FoundationTensorBatch, Modification, ModificationSite, PeptideGraphFeaturizer, Peptidoform,
-    PrecursorContext,
+    export_foundation_forward_graph, ExportContext, ExportInitializers, ModelExport, TensorTable,
 };
 
 pub use fragment_likelihood::{
-    foundation_fragment_likelihood_score, FoundationFragmentLikelihoodScore,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA, FOUNDATION_FRAGMENT_LIKELIHOOD_ARCHITECTURE,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_MAX_PEAKS, FOUNDATION_FRAGMENT_LIKELIHOOD_PPM,
-    FOUNDATION_FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
+    fragment_likelihood_score, FragmentLikelihoodScore, FRAGMENT_LIKELIHOOD_ABS_TOLERANCE_DA,
+    FRAGMENT_LIKELIHOOD_ARCHITECTURE, FRAGMENT_LIKELIHOOD_MAX_PEAKS, FRAGMENT_LIKELIHOOD_PPM,
+    FRAGMENT_LIKELIHOOD_PRIMARY_SCORE,
 };
 
 pub use fragment_relation::{
-    foundation_fragment_cleavage_geometry, foundation_fragment_relation_features,
-    foundation_fragment_relation_legacy_log_prior,
-    foundation_fragment_relation_validate_mass_geometry, FoundationFragmentCleavageGeometry,
-    FoundationFragmentRelationBatch, FoundationFragmentRelationFeatureRows,
-    PeptideSpectrumFragmentRelationEnergy, FOUNDATION_FRAGMENT_RELATION_ABS_TOLERANCE_DA,
-    FOUNDATION_FRAGMENT_RELATION_ARCHITECTURE, FOUNDATION_FRAGMENT_RELATION_CANDIDATE_HIDDEN,
-    FOUNDATION_FRAGMENT_RELATION_CORE_CHANNELS, FOUNDATION_FRAGMENT_RELATION_EXPLAINED_INTENSITY,
-    FOUNDATION_FRAGMENT_RELATION_FEATURE_DIM, FOUNDATION_FRAGMENT_RELATION_HIDDEN,
-    FOUNDATION_FRAGMENT_RELATION_MATCHED_OFFSET, FOUNDATION_FRAGMENT_RELATION_MAX_PEAKS,
-    FOUNDATION_FRAGMENT_RELATION_OBJECTIVE, FOUNDATION_FRAGMENT_RELATION_PEAK_COVERAGE,
-    FOUNDATION_FRAGMENT_RELATION_POOLED, FOUNDATION_FRAGMENT_RELATION_PPM,
+    fragment_cleavage_geometry, fragment_relation_features, fragment_relation_legacy_log_prior,
+    fragment_relation_validate_mass_geometry, FragmentCleavageGeometry, FragmentRelationBatch,
+    FragmentRelationFeatureRows, PeptideSpectrumFragmentRelationEnergy,
+    FRAGMENT_RELATION_ABS_TOLERANCE_DA, FRAGMENT_RELATION_ARCHITECTURE,
+    FRAGMENT_RELATION_CANDIDATE_HIDDEN, FRAGMENT_RELATION_CORE_CHANNELS,
+    FRAGMENT_RELATION_EXPLAINED_INTENSITY, FRAGMENT_RELATION_FEATURE_DIM, FRAGMENT_RELATION_HIDDEN,
+    FRAGMENT_RELATION_MATCHED_OFFSET, FRAGMENT_RELATION_MAX_PEAKS, FRAGMENT_RELATION_OBJECTIVE,
+    FRAGMENT_RELATION_PEAK_COVERAGE, FRAGMENT_RELATION_POOLED, FRAGMENT_RELATION_PPM,
 };
 
 pub use identifier_api::{
-    FoundationPracticalIdentifierCatalog, FoundationPracticalIdentifierCatalogCandidate,
-    FoundationPracticalIdentifierModification, FoundationPracticalIdentifierModificationSite,
-    FoundationPracticalIdentifierPeak, FoundationPracticalIdentifierRequest,
-    FoundationPracticalIdentifierResponse, FoundationPracticalIdentifierResultHit,
-    FoundationPracticalIdentifierService, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION, FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K,
+    PracticalIdentifierCatalog, PracticalIdentifierCatalogCandidate,
+    PracticalIdentifierModification, PracticalIdentifierModificationSite, PracticalIdentifierPeak,
+    PracticalIdentifierRequest, PracticalIdentifierResponse, PracticalIdentifierResultHit,
+    PracticalIdentifierService, PRACTICAL_IDENTIFIER_API_SCHEMA, PRACTICAL_IDENTIFIER_API_VERSION,
+    PRACTICAL_IDENTIFIER_DEFAULT_TOP_K,
 };
 
 pub use identifier_batch::{
-    FoundationPracticalIdentifierBatchRequest, FoundationPracticalIdentifierBatchResponse,
-    FoundationPracticalIdentifierBatchService, FoundationPracticalIdentifierSearchSpace,
-    FoundationPracticalIdentifierSearchSpaceEntry,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA,
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA, FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION,
-    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
+    PracticalIdentifierBatchRequest, PracticalIdentifierBatchResponse,
+    PracticalIdentifierBatchService, PracticalIdentifierSearchSpace,
+    PracticalIdentifierSearchSpaceEntry, PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA,
+    PRACTICAL_IDENTIFIER_BATCH_SCHEMA, PRACTICAL_IDENTIFIER_BATCH_VERSION,
+    PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
 };
 
 pub use identifier_core::{
-    FoundationPracticalIdentifier, FoundationPracticalIdentifierBuildTimings,
-    FoundationPracticalIdentifierCandidate, FoundationPracticalIdentifierHit,
-    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
-    FOUNDATION_PRACTICAL_IDENTIFIER_VERSION,
+    PracticalIdentifier, PracticalIdentifierBuildTimings, PracticalIdentifierCandidate,
+    PracticalIdentifierHit, PRACTICAL_IDENTIFIER_ARCHITECTURE,
+    PRACTICAL_IDENTIFIER_CANDIDATE_POLICY, PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+    PRACTICAL_IDENTIFIER_SCORE, PRACTICAL_IDENTIFIER_VERSION,
 };
 
 pub use loss::{
-    contrastive_info_nce_loss, foundation_ms2_loss, multi_task_loss,
-    multi_task_loss_with_distillation, multi_task_loss_with_ms2_config,
-    FoundationDistillationConfig, FoundationDistillationLosses, FoundationLossWeights,
-    FoundationLosses, FoundationMs2LossConfig, FoundationMs2Losses, FoundationTargets,
-    FoundationTeacherOutputs,
+    contrastive_info_nce_loss, ms2_loss, multi_task_loss, multi_task_loss_with_distillation,
+    multi_task_loss_with_ms2_config, DistillationConfig, DistillationLosses, LossWeights, Losses,
+    Ms2LossConfig, Ms2Losses, Targets, TeacherOutputs,
 };
 
 pub use metadata::{
-    apply_source_metadata, FoundationMetadataApplicationStats, FoundationMetadataMergePolicy,
-    FoundationSourceMetadata,
+    apply_source_metadata, MetadataApplicationStats, MetadataMergePolicy, SourceMetadata,
 };
 
 pub use model::{
-    FoundationMultiTaskOutput, FoundationOutput, PeptideFoundationEncoder,
-    PeptideFoundationMultiTaskModel, PrecursorContextBatch,
+    MultiTaskOutput, Output, PeptideFoundationEncoder, PeptideFoundationMultiTaskModel,
+    PrecursorContextBatch,
 };
 
-pub use msp::{load_foundation_msp_reader, FoundationMspLoadReport};
+pub use msp::{load_foundation_msp_reader, MspLoadReport};
 
 pub use normalization::{
-    FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
-    FoundationTargetNormalizationConfig,
+    RegressionNormalization, RegressionNormalizationStrategy, TargetNormalizationConfig,
 };
 
 pub use runtime::{
     blind_prediction_record, read_foundation_checkpoint_metadata, theoretical_precursor_mz,
-    FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
-    FoundationPeptideBackbone, FoundationRecordEmbeddings, FoundationRecordPrediction,
-    FoundationSpecialistConfig,
+    CheckpointMetadata, Model, ModelConfig, PeptideBackbone, RecordEmbeddings, RecordPrediction,
+    SpecialistConfig,
 };
 
 pub use training::{
     load_foundation_records_from_run, load_foundation_records_from_run_partition,
-    train_foundation_model, FoundationEpochLosses, FoundationEvaluationMetrics,
-    FoundationTrainingConfig, FoundationTrainingStrategy, FoundationTrainingSummary,
+    train_foundation_model, EpochLosses, EvaluationMetrics, TrainingConfig, TrainingStrategy,
+    TrainingSummary,
 };
 
 pub use rt_harmonization::{
-    apply_foundation_rt_harmonization, fit_foundation_rt_harmonization,
-    foundation_rt_partition_consistency, FoundationRtCrossSourceConsistency,
-    FoundationRtHarmonizationFitConfig, FoundationRtHarmonizationFitResult,
-    FoundationRtHarmonizationTransform, FoundationRtSourceCalibrationSummary,
+    apply_foundation_rt_harmonization, fit_foundation_rt_harmonization, rt_partition_consistency,
+    RtCrossSourceConsistency, RtHarmonizationFitConfig, RtHarmonizationFitResult,
+    RtHarmonizationTransform, RtSourceCalibrationSummary,
 };
 
 pub use spectrum::{
-    foundation_diffusion_dataset_fingerprint, foundation_diffusion_record_fingerprint,
-    FoundationSpectrum, FoundationSpectrumBatch, FoundationSpectrumCollator,
-    FoundationSpectrumConfig, FoundationSpectrumPeak,
+    diffusion_dataset_fingerprint, diffusion_record_fingerprint, Spectrum, SpectrumBatch,
+    SpectrumCollator, SpectrumConfig, SpectrumPeak,
 };
 
 pub use split::{
-    foundation_split_group_key, split_foundation_record_indices, split_foundation_records,
-    FoundationSplitConfig, FoundationSplitIndices, FoundationSplitMode, FoundationSplitSummary,
+    split_foundation_record_indices, split_foundation_records, split_group_key, SplitConfig,
+    SplitIndices, SplitMode, SplitSummary,
 };
 
 // Stable production names; historical schema and provenance values remain unchanged.
 pub use identifier_api::{
-    FoundationPracticalIdentifierCatalog as FoundationIdentifierCatalog,
-    FoundationPracticalIdentifierRequest as FoundationIdentifierRequest,
-    FoundationPracticalIdentifierResponse as FoundationIdentifierResponse,
-    FoundationPracticalIdentifierService as FoundationIdentifierService,
+    PracticalIdentifierCatalog as IdentifierCatalog,
+    PracticalIdentifierRequest as IdentifierRequest,
+    PracticalIdentifierResponse as IdentifierResponse,
+    PracticalIdentifierService as IdentifierService,
 };
 pub use identifier_batch::{
-    FoundationPracticalIdentifierBatchRequest as FoundationIdentifierBatchRequest,
-    FoundationPracticalIdentifierBatchResponse as FoundationIdentifierBatchResponse,
-    FoundationPracticalIdentifierBatchService as FoundationIdentifierBatchService,
+    PracticalIdentifierBatchRequest as IdentifierBatchRequest,
+    PracticalIdentifierBatchResponse as IdentifierBatchResponse,
+    PracticalIdentifierBatchService as IdentifierBatchService,
 };

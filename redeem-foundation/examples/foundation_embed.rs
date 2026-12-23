@@ -26,8 +26,7 @@ use anyhow::{Context, Result};
 use candle_core::Device;
 use redeem_foundation::acquisition_context::pride_accession;
 use redeem_foundation::{
-    blind_prediction_record, load_foundation_corpus, FoundationCorpusConfig, FoundationModel,
-    FoundationTrainingRecord,
+    blind_prediction_record, load_foundation_corpus, CorpusConfig, Model, TrainingRecord,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +38,7 @@ const MS2_CHANNELS: usize = 4;
 
 #[derive(Deserialize)]
 struct Run {
-    corpus: FoundationCorpusConfig,
+    corpus: CorpusConfig,
 }
 
 fn model_instrument_id(model_names: &[String], name: Option<&str>) -> u32 {
@@ -52,7 +51,7 @@ fn model_instrument_id(model_names: &[String], name: Option<&str>) -> u32 {
     .map_or(0, |i| i as u32)
 }
 
-fn ms2_cosine(r: &FoundationTrainingRecord, predicted: &[Vec<f32>]) -> Option<f64> {
+fn ms2_cosine(r: &TrainingRecord, predicted: &[Vec<f32>]) -> Option<f64> {
     let (mut dot, mut pp, mut tt, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for f in &r.fragments {
         if f.channel >= MS2_CHANNELS || !f.intensity.is_finite() {
@@ -107,7 +106,7 @@ struct Embedded {
     kinds: Vec<(&'static str, Vec<Vec<f32>>)>,
 }
 
-fn embed(model: &FoundationModel, records: &[FoundationTrainingRecord]) -> Result<Embedded> {
+fn embed(model: &Model, records: &[TrainingRecord]) -> Result<Embedded> {
     let mut peptide = Vec::with_capacity(records.len());
     let mut tasks: [Vec<Vec<f32>>; 3] = Default::default();
     for chunk in records.chunks(BATCH) {
@@ -130,8 +129,8 @@ fn embed(model: &FoundationModel, records: &[FoundationTrainingRecord]) -> Resul
 }
 
 fn predict(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
+    model: &Model,
+    records: &[TrainingRecord],
 ) -> Result<Vec<redeem_core::PredictionOutput>> {
     let mut out = Vec::with_capacity(records.len());
     for chunk in records.chunks(BATCH) {
@@ -152,7 +151,7 @@ fn write_matrix(path: &Path, m: &[Vec<f32>]) -> Result<()> {
 }
 
 /// Peptide and charge only: instrument 0, no NCE, theoretical precursor m/z.
-fn blind(records: &[FoundationTrainingRecord]) -> Vec<FoundationTrainingRecord> {
+fn blind(records: &[TrainingRecord]) -> Vec<TrainingRecord> {
     records
         .iter()
         .cloned()
@@ -160,7 +159,7 @@ fn blind(records: &[FoundationTrainingRecord]) -> Vec<FoundationTrainingRecord> 
         .collect()
 }
 
-fn with_instrument(records: &[FoundationTrainingRecord], id: u32) -> Vec<FoundationTrainingRecord> {
+fn with_instrument(records: &[TrainingRecord], id: u32) -> Vec<TrainingRecord> {
     records
         .iter()
         .map(|r| {
@@ -204,9 +203,9 @@ fn main() -> Result<()> {
     let mut corpus = load_foundation_corpus(&run.corpus)?;
     // Source-native cohort records for free-text checkpoints; with `corpus.acquisition_context`,
     // a second copy carries the structured context keys and sidecar NCE used in training.
-    let raw_cohort: Vec<FoundationTrainingRecord> =
+    let raw_cohort: Vec<TrainingRecord> =
         order.iter().map(|&i| corpus.records[i].clone()).collect();
-    let context_cohort: Option<Vec<FoundationTrainingRecord>> = corpus
+    let context_cohort: Option<Vec<TrainingRecord>> = corpus
         .apply_acquisition_context()
         .map(|_| order.iter().map(|&i| corpus.records[i].clone()).collect());
     let device = if std::env::var("EMBED_CPU").is_ok_and(|v| v == "1") {
@@ -235,7 +234,7 @@ fn main() -> Result<()> {
     for spec in &args[4..] {
         let (label, ckpt) = spec.split_once('=').context("LABEL=CKPT expected")?;
         let start = std::time::Instant::now();
-        let model = FoundationModel::load(ckpt, device.clone())?;
+        let model = Model::load(ckpt, device.clone())?;
         let names = model.instrument_names().to_vec();
         let structured = model.config().peptide.instrument_context.is_some();
         let cohort = match (structured, &context_cohort) {
@@ -245,7 +244,7 @@ fn main() -> Result<()> {
                 "{label} uses structured acquisition context: the run YAML needs corpus.acquisition_context"
             ),
         };
-        let natural: Vec<FoundationTrainingRecord> = cohort
+        let natural: Vec<TrainingRecord> = cohort
             .iter()
             .map(|r| {
                 let mut r = r.clone();
@@ -356,8 +355,7 @@ fn main() -> Result<()> {
             if subset.is_empty() {
                 continue;
             }
-            let base: Vec<FoundationTrainingRecord> =
-                subset.iter().map(|&p| natural[p].clone()).collect();
+            let base: Vec<TrainingRecord> = subset.iter().map(|&p| natural[p].clone()).collect();
             let natural_preds = predict(&model, &base)?;
             for &swap_id in &swap_ids {
                 let swapped = with_instrument(&base, swap_id);

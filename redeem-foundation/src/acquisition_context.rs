@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 
 /// Corpus-level acquisition-context configuration (`corpus.acquisition_context` in YAML).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct FoundationAcquisitionContextConfig {
+pub struct AcquisitionContextConfig {
     /// `acquisition_context.tsv`: `key`, `context_key` and `nce` columns.
     pub table: PathBuf,
     /// `instrument_context_vocab.tsv`: fixed context ids, component ids and parent ids.
@@ -50,7 +50,7 @@ fn default_true() -> bool {
 /// `component_cardinalities[k]` categories with id zero meaning unknown. `parents[i]` is the
 /// one-step coarser context used by hierarchical context dropout; `parents[0] == 0`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FoundationInstrumentContextSpec {
+pub struct InstrumentContextSpec {
     pub component_names: Vec<String>,
     pub component_cardinalities: Vec<usize>,
     pub components: Vec<Vec<u32>>,
@@ -62,7 +62,7 @@ pub struct FoundationInstrumentContextSpec {
     pub inference_ids: Vec<u32>,
 }
 
-impl FoundationInstrumentContextSpec {
+impl InstrumentContextSpec {
     /// Number of instrument contexts (must equal `instrument_vocab_size`).
     pub fn len(&self) -> usize {
         self.components.len()
@@ -226,7 +226,7 @@ impl FoundationInstrumentContextSpec {
 pub struct InstrumentContextVocabulary {
     keys: Vec<String>,
     by_key: HashMap<String, u32>,
-    spec: FoundationInstrumentContextSpec,
+    spec: InstrumentContextSpec,
 }
 
 impl InstrumentContextVocabulary {
@@ -318,7 +318,7 @@ impl InstrumentContextVocabulary {
                     .unwrap_or(1)
             })
             .collect();
-        let spec = FoundationInstrumentContextSpec {
+        let spec = InstrumentContextSpec {
             component_names: component_cols.into_iter().map(|(_, name)| name).collect(),
             component_cardinalities,
             components,
@@ -348,7 +348,7 @@ impl InstrumentContextVocabulary {
         self.by_key.get(key).copied()
     }
 
-    pub fn spec(&self) -> &FoundationInstrumentContextSpec {
+    pub fn spec(&self) -> &InstrumentContextSpec {
         &self.spec
     }
 }
@@ -512,7 +512,7 @@ pub struct AcquisitionContextApplyStats {
 
 /// Replace each record's instrument id/name with its structured context and fill missing NCE.
 pub fn apply_acquisition_context(
-    records: &mut [FoundationTrainingRecord],
+    records: &mut [TrainingRecord],
     source_id: &str,
     source_path: &Path,
     table: &AcquisitionContextTable,
@@ -743,7 +743,7 @@ label:q exactive hf\t\tQ Exactive HF|hcd\t\n";
         );
         assert_eq!(hit(None, "source:x", None, Some("mystery")), None);
 
-        let mut record = FoundationTrainingRecord {
+        let mut record = TrainingRecord {
             peptidoform: crate::Peptidoform::unmodified("PEPTIDE"),
             retention_time: Default::default(),
             ccs: None,

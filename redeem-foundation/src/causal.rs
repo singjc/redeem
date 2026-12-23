@@ -7,13 +7,12 @@
 //! vocabulary.
 
 use super::diffusion::{
-    FoundationDiffusionConfig, FoundationDiffusionVocabulary, FoundationSpectrumEncoder,
-    SpectrumConditionedDiffusionBlock, FOUNDATION_DIFFUSION_EOS, FOUNDATION_DIFFUSION_MASK,
-    FOUNDATION_DIFFUSION_PAD, FOUNDATION_DIFFUSION_VOCAB_SIZE, FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+    DiffusionConfig, DiffusionVocabulary, SpectrumConditionedDiffusionBlock, SpectrumEncoder,
+    DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_PAD, DIFFUSION_VOCAB_SIZE, OPEN_PTM_VOCAB_SIZE,
 };
 use super::featurize::Peptidoform;
 use super::model::PrecursorContextBatch;
-use super::spectrum::FoundationSpectrumBatch;
+use super::spectrum::SpectrumBatch;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{self as nn, loss, Embedding, Linear, VarBuilder, VarMap};
 use redeem_nn::layers::LayerNorm;
@@ -23,17 +22,17 @@ use std::path::Path;
 /// Validated v0.12.3 coefficient for combining fragment evidence with causal
 /// sequence likelihood. The coefficient was frozen before the 512-record
 /// confirmation slice and recovered every literal candidate-pool oracle there.
-pub const FOUNDATION_CAUSAL_RERANK_WEIGHT: f64 = 0.1;
+pub const CAUSAL_RERANK_WEIGHT: f64 = 0.1;
 
 /// Stable identifier for the validated v0.12.3 hybrid ranking policy.
-pub const FOUNDATION_CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
+pub const CAUSAL_RERANK_POLICY: &str = "fragment_plus_0.1_ar_total_v1";
 
 /// Combine fragment evidence with causal total log-likelihood.
 ///
 /// The total autoregressive log-likelihood is deliberately retained rather
 /// than length-normalized here. At the small validated coefficient it acts as
 /// a sequence-plausibility regularizer without overwhelming fragment evidence.
-pub fn foundation_fragment_causal_rerank_score(
+pub fn fragment_causal_rerank_score(
     fragment_score: f64,
     ar_total_log_probability: f64,
     weight: f64,
@@ -47,7 +46,7 @@ pub fn foundation_fragment_causal_rerank_score(
 /// can therefore never be consumed by the model except through the explicitly
 /// shifted prefix token tensor.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalInputBatch {
+pub struct CausalInputBatch {
     /// Shifted teacher-forcing token ids `[batch, max_tokens]`.
     /// Position zero is a PAD placeholder that is replaced by the learned START
     /// embedding inside the model. Position `i>0` contains target token `i-1`.
@@ -62,9 +61,9 @@ pub struct FoundationCausalInputBatch {
 
 /// Teacher-forced batch for causal next-token training.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalBatch {
+pub struct CausalBatch {
     /// Model-visible shifted prefix inputs.
-    pub input: FoundationCausalInputBatch,
+    pub input: CausalInputBatch,
     /// Clean target rows `[batch, max_tokens]`, ending with EOS before padding.
     pub target_tokens: Tensor,
     /// Flattened active prediction positions.
@@ -79,39 +78,35 @@ pub struct FoundationCausalBatch {
 
 /// Deterministic causal teacher-forcing collator.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalCollator {
-    config: FoundationDiffusionConfig,
-    vocabulary: FoundationDiffusionVocabulary,
+pub struct CausalCollator {
+    config: DiffusionConfig,
+    vocabulary: DiffusionVocabulary,
     open_ptm: bool,
 }
 
-impl FoundationCausalCollator {
+impl CausalCollator {
     /// Construct a collator using the same token/config contract as diffusion.
-    pub fn new(config: FoundationDiffusionConfig) -> Result<Self> {
+    pub fn new(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: false,
         })
     }
 
     /// Construct the open-PTM causal collator used by v0.26.1.
-    pub fn new_open_ptm(config: FoundationDiffusionConfig) -> Result<Self> {
+    pub fn new_open_ptm(config: DiffusionConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self {
             config,
-            vocabulary: FoundationDiffusionVocabulary,
+            vocabulary: DiffusionVocabulary,
             open_ptm: true,
         })
     }
 
     /// Encode peptidoforms and create `START,c1,... -> c1,c2,...,EOS` batches.
-    pub fn collate(
-        &self,
-        peptides: &[Peptidoform],
-        device: &Device,
-    ) -> Result<FoundationCausalBatch> {
+    pub fn collate(&self, peptides: &[Peptidoform], device: &Device) -> Result<CausalBatch> {
         if peptides.is_empty() {
             candle_core::bail!("causal collation requires at least one peptide");
         }
@@ -123,7 +118,7 @@ impl FoundationCausalCollator {
                         .encode_open_ptm(
                             peptide,
                             self.config.max_tokens,
-                            super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA,
+                            super::diffusion::OPEN_PTM_MASS_SCALE_DA,
                         )
                         .map_err(candle_core::Error::Msg)
                 })
@@ -144,16 +139,16 @@ impl FoundationCausalCollator {
 
     fn collate_open_ptm_rows(
         &self,
-        rows: &[super::diffusion::FoundationOpenPtmTokenRow],
+        rows: &[super::diffusion::OpenPtmTokenRow],
         device: &Device,
-    ) -> Result<FoundationCausalBatch> {
+    ) -> Result<CausalBatch> {
         if rows.is_empty() {
             candle_core::bail!("causal open-PTM collation requires at least one row");
         }
         let batch = rows.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
-        let mut targets = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
+        let mut targets = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
         let mut shifted_mod_features = vec![0.0f32; batch * width * 2];
         let mut target_mod_mass = vec![0.0f32; batch * width];
@@ -171,9 +166,9 @@ impl FoundationCausalCollator {
             let active_length = row
                 .tokens
                 .iter()
-                .position(|&t| t == FOUNDATION_DIFFUSION_PAD)
+                .position(|&t| t == DIFFUSION_PAD)
                 .unwrap_or(width);
-            if active_length == 0 || row.tokens[active_length - 1] != FOUNDATION_DIFFUSION_EOS {
+            if active_length == 0 || row.tokens[active_length - 1] != DIFFUSION_EOS {
                 candle_core::bail!("causal open-PTM target must terminate with EOS");
             }
             for position in 0..active_length {
@@ -193,8 +188,8 @@ impl FoundationCausalCollator {
             }
         }
         let active_count = active_indices.len();
-        Ok(FoundationCausalBatch {
-            input: FoundationCausalInputBatch {
+        Ok(CausalBatch {
+            input: CausalInputBatch {
                 input_tokens: Tensor::from_vec(shifted, (batch, width), device)?
                     .to_dtype(DType::U32)?,
                 token_mask: Tensor::from_vec(mask, (batch, width), device)?,
@@ -228,14 +223,14 @@ impl FoundationCausalCollator {
         &self,
         target_rows: &[Vec<u32>],
         device: &Device,
-    ) -> Result<FoundationCausalBatch> {
+    ) -> Result<CausalBatch> {
         if target_rows.is_empty() {
             candle_core::bail!("causal token-row collation requires at least one row");
         }
         let batch = target_rows.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
-        let mut targets = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
+        let mut targets = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
         let mut active_indices = Vec::<u32>::new();
         let mut target_classes = Vec::<u32>::new();
@@ -249,30 +244,30 @@ impl FoundationCausalCollator {
             }
             let active_length = row
                 .iter()
-                .position(|&token| token == FOUNDATION_DIFFUSION_PAD)
+                .position(|&token| token == DIFFUSION_PAD)
                 .unwrap_or(width);
             if active_length == 0 {
                 candle_core::bail!("causal target row has no active tokens");
             }
-            if row[active_length - 1] != FOUNDATION_DIFFUSION_EOS {
+            if row[active_length - 1] != DIFFUSION_EOS {
                 candle_core::bail!("causal target active prefix must terminate with EOS");
             }
             for (position, &token) in row.iter().enumerate() {
                 if position < active_length {
-                    if token == FOUNDATION_DIFFUSION_PAD || token == FOUNDATION_DIFFUSION_MASK {
+                    if token == DIFFUSION_PAD || token == DIFFUSION_MASK {
                         candle_core::bail!(
                             "causal clean target position {position} contains PAD/MASK"
                         );
                     }
                     let vocab_size = if self.open_ptm {
-                        FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                        OPEN_PTM_VOCAB_SIZE
                     } else {
-                        FOUNDATION_DIFFUSION_VOCAB_SIZE
+                        DIFFUSION_VOCAB_SIZE
                     };
                     if token as usize >= vocab_size {
                         candle_core::bail!("causal clean target token {token} exceeds vocabulary");
                     }
-                    if token == FOUNDATION_DIFFUSION_EOS && position + 1 != active_length {
+                    if token == DIFFUSION_EOS && position + 1 != active_length {
                         candle_core::bail!(
                             "causal clean target may contain EOS only at the final active position"
                         );
@@ -285,15 +280,15 @@ impl FoundationCausalCollator {
                     if position > 0 {
                         shifted[flat] = row[position - 1];
                     }
-                } else if token != FOUNDATION_DIFFUSION_PAD {
+                } else if token != DIFFUSION_PAD {
                     candle_core::bail!("causal padded target suffix must contain only PAD");
                 }
             }
         }
 
         let active_count = active_indices.len();
-        Ok(FoundationCausalBatch {
-            input: FoundationCausalInputBatch {
+        Ok(CausalBatch {
+            input: CausalInputBatch {
                 input_tokens: Tensor::from_vec(shifted, (batch, width), device)?
                     .to_dtype(DType::U32)?,
                 token_mask: Tensor::from_vec(mask, (batch, width), device)?,
@@ -322,13 +317,13 @@ impl FoundationCausalCollator {
         &self,
         prefixes: &[Vec<u32>],
         device: &Device,
-    ) -> Result<FoundationCausalInputBatch> {
+    ) -> Result<CausalInputBatch> {
         if prefixes.is_empty() {
             candle_core::bail!("causal prefix collation requires at least one prefix");
         }
         let batch = prefixes.len();
         let width = self.config.max_tokens;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
         let mut mask = vec![0.0f32; batch * width];
 
         for (row_index, prefix) in prefixes.iter().enumerate() {
@@ -339,16 +334,13 @@ impl FoundationCausalCollator {
                 );
             }
             for (position, &token) in prefix.iter().enumerate() {
-                if token == FOUNDATION_DIFFUSION_PAD
-                    || token == FOUNDATION_DIFFUSION_MASK
-                    || token == FOUNDATION_DIFFUSION_EOS
-                {
+                if token == DIFFUSION_PAD || token == DIFFUSION_MASK || token == DIFFUSION_EOS {
                     candle_core::bail!("causal prefix position {position} contains PAD/MASK/EOS");
                 }
                 let vocab_size = if self.open_ptm {
-                    FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                    OPEN_PTM_VOCAB_SIZE
                 } else {
-                    FOUNDATION_DIFFUSION_VOCAB_SIZE
+                    DIFFUSION_VOCAB_SIZE
                 };
                 if token as usize >= vocab_size {
                     candle_core::bail!("causal prefix token {token} exceeds vocabulary");
@@ -360,7 +352,7 @@ impl FoundationCausalCollator {
             }
         }
 
-        Ok(FoundationCausalInputBatch {
+        Ok(CausalInputBatch {
             input_tokens: Tensor::from_vec(shifted, (batch, width), device)?
                 .to_dtype(DType::U32)?,
             token_mask: Tensor::from_vec(mask, (batch, width), device)?,
@@ -378,7 +370,7 @@ impl FoundationCausalCollator {
         &self,
         prefixes: &[Vec<u32>],
         device: &Device,
-    ) -> Result<FoundationCausalInputBatch> {
+    ) -> Result<CausalInputBatch> {
         if prefixes.is_empty() {
             candle_core::bail!("compact causal prefix collation requires at least one prefix");
         }
@@ -395,20 +387,17 @@ impl FoundationCausalCollator {
 
         let batch = prefixes.len();
         let width = prefix_len + 1;
-        let mut shifted = vec![FOUNDATION_DIFFUSION_PAD; batch * width];
+        let mut shifted = vec![DIFFUSION_PAD; batch * width];
         let mask = vec![1.0f32; batch * width];
         for (row_index, prefix) in prefixes.iter().enumerate() {
             for (position, &token) in prefix.iter().enumerate() {
-                if token == FOUNDATION_DIFFUSION_PAD
-                    || token == FOUNDATION_DIFFUSION_MASK
-                    || token == FOUNDATION_DIFFUSION_EOS
-                {
+                if token == DIFFUSION_PAD || token == DIFFUSION_MASK || token == DIFFUSION_EOS {
                     candle_core::bail!("causal prefix position {position} contains PAD/MASK/EOS");
                 }
                 let vocab_size = if self.open_ptm {
-                    FOUNDATION_OPEN_PTM_VOCAB_SIZE
+                    OPEN_PTM_VOCAB_SIZE
                 } else {
-                    FOUNDATION_DIFFUSION_VOCAB_SIZE
+                    DIFFUSION_VOCAB_SIZE
                 };
                 if token as usize >= vocab_size {
                     candle_core::bail!("causal prefix token {token} exceeds vocabulary");
@@ -417,7 +406,7 @@ impl FoundationCausalCollator {
             }
         }
 
-        Ok(FoundationCausalInputBatch {
+        Ok(CausalInputBatch {
             input_tokens: Tensor::from_vec(shifted, (batch, width), device)?
                 .to_dtype(DType::U32)?,
             token_mask: Tensor::from_vec(mask, (batch, width), device)?,
@@ -428,7 +417,7 @@ impl FoundationCausalCollator {
 
 /// Output from a teacher-forced causal next-token prediction.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalOutput {
+pub struct CausalOutput {
     /// Next-token logits `[batch, max_tokens, vocabulary]`.
     pub token_logits: Tensor,
     /// Final spectrum-conditioned decoder hidden states `[batch, max_tokens, model_dim]`.
@@ -453,7 +442,7 @@ pub struct FoundationCausalOutput {
 /// than once per beam position. Prefix tokens and decoder states are not cached,
 /// so this changes execution cost only and preserves the v0.12.4 scoring model.
 #[derive(Debug, Clone)]
-pub struct FoundationCausalContext {
+pub struct CausalContext {
     spectrum_memory: Tensor,
     spectrum_memory_mask: Tensor,
     precursor_summary: Tensor,
@@ -467,8 +456,8 @@ pub struct FoundationCausalContext {
 /// trainable parameter is `decoder.causal_start_embedding.weight`.
 #[derive(Clone)]
 pub struct PeptideSpectrumCausalModel {
-    config: FoundationDiffusionConfig,
-    spectrum_encoder: FoundationSpectrumEncoder,
+    config: DiffusionConfig,
+    spectrum_encoder: SpectrumEncoder,
     token_embedding: Embedding,
     causal_start_embedding: Embedding,
     position_embedding: Embedding,
@@ -482,27 +471,27 @@ pub struct PeptideSpectrumCausalModel {
 
 impl PeptideSpectrumCausalModel {
     /// Construct the causal model with checkpoint-compatible shared namespaces.
-    pub fn new(config: FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Self::new_with_open_ptm(config, vb, false)
     }
 
     /// Construct the v0.26.1 open-PTM causal model.
-    pub fn new_open_ptm(config: FoundationDiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new_open_ptm(config: DiffusionConfig, vb: VarBuilder<'_>) -> Result<Self> {
         Self::new_with_open_ptm(config, vb, true)
     }
 
     fn new_with_open_ptm(
-        config: FoundationDiffusionConfig,
+        config: DiffusionConfig,
         vb: VarBuilder<'_>,
         open_ptm: bool,
     ) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let vocab_size = if open_ptm {
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            OPEN_PTM_VOCAB_SIZE
         } else {
-            FOUNDATION_DIFFUSION_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE
         };
-        let spectrum_encoder = FoundationSpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
+        let spectrum_encoder = SpectrumEncoder::new(&config, vb.pp("spectrum_encoder"))?;
         let token_embedding = nn::embedding(
             vocab_size,
             config.model_dim,
@@ -568,10 +557,10 @@ impl PeptideSpectrumCausalModel {
     /// safely reused across arbitrary causal prefixes for the same record.
     pub fn prepare_context(
         &self,
-        spectrum: &FoundationSpectrumBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<FoundationCausalContext> {
+    ) -> Result<CausalContext> {
         let (spectrum_batch, _, _) = spectrum.peak_features.dims3()?;
         let precursor_batch = precursor.charge.dims1()?;
         if spectrum_batch != precursor_batch {
@@ -626,7 +615,7 @@ impl PeptideSpectrumCausalModel {
         )?;
         let spectrum_memory_mask = Tensor::cat(&[&precursor_memory_mask, &spectrum.peak_mask], 1)?;
 
-        Ok(FoundationCausalContext {
+        Ok(CausalContext {
             spectrum_memory,
             spectrum_memory_mask,
             precursor_summary,
@@ -640,10 +629,10 @@ impl PeptideSpectrumCausalModel {
     /// beam search. A context already matching the prefix batch is also valid.
     pub fn forward_t_with_context(
         &self,
-        input: &FoundationCausalInputBatch,
-        context: &FoundationCausalContext,
+        input: &CausalInputBatch,
+        context: &CausalContext,
         train: bool,
-    ) -> Result<FoundationCausalOutput> {
+    ) -> Result<CausalOutput> {
         let (batch, token_len) = input.input_tokens.dims2()?;
         if token_len == 0 || token_len > self.config.max_tokens {
             candle_core::bail!(
@@ -744,7 +733,7 @@ impl PeptideSpectrumCausalModel {
             .forward(&hidden)?
             .broadcast_mul(&token_mask)?;
         let token_logits = self.token_head.forward(&hidden)?;
-        Ok(FoundationCausalOutput {
+        Ok(CausalOutput {
             token_logits,
             decoder_hidden: hidden,
             spectrum_memory,
@@ -759,8 +748,8 @@ impl PeptideSpectrumCausalModel {
     /// avoids transferring or consuming logits for earlier prefix positions.
     pub fn forward_next_t_with_context(
         &self,
-        input: &FoundationCausalInputBatch,
-        context: &FoundationCausalContext,
+        input: &CausalInputBatch,
+        context: &CausalContext,
         train: bool,
     ) -> Result<Tensor> {
         let (_, token_len) = input.input_tokens.dims2()?;
@@ -774,11 +763,11 @@ impl PeptideSpectrumCausalModel {
     /// Predict every next token in one shifted, teacher-forced causal pass.
     pub fn forward_t(
         &self,
-        input: &FoundationCausalInputBatch,
-        spectrum: &FoundationSpectrumBatch,
+        input: &CausalInputBatch,
+        spectrum: &SpectrumBatch,
         precursor: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<FoundationCausalOutput> {
+    ) -> Result<CausalOutput> {
         let (batch, _) = input.input_tokens.dims2()?;
         let (spectrum_batch, _, _) = spectrum.peak_features.dims3()?;
         if batch != spectrum_batch {
@@ -791,7 +780,7 @@ impl PeptideSpectrumCausalModel {
     }
 
     /// Shared architecture configuration inherited from the diffusion checkpoint.
-    pub fn config(&self) -> &FoundationDiffusionConfig {
+    pub fn config(&self) -> &DiffusionConfig {
         &self.config
     }
 }
@@ -799,10 +788,7 @@ impl PeptideSpectrumCausalModel {
 /// Cross-entropy next-token objective over all active targets, including EOS.
 impl PeptideSpectrumCausalModel {
     /// Predict normalized signed modification masses from decoder states.
-    pub fn open_ptm_mass_prediction(
-        &self,
-        output: &FoundationCausalOutput,
-    ) -> Result<Option<Tensor>> {
+    pub fn open_ptm_mass_prediction(&self, output: &CausalOutput) -> Result<Option<Tensor>> {
         self.modification_mass_head
             .as_ref()
             .map(|head| {
@@ -813,11 +799,7 @@ impl PeptideSpectrumCausalModel {
     }
 
     /// Masked MSE for open-PTM signed mass prediction in normalized units.
-    pub fn open_ptm_mass_loss(
-        &self,
-        output: &FoundationCausalOutput,
-        batch: &FoundationCausalBatch,
-    ) -> Result<Tensor> {
+    pub fn open_ptm_mass_loss(&self, output: &CausalOutput, batch: &CausalBatch) -> Result<Tensor> {
         let Some(prediction) = self.open_ptm_mass_prediction(output)? else {
             return Tensor::new(0.0f32, batch.target_modification_mask.device());
         };
@@ -833,16 +815,13 @@ impl PeptideSpectrumCausalModel {
     }
 }
 
-pub fn foundation_causal_next_token_loss(
-    output: &FoundationCausalOutput,
-    batch: &FoundationCausalBatch,
-) -> Result<Tensor> {
+pub fn causal_next_token_loss(output: &CausalOutput, batch: &CausalBatch) -> Result<Tensor> {
     let (b, l, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let flat_logits = output.token_logits.reshape((b * l, classes))?;
@@ -852,21 +831,18 @@ pub fn foundation_causal_next_token_loss(
 
 /// Return one teacher-forced mean next-token NLL per candidate row.
 ///
-/// Unlike [`foundation_causal_next_token_loss`], this preserves the candidate
+/// Unlike [`causal_next_token_loss`], this preserves the candidate
 /// axis so sequence-level reward objectives can weight complete hypotheses.
 /// Active lengths are read from the binary token mask; slicing decisions are
 /// non-differentiable metadata, while every returned NLL remains connected to
 /// the causal logits.
-pub fn foundation_causal_sequence_mean_nlls(
-    output: &FoundationCausalOutput,
-    batch: &FoundationCausalBatch,
-) -> Result<Tensor> {
+pub fn causal_sequence_mean_nlls(output: &CausalOutput, batch: &CausalBatch) -> Result<Tensor> {
     let (rows, width, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let (target_rows, target_width) = batch.target_tokens.dims2()?;
@@ -907,16 +883,16 @@ pub fn foundation_causal_sequence_mean_nlls(
 /// `correct_tokens == active_tokens`. This isolates representation/training quality from
 /// free-running decoding: a high teacher-forced accuracy with low free-generation exactness
 /// points at a decoding/exposure-bias problem rather than an under-trained decoder.
-pub fn foundation_causal_sequence_token_accuracy(
-    output: &FoundationCausalOutput,
-    batch: &FoundationCausalBatch,
+pub fn causal_sequence_token_accuracy(
+    output: &CausalOutput,
+    batch: &CausalBatch,
 ) -> Result<Vec<(usize, usize)>> {
     let (rows, width, classes) = output.token_logits.dims3()?;
-    if classes != FOUNDATION_DIFFUSION_VOCAB_SIZE && classes != FOUNDATION_OPEN_PTM_VOCAB_SIZE {
+    if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
             "causal logits expose {classes} classes, expected legacy {} or open-PTM {}",
-            FOUNDATION_DIFFUSION_VOCAB_SIZE,
-            FOUNDATION_OPEN_PTM_VOCAB_SIZE
+            DIFFUSION_VOCAB_SIZE,
+            OPEN_PTM_VOCAB_SIZE
         );
     }
     let (target_rows, target_width) = batch.target_tokens.dims2()?;
@@ -954,7 +930,7 @@ pub fn foundation_causal_sequence_token_accuracy(
 /// `max(0, margin + matched_loss - shuffled_loss)`, so minimizing it requires
 /// the matched spectrum to beat the shuffled spectrum by at least `margin` nats.
 /// Prefix tokens and precursor context are intentionally held fixed by callers.
-pub fn foundation_causal_conditioning_margin_loss(
+pub fn causal_conditioning_margin_loss(
     matched_loss: &Tensor,
     shuffled_loss: &Tensor,
     margin: f64,
@@ -967,7 +943,7 @@ pub fn foundation_causal_conditioning_margin_loss(
 
 /// Warm-start report for loading an old diffusion checkpoint into the causal lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoundationCausalWarmStartReport {
+pub struct CausalWarmStartReport {
     /// Number of shared current causal variables loaded from the checkpoint.
     pub loaded_variables: usize,
     /// Number of new causal-only variables left at fresh initialization.
@@ -987,7 +963,7 @@ pub fn load_causal_from_diffusion_checkpoint(
     varmap: &VarMap,
     path: &Path,
     device: &Device,
-) -> Result<FoundationCausalWarmStartReport> {
+) -> Result<CausalWarmStartReport> {
     let checkpoint = candle_core::safetensors::load(path, device)?;
     let data = varmap
         .data()
@@ -1030,7 +1006,7 @@ pub fn load_causal_from_diffusion_checkpoint(
         .filter(|name| !current_names.contains(*name))
         .count();
 
-    Ok(FoundationCausalWarmStartReport {
+    Ok(CausalWarmStartReport {
         loaded_variables,
         causal_only_variables,
         ignored_checkpoint_variables,
@@ -1039,7 +1015,7 @@ pub fn load_causal_from_diffusion_checkpoint(
 
 #[cfg(test)]
 mod conditioning_margin_tests {
-    use super::foundation_causal_conditioning_margin_loss;
+    use super::causal_conditioning_margin_loss;
     use candle_core::{Device, Tensor};
 
     #[test]
@@ -1047,7 +1023,7 @@ mod conditioning_margin_tests {
         let device = Device::Cpu;
         let matched = Tensor::new(&[1.0f32], &device).unwrap();
         let shuffled = Tensor::new(&[1.5f32], &device).unwrap();
-        let loss = foundation_causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
+        let loss = causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap()[0];
@@ -1059,7 +1035,7 @@ mod conditioning_margin_tests {
         let device = Device::Cpu;
         let matched = Tensor::new(&[1.0f32], &device).unwrap();
         let shuffled = Tensor::new(&[1.1f32], &device).unwrap();
-        let loss = foundation_causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
+        let loss = causal_conditioning_margin_loss(&matched, &shuffled, 0.25)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap()[0];
@@ -1070,16 +1046,15 @@ mod conditioning_margin_tests {
 #[cfg(test)]
 mod token_accuracy_tests {
     use super::{
-        foundation_causal_sequence_token_accuracy, FoundationCausalBatch,
-        FoundationCausalInputBatch, FoundationCausalOutput, FOUNDATION_DIFFUSION_PAD,
-        FOUNDATION_OPEN_PTM_VOCAB_SIZE,
+        causal_sequence_token_accuracy, CausalBatch, CausalInputBatch, CausalOutput, DIFFUSION_PAD,
+        OPEN_PTM_VOCAB_SIZE,
     };
     use candle_core::{DType, Device, Tensor};
 
     #[test]
     fn counts_active_tokens_and_flags_exact_rows() {
         let device = Device::Cpu;
-        let classes = FOUNDATION_OPEN_PTM_VOCAB_SIZE;
+        let classes = OPEN_PTM_VOCAB_SIZE;
         let rows = 2usize;
         let width = 3usize;
         // Row 0 predicts both active targets (5, 2) correctly; row 1 misses the second (7 vs 2).
@@ -1092,21 +1067,21 @@ mod token_accuracy_tests {
         }
         let token_logits = Tensor::from_vec(logits, (rows, width, classes), &device).unwrap();
         let placeholder = Tensor::zeros((rows, width), DType::F32, &device).unwrap();
-        let output = FoundationCausalOutput {
+        let output = CausalOutput {
             token_logits,
             decoder_hidden: placeholder.clone(),
             spectrum_memory: placeholder.clone(),
             spectrum_memory_mask: placeholder.clone(),
             spectrum_embedding: placeholder.clone(),
         };
-        let pad = FOUNDATION_DIFFUSION_PAD;
+        let pad = DIFFUSION_PAD;
         let targets =
             Tensor::from_vec(vec![5u32, 2, pad, 5, 2, pad], (rows, width), &device).unwrap();
         // Only the first two positions of each row are active prediction positions.
         let mask =
             Tensor::from_vec(vec![1f32, 1.0, 0.0, 1.0, 1.0, 0.0], (rows, width), &device).unwrap();
-        let batch = FoundationCausalBatch {
-            input: FoundationCausalInputBatch {
+        let batch = CausalBatch {
+            input: CausalInputBatch {
                 input_tokens: Tensor::zeros((rows, width), DType::U32, &device).unwrap(),
                 token_mask: mask,
                 modification_features: Tensor::zeros((rows, width, 2), DType::F32, &device)
@@ -1118,7 +1093,7 @@ mod token_accuracy_tests {
             target_modification_mass_scaled: placeholder.clone(),
             target_modification_mask: placeholder,
         };
-        let accuracies = foundation_causal_sequence_token_accuracy(&output, &batch).unwrap();
+        let accuracies = causal_sequence_token_accuracy(&output, &batch).unwrap();
         assert_eq!(accuracies, vec![(2, 2), (1, 2)]);
     }
 }

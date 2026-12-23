@@ -4,31 +4,23 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
-use redeem_onnx::graph::*;
-use candle_core::{DType, Device, Tensor};
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use candle_core::{Device, Tensor};
+use redeem_onnx::{TensorData, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
-use crate::FoundationExportManifest;
-
-use super::*;
-use super::{chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, transformer::*};
-
-pub(crate) const FOUNDATION_PAIR_FF_DIM: usize = 512;
+#[cfg(test)]
+pub(crate) const PAIR_FF_DIM: usize = 512;
 /// Number of pair interaction blocks the ONNX interaction chain composes.
-pub(crate) const FOUNDATION_EXPORT_INTERACTION_LAYERS: usize = 2;
+#[cfg(test)]
+pub(crate) const EXPORT_INTERACTION_LAYERS: usize = 2;
 
 /// Named checkpoint tensors independent of Candle's `VarBuilder` namespace API.
 ///
 /// Checkpoint names are kept opaque so each model revision can provide the names it needs without
 /// making the ONNX exporter enumerate or depend on `VarBuilder` internals.
 #[derive(Debug, Clone)]
-pub struct FoundationTensorTable {
+pub struct TensorTable {
     inner: redeem_onnx::TensorTable,
 }
 
@@ -43,7 +35,7 @@ pub struct FoundationTensorTable {
 /// tensor handles to the exporter. Until that hook exists, the exporter must reject composition
 /// rather than duplicate the private Candle layers or substitute identity/zero tensors.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundationEncoderExportBoundary {
+pub struct EncoderExportBoundary {
     pub input_names: [String; 13],
     pub model_dim: usize,
     pub graph_hidden_dim: usize,
@@ -62,13 +54,13 @@ pub struct FoundationEncoderExportBoundary {
 /// private encoder is spliced into the 13-input forward graph.
 #[cfg(feature = "onnx-export")]
 #[derive(Debug, Clone)]
-pub(crate) struct FoundationEncoderExportOutputs {
-    pub(crate) normalized_hidden: Value,
-    pub(crate) pair_state: Value,
-    pub(crate) token_mask: Value,
+pub struct EncoderExportOutputs {
+    pub normalized_hidden: Value,
+    pub pair_state: Value,
+    pub token_mask: Value,
 }
 
-/// Map a native `FoundationModel` VarMap/checkpoint name to the exporter namespace.
+/// Map a native `Model` VarMap/checkpoint name to the exporter namespace.
 ///
 /// Returns `None` for tensors outside the `peptide` scope (e.g. inverse or alignment heads).
 pub(crate) fn native_checkpoint_export_name(name: &str) -> Option<String> {
@@ -85,7 +77,7 @@ pub(crate) fn native_checkpoint_export_name(name: &str) -> Option<String> {
     Some(export_name.to_owned())
 }
 
-impl FoundationTensorTable {
+impl TensorTable {
     /// Load a safetensors file. Native checkpoint names (`peptide.encoder.*`, `peptide.*`) are
     /// converted to exporter names; tensors already using exporter names are kept as-is.
     pub fn from_safetensors(path: impl AsRef<Path>, device: &Device) -> candle_core::Result<Self> {
@@ -113,20 +105,23 @@ impl FoundationTensorTable {
     }
 
     pub fn from_tensors(tensors: HashMap<String, Tensor>) -> Self {
-        Self { inner: redeem_onnx::TensorTable::from_tensors(tensors) }
+        Self {
+            inner: redeem_onnx::TensorTable::from_tensors(tensors),
+        }
     }
 
     /// Fold factorized structured instrument-context tables into the plain embedding tables the
     /// graph builders read (see [`crate::layers::fold_instrument_context_tensors`]).
     pub fn with_folded_instrument_context(
         &self,
-        spec: &crate::acquisition_context::FoundationInstrumentContextSpec,
+        spec: &crate::acquisition_context::InstrumentContextSpec,
     ) -> candle_core::Result<Self> {
         let mut tensors = self.inner.cloned_tensors();
         crate::layers::fold_instrument_context_tensors(&mut tensors, spec, true)?;
         Ok(Self::from_tensors(tensors))
     }
 
+    #[cfg(test)]
     pub(crate) fn tensors_mut(&mut self) -> &mut HashMap<String, Tensor> {
         // Keep test and Foundation-specific checkpoint augmentation local to this wrapper.
         // The architecture-agnostic storage remains owned by redeem-onnx::TensorTable.
@@ -161,7 +156,12 @@ impl FoundationTensorTable {
             boundary.checkpoint_prefix
         };
         let required = format!("{prefix}.graph");
-        if !self.inner.cloned_tensors().keys().any(|name| name.starts_with(&required)) {
+        if !self
+            .inner
+            .cloned_tensors()
+            .keys()
+            .any(|name| name.starts_with(&required))
+        {
             return Err(candle_core::Error::Msg(format!(
                 "missing Foundation encoder checkpoint namespace `{required}`"
             )));
@@ -273,4 +273,3 @@ impl FoundationTensorTable {
         Ok(())
     }
 }
-

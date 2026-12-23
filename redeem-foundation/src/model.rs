@@ -1,10 +1,9 @@
 //! Hierarchical chemistry-aware peptide encoder and multi-task prediction heads.
 
-use super::ccs_physics::FOUNDATION_CCS_PHYSICS_FEATURE_COUNT;
+use super::ccs_physics::CCS_PHYSICS_FEATURE_COUNT;
 use super::chemistry::ATOM_FEATURE_DIM;
 use super::config::{
-    FoundationCcsContextMode, FoundationCcsPhysicsBaselineConfig, FoundationConfig,
-    FoundationMs2OutputActivation, FOUNDATION_MS2_SOFTPLUS_BETA,
+    CcsContextMode, CcsPhysicsBaselineConfig, Config, Ms2OutputActivation, MS2_SOFTPLUS_BETA,
 };
 use super::featurize::FoundationBatch;
 use super::layers::{GraphMessageLayer, InstrumentContextEmbedding, PeptideTransformerBlock};
@@ -14,7 +13,7 @@ use redeem_nn::layers::{linear, LayerNorm, Linear};
 
 /// Foundation representation shared by all downstream peptide-property heads.
 #[derive(Debug, Clone)]
-pub struct FoundationOutput {
+pub struct Output {
     /// Contextual residue representations `[batch, residues, model_dim]`.
     pub residue_embeddings: Tensor,
     /// Mask-aware pooled peptide representation `[batch, model_dim]`.
@@ -28,7 +27,7 @@ pub struct FoundationOutput {
 /// Chemistry-aware atom/residue GNN followed by a peptide Transformer.
 #[derive(Clone)]
 pub struct PeptideFoundationEncoder {
-    config: FoundationConfig,
+    config: Config,
     atom_input: Linear,
     graph_layers: Vec<GraphMessageLayer>,
     graph_to_model: Linear,
@@ -41,7 +40,7 @@ pub struct PeptideFoundationEncoder {
 
 impl PeptideFoundationEncoder {
     /// Construct a randomly initialized encoder from a Candle variable builder.
-    pub fn new(config: FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: Config, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let atom_input = linear(
             config.atom_feature_dim,
@@ -92,7 +91,7 @@ impl PeptideFoundationEncoder {
     }
 
     /// Encode atom graphs and peptide sequence into reusable representations.
-    pub fn forward_t(&self, batch: &FoundationBatch, train: bool) -> Result<FoundationOutput> {
+    pub fn forward_t(&self, batch: &FoundationBatch, train: bool) -> Result<Output> {
         let (batch_size, sequence_len, atom_count, feature_dim) = batch.atom_features.dims4()?;
         if feature_dim != ATOM_FEATURE_DIM {
             candle_core::bail!(
@@ -171,7 +170,7 @@ impl PeptideFoundationEncoder {
             .unsqueeze(2)?;
         let chemistry_targets = raw_chemistry_sum.broadcast_div(&raw_chemistry_denominator)?;
 
-        Ok(FoundationOutput {
+        Ok(Output {
             residue_embeddings: residues,
             peptide_embedding,
             residue_mask: batch.residue_mask.clone(),
@@ -180,7 +179,7 @@ impl PeptideFoundationEncoder {
     }
 
     /// Return the model configuration used by this encoder.
-    pub fn config(&self) -> &FoundationConfig {
+    pub fn config(&self) -> &Config {
         &self.config
     }
 }
@@ -228,9 +227,9 @@ impl PrecursorContextBatch {
 
 /// Outputs produced by the shared encoder and all first-generation heads.
 #[derive(Debug, Clone)]
-pub struct FoundationMultiTaskOutput {
+pub struct MultiTaskOutput {
     /// Shared foundation representation.
-    pub foundation: FoundationOutput,
+    pub foundation: Output,
     /// RT/iRT prediction `[batch, 1]`.
     pub rt: Tensor,
     /// CCS prediction `[batch, 1]`.
@@ -256,12 +255,12 @@ pub struct PeptideFoundationMultiTaskModel {
     residue_head: Linear,
     chemistry_head: Linear,
     contrastive_head: Linear,
-    config: FoundationConfig,
+    config: Config,
 }
 
 impl PeptideFoundationMultiTaskModel {
     /// Construct the shared encoder and prediction/self-supervision heads.
-    pub fn new(config: FoundationConfig, vb: VarBuilder<'_>) -> Result<Self> {
+    pub fn new(config: Config, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let encoder = PeptideFoundationEncoder::new(config.clone(), vb.pp("encoder"))?;
         Ok(Self {
@@ -300,7 +299,7 @@ impl PeptideFoundationMultiTaskModel {
         batch: &FoundationBatch,
         context: &PrecursorContextBatch,
         train: bool,
-    ) -> Result<FoundationMultiTaskOutput> {
+    ) -> Result<MultiTaskOutput> {
         self.forward_t_with_shared_gradient_scales(batch, context, train, 1.0, 1.0)
     }
 
@@ -335,7 +334,7 @@ impl PeptideFoundationMultiTaskModel {
         context: &PrecursorContextBatch,
         train: bool,
         rt_encoder_gradient_scale: f64,
-    ) -> Result<FoundationMultiTaskOutput> {
+    ) -> Result<MultiTaskOutput> {
         self.forward_t_with_shared_gradient_scales(
             batch,
             context,
@@ -358,7 +357,7 @@ impl PeptideFoundationMultiTaskModel {
         train: bool,
         rt_encoder_gradient_scale: f64,
         ccs_encoder_gradient_scale: f64,
-    ) -> Result<FoundationMultiTaskOutput> {
+    ) -> Result<MultiTaskOutput> {
         validate_encoder_gradient_scale("RT", rt_encoder_gradient_scale)?;
         validate_encoder_gradient_scale("CCS", ccs_encoder_gradient_scale)?;
 
@@ -371,11 +370,11 @@ impl PeptideFoundationMultiTaskModel {
             gradient_scaled_identity(&foundation.peptide_embedding, ccs_encoder_gradient_scale)?;
         let scaled_charge = context.charge.affine(1.0 / 6.0, 0.0)?.unsqueeze(1)?;
         let ccs_scalar_context = match self.config.ccs_context_mode {
-            FoundationCcsContextMode::ChargePresence => {
+            CcsContextMode::ChargePresence => {
                 let charge_present = context.charge_present.unsqueeze(1)?;
                 Tensor::cat(&[&scaled_charge, &charge_present], 1)?
             }
-            FoundationCcsContextMode::NeutralMassCharge => {
+            CcsContextMode::NeutralMassCharge => {
                 // `m/z * z` is a stable neutral-mass proxy; the proton correction is tiny
                 // relative to peptide mass and can be learned as part of the scalar affine
                 // head. Missing m/z is zero-filled, so unknown context remains a valid path.
@@ -410,7 +409,7 @@ impl PeptideFoundationMultiTaskModel {
             .contrastive_head
             .forward(&foundation.peptide_embedding)?;
 
-        Ok(FoundationMultiTaskOutput {
+        Ok(MultiTaskOutput {
             foundation,
             rt,
             ccs,
@@ -423,7 +422,7 @@ impl PeptideFoundationMultiTaskModel {
 
     fn forward_ms2_from_foundation(
         &self,
-        foundation: &FoundationOutput,
+        foundation: &Output,
         context: &PrecursorContextBatch,
     ) -> Result<Tensor> {
         let (batch_size, sequence_len, _) = foundation.residue_embeddings.dims3()?;
@@ -483,7 +482,7 @@ impl PeptideFoundationMultiTaskModel {
     }
 
     /// Return the model configuration.
-    pub fn config(&self) -> &FoundationConfig {
+    pub fn config(&self) -> &Config {
         &self.config
     }
 }
@@ -495,9 +494,9 @@ impl PeptideFoundationMultiTaskModel {
 /// strong precursor-physics prediction while reserving all learned CCS
 /// capacity for peptide-specific deviations from that baseline.
 pub(crate) fn standardized_ccs_physics_baseline(
-    foundation: &FoundationOutput,
+    foundation: &Output,
     context: &PrecursorContextBatch,
-    baseline: &FoundationCcsPhysicsBaselineConfig,
+    baseline: &CcsPhysicsBaselineConfig,
 ) -> Result<Tensor> {
     let batch_size = context.charge.dims1()?;
     let device = context.charge.device();
@@ -535,7 +534,7 @@ pub(crate) fn standardized_ccs_physics_baseline(
             .iter()
             .map(|value| *value as f32)
             .collect::<Vec<_>>(),
-        (FOUNDATION_CCS_PHYSICS_FEATURE_COUNT, 1),
+        (CCS_PHYSICS_FEATURE_COUNT, 1),
         device,
     )?;
     let native = features.matmul(&coefficients)?;
@@ -567,19 +566,14 @@ fn zero_initialized_regression_linear(in_dim: usize, vb: VarBuilder<'_>) -> Resu
 #[doc(hidden)]
 pub fn apply_ms2_output_activation(
     logits: &Tensor,
-    activation: FoundationMs2OutputActivation,
+    activation: Ms2OutputActivation,
 ) -> Result<Tensor> {
     match activation {
-        FoundationMs2OutputActivation::Relu => logits.relu(),
-        FoundationMs2OutputActivation::Softplus => {
+        Ms2OutputActivation::Relu => logits.relu(),
+        Ms2OutputActivation::Softplus => {
             let positive = logits.relu()?;
-            let tail = logits
-                .abs()?
-                .affine(-FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?
-                .exp()?;
-            let tail = (tail + 1.0)?
-                .log()?
-                .affine(1.0 / FOUNDATION_MS2_SOFTPLUS_BETA, 0.0)?;
+            let tail = logits.abs()?.affine(-MS2_SOFTPLUS_BETA, 0.0)?.exp()?;
+            let tail = (tail + 1.0)?.log()?.affine(1.0 / MS2_SOFTPLUS_BETA, 0.0)?;
             &positive + &tail
         }
     }

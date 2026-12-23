@@ -6,8 +6,8 @@
 //! chemistry is reimplemented here.
 
 use super::{
-    parse_modified_peptide, FoundationConfig, FoundationTensorBatch, PeptideGraphFeaturizer,
-    Peptidoform, PrecursorContext, TrainingContext,
+    parse_modified_peptide, Config, FoundationTensorBatch, PeptideGraphFeaturizer, Peptidoform,
+    PrecursorContext, TrainingContext,
 };
 use anyhow::{bail, Context, Result};
 
@@ -68,10 +68,7 @@ impl AndesPeptideForm {
     /// Produce canonical graph tensors and all eight explicit context tensors.
     /// Unknown context remains unknown through presence tensors and is never
     /// replaced with inferred chemistry or acquisition metadata.
-    pub fn into_foundation_tensors(
-        self,
-        config: FoundationConfig,
-    ) -> Result<FoundationTensorBatch> {
+    pub fn into_foundation_tensors(self, config: Config) -> Result<FoundationTensorBatch> {
         let (peptide, context) = self.into_foundation()?;
         let mut batch = PeptideGraphFeaturizer::new(config)?.featurize_data(&[peptide])?;
         batch.set_context(&[PrecursorContext {
@@ -87,14 +84,14 @@ impl AndesPeptideForm {
     /// Explicitly fail closed instead of fabricating an ONNX predictor contract.
     pub fn predict_with_foundation_onnx(
         self,
-        _config: FoundationConfig,
+        _config: Config,
     ) -> std::result::Result<(), AndesFoundationBridgeError> {
         Err(AndesFoundationBridgeError::FoundationOnnxContractUnavailable)
     }
 }
 
 /// Convert a normal Andes peptide/form string without silently dropping PTMs.
-pub fn foundation_peptidoform_from_andes_form(raw: &str) -> Result<Peptidoform> {
+pub fn peptidoform_from_andes_form(raw: &str) -> Result<Peptidoform> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Andes Form peptide is empty")
@@ -130,7 +127,7 @@ mod tests {
 
     #[test]
     fn modified_form_uses_canonical_parser() {
-        let peptide = foundation_peptidoform_from_andes_form("PEP[+15.9949]TIDE").unwrap();
+        let peptide = peptidoform_from_andes_form("PEP[+15.9949]TIDE").unwrap();
         assert_eq!(peptide.sequence, "PEPTIDE");
         assert_eq!(peptide.modifications.len(), 1);
     }
@@ -155,7 +152,7 @@ mod tests {
 
     #[test]
     fn tensor_bridge_preserves_unknown_context_without_fabrication() {
-        let config = FoundationConfig::default();
+        let config = Config::default();
         let batch = AndesPeptideForm {
             sequence: Some("PEPTIDE".into()),
             ..Default::default()
@@ -183,7 +180,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let config = FoundationConfig::default();
+        let config = Config::default();
         let unknown = form(Some(0))
             .into_foundation_tensors(config.clone())
             .unwrap();
@@ -197,7 +194,7 @@ mod tests {
     #[test]
     fn onnx_prediction_fails_closed_when_contract_is_missing() {
         let error = AndesPeptideForm::default()
-            .predict_with_foundation_onnx(FoundationConfig::default())
+            .predict_with_foundation_onnx(Config::default())
             .unwrap_err();
         assert!(error
             .to_string()

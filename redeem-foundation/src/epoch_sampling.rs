@@ -25,13 +25,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::corpus::FoundationRecordProvenance;
-use super::data::FoundationTrainingRecord;
+use super::corpus::RecordProvenance;
+use super::data::TrainingRecord;
 
 /// Task shares and dataset temperature for the balanced epoch sampler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FoundationEpochSamplingConfig {
+pub struct EpochSamplingConfig {
     /// Share of drawn records whose primary label is MS2 (non-empty fragments).
     pub ms2: f64,
     /// Share of drawn records whose primary label is CCS (no fragments, finite CCS).
@@ -42,7 +42,7 @@ pub struct FoundationEpochSamplingConfig {
     pub family_temperature: f64,
 }
 
-impl Default for FoundationEpochSamplingConfig {
+impl Default for EpochSamplingConfig {
     fn default() -> Self {
         Self {
             ms2: 0.5,
@@ -53,7 +53,7 @@ impl Default for FoundationEpochSamplingConfig {
     }
 }
 
-impl FoundationEpochSamplingConfig {
+impl EpochSamplingConfig {
     pub fn validate(&self) -> Result<()> {
         for (name, value) in [("ms2", self.ms2), ("ccs", self.ccs), ("rt", self.rt)] {
             if !(value.is_finite() && value >= 0.0) {
@@ -98,7 +98,7 @@ pub fn source_family(source: &str) -> &str {
 /// Raw observed spectra without annotated fragments, CCS or RT (MSP-style inverse-only records)
 /// fall into the MS2 bucket: they are sampled with the spectrum lanes but carry no forward-MS2
 /// target, so the forward loss ignores them as it does in the historical order.
-fn primary_bucket(record: &FoundationTrainingRecord) -> Option<usize> {
+fn primary_bucket(record: &TrainingRecord) -> Option<usize> {
     if !record.fragments.is_empty() {
         return Some(0);
     }
@@ -128,20 +128,20 @@ struct Bucket {
     families: Vec<Vec<usize>>,
 }
 
-/// Precomputed TRAIN buckets for [`FoundationEpochSamplingConfig`].
-pub struct FoundationEpochSampler {
+/// Precomputed TRAIN buckets for [`EpochSamplingConfig`].
+pub struct EpochSampler {
     cumulative_bucket_weight: Vec<f64>,
     buckets: Vec<Bucket>,
     /// (bucket name, families, records) for the startup log.
     pub summary: Vec<(&'static str, usize, usize)>,
 }
 
-impl FoundationEpochSampler {
+impl EpochSampler {
     pub fn new(
-        config: &FoundationEpochSamplingConfig,
+        config: &EpochSamplingConfig,
         train_indices: &[usize],
-        records: &[FoundationTrainingRecord],
-        provenance: &[FoundationRecordProvenance],
+        records: &[TrainingRecord],
+        provenance: &[RecordProvenance],
     ) -> Result<Self> {
         config.validate()?;
         let mut grouped: [BTreeMap<&str, Vec<usize>>; 3] = Default::default();
@@ -228,8 +228,8 @@ mod tests {
     use super::super::featurize::Peptidoform;
     use super::*;
 
-    fn record(kind: usize) -> FoundationTrainingRecord {
-        FoundationTrainingRecord {
+    fn record(kind: usize) -> TrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels {
                 normalized: Some(10.0),
@@ -256,14 +256,11 @@ mod tests {
     }
 
     /// 9,000 RT-only records in one big family and 100 in a small one, 600 MS2, 300 CCS.
-    fn corpus() -> (
-        Vec<FoundationTrainingRecord>,
-        Vec<FoundationRecordProvenance>,
-    ) {
+    fn corpus() -> (Vec<TrainingRecord>, Vec<RecordProvenance>) {
         let mut records = Vec::new();
         let mut provenance = Vec::new();
         let mut push = |kind: usize, source: &str| {
-            provenance.push(FoundationRecordProvenance {
+            provenance.push(RecordProvenance {
                 source_index: 0,
                 source_id: source.to_string(),
                 source_record_index: records.len(),
@@ -303,13 +300,13 @@ mod tests {
     fn draws_follow_task_shares_and_family_temperature() -> Result<()> {
         let (records, provenance) = corpus();
         let train: Vec<usize> = (0..records.len()).collect();
-        let config = FoundationEpochSamplingConfig {
+        let config = EpochSamplingConfig {
             ms2: 0.5,
             ccs: 0.2,
             rt: 0.3,
             family_temperature: 0.0,
         };
-        let sampler = FoundationEpochSampler::new(&config, &train, &records, &provenance)?;
+        let sampler = EpochSampler::new(&config, &train, &records, &provenance)?;
         assert_eq!(
             sampler.summary,
             vec![("ms2", 1, 600), ("ccs", 1, 300), ("rt", 2, 9_100)]
@@ -351,13 +348,13 @@ mod tests {
     fn proportional_temperature_and_family_cycling() -> Result<()> {
         let (records, provenance) = corpus();
         let train: Vec<usize> = (0..records.len()).collect();
-        let config = FoundationEpochSamplingConfig {
+        let config = EpochSamplingConfig {
             ms2: 0.0,
             ccs: 1.0,
             rt: 0.0,
             family_temperature: 1.0,
         };
-        let sampler = FoundationEpochSampler::new(&config, &train, &records, &provenance)?;
+        let sampler = EpochSampler::new(&config, &train, &records, &provenance)?;
         let mut order = train.clone();
         sampler.fill(&mut order, 900, 1);
         // Only CCS records; 900 draws over 300 records cycle each record exactly 3 times.
@@ -390,28 +387,28 @@ mod tests {
 
     #[test]
     fn invalid_configs_are_rejected() {
-        let ok = FoundationEpochSamplingConfig::default();
+        let ok = EpochSamplingConfig::default();
         assert!(ok.validate().is_ok());
         for bad in [
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: -1.0,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: 0.0,
                 ccs: 0.0,
                 rt: 0.0,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 family_temperature: 1.5,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 rt: f64::NAN,
                 ..ok.clone()
             },
-            FoundationEpochSamplingConfig {
+            EpochSamplingConfig {
                 ms2: 1e308,
                 ccs: 1e308,
                 rt: 0.0,
@@ -420,9 +417,8 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
-        let parsed: FoundationEpochSamplingConfig =
-            serde_yaml::from_str("ms2: 0.6\nccs: 0.1").unwrap();
+        let parsed: EpochSamplingConfig = serde_yaml::from_str("ms2: 0.6\nccs: 0.1").unwrap();
         assert_eq!(parsed.rt, 0.3);
-        assert!(serde_yaml::from_str::<FoundationEpochSamplingConfig>("msx: 1").is_err());
+        assert!(serde_yaml::from_str::<EpochSamplingConfig>("msx: 1").is_err());
     }
 }

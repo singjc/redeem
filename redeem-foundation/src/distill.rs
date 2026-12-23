@@ -1,26 +1,22 @@
-//! Distil a slow foundation teacher into a small, fast `FoundationModel` student.
+//! Distil a slow foundation teacher into a small, fast `Model` student.
 //!
 //! The teacher is any [`PredictionModel`] (for example a larger unified
-//! [`super::FoundationModel`]). Its RT/CCS/MS2 predictions become the training labels,
+//! [`super::Model`]). Its RT/CCS/MS2 predictions become the training labels,
 //! so no measured data is needed: any peptide list from the application domain works. The
-//! student is an ordinary [`FoundationModel`] checkpoint, loadable anywhere the production
-//! loader is used (`FoundationModel::load`, the batch bridge's `--checkpoint`).
+//! student is an ordinary [`Model`] checkpoint, loadable anywhere the production
+//! loader is used (`Model::load`, the batch bridge's `--checkpoint`).
 //!
 //! RT is learned in the teacher's own coordinate (for example the harmonized TRAIN scale) and
 //! standardized with statistics fitted on the teacher labels of the TRAIN split only.
 
-use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
-use super::data::{FoundationTrainingRecord, FragmentTarget, RetentionTimeObjective};
-use super::loss::{
-    multi_task_loss_with_ms2_config, FoundationLossWeights, FoundationMs2LossConfig,
-};
+use super::collate::{Collator, CollatorConfig, CorruptionConfig};
+use super::data::{FragmentTarget, RetentionTimeObjective, TrainingRecord};
+use super::loss::{multi_task_loss_with_ms2_config, LossWeights, Ms2LossConfig};
 use super::normalization::{
-    FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
-    FoundationTargetNormalizationConfig,
+    RegressionNormalization, RegressionNormalizationStrategy, TargetNormalizationConfig,
 };
 use super::runtime::{
-    prediction_record, FoundationCheckpointMetadata, FoundationModel, FoundationModelConfig,
-    FoundationPeptideBackbone, FoundationSpecialistConfig,
+    prediction_record, CheckpointMetadata, Model, ModelConfig, PeptideBackbone, SpecialistConfig,
 };
 use crate::rng::SplitMix64;
 use anyhow::{ensure, Context, Result};
@@ -34,8 +30,8 @@ use std::path::Path;
 ///
 /// Roughly 100x fewer FLOPs per peptide than the v0.52 pair backbone. Sizes are knobs:
 /// widen `model_dim`/`transformer_layers` for fidelity, shrink them for speed.
-pub fn small_student_config() -> FoundationModelConfig {
-    let mut config = FoundationModelConfig::default();
+pub fn small_student_config() -> ModelConfig {
+    let mut config = ModelConfig::default();
     let p = &mut config.peptide;
     p.max_sequence_len = 64;
     p.max_atoms_per_residue = 24;
@@ -47,14 +43,14 @@ pub fn small_student_config() -> FoundationModelConfig {
     p.transformer_layers = 3;
     p.dropout = 0.0;
     p.contrastive_dim = 32;
-    config.peptide_backbone = FoundationPeptideBackbone::ResidueTransformer;
-    config.specialists = FoundationSpecialistConfig {
+    config.peptide_backbone = PeptideBackbone::ResidueTransformer;
+    config.specialists = SpecialistConfig {
         enabled: false,
         rt: false,
         ms2: false,
         mobility_ccs: false,
         ms2_residual_blend: false,
-        ..FoundationSpecialistConfig::default()
+        ..SpecialistConfig::default()
     };
     config.auxiliary_supervision_heads = false;
     // The inverse lane is not distilled; keep it minimal so the checkpoint stays small.
@@ -70,7 +66,7 @@ pub fn small_student_config() -> FoundationModelConfig {
 /// Distillation hyperparameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationDistillConfig {
+pub struct DistillConfig {
     pub epochs: usize,
     pub batch_size: usize,
     pub learning_rate: f64,
@@ -79,14 +75,14 @@ pub struct FoundationDistillConfig {
     pub validation_fraction: f64,
     pub seed: u64,
     /// MS2 loss mix; cosine term matches how MS2 is scored downstream.
-    pub ms2_loss: FoundationMs2LossConfig,
+    pub ms2_loss: Ms2LossConfig,
     /// Teacher batch size when generating labels.
     pub teacher_batch_size: usize,
     /// Per-task loss weights (RT, CCS, MS2). Defaults to 1.0 each.
     pub task_weights: [f64; 3],
 }
 
-impl Default for FoundationDistillConfig {
+impl Default for DistillConfig {
     fn default() -> Self {
         Self {
             epochs: 20,
@@ -95,7 +91,7 @@ impl Default for FoundationDistillConfig {
             weight_decay: 1e-4,
             validation_fraction: 0.1,
             seed: 20261111,
-            ms2_loss: FoundationMs2LossConfig {
+            ms2_loss: Ms2LossConfig {
                 pointwise_weight: 1.0,
                 cosine_weight: 0.5,
                 pearson_weight: 0.0,
@@ -109,7 +105,7 @@ impl Default for FoundationDistillConfig {
 
 /// Student-vs-teacher agreement on held-out inputs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FoundationDistillFidelity {
+pub struct DistillFidelity {
     pub records: usize,
     pub rt_mae: f64,
     pub rt_pearson: f64,
@@ -120,11 +116,11 @@ pub struct FoundationDistillFidelity {
 
 /// Summary returned by [`distill_foundation_student`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FoundationDistillSummary {
+pub struct DistillSummary {
     pub train_records: usize,
     pub validation_records: usize,
     pub epoch_train_loss: Vec<f64>,
-    pub validation: FoundationDistillFidelity,
+    pub validation: DistillFidelity,
 }
 
 /// Teacher-labelled training records: the input peptide/context plus the teacher's
@@ -133,7 +129,7 @@ pub fn teacher_labelled_records(
     teacher: &(dyn PredictionModel + Sync),
     inputs: &[PredictionInput],
     batch_size: usize,
-) -> Result<Vec<FoundationTrainingRecord>> {
+) -> Result<Vec<TrainingRecord>> {
     use rayon::prelude::*;
     ensure!(batch_size > 0, "teacher batch size must be positive");
     let outputs: Vec<PredictionOutput> = inputs
@@ -159,7 +155,7 @@ pub fn teacher_labelled_records(
 pub fn labelled_record(
     input: &PredictionInput,
     output: PredictionOutput,
-) -> Result<FoundationTrainingRecord> {
+) -> Result<TrainingRecord> {
     let mut record = prediction_record(input)?;
     record.retention_time.harmonized = output.rt;
     record.ccs = output.ccs;
@@ -179,15 +175,15 @@ pub fn labelled_record(
     Ok(record)
 }
 
-fn fit_standardize(values: impl Iterator<Item = f32>) -> FoundationRegressionNormalization {
+fn fit_standardize(values: impl Iterator<Item = f32>) -> RegressionNormalization {
     let v: Vec<f64> = values.filter(|x| x.is_finite()).map(f64::from).collect();
     let n = v.len().max(1) as f64;
     let mean = v.iter().sum::<f64>() / n;
     let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n)
         .sqrt()
         .max(1e-6);
-    FoundationRegressionNormalization {
-        strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+    RegressionNormalization {
+        strategy: RegressionNormalizationStrategy::TrainStandardize,
         mean: Some(mean),
         standard_deviation: Some(sd),
         label_count: v.len(),
@@ -202,11 +198,11 @@ fn fit_standardize(values: impl Iterator<Item = f32>) -> FoundationRegressionNor
 pub fn distill_foundation_student(
     teacher: &(dyn PredictionModel + Sync),
     inputs: &[PredictionInput],
-    student_config: FoundationModelConfig,
-    config: &FoundationDistillConfig,
+    student_config: ModelConfig,
+    config: &DistillConfig,
     output_dir: &Path,
     device: Device,
-) -> Result<FoundationDistillSummary> {
+) -> Result<DistillSummary> {
     ensure!(
         !inputs.is_empty(),
         "distillation needs at least one input peptide"
@@ -217,7 +213,7 @@ pub fn distill_foundation_student(
 }
 
 /// Reject configurations that cannot train before any teacher pass runs.
-fn validate_distill_config(config: &FoundationDistillConfig) -> Result<()> {
+fn validate_distill_config(config: &DistillConfig) -> Result<()> {
     ensure!(
         config.epochs > 0 && config.batch_size > 0,
         "epochs and batch_size must be positive"
@@ -245,12 +241,12 @@ fn validation_split(n: usize, fraction: f64) -> Vec<bool> {
 /// Train a student on already teacher-labelled records (see [`teacher_labelled_records`]).
 /// Lets callers cache the expensive teacher pass and re-run training cheaply.
 pub fn distill_from_records(
-    records: Vec<FoundationTrainingRecord>,
-    student_config: FoundationModelConfig,
-    config: &FoundationDistillConfig,
+    records: Vec<TrainingRecord>,
+    student_config: ModelConfig,
+    config: &DistillConfig,
     output_dir: &Path,
     device: Device,
-) -> Result<FoundationDistillSummary> {
+) -> Result<DistillSummary> {
     ensure!(
         !records.is_empty(),
         "distillation needs at least one labelled record"
@@ -276,24 +272,24 @@ pub fn distill_from_records(
         "no training records after the validation split"
     );
 
-    let normalization = FoundationTargetNormalizationConfig {
+    let normalization = TargetNormalizationConfig {
         rt: fit_standardize(train.iter().filter_map(|r| r.retention_time.harmonized)),
         ccs: fit_standardize(train.iter().filter_map(|r| r.ccs)),
     };
-    let student = FoundationModel::new(
+    let student = Model::new(
         student_config.clone(),
         normalization,
         Vec::new(),
         device.clone(),
     )?;
-    let collator = FoundationCollator::new(
+    let collator = Collator::new(
         student_config.peptide.clone(),
-        FoundationCollatorConfig {
+        CollatorConfig {
             retention_time_objective: RetentionTimeObjective::Harmonized,
-            corruption: FoundationCorruptionConfig {
+            corruption: CorruptionConfig {
                 residue_mask_probability: 0.0,
                 chemistry_mask_probability: 0.0,
-                ..FoundationCorruptionConfig::default()
+                ..CorruptionConfig::default()
             },
         },
     )?;
@@ -306,7 +302,7 @@ pub fn distill_from_records(
         },
     )?;
     // Supervised distillation only: self-supervised reconstruction terms off.
-    let weights = FoundationLossWeights {
+    let weights = LossWeights {
         rt: config.task_weights[0],
         ccs: config.task_weights[1],
         ms2: config.task_weights[2],
@@ -352,13 +348,13 @@ pub fn distill_from_records(
         epoch_train_loss.push(mean);
     }
 
-    let mut metadata = FoundationCheckpointMetadata::new(student_config, normalization, Vec::new());
+    let mut metadata = CheckpointMetadata::new(student_config, normalization, Vec::new());
     metadata.completed_epochs = config.epochs;
     student
         .save_checkpoint(output_dir, &metadata)
         .with_context(|| format!("save distilled student to {}", output_dir.display()))?;
     let validation_fidelity = fidelity(&student, &validation)?;
-    Ok(FoundationDistillSummary {
+    Ok(DistillSummary {
         train_records: train.len(),
         validation_records: validation.len(),
         epoch_train_loss,
@@ -370,9 +366,9 @@ pub fn distill_from_records(
 /// (masked attention, masked means, position embeddings indexed from 0), so training on a
 /// cropped grid learns exactly the weights a full-width grid would, at a fraction of the cost.
 fn crop_to_longest(
-    mut batch: super::collate::FoundationTrainingBatch,
-    records: &[FoundationTrainingRecord],
-) -> Result<super::collate::FoundationTrainingBatch> {
+    mut batch: super::collate::TrainingBatch,
+    records: &[TrainingRecord],
+) -> Result<super::collate::TrainingBatch> {
     let full = batch.input.residue_ids.dim(1)?;
     let width = records
         .iter()
@@ -409,9 +405,9 @@ fn crop_to_longest(
 }
 
 fn normalize_targets(
-    targets: &super::loss::FoundationTargets,
-    normalization: FoundationTargetNormalizationConfig,
-) -> Result<super::loss::FoundationTargets> {
+    targets: &super::loss::Targets,
+    normalization: TargetNormalizationConfig,
+) -> Result<super::loss::Targets> {
     let mut t = targets.clone();
     t.rt =
         t.rt.as_ref()
@@ -426,12 +422,9 @@ fn normalize_targets(
 }
 
 /// Student-vs-teacher agreement on teacher-labelled `records`.
-pub fn fidelity(
-    student: &FoundationModel,
-    records: &[FoundationTrainingRecord],
-) -> Result<FoundationDistillFidelity> {
+pub fn fidelity(student: &Model, records: &[TrainingRecord]) -> Result<DistillFidelity> {
     if records.is_empty() {
-        return Ok(FoundationDistillFidelity::default());
+        return Ok(DistillFidelity::default());
     }
     let mut rt = Vec::new();
     let mut ccs_err = Vec::new();
@@ -468,7 +461,7 @@ pub fn fidelity(
     let cov: f64 = rt.iter().map(|(t, p)| (t - mt) * (p - mp)).sum();
     let vt: f64 = rt.iter().map(|(t, _)| (t - mt).powi(2)).sum();
     let vp: f64 = rt.iter().map(|(_, p)| (p - mp).powi(2)).sum();
-    Ok(FoundationDistillFidelity {
+    Ok(DistillFidelity {
         records: records.len(),
         rt_mae,
         rt_pearson: if vt > 0.0 && vp > 0.0 {
@@ -520,9 +513,9 @@ mod tests {
         cfg.peptide.transformer_ff_dim = 64;
         cfg.peptide.transformer_layers = 2;
         cfg.peptide.graph_hidden_dim = 16;
-        let model = FoundationModel::new(
+        let model = Model::new(
             cfg,
-            FoundationTargetNormalizationConfig::default(),
+            TargetNormalizationConfig::default(),
             Vec::new(),
             Device::Cpu,
         )
@@ -574,14 +567,14 @@ mod tests {
     #[test]
     fn invalid_task_weights_are_rejected() {
         for weights in [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [f64::NAN, 1.0, 1.0]] {
-            let config = FoundationDistillConfig {
+            let config = DistillConfig {
                 task_weights: weights,
                 ..Default::default()
             };
             let error = validate_distill_config(&config).unwrap_err();
             assert!(error.to_string().contains("task_weights"), "{error}");
         }
-        let config = FoundationDistillConfig {
+        let config = DistillConfig {
             task_weights: [1.0, 0.0, 0.0],
             ..Default::default()
         };
@@ -611,7 +604,7 @@ mod tests {
         cfg.peptide.graph_layers = 1;
         let dir = std::env::temp_dir().join(format!("redeem-distill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let d = FoundationDistillConfig {
+        let d = DistillConfig {
             epochs: 30,
             batch_size: 8,
             learning_rate: 3e-3,
@@ -627,7 +620,7 @@ mod tests {
         )
         .unwrap();
         assert!(summary.epoch_train_loss.last().unwrap() < &summary.epoch_train_loss[0]);
-        let loaded = FoundationModel::load(&dir, Device::Cpu).unwrap();
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
         // The head trained on harmonized RT, whatever objective the caller passed.
         assert_eq!(
             loaded.config().rt_objective,

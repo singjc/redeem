@@ -1,4 +1,4 @@
-//! Minimal end-to-end training loop for [`FoundationModel`](super::runtime::FoundationModel).
+//! Minimal end-to-end training loop for [`Model`](super::runtime::Model).
 //!
 //! This is intentionally one training regime rather than another experiment ladder:
 //! random initialization (or optional same-architecture warm start), one optimizer,
@@ -9,37 +9,28 @@ use super::auxiliary_supervision::{
     chemistry_summary_targets, conformation_proxy_targets, masked_bce_with_logits, masked_mse,
     pair_interaction_targets,
 };
-use super::causal::{
-    foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy,
-};
+use super::causal::{causal_sequence_mean_nlls, causal_sequence_token_accuracy};
 use super::ccs_alignment::fit_ccs_source_alignment;
-use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
-use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
-use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
-use super::diffusion::FOUNDATION_OPEN_PTM_MASS_SCALE_DA;
-use super::epoch_sampling::{FoundationEpochSampler, FoundationEpochSamplingConfig};
-use super::experiment::{FoundationBenchmarkManifest, FoundationPartition};
+use super::collate::{Collator, CollatorConfig, CorruptionConfig};
+use super::corpus::{load_foundation_corpus, Corpus, CorpusConfig};
+use super::data::{RetentionTimeObjective, TrainingRecord};
+use super::diffusion::OPEN_PTM_MASS_SCALE_DA;
+use super::epoch_sampling::{EpochSampler, EpochSamplingConfig};
+use super::experiment::{BenchmarkManifest, Partition};
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
-    FoundationDistillationConfig, FoundationLossWeights, FoundationMs2LossConfig,
-    FoundationTargets, FoundationTeacherOutputs,
+    DistillationConfig, LossWeights, Ms2LossConfig, Targets, TeacherOutputs,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
     finite_mobility_ccs_indices, MobilityConsensusExample, MobilityConsensusSupervision,
 };
 use super::normalization::{
-    FoundationRegressionNormalization, FoundationRegressionNormalizationStrategy,
-    FoundationTargetNormalizationConfig,
+    RegressionNormalization, RegressionNormalizationStrategy, TargetNormalizationConfig,
 };
-use super::runtime::{
-    FoundationCheckpointMetadata, FoundationInverseDecodeConfig, FoundationModel,
-    FoundationModelConfig,
-};
-use super::spectrum::FoundationSpectrum;
-use super::telemetry::{
-    FoundationTelemetryConfig, FoundationTelemetryWriter, TelemetryEpochContext,
-};
+use super::runtime::{CheckpointMetadata, InverseDecodeConfig, Model, ModelConfig};
+use super::spectrum::Spectrum;
+use super::telemetry::{TelemetryConfig, TelemetryEpochContext, TelemetryWriter};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
 use redeem_nn::optim::{AdamW, AdamWConfig};
@@ -54,14 +45,14 @@ use std::path::{Path, PathBuf};
 /// successful v0.35-v0.52 research program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FoundationTrainingStrategy {
+pub enum TrainingStrategy {
     #[default]
     Joint,
     ResearchCurriculum,
 }
 
-fn legacy_training_strategy() -> FoundationTrainingStrategy {
-    FoundationTrainingStrategy::Joint
+fn legacy_training_strategy() -> TrainingStrategy {
+    TrainingStrategy::Joint
 }
 
 fn legacy_warmup_steps() -> usize {
@@ -77,13 +68,13 @@ fn legacy_max_gradient_norm() -> Option<f64> {
 /// Hyperparameters for the one supported end-to-end foundation training regime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationTrainingConfig {
-    pub model: FoundationModelConfig,
+pub struct TrainingConfig {
+    pub model: ModelConfig,
     pub batch_size: usize,
     pub learning_rate: f64,
     /// Update schedule. Historical configs deserialize as `joint`.
     #[serde(default = "legacy_training_strategy")]
-    pub strategy: FoundationTrainingStrategy,
+    pub strategy: TrainingStrategy,
     /// Linear warmup updates before cosine decay. Historical configs use zero.
     #[serde(default = "legacy_warmup_steps")]
     pub warmup_steps: usize,
@@ -140,11 +131,11 @@ pub struct FoundationTrainingConfig {
     /// dashboards: weight histograms, fixed Validation predictions, embeddings, and inverse
     /// spectrum-to-peptide cases. `None` = off (all historical runs).
     #[serde(default)]
-    pub telemetry: Option<FoundationTelemetryConfig>,
+    pub telemetry: Option<TelemetryConfig>,
     /// Opt-in task- and dataset-balanced TRAIN epoch order (see `epoch_sampling`).
     /// `None` = uniform shuffle of every TRAIN record (all historical runs).
     #[serde(default)]
-    pub epoch_sampling: Option<FoundationEpochSamplingConfig>,
+    pub epoch_sampling: Option<EpochSamplingConfig>,
     /// PRIDE accessions (`PXD…`) whose records are removed from TRAIN, so their Validation
     /// records measure unseen datasets (and, under the sequence split, unseen peptides). The
     /// accession is read from each source's id/path. Empty = no holdout (all historical runs).
@@ -193,8 +184,8 @@ pub struct FoundationTrainingConfig {
     /// Maximum number of spectrum-bearing Validation records decoded greedily per epoch.
     /// Set to zero to disable free-generation metrics while retaining teacher-forced inverse metrics.
     pub generation_evaluation_records: usize,
-    pub forward_loss_weights: FoundationLossWeights,
-    pub ms2_loss: FoundationMs2LossConfig,
+    pub forward_loss_weights: LossWeights,
+    pub ms2_loss: Ms2LossConfig,
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
@@ -205,20 +196,20 @@ pub struct FoundationTrainingConfig {
     pub teacher_initialization_checkpoint: Option<PathBuf>,
     /// Architecture of the frozen teacher. When omitted, the student architecture is used.
     #[serde(default)]
-    pub teacher_model: Option<FoundationModelConfig>,
+    pub teacher_model: Option<ModelConfig>,
     /// Weights for optional frozen-teacher distillation terms.
     #[serde(default)]
-    pub distillation: FoundationDistillationConfig,
+    pub distillation: DistillationConfig,
     pub peptide_contrastive_weight: f64,
     pub inverse_weight: f64,
     pub inverse_ptm_mass_weight: f64,
     pub cross_modal_alignment_weight: f64,
     pub contrastive_temperature: f64,
-    pub corruption: FoundationCorruptionConfig,
+    pub corruption: CorruptionConfig,
     /// Inference-time decoding policy applied to the inverse (spectrum -> peptide)
     /// generation probes during validation and telemetry. Defaults to greedy.
     #[serde(default)]
-    pub inverse_decode: FoundationInverseDecodeConfig,
+    pub inverse_decode: InverseDecodeConfig,
     /// Scheduled-sampling probability for the inverse (spectrum -> peptide)
     /// decoder: at each prefix position, the model's own predicted residue is
     /// fed back instead of the ground-truth residue with this probability during
@@ -229,13 +220,13 @@ pub struct FoundationTrainingConfig {
     pub inverse_scheduled_sampling_probability: f64,
 }
 
-impl Default for FoundationTrainingConfig {
+impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
-            model: FoundationModelConfig::default(),
+            model: ModelConfig::default(),
             batch_size: 32,
             learning_rate: 2.0e-5,
-            strategy: FoundationTrainingStrategy::ResearchCurriculum,
+            strategy: TrainingStrategy::ResearchCurriculum,
             warmup_steps: 500,
             min_learning_rate_ratio: 0.10,
             max_gradient_norm: Some(1.0),
@@ -265,7 +256,7 @@ impl Default for FoundationTrainingConfig {
             max_validation_batches: None,
             inverse_evaluation_records: 256,
             generation_evaluation_records: 16,
-            forward_loss_weights: FoundationLossWeights {
+            forward_loss_weights: LossWeights {
                 rt: 1.0,
                 ccs: 1.0,
                 ms2: 1.0,
@@ -273,7 +264,7 @@ impl Default for FoundationTrainingConfig {
                 chemistry: 0.10,
                 contrastive: 0.0,
             },
-            ms2_loss: FoundationMs2LossConfig {
+            ms2_loss: Ms2LossConfig {
                 pointwise_weight: 1.0,
                 cosine_weight: 0.25,
                 pearson_weight: 0.25,
@@ -282,20 +273,20 @@ impl Default for FoundationTrainingConfig {
             teacher_checkpoint: None,
             teacher_initialization_checkpoint: None,
             teacher_model: None,
-            distillation: FoundationDistillationConfig::default(),
+            distillation: DistillationConfig::default(),
             peptide_contrastive_weight: 0.10,
             inverse_weight: 1.0,
             inverse_ptm_mass_weight: 0.10,
             cross_modal_alignment_weight: 0.10,
             contrastive_temperature: 0.10,
-            corruption: FoundationCorruptionConfig::default(),
-            inverse_decode: FoundationInverseDecodeConfig::default(),
+            corruption: CorruptionConfig::default(),
+            inverse_decode: InverseDecodeConfig::default(),
             inverse_scheduled_sampling_probability: 0.0,
         }
     }
 }
 
-impl FoundationTrainingConfig {
+impl TrainingConfig {
     pub fn validate(&self) -> Result<()> {
         if self.batch_size == 0 || self.epochs == 0 || self.early_stopping_patience == 0 {
             anyhow::bail!(
@@ -352,7 +343,7 @@ impl FoundationTrainingConfig {
                 anyhow::bail!("foundation {name} must be positive when set");
             }
         }
-        if self.strategy == FoundationTrainingStrategy::ResearchCurriculum
+        if self.strategy == TrainingStrategy::ResearchCurriculum
             && self
                 .property_batch_size
                 .is_some_and(|size| size < self.batch_size)
@@ -360,19 +351,19 @@ impl FoundationTrainingConfig {
             anyhow::bail!("research property_batch_size must be at least batch_size");
         }
         self.model.validate()?;
-        if self.strategy == FoundationTrainingStrategy::ResearchCurriculum
+        if self.strategy == TrainingStrategy::ResearchCurriculum
             && (self.pair_auxiliary_weight > 0.0
                 || self.chemistry_summary_weight > 0.0
                 || self.conformation_proxy_weight > 0.0)
             && (!self.model.auxiliary_supervision_heads
                 || self.model.peptide_backbone
-                    != super::runtime::FoundationPeptideBackbone::ResiduePairTaskTokens)
+                    != super::runtime::PeptideBackbone::ResiduePairTaskTokens)
         {
             anyhow::bail!(
                 "research auxiliary losses require a residue-pair backbone with auxiliary supervision heads"
             );
         }
-        if self.strategy == FoundationTrainingStrategy::ResearchCurriculum
+        if self.strategy == TrainingStrategy::ResearchCurriculum
             && self.conformation_proxy_weight > 0.0
             && (!self.model.specialists.enabled || !self.model.specialists.mobility_ccs)
         {
@@ -447,15 +438,13 @@ impl FoundationTrainingConfig {
 
 /// Minimal subset of the historical prepared-run YAML needed by production training.
 #[derive(Debug, Clone, Deserialize)]
-struct FoundationTrainingSource {
-    corpus: FoundationCorpusConfig,
+struct TrainingSource {
+    corpus: CorpusConfig,
     benchmark_manifest: PathBuf,
 }
 
 /// Load materialized foundation records from the same prepared-run YAML used by training.
-pub fn load_foundation_records_from_run(
-    run_yaml: impl AsRef<Path>,
-) -> Result<Vec<FoundationTrainingRecord>> {
+pub fn load_foundation_records_from_run(run_yaml: impl AsRef<Path>) -> Result<Vec<TrainingRecord>> {
     let (_, records) = load_foundation_run(run_yaml)?;
     Ok(records)
 }
@@ -466,8 +455,8 @@ pub fn load_foundation_records_from_run(
 /// partitions simply because they share the same materialized corpus.
 pub fn load_foundation_records_from_run_partition(
     run_yaml: impl AsRef<Path>,
-    partition: FoundationPartition,
-) -> Result<Vec<FoundationTrainingRecord>> {
+    partition: Partition,
+) -> Result<Vec<TrainingRecord>> {
     let (benchmark, records) = load_foundation_run(run_yaml)?;
     let indices = benchmark.partition_indices(partition);
     if indices.is_empty() {
@@ -485,15 +474,15 @@ pub fn load_foundation_records_from_run_partition(
 
 fn load_foundation_run(
     run_yaml: impl AsRef<Path>,
-) -> Result<(FoundationBenchmarkManifest, Vec<FoundationTrainingRecord>)> {
+) -> Result<(BenchmarkManifest, Vec<TrainingRecord>)> {
     let run_yaml = run_yaml.as_ref();
-    let source: FoundationTrainingSource = serde_yaml::from_str(
+    let source: TrainingSource = serde_yaml::from_str(
         &fs::read_to_string(run_yaml)
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
+    let benchmark = BenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
@@ -503,7 +492,7 @@ fn load_foundation_run(
 
 /// One epoch's aggregate optimization/evaluation losses.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FoundationEpochLosses {
+pub struct EpochLosses {
     pub total: f64,
     pub forward: f64,
     pub inverse: f64,
@@ -513,7 +502,7 @@ pub struct FoundationEpochLosses {
     pub batches: usize,
 }
 
-impl FoundationEpochLosses {
+impl EpochLosses {
     fn add(&mut self, value: BatchLossScalars) {
         self.total += f64::from(value.total);
         self.forward += f64::from(value.forward);
@@ -539,7 +528,7 @@ impl FoundationEpochLosses {
 }
 
 #[derive(Debug, Clone)]
-pub struct FoundationTrainingSummary {
+pub struct TrainingSummary {
     pub completed_epochs: usize,
     pub best_validation_loss: f64,
     pub checkpoint: PathBuf,
@@ -548,7 +537,7 @@ pub struct FoundationTrainingSummary {
 
 /// Native-unit and inverse-task diagnostics for one Validation pass.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FoundationEvaluationMetrics {
+pub struct EvaluationMetrics {
     pub records: usize,
     pub rt_count: usize,
     pub rt_mae_native: Option<f64>,
@@ -613,10 +602,10 @@ struct BatchLossScalars {
 pub fn train_foundation_model(
     run_yaml: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
-    training: FoundationTrainingConfig,
+    training: TrainingConfig,
     initial_checkpoint: Option<&Path>,
     device: Device,
-) -> Result<FoundationTrainingSummary> {
+) -> Result<TrainingSummary> {
     training.validate()?;
     let run_yaml = run_yaml.as_ref();
     let output_dir = output_dir.as_ref();
@@ -632,14 +621,14 @@ pub fn train_foundation_model(
         );
     }
 
-    let source: FoundationTrainingSource = serde_yaml::from_str(
+    let source: TrainingSource = serde_yaml::from_str(
         &fs::read_to_string(run_yaml)
             .with_context(|| format!("read foundation run YAML {}", run_yaml.display()))?,
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
     // `fragment_channels` is persisted in the prepared corpus's loader config so
     // that benchmark preparation and every prepared-run load normalize fragment
-    // intensities over the same channel set. Because `foundation_record_fingerprint`
+    // intensities over the same channel set. Because `record_fingerprint`
     // hashes per-channel intensities, loading with a different count here would
     // change the fingerprints and make the prepared benchmark manifest reject the
     // corpus before training. Require the model's channel count to match the
@@ -655,18 +644,18 @@ pub fn train_foundation_model(
         );
     }
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = FoundationBenchmarkManifest::read_tsv(&source.benchmark_manifest)
+    let benchmark = BenchmarkManifest::read_tsv(&source.benchmark_manifest)
         .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
     benchmark.validate_against_records(&corpus.records)?;
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
     corpus.apply_acquisition_context();
 
-    let mut train_indices = partition_indices(&benchmark, FoundationPartition::Train);
+    let mut train_indices = partition_indices(&benchmark, Partition::Train);
     if !training.holdout_accessions.is_empty() {
         let held_out = holdout_train_records(&corpus, &training.holdout_accessions)?;
         train_indices.retain(|index| !held_out.contains(index));
     }
-    let validation_indices = partition_indices(&benchmark, FoundationPartition::Validation);
+    let validation_indices = partition_indices(&benchmark, Partition::Validation);
     if train_indices.is_empty() || validation_indices.is_empty() {
         anyhow::bail!(
             "foundation training requires non-empty TRAIN and Validation partitions; observed train={} validation={}",
@@ -758,7 +747,7 @@ pub fn train_foundation_model(
         .epoch_sampling
         .as_ref()
         .map(|config| {
-            FoundationEpochSampler::new(
+            EpochSampler::new(
                 config,
                 &live_train_indices,
                 &corpus.records,
@@ -772,14 +761,14 @@ pub fn train_foundation_model(
         }
     }
 
-    let mut normalization = FoundationTargetNormalizationConfig {
-        rt: FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
+    let mut normalization = TargetNormalizationConfig {
+        rt: RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
         },
-        ccs: FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
+        ccs: RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
         },
     };
     let rt_objective = training.model.rt_objective;
@@ -793,7 +782,7 @@ pub fn train_foundation_model(
         }
         device.set_seed(init_seed)?;
     }
-    let mut model = FoundationModel::new(
+    let mut model = Model::new(
         model_config.clone(),
         normalization,
         corpus.instrument_names.clone(),
@@ -825,7 +814,7 @@ pub fn train_foundation_model(
             &source.corpus,
             &corpus,
         );
-        let mut teacher = FoundationModel::new(
+        let mut teacher = Model::new(
             teacher_model_config,
             normalization,
             corpus.instrument_names.clone(),
@@ -857,7 +846,7 @@ pub fn train_foundation_model(
                 "foundation resume_from_epoch requires the epoch checkpoint as checkpoint_file",
             )?;
             let path = checkpoint.join("metadata.yaml");
-            let metadata: super::runtime::FoundationCheckpointMetadata = serde_yaml::from_str(
+            let metadata: super::runtime::CheckpointMetadata = serde_yaml::from_str(
                 &fs::read_to_string(&path)
                     .with_context(|| format!("read resume metadata {}", path.display()))?,
             )?;
@@ -873,7 +862,7 @@ pub fn train_foundation_model(
 
     // Fit the source affine/reliability model using TRAIN identities only.
     // Never refit on Validation; historical TEST and TRAIN-HOLDOUT stay closed.
-    let mobility_consensus = if training.strategy == FoundationTrainingStrategy::ResearchCurriculum
+    let mobility_consensus = if training.strategy == TrainingStrategy::ResearchCurriculum
         && training.mobility_consensus_supervision
     {
         let eligible = finite_mobility_ccs_indices(&corpus.records, &train_indices);
@@ -900,17 +889,17 @@ pub fn train_foundation_model(
         None
     };
 
-    let train_collator = FoundationCollator::new(
+    let train_collator = Collator::new(
         model_config.peptide.clone(),
-        FoundationCollatorConfig {
+        CollatorConfig {
             retention_time_objective: rt_objective,
             corruption: training.corruption,
         },
     )?;
     // Research-curriculum property/mobility/inverse stages: clean sequences, instrument dropout.
-    let property_collator = FoundationCollator::new(
+    let property_collator = Collator::new(
         model_config.peptide.clone(),
-        FoundationCollatorConfig {
+        CollatorConfig {
             retention_time_objective: rt_objective,
             corruption: training.corruption.instrument_only(),
         },
@@ -920,31 +909,31 @@ pub fn train_foundation_model(
         ..AdamWConfig::default()
     };
     let mut joint_optimizer = match training.strategy {
-        FoundationTrainingStrategy::Joint => Some(AdamW::new(model.varmap(), optimizer_config)?),
-        FoundationTrainingStrategy::ResearchCurriculum => None,
+        TrainingStrategy::Joint => Some(AdamW::new(model.varmap(), optimizer_config)?),
+        TrainingStrategy::ResearchCurriculum => None,
     };
     let mut peptide_optimizer = match training.strategy {
-        FoundationTrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
+        TrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
             model.varmap(),
             optimizer_config,
             &["peptide."],
         )?),
-        FoundationTrainingStrategy::Joint => None,
+        TrainingStrategy::Joint => None,
     };
     let mut inverse_optimizer = match training.strategy {
-        FoundationTrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
+        TrainingStrategy::ResearchCurriculum => Some(AdamW::new_for_prefixes(
             model.varmap(),
             optimizer_config,
             &["inverse.", "alignment."],
         )?),
-        FoundationTrainingStrategy::Joint => None,
+        TrainingStrategy::Joint => None,
     };
     // Execution planning counts only records the encoder can featurize: the live epoch order
     // has `live_train_indices.len()` entries, so cycles, exposure reporting, the LR schedule and
     // resume replay must not expect batches that filtering removed.
     let train_batches_per_epoch = match training.strategy {
-        FoundationTrainingStrategy::Joint => live_train_indices.len().div_ceil(training.batch_size),
-        FoundationTrainingStrategy::ResearchCurriculum => {
+        TrainingStrategy::Joint => live_train_indices.len().div_ceil(training.batch_size),
+        TrainingStrategy::ResearchCurriculum => {
             research_curriculum_cycles(live_train_indices.len(), &training)
         }
     }
@@ -955,8 +944,8 @@ pub fn train_foundation_model(
         );
     }
     let updates_per_cycle = match training.strategy {
-        FoundationTrainingStrategy::Joint => 1usize,
-        FoundationTrainingStrategy::ResearchCurriculum => 5usize,
+        TrainingStrategy::Joint => 1usize,
+        TrainingStrategy::ResearchCurriculum => 5usize,
     };
     let planned_updates = training
         .epochs
@@ -966,12 +955,11 @@ pub fn train_foundation_model(
     let mut global_update = 0usize;
     // A byte per corpus record is cheaper than a set and reports exact across-epoch
     // coverage without materializing another copy of multi-million-record indices.
-    let mut seen_property_records =
-        if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
-            vec![false; corpus.records.len()]
-        } else {
-            Vec::new()
-        };
+    let mut seen_property_records = if training.strategy == TrainingStrategy::ResearchCurriculum {
+        vec![false; corpus.records.len()]
+    } else {
+        Vec::new()
+    };
 
     fs::create_dir_all(output_dir)
         .with_context(|| format!("create foundation output {}", output_dir.display()))?;
@@ -998,7 +986,7 @@ pub fn train_foundation_model(
     }
     let history = output_dir.join("training_history.tsv");
     let exposure_path = output_dir.join("training_exposure.tsv");
-    if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
+    if training.strategy == TrainingStrategy::ResearchCurriculum {
         fs::write(
             &exposure_path,
             "epoch\tcycles\tproperty_updates\tproperty_batch_size\tproperty_records\tnew_property_records\tcumulative_unique_property_records\ttrain_records\trt_labelled\tms2_labelled\tccs_labelled\tinverse_spectrum_records\n",
@@ -1023,7 +1011,7 @@ pub fn train_foundation_model(
     // I/O (for example creating `telemetry/`). Telemetry is diagnostic only: warn and
     // train without it rather than abort after the output headers were written.
     let telemetry = training.telemetry.clone().and_then(|config| {
-        FoundationTelemetryWriter::new(
+        TelemetryWriter::new(
             output_dir,
             config,
             &corpus.records,
@@ -1048,7 +1036,7 @@ pub fn train_foundation_model(
     // exposure report and seen-record set match an uninterrupted run, and continue the LR
     // schedule at the exact update index. No training happens for these epochs.
     for epoch in 0..start_epoch {
-        if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
+        if training.strategy == TrainingStrategy::ResearchCurriculum {
             let order = epoch_order(
                 &train_indices,
                 sampler.as_ref(),
@@ -1086,7 +1074,7 @@ pub fn train_foundation_model(
             &fits_encoder,
         );
         let train_losses = match training.strategy {
-            FoundationTrainingStrategy::Joint => run_epoch_joint(
+            TrainingStrategy::Joint => run_epoch_joint(
                 &model,
                 &corpus.records,
                 &order,
@@ -1100,7 +1088,7 @@ pub fn train_foundation_model(
                 &device,
                 teacher.as_ref(),
             )?,
-            FoundationTrainingStrategy::ResearchCurriculum => run_epoch_research_curriculum(
+            TrainingStrategy::ResearchCurriculum => run_epoch_research_curriculum(
                 &model,
                 &corpus.records,
                 &order,
@@ -1122,7 +1110,7 @@ pub fn train_foundation_model(
                 teacher.as_ref(),
             )?,
         };
-        if training.strategy == FoundationTrainingStrategy::ResearchCurriculum {
+        if training.strategy == TrainingStrategy::ResearchCurriculum {
             write_research_exposure(
                 &exposure_path,
                 epoch + 1,
@@ -1309,7 +1297,7 @@ pub fn train_foundation_model(
         }
     }
 
-    Ok(FoundationTrainingSummary {
+    Ok(TrainingSummary {
         completed_epochs,
         best_validation_loss,
         checkpoint: output_dir.to_path_buf(),
@@ -1347,18 +1335,15 @@ fn early_stopping_step(
 }
 
 fn checkpoint_metadata(
-    model_config: FoundationModelConfig,
-    normalization: FoundationTargetNormalizationConfig,
-    corpus: &super::corpus::FoundationCorpus,
-    benchmark: &FoundationBenchmarkManifest,
+    model_config: ModelConfig,
+    normalization: TargetNormalizationConfig,
+    corpus: &super::corpus::Corpus,
+    benchmark: &BenchmarkManifest,
     completed_epochs: usize,
     validation_loss: f64,
-) -> FoundationCheckpointMetadata {
-    let mut metadata = FoundationCheckpointMetadata::new(
-        model_config,
-        normalization,
-        corpus.instrument_names.clone(),
-    );
+) -> CheckpointMetadata {
+    let mut metadata =
+        CheckpointMetadata::new(model_config, normalization, corpus.instrument_names.clone());
     metadata.completed_epochs = completed_epochs;
     metadata.best_validation_loss = Some(validation_loss);
     metadata.corpus_fingerprint = Some(format!("fnv1a64:{:016x}", corpus.corpus_fingerprint));
@@ -1367,7 +1352,7 @@ fn checkpoint_metadata(
     metadata
 }
 
-fn forward_balanced_score(metrics: FoundationEvaluationMetrics) -> Option<f64> {
+fn forward_balanced_score(metrics: EvaluationMetrics) -> Option<f64> {
     let rt = metrics.rt_mae_native? / 4.528375;
     let ccs = metrics.ccs_mae? / 8.80611929;
     let cosine = (1.0 - metrics.ms2_cosine_similarity?) / (1.0 - 0.904061);
@@ -1377,20 +1362,20 @@ fn forward_balanced_score(metrics: FoundationEvaluationMetrics) -> Option<f64> {
 }
 
 fn run_epoch_joint(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
+    model: &Model,
+    records: &[TrainingRecord],
     indices: &[usize],
-    collator: &FoundationCollator,
-    config: &FoundationTrainingConfig,
+    collator: &Collator,
+    config: &TrainingConfig,
     mut optimizer: Option<&mut AdamW>,
     max_batches: Option<usize>,
     seed: u64,
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
-    teacher: Option<&FoundationModel>,
-) -> Result<FoundationEpochLosses> {
-    let mut aggregate = FoundationEpochLosses::default();
+    teacher: Option<&Model>,
+) -> Result<EpochLosses> {
+    let mut aggregate = EpochLosses::default();
     for (batch_index, chunk) in indices
         .chunks(config.batch_size)
         .take(max_batches.unwrap_or(usize::MAX))
@@ -1433,7 +1418,7 @@ fn run_epoch_joint(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum FoundationCurriculumStage {
+enum CurriculumStage {
     Property,
     Representation,
     Mobility,
@@ -1443,9 +1428,9 @@ enum FoundationCurriculumStage {
 /// Size the model's instrument vocabulary from the corpus. A structured acquisition-context corpus
 /// fixes the vocabulary (one id per instrument context) and supplies its factorization.
 fn apply_corpus_instrument_vocabulary(
-    peptide: &mut super::config::FoundationConfig,
-    corpus_config: &FoundationCorpusConfig,
-    corpus: &super::corpus::FoundationCorpus,
+    peptide: &mut super::config::Config,
+    corpus_config: &CorpusConfig,
+    corpus: &super::corpus::Corpus,
 ) {
     match &corpus.instrument_context {
         Some(spec) => {
@@ -1462,7 +1447,7 @@ fn apply_corpus_instrument_vocabulary(
 // The opt-in research schedule consumes two *different* property batches per
 // cycle, as v0.51/v0.52 did. Missing config preserves the unified trainer's
 // original same-batch schedule for existing experiments and small fixtures.
-fn research_curriculum_cycles(records: usize, config: &FoundationTrainingConfig) -> usize {
+fn research_curriculum_cycles(records: usize, config: &TrainingConfig) -> usize {
     match config.property_batch_size {
         Some(size) => records / size.saturating_mul(2).max(1),
         None => records.div_ceil(config.batch_size),
@@ -1472,7 +1457,7 @@ fn research_curriculum_cycles(records: usize, config: &FoundationTrainingConfig)
 fn research_property_batches<'a>(
     indices: &'a [usize],
     cycle: usize,
-    config: &FoundationTrainingConfig,
+    config: &TrainingConfig,
 ) -> (&'a [usize], &'a [usize]) {
     match config.property_batch_size {
         Some(size) => {
@@ -1494,8 +1479,8 @@ fn write_research_exposure(
     path: &Path,
     epoch: usize,
     indices: &[usize],
-    records: &[FoundationTrainingRecord],
-    config: &FoundationTrainingConfig,
+    records: &[TrainingRecord],
+    config: &TrainingConfig,
     cycles: usize,
     train_records: usize,
     seen: &mut [bool],
@@ -1555,12 +1540,12 @@ fn write_research_exposure(
 }
 
 fn run_epoch_research_curriculum(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
+    model: &Model,
+    records: &[TrainingRecord],
     indices: &[usize],
-    collator: &FoundationCollator,
-    property_collator: &FoundationCollator,
-    config: &FoundationTrainingConfig,
+    collator: &Collator,
+    property_collator: &Collator,
+    config: &TrainingConfig,
     mobility_consensus: Option<&MobilityConsensusSupervision>,
     peptide_optimizer: &mut AdamW,
     inverse_optimizer: &mut AdamW,
@@ -1569,9 +1554,9 @@ fn run_epoch_research_curriculum(
     global_update: &mut usize,
     planned_updates: usize,
     device: &Device,
-    teacher: Option<&FoundationModel>,
-) -> Result<FoundationEpochLosses> {
-    let mut aggregate = FoundationEpochLosses::default();
+    teacher: Option<&Model>,
+) -> Result<EpochLosses> {
+    let mut aggregate = EpochLosses::default();
     let mut stage_loss_sums = [0.0f64; 5];
     // Log-only gradient diagnostics per stage: sum of pre-clip norms, max norm, clipped count.
     let mut stage_grad = [(0.0f64, 0.0f64, 0usize); 5];
@@ -1605,11 +1590,11 @@ fn run_epoch_research_curriculum(
             .collect::<Result<Vec<_>>>()?;
         let cycle_seed = seed ^ (batch_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         for (stage_index, stage) in [
-            FoundationCurriculumStage::Property,
-            FoundationCurriculumStage::Property,
-            FoundationCurriculumStage::Representation,
-            FoundationCurriculumStage::Mobility,
-            FoundationCurriculumStage::Inverse,
+            CurriculumStage::Property,
+            CurriculumStage::Property,
+            CurriculumStage::Representation,
+            CurriculumStage::Mobility,
+            CurriculumStage::Inverse,
         ]
         .into_iter()
         .enumerate()
@@ -1617,11 +1602,10 @@ fn run_epoch_research_curriculum(
             let stage_seed = cycle_seed ^ (stage_index as u64).wrapping_mul(0xd1b5_4a32_d192_ed03);
             let staged = staged_training_config(config, stage);
             let stage_collator = match stage {
-                FoundationCurriculumStage::Representation => collator,
+                CurriculumStage::Representation => collator,
                 _ => property_collator,
             };
-            let loss = if matches!(stage, FoundationCurriculumStage::Mobility)
-                && mobility_consensus.is_some()
+            let loss = if matches!(stage, CurriculumStage::Mobility) && mobility_consensus.is_some()
             {
                 let supervision = mobility_consensus.expect("checked presence");
                 let order = consensus_order.as_ref().expect("consensus order exists");
@@ -1643,14 +1627,14 @@ fn run_epoch_research_curriculum(
                 )?
             } else {
                 let selected = match stage {
-                    FoundationCurriculumStage::Property => &property_batches[stage_index],
-                    FoundationCurriculumStage::Representation => &property_batches[0],
-                    FoundationCurriculumStage::Inverse => &property_batches[1],
-                    FoundationCurriculumStage::Mobility => &property_batches[0],
+                    CurriculumStage::Property => &property_batches[stage_index],
+                    CurriculumStage::Representation => &property_batches[0],
+                    CurriculumStage::Inverse => &property_batches[1],
+                    CurriculumStage::Mobility => &property_batches[0],
                 };
                 // Historical v0.52 used distinct property batches but smaller
                 // representation batches; use a bounded inverse subset as well.
-                let selected = if matches!(stage, FoundationCurriculumStage::Property) {
+                let selected = if matches!(stage, CurriculumStage::Property) {
                     selected.as_slice()
                 } else {
                     &selected[..selected.len().min(config.batch_size)]
@@ -1673,13 +1657,13 @@ fn run_epoch_research_curriculum(
                 && loss.terms.len() > 1
             {
                 let opt: &AdamW = match stage {
-                    FoundationCurriculumStage::Inverse => inverse_optimizer,
+                    CurriculumStage::Inverse => inverse_optimizer,
                     _ => peptide_optimizer,
                 };
                 probe_term_gradients(opt, &loss, stage_index, batch_index, *global_update)?;
             }
             let step = match stage {
-                FoundationCurriculumStage::Inverse => {
+                CurriculumStage::Inverse => {
                     inverse_optimizer.set_learning_rate(lr)?;
                     inverse_optimizer.backward_step(&loss.total, config.max_gradient_norm)?
                 }
@@ -1768,8 +1752,8 @@ fn probe_term_gradients(
 }
 
 fn mobility_consensus_batch_loss(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
+    model: &Model,
+    records: &[TrainingRecord],
     examples: &[MobilityConsensusExample],
     ccs_weight: f64,
     conformation_proxy_weight: f64,
@@ -1903,12 +1887,9 @@ fn write_mobility_consensus_provenance(
     Ok(())
 }
 
-fn staged_training_config(
-    base: &FoundationTrainingConfig,
-    stage: FoundationCurriculumStage,
-) -> FoundationTrainingConfig {
+fn staged_training_config(base: &TrainingConfig, stage: CurriculumStage) -> TrainingConfig {
     let mut config = base.clone();
-    config.forward_loss_weights = FoundationLossWeights {
+    config.forward_loss_weights = LossWeights {
         rt: 0.0,
         ccs: 0.0,
         ms2: 0.0,
@@ -1924,13 +1905,13 @@ fn staged_training_config(
     config.chemistry_summary_weight = 0.0;
     config.conformation_proxy_weight = 0.0;
     match stage {
-        FoundationCurriculumStage::Property => {
+        CurriculumStage::Property => {
             config.forward_loss_weights.rt = base.forward_loss_weights.rt;
             config.forward_loss_weights.ms2 = base.forward_loss_weights.ms2;
             config.pair_auxiliary_weight = base.pair_auxiliary_weight;
             config.chemistry_summary_weight = base.chemistry_summary_weight;
         }
-        FoundationCurriculumStage::Representation => {
+        CurriculumStage::Representation => {
             config.forward_loss_weights.masked_residue =
                 base.forward_loss_weights.masked_residue.max(0.15);
             config.forward_loss_weights.chemistry = base.forward_loss_weights.chemistry.max(0.10);
@@ -1938,11 +1919,11 @@ fn staged_training_config(
             config.pair_auxiliary_weight = base.pair_auxiliary_weight;
             config.chemistry_summary_weight = base.chemistry_summary_weight;
         }
-        FoundationCurriculumStage::Mobility => {
+        CurriculumStage::Mobility => {
             config.forward_loss_weights.ccs = base.forward_loss_weights.ccs;
             config.conformation_proxy_weight = base.conformation_proxy_weight;
         }
-        FoundationCurriculumStage::Inverse => {
+        CurriculumStage::Inverse => {
             config.inverse_weight = base.inverse_weight;
             config.inverse_ptm_mass_weight = base.inverse_ptm_mass_weight;
             config.cross_modal_alignment_weight = base.cross_modal_alignment_weight;
@@ -1951,12 +1932,8 @@ fn staged_training_config(
     config
 }
 
-fn scheduled_learning_rate(
-    config: &FoundationTrainingConfig,
-    update: usize,
-    planned_updates: usize,
-) -> f64 {
-    if config.strategy == FoundationTrainingStrategy::Joint
+fn scheduled_learning_rate(config: &TrainingConfig, update: usize, planned_updates: usize) -> f64 {
+    if config.strategy == TrainingStrategy::Joint
         && config.warmup_steps == 0
         && (config.min_learning_rate_ratio - 1.0).abs() <= f64::EPSILON
     {
@@ -1974,14 +1951,14 @@ fn scheduled_learning_rate(
 }
 
 fn batch_loss(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
-    collator: &FoundationCollator,
-    config: &FoundationTrainingConfig,
+    model: &Model,
+    records: &[TrainingRecord],
+    collator: &Collator,
+    config: &TrainingConfig,
     seed: u64,
     train: bool,
     device: &Device,
-    teacher: Option<&FoundationModel>,
+    teacher: Option<&Model>,
 ) -> Result<BatchLoss> {
     let views = collator.collate_views(records, device, seed)?;
     let use_auxiliary = train
@@ -2008,14 +1985,14 @@ fn batch_loss(
     let teacher_outputs = if let Some(teacher) = forward_teacher {
         let output =
             teacher.forward_properties_t(&views.first.input, &views.first.context, false)?;
-        FoundationTeacherOutputs {
+        TeacherOutputs {
             rt: Some(output.rt.detach()),
             ccs: Some(output.ccs.detach()),
             ms2: Some(output.ms2.detach()),
             inverse_token_logits: None,
         }
     } else {
-        FoundationTeacherOutputs::default()
+        TeacherOutputs::default()
     };
     let distilled = multi_task_loss_with_distillation(
         &first,
@@ -2104,7 +2081,7 @@ fn batch_loss(
 
     let inverse_records = records
         .iter()
-        .filter(|record| FoundationSpectrum::from_training_record(record).is_some())
+        .filter(|record| Spectrum::from_training_record(record).is_some())
         .cloned()
         .collect::<Vec<_>>();
 
@@ -2117,7 +2094,7 @@ fn batch_loss(
     if !inverse_records.is_empty() && (native_inverse || inverse_teacher.is_some()) {
         let spectra = inverse_records
             .iter()
-            .map(|record| FoundationSpectrum::from_training_record(record).unwrap())
+            .map(|record| Spectrum::from_training_record(record).unwrap())
             .collect::<Vec<_>>();
         let spectrum_batch = model.spectrum_collator().collate(&spectra, device)?;
         let peptides = inverse_records
@@ -2148,10 +2125,8 @@ fn batch_loss(
                 } else {
                     inverse_output.clone()
                 };
-            let token_loss = super::causal::foundation_causal_next_token_loss(
-                &token_logits_source,
-                &causal_batch,
-            )?;
+            let token_loss =
+                super::causal::causal_next_token_loss(&token_logits_source, &causal_batch)?;
             let weighted = token_loss.affine(config.inverse_weight, 0.0)?;
             terms.push(("inverse", weighted.clone()));
             total = (total + weighted)?;
@@ -2223,9 +2198,9 @@ fn batch_loss(
 }
 
 fn normalized_targets(
-    targets: &FoundationTargets,
-    normalization: FoundationTargetNormalizationConfig,
-) -> Result<FoundationTargets> {
+    targets: &Targets,
+    normalization: TargetNormalizationConfig,
+) -> Result<Targets> {
     let mut normalized = targets.clone();
     normalized.rt = targets
         .rt
@@ -2244,10 +2219,7 @@ fn optional_scalar(value: Option<&Tensor>) -> Result<Option<f32>> {
     Ok(value.map(|tensor| tensor.to_scalar::<f32>()).transpose()?)
 }
 
-fn partition_indices(
-    benchmark: &FoundationBenchmarkManifest,
-    partition: FoundationPartition,
-) -> Vec<usize> {
+fn partition_indices(benchmark: &BenchmarkManifest, partition: Partition) -> Vec<usize> {
     benchmark
         .entries
         .iter()
@@ -2262,8 +2234,8 @@ fn partition_indices(
 /// reproduces it.
 fn epoch_order(
     train_indices: &[usize],
-    sampler: Option<&FoundationEpochSampler>,
-    training: &FoundationTrainingConfig,
+    sampler: Option<&EpochSampler>,
+    training: &TrainingConfig,
     epoch: usize,
     keep: &dyn Fn(usize) -> bool,
 ) -> Vec<usize> {
@@ -2282,10 +2254,10 @@ fn epoch_order(
 }
 
 /// Number of leading TRAIN-order entries one epoch consumes.
-fn epoch_records_consumed(records: usize, training: &FoundationTrainingConfig) -> usize {
+fn epoch_records_consumed(records: usize, training: &TrainingConfig) -> usize {
     let max = training.max_train_batches_per_epoch.unwrap_or(usize::MAX);
     let consumed = match training.strategy {
-        FoundationTrainingStrategy::ResearchCurriculum => {
+        TrainingStrategy::ResearchCurriculum => {
             let per_cycle = training
                 .property_batch_size
                 .map_or(training.batch_size, |size| size * 2);
@@ -2293,7 +2265,7 @@ fn epoch_records_consumed(records: usize, training: &FoundationTrainingConfig) -
                 .min(max)
                 .saturating_mul(per_cycle)
         }
-        FoundationTrainingStrategy::Joint => max.saturating_mul(training.batch_size),
+        TrainingStrategy::Joint => max.saturating_mul(training.batch_size),
     };
     consumed.min(records)
 }
@@ -2368,8 +2340,8 @@ struct EvaluationAccumulator {
 }
 
 impl EvaluationAccumulator {
-    fn finish(self) -> FoundationEvaluationMetrics {
-        FoundationEvaluationMetrics {
+    fn finish(self) -> EvaluationMetrics {
+        EvaluationMetrics {
             records: self.records,
             rt_count: self.rt_count,
             rt_mae_native: ratio(self.rt_abs_error_sum, self.rt_count),
@@ -2418,7 +2390,7 @@ impl EvaluationAccumulator {
                 self.inverse_ptm_scaled_squared_error_sum,
                 self.inverse_ptm_site_count,
             )
-            .map(|mse| mse.sqrt() * FOUNDATION_OPEN_PTM_MASS_SCALE_DA),
+            .map(|mse| mse.sqrt() * OPEN_PTM_MASS_SCALE_DA),
             retrieval_queries: self.retrieval_queries,
             retrieval_top1_accuracy: ratio(
                 self.retrieval_top1_count as f64,
@@ -2449,7 +2421,7 @@ impl EvaluationAccumulator {
 /// Record indices of the corpus sources whose PRIDE accession is in `accessions`. Every listed
 /// accession must match at least one source, so a typo cannot silently hold out nothing.
 fn holdout_train_records(
-    corpus: &FoundationCorpus,
+    corpus: &Corpus,
     accessions: &[String],
 ) -> Result<std::collections::HashSet<usize>> {
     let wanted: std::collections::BTreeMap<String, usize> = accessions
@@ -2486,7 +2458,7 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
-fn has_ccs_label(record: &FoundationTrainingRecord) -> bool {
+fn has_ccs_label(record: &TrainingRecord) -> bool {
     record.ccs.is_some_and(f32::is_finite)
 }
 
@@ -2496,7 +2468,7 @@ fn has_ccs_label(record: &FoundationTrainingRecord) -> bool {
 fn add_ccs_floor(
     sample: &mut Vec<usize>,
     pool: &[usize],
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     minimum: usize,
 ) -> std::collections::HashSet<usize> {
     let have = sample
@@ -2519,7 +2491,7 @@ fn add_ccs_floor(
 }
 
 /// The record with its RT and fragment labels removed (CCS label kept).
-fn ccs_only_record(record: &FoundationTrainingRecord) -> FoundationTrainingRecord {
+fn ccs_only_record(record: &TrainingRecord) -> TrainingRecord {
     let mut record = record.clone();
     record.retention_time = Default::default();
     record.fragments.clear();
@@ -2529,14 +2501,14 @@ fn ccs_only_record(record: &FoundationTrainingRecord) -> FoundationTrainingRecor
 
 /// The record as a caller that only knows the peptide and charge would send it (the
 /// theoretical precursor m/z replaces the measured one, as prediction fills it).
-fn blind_record(record: FoundationTrainingRecord) -> FoundationTrainingRecord {
+fn blind_record(record: TrainingRecord) -> TrainingRecord {
     super::runtime::blind_prediction_record(record)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_partition(
-    model: &FoundationModel,
-    records: &[FoundationTrainingRecord],
+    model: &Model,
+    records: &[TrainingRecord],
     indices: &[usize],
     ccs_only: &std::collections::HashSet<usize>,
     batch_size: usize,
@@ -2547,8 +2519,8 @@ fn evaluate_partition(
     blind: bool,
     inverse_candidates: &[usize],
     device: &Device,
-) -> Result<FoundationEvaluationMetrics> {
-    let collect_records = |records: &[FoundationTrainingRecord], chunk: &[usize], what: &str| {
+) -> Result<EvaluationMetrics> {
+    let collect_records = |records: &[TrainingRecord], chunk: &[usize], what: &str| {
         collect_records(records, chunk, what).map(|owned| match blind {
             true => owned.into_iter().map(blind_record).collect(),
             false => owned,
@@ -2604,7 +2576,7 @@ fn evaluate_partition(
         .filter(|&index| {
             records
                 .get(index)
-                .and_then(FoundationSpectrum::from_training_record)
+                .and_then(Spectrum::from_training_record)
                 .is_some()
         })
         .take(inverse_limit)
@@ -2618,7 +2590,7 @@ fn evaluate_partition(
 
         let spectra = inverse_records
             .iter()
-            .map(|record| FoundationSpectrum::from_training_record(record).unwrap())
+            .map(|record| Spectrum::from_training_record(record).unwrap())
             .collect::<Vec<_>>();
         let spectrum_batch = model.spectrum_collator().collate(&spectra, device)?;
         let peptides = inverse_records
@@ -2632,8 +2604,8 @@ fn evaluate_partition(
         let inverse_output =
             model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, false)?;
 
-        let sequence_nlls = foundation_causal_sequence_mean_nlls(&inverse_output, &causal_batch)?
-            .to_vec1::<f32>()?;
+        let sequence_nlls =
+            causal_sequence_mean_nlls(&inverse_output, &causal_batch)?.to_vec1::<f32>()?;
         for value in sequence_nlls {
             if value.is_finite() {
                 aggregate.inverse_nll_sum += f64::from(value);
@@ -2641,9 +2613,7 @@ fn evaluate_partition(
             }
         }
 
-        for (correct, active) in
-            foundation_causal_sequence_token_accuracy(&inverse_output, &causal_batch)?
-        {
+        for (correct, active) in causal_sequence_token_accuracy(&inverse_output, &causal_batch)? {
             if active == 0 {
                 continue;
             }
@@ -2702,10 +2672,10 @@ fn evaluate_partition(
 }
 
 fn collect_records(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     indices: &[usize],
     context: &str,
-) -> Result<Vec<FoundationTrainingRecord>> {
+) -> Result<Vec<TrainingRecord>> {
     indices
         .iter()
         .map(|&index| {
@@ -2718,7 +2688,7 @@ fn collect_records(
 
 fn accumulate_forward_metrics(
     aggregate: &mut EvaluationAccumulator,
-    record: &FoundationTrainingRecord,
+    record: &TrainingRecord,
     prediction: &redeem_core::PredictionOutput,
     cosine_epsilon: f64,
     rt_objective: RetentionTimeObjective,
@@ -2938,11 +2908,7 @@ fn optional_metric(value: Option<f64>) -> String {
         .unwrap_or_else(|| "NA".to_string())
 }
 
-fn append_validation_metrics(
-    path: &Path,
-    epoch: usize,
-    metrics: FoundationEvaluationMetrics,
-) -> Result<()> {
+fn append_validation_metrics(path: &Path, epoch: usize, metrics: EvaluationMetrics) -> Result<()> {
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
         file,
@@ -2992,8 +2958,8 @@ fn tsv_metric(value: Option<f64>) -> String {
 fn append_history(
     path: &Path,
     epoch: usize,
-    train: FoundationEpochLosses,
-    validation: FoundationEpochLosses,
+    train: EpochLosses,
+    validation: EpochLosses,
 ) -> Result<()> {
     let mut file = OpenOptions::new().append(true).open(path)?;
     writeln!(
@@ -3022,7 +2988,7 @@ mod tests {
 
     #[test]
     fn holdout_accessions_remove_whole_sources_and_reject_typos() {
-        use crate::corpus::FoundationCorpusSourceSpec;
+        use crate::corpus::CorpusSourceSpec;
         let dir = std::env::temp_dir().join(format!("redeem_holdout_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut sources = Vec::new();
@@ -3038,15 +3004,15 @@ mod tests {
                 "ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\nPEPTIDEK\t2\t31.5\nPEPTIDER\t2\t20.0\n",
             )
             .unwrap();
-            sources.push(FoundationCorpusSourceSpec {
+            sources.push(CorpusSourceSpec {
                 id: id.into(),
                 path,
-                ..FoundationCorpusSourceSpec::default()
+                ..CorpusSourceSpec::default()
             });
         }
-        let corpus = load_foundation_corpus(&FoundationCorpusConfig {
+        let corpus = load_foundation_corpus(&CorpusConfig {
             sources,
-            ..FoundationCorpusConfig::default()
+            ..CorpusConfig::default()
         })
         .unwrap();
         let held =
@@ -3087,8 +3053,7 @@ mod tests {
         assert!(spread_sample(&all, 0).is_empty());
 
         // CCS floor: 2 CCS records already sampled, 3 more spread over the other CCS records.
-        let mut records: Vec<FoundationTrainingRecord> =
-            (0..20).map(|_| corpus.records[0].clone()).collect();
+        let mut records: Vec<TrainingRecord> = (0..20).map(|_| corpus.records[0].clone()).collect();
         for (i, r) in records.iter_mut().enumerate() {
             r.ccs = (i % 2 == 1).then_some(400.0);
         }
@@ -3153,7 +3118,7 @@ mod tests {
 
     #[test]
     fn default_training_config_enables_forward_inverse_and_alignment() {
-        let config = FoundationTrainingConfig::default();
+        let config = TrainingConfig::default();
         config.validate().unwrap();
         assert!(config.inverse_weight > 0.0);
         assert!(config.cross_modal_alignment_weight > 0.0);
@@ -3164,10 +3129,10 @@ mod tests {
 
     #[test]
     fn training_config_distillation_fields_round_trip() {
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         config.teacher_checkpoint = Some(PathBuf::from("teacher/checkpoint"));
-        config.teacher_model = Some(FoundationModelConfig::default());
-        config.distillation = FoundationDistillationConfig {
+        config.teacher_model = Some(ModelConfig::default());
+        config.distillation = DistillationConfig {
             rt_weight: 0.2,
             ccs_weight: 0.3,
             ms2_weight: 0.4,
@@ -3175,7 +3140,7 @@ mod tests {
         };
         config.teacher_initialization_checkpoint = Some(PathBuf::from("teacher/initialization"));
         config.inverse_weight = 0.0;
-        let restored: FoundationTrainingConfig =
+        let restored: TrainingConfig =
             serde_yaml::from_value(serde_yaml::to_value(&config).unwrap()).unwrap();
         assert_eq!(restored.teacher_checkpoint, config.teacher_checkpoint);
         assert_eq!(
@@ -3189,11 +3154,8 @@ mod tests {
 
     #[test]
     fn unified_defaults_use_research_curriculum_controls() {
-        let config = FoundationTrainingConfig::default();
-        assert_eq!(
-            config.strategy,
-            FoundationTrainingStrategy::ResearchCurriculum
-        );
+        let config = TrainingConfig::default();
+        assert_eq!(config.strategy, TrainingStrategy::ResearchCurriculum);
         assert_eq!(config.warmup_steps, 500);
         assert!((config.min_learning_rate_ratio - 0.10).abs() < 1e-12);
         assert_eq!(config.max_gradient_norm, Some(1.0));
@@ -3206,7 +3168,7 @@ mod tests {
 
     #[test]
     fn historical_training_config_without_curriculum_fields_stays_joint_constant_lr() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         for key in [
             "strategy",
             "warmup_steps",
@@ -3219,8 +3181,8 @@ mod tests {
                 .unwrap()
                 .remove(&serde_yaml::Value::String(key.into()));
         }
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
-        assert_eq!(restored.strategy, FoundationTrainingStrategy::Joint);
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(restored.strategy, TrainingStrategy::Joint);
         assert_eq!(restored.warmup_steps, 0);
         assert_eq!(restored.min_learning_rate_ratio, 1.0);
         assert_eq!(restored.max_gradient_norm, None);
@@ -3229,13 +3191,13 @@ mod tests {
 
     #[test]
     fn property_stage_terms_sum_to_total_value_and_gradient() {
-        use super::super::config::FoundationConfig;
+        use super::super::config::Config;
         use super::super::data::{FragmentTarget, RetentionTimeLabels, TrainingContext};
         use super::super::featurize::Peptidoform;
-        use super::super::normalization::FoundationRegressionNormalization;
+        use super::super::normalization::RegressionNormalization;
 
-        let mut model_config = FoundationModelConfig::default();
-        model_config.peptide = FoundationConfig {
+        let mut model_config = ModelConfig::default();
+        model_config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers: 1,
@@ -3253,20 +3215,19 @@ mod tests {
         model_config.inverse.spectrum_layers = 1;
         model_config.inverse.decoder_layers = 1;
         model_config.inverse.dropout = 0.0;
-        let standardize = |mean: f64, sd: f64| FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+        let standardize = |mean: f64, sd: f64| RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
             mean: Some(mean),
             standard_deviation: Some(sd),
             label_count: 10,
-            ..FoundationRegressionNormalization::default()
+            ..RegressionNormalization::default()
         };
-        let normalization = FoundationTargetNormalizationConfig {
+        let normalization = TargetNormalizationConfig {
             rt: standardize(30.0, 10.0),
             ccs: standardize(450.0, 90.0),
         };
-        let model =
-            FoundationModel::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap();
-        let record = |sequence: &str, rt: f32| FoundationTrainingRecord {
+        let model = Model::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap();
+        let record = |sequence: &str, rt: f32| TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels {
                 normalized: Some(rt),
@@ -3297,8 +3258,8 @@ mod tests {
             run_id: None,
         };
         let records = vec![record("PEPTIDEK", 25.0), record("ACDEFGHK", 41.0)];
-        let config = FoundationTrainingConfig::default();
-        let staged = staged_training_config(&config, FoundationCurriculumStage::Property);
+        let config = TrainingConfig::default();
+        let staged = staged_training_config(&config, CurriculumStage::Property);
         let loss = batch_loss(
             &model,
             &records,
@@ -3344,7 +3305,7 @@ mod tests {
 
     #[test]
     fn historical_training_config_without_seed_and_epoch_fields_keeps_defaults() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
@@ -3359,7 +3320,7 @@ mod tests {
             .remove(&serde_yaml::Value::String(
                 "term_gradient_probe_every".into(),
             ));
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(restored.init_seed, None);
         assert!(!restored.save_epoch_checkpoints);
         assert_eq!(restored.term_gradient_probe_every, None);
@@ -3367,7 +3328,7 @@ mod tests {
 
     #[test]
     fn early_stopping_guards_preserve_legacy_defaults_and_reject_invalid_values() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
@@ -3380,11 +3341,11 @@ mod tests {
             .remove(&serde_yaml::Value::String(
                 "early_stopping_min_delta".into(),
             ));
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(restored.early_stopping_min_epochs, 0);
         assert_eq!(restored.early_stopping_min_delta, 0.0);
 
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         config.epochs = 60;
         config.early_stopping_min_epochs = 30;
         config.early_stopping_min_delta = 1.0e-4;
@@ -3401,14 +3362,14 @@ mod tests {
 
     #[test]
     fn mobility_batch_size_defaults_off_and_rejects_zero() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("mobility_batch_size".into()));
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(restored.mobility_batch_size, None);
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         config.mobility_batch_size = Some(0);
         assert!(config.validate().is_err());
         config.mobility_batch_size = Some(32);
@@ -3417,15 +3378,15 @@ mod tests {
 
     #[test]
     fn resume_from_epoch_defaults_off_validates_range_and_continues_lr_schedule() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         value
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("resume_from_epoch".into()));
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(restored.resume_from_epoch, None);
 
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         config.epochs = 60;
         for bad in [0, 60, 61] {
             config.resume_from_epoch = Some(bad);
@@ -3447,7 +3408,7 @@ mod tests {
 
     #[test]
     fn historical_training_config_without_auxiliary_weights_stays_zero_weight() {
-        let mut value = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut value = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         for field in [
             "pair_auxiliary_weight",
             "chemistry_summary_weight",
@@ -3458,7 +3419,7 @@ mod tests {
                 .unwrap()
                 .remove(&serde_yaml::Value::String(field.into()));
         }
-        let restored: FoundationTrainingConfig = serde_yaml::from_value(value).unwrap();
+        let restored: TrainingConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(restored.pair_auxiliary_weight, 0.0);
         assert_eq!(restored.chemistry_summary_weight, 0.0);
         assert_eq!(restored.conformation_proxy_weight, 0.0);
@@ -3466,7 +3427,7 @@ mod tests {
 
     #[test]
     fn research_auxiliary_heads_must_be_enabled_for_nonzero_weights() {
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         assert_eq!(config.pair_auxiliary_weight, 0.10);
         assert_eq!(config.chemistry_summary_weight, 0.10);
         assert_eq!(config.conformation_proxy_weight, 0.10);
@@ -3495,7 +3456,7 @@ mod tests {
 
     #[test]
     fn research_property_batches_are_distinct_and_cover_expected_records() {
-        let mut config = FoundationTrainingConfig::default();
+        let mut config = TrainingConfig::default();
         config.batch_size = 8;
         config.property_batch_size = Some(16);
         config.validate().unwrap();
@@ -3513,12 +3474,12 @@ mod tests {
         assert_eq!(research_curriculum_cycles(indices.len(), &config), 9);
         config.property_batch_size = Some(4);
         assert!(config.validate().is_err());
-        let mut encoded = serde_yaml::to_value(FoundationTrainingConfig::default()).unwrap();
+        let mut encoded = serde_yaml::to_value(TrainingConfig::default()).unwrap();
         encoded
             .as_mapping_mut()
             .unwrap()
             .remove(&serde_yaml::Value::String("property_batch_size".into()));
-        let legacy: FoundationTrainingConfig = serde_yaml::from_value(encoded).unwrap();
+        let legacy: TrainingConfig = serde_yaml::from_value(encoded).unwrap();
         assert_eq!(legacy.property_batch_size, None);
     }
 
@@ -3536,7 +3497,7 @@ mod tests {
     #[test]
     fn epoch_order_without_sampling_is_the_historical_shuffle() {
         let train = (0..64).collect::<Vec<_>>();
-        let training = FoundationTrainingConfig::default();
+        let training = TrainingConfig::default();
         assert!(training.epoch_sampling.is_none());
         let mut expected = train.clone();
         shuffle_indices(&mut expected, training.seed ^ 3);
@@ -3550,8 +3511,8 @@ mod tests {
 
     #[test]
     fn epoch_records_consumed_matches_the_curriculum_prefix() {
-        let mut training = FoundationTrainingConfig {
-            strategy: FoundationTrainingStrategy::ResearchCurriculum,
+        let mut training = TrainingConfig {
+            strategy: TrainingStrategy::ResearchCurriculum,
             batch_size: 8,
             property_batch_size: Some(16),
             max_train_batches_per_epoch: Some(1024),
@@ -3562,26 +3523,26 @@ mod tests {
         assert_eq!(epoch_records_consumed(1_000, &training), 992);
         training.max_train_batches_per_epoch = None;
         assert_eq!(epoch_records_consumed(1_000, &training), 992);
-        training.strategy = FoundationTrainingStrategy::Joint;
+        training.strategy = TrainingStrategy::Joint;
         assert_eq!(epoch_records_consumed(1_000, &training), 1_000);
         training.max_train_batches_per_epoch = Some(10);
         assert_eq!(epoch_records_consumed(1_000, &training), 80);
     }
 
-    fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> FoundationModel {
+    fn tiny_distillation_model(transformer_layers: usize, graph_layers: usize) -> Model {
         tiny_distillation_model_with(transformer_layers, graph_layers, |_| {})
     }
 
     fn tiny_distillation_model_with(
         transformer_layers: usize,
         graph_layers: usize,
-        customize: impl FnOnce(&mut FoundationModelConfig),
-    ) -> FoundationModel {
-        use super::super::config::FoundationConfig;
-        use super::super::normalization::FoundationRegressionNormalization;
+        customize: impl FnOnce(&mut ModelConfig),
+    ) -> Model {
+        use super::super::config::Config;
+        use super::super::normalization::RegressionNormalization;
 
-        let mut model_config = FoundationModelConfig::default();
-        model_config.peptide = FoundationConfig {
+        let mut model_config = ModelConfig::default();
+        model_config.peptide = Config {
             max_sequence_len: 16,
             graph_hidden_dim: 16,
             graph_layers,
@@ -3600,27 +3561,27 @@ mod tests {
         model_config.inverse.decoder_layers = 1;
         model_config.inverse.dropout = 0.0;
         customize(&mut model_config);
-        let standardize = |mean: f64, sd: f64| FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
+        let standardize = |mean: f64, sd: f64| RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
             mean: Some(mean),
             standard_deviation: Some(sd),
             label_count: 10,
-            ..FoundationRegressionNormalization::default()
+            ..RegressionNormalization::default()
         };
-        let normalization = FoundationTargetNormalizationConfig {
+        let normalization = TargetNormalizationConfig {
             rt: standardize(30.0, 10.0),
             ccs: standardize(450.0, 90.0),
         };
-        FoundationModel::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap()
+        Model::new(model_config, normalization, Vec::new(), Device::Cpu).unwrap()
     }
 
-    fn spectrum_records() -> Vec<FoundationTrainingRecord> {
+    fn spectrum_records() -> Vec<TrainingRecord> {
         use super::super::data::{
             FragmentTarget, ObservedSpectrumPeak, RetentionTimeLabels, TrainingContext,
         };
         use super::super::featurize::Peptidoform;
 
-        let record = |sequence: &str, rt: f32, shift: f32| FoundationTrainingRecord {
+        let record = |sequence: &str, rt: f32, shift: f32| TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels {
                 normalized: Some(rt),
@@ -3659,10 +3620,8 @@ mod tests {
         let student = tiny_distillation_model(1, 1);
         let teacher = tiny_distillation_model(2, 1);
         let records = spectrum_records();
-        let mut staged = staged_training_config(
-            &FoundationTrainingConfig::default(),
-            FoundationCurriculumStage::Inverse,
-        );
+        let mut staged =
+            staged_training_config(&TrainingConfig::default(), CurriculumStage::Inverse);
         staged.inverse_weight = 0.0;
         staged.distillation.inverse_token_weight = 0.25;
         let loss = batch_loss(
@@ -3698,16 +3657,13 @@ mod tests {
             teacher.config().peptide.ms2_fragment_channels
         );
         let records = spectrum_records();
-        let base = staged_training_config(
-            &FoundationTrainingConfig::default(),
-            FoundationCurriculumStage::Property,
-        );
+        let base = staged_training_config(&TrainingConfig::default(), CurriculumStage::Property);
         let run = |ms2_weight: f64| {
             let mut staged = base.clone();
-            staged.distillation = FoundationDistillationConfig {
+            staged.distillation = DistillationConfig {
                 rt_weight: 0.5,
                 ms2_weight,
-                ..FoundationDistillationConfig::default()
+                ..DistillationConfig::default()
             };
             batch_loss(
                 &student,
@@ -3736,14 +3692,14 @@ mod tests {
         let student = tiny_distillation_model(1, 1);
         let teacher = tiny_distillation_model(2, 1);
         let records = spectrum_records();
-        let mut config = FoundationTrainingConfig::default();
-        config.distillation = FoundationDistillationConfig {
+        let mut config = TrainingConfig::default();
+        config.distillation = DistillationConfig {
             inverse_token_weight: 0.25,
-            ..FoundationDistillationConfig::default()
+            ..DistillationConfig::default()
         };
-        let staged = staged_training_config(&config, FoundationCurriculumStage::Inverse);
+        let staged = staged_training_config(&config, CurriculumStage::Inverse);
         assert!(staged.inverse_weight > 0.0);
-        let run = |teacher: Option<&FoundationModel>, weight: f64| {
+        let run = |teacher: Option<&Model>, weight: f64| {
             let mut staged = staged.clone();
             staged.distillation.inverse_token_weight = weight;
             batch_loss(
@@ -3820,7 +3776,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("redeem_compat_warm_start_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let metadata = FoundationCheckpointMetadata {
+        let metadata = CheckpointMetadata {
             schema: "redeem.foundation.model".into(),
             model: teacher.config().clone(),
             target_normalization: teacher.target_normalization(),
@@ -3879,7 +3835,7 @@ mod tests {
     fn distillation_weights_reject_negative_and_non_finite_values() {
         for bad in [-0.1, f64::NAN, f64::INFINITY] {
             for field in 0..4 {
-                let mut config = FoundationDistillationConfig::default();
+                let mut config = DistillationConfig::default();
                 match field {
                     0 => config.rt_weight = bad,
                     1 => config.ccs_weight = bad,
@@ -3889,7 +3845,7 @@ mod tests {
                 assert!(config.validate().is_err(), "field {field} value {bad}");
             }
         }
-        assert!(FoundationDistillationConfig::default().validate().is_ok());
+        assert!(DistillationConfig::default().validate().is_ok());
     }
 
     /// The forward RT/CCS/MS2 teacher term must appear only with a teacher, be zero
@@ -3899,13 +3855,10 @@ mod tests {
         let student = tiny_distillation_model(1, 1);
         let teacher = tiny_distillation_model(2, 1);
         let records = spectrum_records();
-        let base = staged_training_config(
-            &FoundationTrainingConfig::default(),
-            FoundationCurriculumStage::Property,
-        );
-        let run = |teacher: Option<&FoundationModel>, weight: f64| {
+        let base = staged_training_config(&TrainingConfig::default(), CurriculumStage::Property);
+        let run = |teacher: Option<&Model>, weight: f64| {
             let mut staged = base.clone();
-            staged.distillation = FoundationDistillationConfig {
+            staged.distillation = DistillationConfig {
                 rt_weight: weight,
                 ccs_weight: weight,
                 ms2_weight: weight,
@@ -3981,13 +3934,12 @@ mod tests {
         records[0].ccs = Some(420.0);
         let dir = std::env::temp_dir().join(format!("redeem_telemetry_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let config = FoundationTelemetryConfig {
+        let config = TelemetryConfig {
             generation_records: 1,
             retrieval_top_k: 2,
-            ..FoundationTelemetryConfig::default()
+            ..TelemetryConfig::default()
         };
-        let writer =
-            FoundationTelemetryWriter::new(&dir, config, &records, &[0, 1], 4, 1.0e-8).unwrap();
+        let writer = TelemetryWriter::new(&dir, config, &records, &[0, 1], 4, 1.0e-8).unwrap();
         assert!(writer.should_write(1));
         let context = TelemetryEpochContext {
             epoch: 1,

@@ -7,14 +7,14 @@
 //! so checkpoint resume uses exactly the same transform and never re-fits on
 //! validation/test data.
 
-use super::data::{FoundationTrainingRecord, RetentionTimeObjective};
+use super::data::{RetentionTimeObjective, TrainingRecord};
 use candle_core::{Result, Tensor};
 use serde::{Deserialize, Serialize};
 
 /// Policy used to scale one continuous regression target.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationRegressionNormalizationStrategy {
+pub enum RegressionNormalizationStrategy {
     /// Preserve the target in its native units.
     #[default]
     None,
@@ -30,9 +30,9 @@ pub enum FoundationRegressionNormalizationStrategy {
 /// before a production trainer is constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationRegressionNormalization {
+pub struct RegressionNormalization {
     /// Scaling policy.
-    pub strategy: FoundationRegressionNormalizationStrategy,
+    pub strategy: RegressionNormalizationStrategy,
     /// Mean estimated only from finite training-partition labels.
     pub mean: Option<f64>,
     /// Population standard deviation estimated only from training labels.
@@ -44,10 +44,10 @@ pub struct FoundationRegressionNormalization {
     pub min_standard_deviation: f64,
 }
 
-impl Default for FoundationRegressionNormalization {
+impl Default for RegressionNormalization {
     fn default() -> Self {
         Self {
-            strategy: FoundationRegressionNormalizationStrategy::None,
+            strategy: RegressionNormalizationStrategy::None,
             mean: None,
             standard_deviation: None,
             label_count: 0,
@@ -56,7 +56,7 @@ impl Default for FoundationRegressionNormalization {
     }
 }
 
-impl FoundationRegressionNormalization {
+impl RegressionNormalization {
     /// Validate both user-facing policy and any already-resolved statistics.
     pub fn validate(&self) -> Result<()> {
         if !(self.min_standard_deviation > 0.0 && self.min_standard_deviation.is_finite()) {
@@ -82,7 +82,7 @@ impl FoundationRegressionNormalization {
 
     /// Whether a non-identity transform is currently resolved.
     pub fn is_active(&self) -> bool {
-        self.strategy == FoundationRegressionNormalizationStrategy::TrainStandardize
+        self.strategy == RegressionNormalizationStrategy::TrainStandardize
             && self.label_count > 0
             && self.mean.is_some()
             && self.standard_deviation.is_some()
@@ -96,7 +96,7 @@ impl FoundationRegressionNormalization {
         self.mean = None;
         self.standard_deviation = None;
         self.label_count = 0;
-        if self.strategy == FoundationRegressionNormalizationStrategy::None {
+        if self.strategy == RegressionNormalizationStrategy::None {
             return Ok(());
         }
 
@@ -162,14 +162,14 @@ impl FoundationRegressionNormalization {
 /// Regression normalization policies/stats used by foundation heads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FoundationTargetNormalizationConfig {
+pub struct TargetNormalizationConfig {
     /// Intrinsic RT/iRT regression scaling.
-    pub rt: FoundationRegressionNormalization,
+    pub rt: RegressionNormalization,
     /// CCS regression scaling. This remains inactive when a corpus has no CCS.
-    pub ccs: FoundationRegressionNormalization,
+    pub ccs: RegressionNormalization,
 }
 
-impl FoundationTargetNormalizationConfig {
+impl TargetNormalizationConfig {
     /// Validate both target transforms.
     pub fn validate(&self) -> Result<()> {
         self.rt.validate()?;
@@ -181,7 +181,7 @@ impl FoundationTargetNormalizationConfig {
     /// partition only. Validation and test records are never inspected.
     pub fn resolve_from_training_partition(
         &mut self,
-        records: &[FoundationTrainingRecord],
+        records: &[TrainingRecord],
         train_indices: &[usize],
         rt_objective: RetentionTimeObjective,
     ) -> Result<()> {
@@ -214,9 +214,9 @@ mod tests {
 
     #[test]
     fn train_standardization_round_trips_tensor_values() {
-        let mut normalization = FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
+        let mut normalization = RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
         };
         normalization
             .resolve_from_values([10.0f32, 20.0, 30.0])
@@ -235,9 +235,9 @@ mod tests {
 
     #[test]
     fn missing_labels_leave_train_standardization_inactive() {
-        let mut normalization = FoundationRegressionNormalization {
-            strategy: FoundationRegressionNormalizationStrategy::TrainStandardize,
-            ..FoundationRegressionNormalization::default()
+        let mut normalization = RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
         };
         normalization
             .resolve_from_values(Vec::<f32>::new())

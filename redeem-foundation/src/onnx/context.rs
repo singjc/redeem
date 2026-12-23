@@ -1,11 +1,11 @@
+use crate::CheckpointMetadata;
 use redeem_onnx::OnnxGraph;
-use crate::{FoundationCheckpointMetadata, FoundationModelConfig, FoundationTargetNormalizationConfig};
 /// Checkpoint tensors needed by the export head contract.
 ///
 /// The complete model exporter can fill this record from a checkpoint tensor table. Keeping the
 /// names here version-neutral avoids exposing historical model revisions in the public API.
 #[derive(Debug, Clone, Default)]
-pub struct FoundationExportInitializers {
+pub struct ExportInitializers {
     pub rt_weight: Vec<f32>,
     pub rt_bias: Vec<f32>,
     pub ccs_weight: Vec<f32>,
@@ -78,8 +78,8 @@ pub fn v3_pair_encoder_decomposition() -> PairEncoderGraphDecomposition {
     }
 }
 
-impl FoundationExportInitializers {
-    pub fn with_zero_heads(config: &crate::FoundationModelConfig) -> Self {
+impl ExportInitializers {
+    pub fn with_zero_heads(config: &crate::ModelConfig) -> Self {
         let rt_inputs = config.peptide.model_dim;
         let ccs_inputs = rt_inputs + 2;
         let ms2_inputs = rt_inputs * 2 + 21;
@@ -99,16 +99,13 @@ impl FoundationExportInitializers {
 /// Keeping metadata and checkpoint-backed head values together makes the export boundary explicit
 /// without exposing the model's private Candle layers to runtime callers.
 #[derive(Debug, Clone)]
-pub struct FoundationExportContext<'a> {
-    pub metadata: &'a FoundationCheckpointMetadata,
-    pub initializers: &'a FoundationExportInitializers,
+pub struct ExportContext<'a> {
+    pub metadata: &'a CheckpointMetadata,
+    pub initializers: &'a ExportInitializers,
 }
 
-impl<'a> FoundationExportContext<'a> {
-    pub fn new(
-        metadata: &'a FoundationCheckpointMetadata,
-        initializers: &'a FoundationExportInitializers,
-    ) -> Self {
+impl<'a> ExportContext<'a> {
+    pub fn new(metadata: &'a CheckpointMetadata, initializers: &'a ExportInitializers) -> Self {
         Self {
             metadata,
             initializers,
@@ -131,13 +128,9 @@ impl<'a> FoundationExportContext<'a> {
 
 /// Model-owned boundary for exporting the complete forward contract.
 ///
-/// The implementation lives with `FoundationModel`, which owns the native backbone and
+/// The implementation lives with `Model`, which owns the native backbone and
 /// specialist configuration. The current implementation deliberately delegates to the checked
 /// composition gate instead of assembling disconnected graph slices or inventing parameters.
-pub trait FoundationModelExport {
-    fn export_forward(
-        &self,
-        context: FoundationExportContext<'_>,
-    ) -> redeem_onnx::Result<OnnxGraph>;
+pub trait ModelExport {
+    fn export_forward(&self, context: ExportContext<'_>) -> redeem_onnx::Result<OnnxGraph>;
 }
-

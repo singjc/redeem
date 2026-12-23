@@ -7,14 +7,12 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use super::normalization::FoundationRegressionNormalization;
-use super::{
-    FoundationCheckpointMetadata, FoundationModelConfig, FoundationTargetNormalizationConfig,
-};
+use super::normalization::RegressionNormalization;
+use super::{CheckpointMetadata, ModelConfig, TargetNormalizationConfig};
 
-pub const FOUNDATION_EXPORT_SCHEMA_VERSION: u32 = 2;
-pub const FOUNDATION_EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
-pub const FOUNDATION_EXPORT_BACKEND: &str = "onnx";
+pub const EXPORT_SCHEMA_VERSION: u32 = 2;
+pub const EXPORT_MODEL_FAMILY: &str = "redeem_foundation";
+pub const EXPORT_BACKEND: &str = "onnx";
 
 const INPUT_NAMES: [&str; 13] = [
     "atom_features",
@@ -36,30 +34,30 @@ const OUTPUT_NAMES: [&str; 3] = ["rt", "ccs", "ms2"];
 /// Output space of the exported `rt` and `ccs` tensors.
 ///
 /// The graph emits the specialists' train-standardized values. Native units are recovered as
-/// `value * standard_deviation + mean` using [`FoundationExportManifest::target_normalization`].
-pub const FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE: &str = "train-standardized";
+/// `value * standard_deviation + mean` using [`ExportManifest::target_normalization`].
+pub const EXPORT_REGRESSION_OUTPUT_SPACE: &str = "train-standardized";
 
 /// Resolved standardization for one regression output.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FoundationExportTargetStandardization {
+pub struct ExportTargetStandardization {
     pub mean: f64,
     pub standard_deviation: f64,
 }
 
 /// Checkpoint target normalization needed to denormalize the exported `rt` and `ccs` outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FoundationExportTargetNormalization {
-    pub rt: FoundationExportTargetStandardization,
-    pub ccs: FoundationExportTargetStandardization,
+pub struct ExportTargetNormalization {
+    pub rt: ExportTargetStandardization,
+    pub ccs: ExportTargetStandardization,
 }
 
-impl FoundationExportTargetNormalization {
+impl ExportTargetNormalization {
     /// Read the active RT and CCS standardization, failing closed when either is unresolved.
-    pub fn from_checkpoint(normalization: &FoundationTargetNormalizationConfig) -> Result<Self> {
-        let resolve = |label: &str, target: &FoundationRegressionNormalization| {
+    pub fn from_checkpoint(normalization: &TargetNormalizationConfig) -> Result<Self> {
+        let resolve = |label: &str, target: &RegressionNormalization| {
             match (target.is_active(), target.mean, target.standard_deviation) {
                 (true, Some(mean), Some(standard_deviation)) => {
-                    Ok(FoundationExportTargetStandardization {
+                    Ok(ExportTargetStandardization {
                         mean,
                         standard_deviation,
                     })
@@ -78,7 +76,7 @@ impl FoundationExportTargetNormalization {
 
 /// Deployment metadata consumed by the local Candle ONNX exporter and downstream runtimes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationExportManifest {
+pub struct ExportManifest {
     pub schema_version: u32,
     pub model_family: String,
     pub backend: String,
@@ -94,12 +92,12 @@ pub struct FoundationExportManifest {
     pub instrument_vocabulary_size: usize,
     pub input_names: Vec<String>,
     pub output_names: Vec<String>,
-    /// Space of the `rt` and `ccs` outputs; see [`FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE`].
+    /// Space of the `rt` and `ccs` outputs; see [`EXPORT_REGRESSION_OUTPUT_SPACE`].
     #[serde(default)]
     pub regression_output_space: String,
     /// Checkpoint RT/CCS standardization. Present on every checkpoint-backed export manifest.
     #[serde(default)]
-    pub target_normalization: Option<FoundationExportTargetNormalization>,
+    pub target_normalization: Option<ExportTargetNormalization>,
     /// True when the checkpoint sets `model.peptide.charge_invariant_rt`.
     ///
     /// The exported `rt` output then has no numerical dependence on the eight precursor-context
@@ -114,12 +112,12 @@ pub struct FoundationExportManifest {
     pub rt_precursor_context_invariant: bool,
 }
 
-impl FoundationExportManifest {
-    pub fn for_model(config: &FoundationModelConfig) -> Self {
+impl ExportManifest {
+    pub fn for_model(config: &ModelConfig) -> Self {
         Self {
-            schema_version: FOUNDATION_EXPORT_SCHEMA_VERSION,
-            model_family: FOUNDATION_EXPORT_MODEL_FAMILY.to_string(),
-            backend: FOUNDATION_EXPORT_BACKEND.to_string(),
+            schema_version: EXPORT_SCHEMA_VERSION,
+            model_family: EXPORT_MODEL_FAMILY.to_string(),
+            backend: EXPORT_BACKEND.to_string(),
             sequence_length: config.peptide.max_sequence_len,
             max_sequence_length: config.peptide.max_sequence_len,
             dynamic_sequence_length: true,
@@ -131,7 +129,7 @@ impl FoundationExportManifest {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
-            regression_output_space: FOUNDATION_EXPORT_REGRESSION_OUTPUT_SPACE.to_string(),
+            regression_output_space: EXPORT_REGRESSION_OUTPUT_SPACE.to_string(),
             target_normalization: None,
             rt_precursor_context_invariant: config.peptide.charge_invariant_rt,
         }
@@ -139,15 +137,15 @@ impl FoundationExportManifest {
 
     /// Build the deployment manifest for a checkpoint, including the RT/CCS target
     /// normalization consumers need to denormalize outputs. Fails closed when it is missing.
-    pub fn for_checkpoint(metadata: &FoundationCheckpointMetadata) -> Result<Self> {
+    pub fn for_checkpoint(metadata: &CheckpointMetadata) -> Result<Self> {
         let mut manifest = Self::for_model(&metadata.model);
-        manifest.target_normalization = Some(FoundationExportTargetNormalization::from_checkpoint(
+        manifest.target_normalization = Some(ExportTargetNormalization::from_checkpoint(
             &metadata.target_normalization,
         )?);
         Ok(manifest)
     }
 
-    pub fn validate_against(&self, metadata: &FoundationCheckpointMetadata) -> Result<()> {
+    pub fn validate_against(&self, metadata: &CheckpointMetadata) -> Result<()> {
         let expected = Self::for_model(&metadata.model);
         if self.schema_version != expected.schema_version {
             bail!(
@@ -196,9 +194,8 @@ impl FoundationExportManifest {
             );
         }
         if let Some(recorded) = self.target_normalization {
-            let checkpoint = FoundationExportTargetNormalization::from_checkpoint(
-                &metadata.target_normalization,
-            )?;
+            let checkpoint =
+                ExportTargetNormalization::from_checkpoint(&metadata.target_normalization)?;
             if recorded != checkpoint {
                 bail!("foundation export target normalization does not match checkpoint");
             }
@@ -211,10 +208,8 @@ impl FoundationExportManifest {
 ///
 /// The returned manifest is the checked hand-off to the local Candle ONNX graph builder.
 /// Keeping this step metadata-only avoids duplicating model execution or training code.
-pub fn prepare_foundation_forward_export(
-    metadata: &FoundationCheckpointMetadata,
-) -> Result<FoundationExportManifest> {
-    let manifest = FoundationExportManifest::for_model(&metadata.model);
+pub fn prepare_foundation_forward_export(metadata: &CheckpointMetadata) -> Result<ExportManifest> {
+    let manifest = ExportManifest::for_model(&metadata.model);
     manifest.validate_against(metadata)?;
     Ok(manifest)
 }
@@ -222,12 +217,12 @@ pub fn prepare_foundation_forward_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FoundationModelConfig, FoundationTargetNormalizationConfig};
+    use crate::{ModelConfig, TargetNormalizationConfig};
 
-    fn metadata() -> FoundationCheckpointMetadata {
-        FoundationCheckpointMetadata::new(
-            FoundationModelConfig::default(),
-            FoundationTargetNormalizationConfig::default(),
+    fn metadata() -> CheckpointMetadata {
+        CheckpointMetadata::new(
+            ModelConfig::default(),
+            TargetNormalizationConfig::default(),
             vec!["unknown".to_string()],
         )
     }
@@ -235,13 +230,13 @@ mod tests {
     #[test]
     fn prepares_manifest_from_checkpoint_metadata() {
         let manifest = prepare_foundation_forward_export(&metadata()).unwrap();
-        assert_eq!(manifest.backend, FOUNDATION_EXPORT_BACKEND);
+        assert_eq!(manifest.backend, EXPORT_BACKEND);
         assert_eq!(manifest.output_names, ["rt", "ccs", "ms2"]);
     }
 
     #[test]
     fn manifest_uses_native_batch_and_context_input_contract() {
-        let manifest = FoundationExportManifest::for_model(&metadata().model);
+        let manifest = ExportManifest::for_model(&metadata().model);
         assert_eq!(
             manifest.input_names,
             [
@@ -269,14 +264,14 @@ mod tests {
             metadata().model.peptide.atom_feature_dim
         );
     }
-    fn standardized_metadata() -> FoundationCheckpointMetadata {
+    fn standardized_metadata() -> CheckpointMetadata {
         let mut metadata = metadata();
         for (target, mean, sd) in [
             (&mut metadata.target_normalization.rt, 51.75, 22.0),
             (&mut metadata.target_normalization.ccs, 458.4, 105.5),
         ] {
             target.strategy =
-                crate::normalization::FoundationRegressionNormalizationStrategy::TrainStandardize;
+                crate::normalization::RegressionNormalizationStrategy::TrainStandardize;
             target.mean = Some(mean);
             target.standard_deviation = Some(sd);
             target.label_count = 10;
@@ -287,7 +282,7 @@ mod tests {
     #[test]
     fn checkpoint_manifest_records_output_space_and_target_normalization() {
         let metadata = standardized_metadata();
-        let manifest = FoundationExportManifest::for_checkpoint(&metadata).unwrap();
+        let manifest = ExportManifest::for_checkpoint(&metadata).unwrap();
         assert_eq!(manifest.regression_output_space, "train-standardized");
         let norm = manifest.target_normalization.unwrap();
         assert_eq!((norm.rt.mean, norm.rt.standard_deviation), (51.75, 22.0));
@@ -299,19 +294,19 @@ mod tests {
 
     #[test]
     fn checkpoint_manifest_fails_closed_without_target_normalization() {
-        let error = FoundationExportManifest::for_checkpoint(&metadata()).unwrap_err();
+        let error = ExportManifest::for_checkpoint(&metadata()).unwrap_err();
         assert!(error.to_string().contains("rt target normalization"));
         let mut metadata = standardized_metadata();
         metadata.target_normalization.ccs.mean = None;
         metadata.target_normalization.ccs.standard_deviation = None;
-        let error = FoundationExportManifest::for_checkpoint(&metadata).unwrap_err();
+        let error = ExportManifest::for_checkpoint(&metadata).unwrap_err();
         assert!(error.to_string().contains("ccs target normalization"));
     }
 
     #[test]
     fn manifest_records_charge_invariant_rt_without_changing_legacy_yaml() {
         let legacy = standardized_metadata();
-        let manifest = FoundationExportManifest::for_checkpoint(&legacy).unwrap();
+        let manifest = ExportManifest::for_checkpoint(&legacy).unwrap();
         assert!(!manifest.rt_precursor_context_invariant);
         assert!(!serde_yaml::to_string(&manifest)
             .unwrap()
@@ -319,7 +314,7 @@ mod tests {
 
         let mut invariant = standardized_metadata();
         invariant.model.peptide.charge_invariant_rt = true;
-        let manifest = FoundationExportManifest::for_checkpoint(&invariant).unwrap();
+        let manifest = ExportManifest::for_checkpoint(&invariant).unwrap();
         assert!(manifest.rt_precursor_context_invariant);
         manifest.validate_against(&invariant).unwrap();
         let yaml = serde_yaml::to_string(&manifest).unwrap();
@@ -330,7 +325,7 @@ mod tests {
 
     #[test]
     fn rejects_tensor_contract_changes() {
-        let mut manifest = FoundationExportManifest::for_model(&metadata().model);
+        let mut manifest = ExportManifest::for_model(&metadata().model);
         manifest.output_names[0] = "prediction".to_string();
         let error = manifest.validate_against(&metadata()).unwrap_err();
         assert!(error.to_string().contains("tensor names"));

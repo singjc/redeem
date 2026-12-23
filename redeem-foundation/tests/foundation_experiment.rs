@@ -1,12 +1,11 @@
 use redeem_foundation::{
-    build_foundation_benchmark_manifest, foundation_record_fingerprint, split_foundation_records,
-    FoundationBenchmarkManifest, FoundationPartition, FoundationSplitConfig, FoundationSplitMode,
-    FoundationTrainingRecord, Modification, ModificationSite, ObservedSpectrumPeak, Peptidoform,
-    RetentionTimeLabels, TrainingContext,
+    build_foundation_benchmark_manifest, record_fingerprint, split_foundation_records,
+    BenchmarkManifest, Modification, ModificationSite, ObservedSpectrumPeak, Partition,
+    Peptidoform, RetentionTimeLabels, SplitConfig, SplitMode, TrainingContext, TrainingRecord,
 };
 
-fn record(sequence: &str) -> FoundationTrainingRecord {
-    FoundationTrainingRecord {
+fn record(sequence: &str) -> TrainingRecord {
+    TrainingRecord {
         peptidoform: Peptidoform::unmodified(sequence),
         retention_time: RetentionTimeLabels {
             normalized: Some(sequence.len() as f32),
@@ -24,12 +23,7 @@ fn record(sequence: &str) -> FoundationTrainingRecord {
     }
 }
 
-fn with_unimod(
-    mut record: FoundationTrainingRecord,
-    residue: usize,
-    id: u32,
-    mass: f32,
-) -> FoundationTrainingRecord {
+fn with_unimod(mut record: TrainingRecord, residue: usize, id: u32, mass: f32) -> TrainingRecord {
     record.peptidoform.modifications.push(Modification::unimod(
         ModificationSite::Residue(residue),
         residue,
@@ -39,7 +33,7 @@ fn with_unimod(
     record
 }
 
-fn partition_for(manifest: &FoundationBenchmarkManifest, index: usize) -> &'static str {
+fn partition_for(manifest: &BenchmarkManifest, index: usize) -> &'static str {
     match manifest
         .entries
         .iter()
@@ -47,9 +41,9 @@ fn partition_for(manifest: &FoundationBenchmarkManifest, index: usize) -> &'stat
         .unwrap()
         .partition
     {
-        redeem_foundation::FoundationPartition::Train => "train",
-        redeem_foundation::FoundationPartition::Validation => "validation",
-        redeem_foundation::FoundationPartition::Test => "test",
+        redeem_foundation::Partition::Train => "train",
+        redeem_foundation::Partition::Validation => "validation",
+        redeem_foundation::Partition::Test => "test",
     }
 }
 
@@ -65,10 +59,10 @@ fn sequence_manifest_is_materialized_and_round_trips() {
     ];
     let manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.2,
             test_fraction: 0.2,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )
@@ -83,7 +77,7 @@ fn sequence_manifest_is_materialized_and_round_trips() {
         manifest.dataset_fingerprint
     ));
     manifest.write_tsv(&path).unwrap();
-    let loaded = FoundationBenchmarkManifest::read_tsv(&path).unwrap();
+    let loaded = BenchmarkManifest::read_tsv(&path).unwrap();
     std::fs::remove_file(path).ok();
     assert_eq!(loaded, manifest);
     loaded.validate_against_records(&records).unwrap();
@@ -92,20 +86,17 @@ fn sequence_manifest_is_materialized_and_round_trips() {
 #[test]
 fn record_fingerprint_tracks_raw_observed_spectrum_without_changing_empty_records() {
     let base = record("PEPTIDEK");
-    let base_fingerprint = foundation_record_fingerprint(&base);
+    let base_fingerprint = record_fingerprint(&base);
     let mut with_spectrum = base.clone();
     with_spectrum.observed_spectrum_peaks = vec![ObservedSpectrumPeak {
         mz: 250.2,
         intensity: 100.0,
     }];
-    let spectrum_fingerprint = foundation_record_fingerprint(&with_spectrum);
+    let spectrum_fingerprint = record_fingerprint(&with_spectrum);
     assert_ne!(base_fingerprint, spectrum_fingerprint);
 
     with_spectrum.observed_spectrum_peaks[0].mz = 250.3;
-    assert_ne!(
-        spectrum_fingerprint,
-        foundation_record_fingerprint(&with_spectrum)
-    );
+    assert_ne!(spectrum_fingerprint, record_fingerprint(&with_spectrum));
 }
 
 #[test]
@@ -113,10 +104,10 @@ fn manifest_detects_source_record_changes() {
     let records = vec![record("PEPTIDEK"), record("AAAAAAK"), record("CCCCCCK")];
     let manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.0,
             test_fraction: 0.34,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )
@@ -138,8 +129,8 @@ fn modification_family_split_uses_connected_components() {
         with_unimod(record("NPEPTIDEK"), 0, 7, 0.984_016),
         with_unimod(record("KPEPTIDEK"), 0, 1, 42.010_565),
     ];
-    let split_config = FoundationSplitConfig {
-        mode: FoundationSplitMode::ModificationFamily,
+    let split_config = SplitConfig {
+        mode: SplitMode::ModificationFamily,
         validation_fraction: 0.2,
         test_fraction: 0.2,
         seed: 123,
@@ -168,9 +159,9 @@ fn modification_family_manifest_requires_modified_only_selection() {
     ];
     let error = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
-            mode: FoundationSplitMode::ModificationFamily,
-            ..FoundationSplitConfig::default()
+        SplitConfig {
+            mode: SplitMode::ModificationFamily,
+            ..SplitConfig::default()
         },
         false,
     )
@@ -183,18 +174,18 @@ fn benchmark_manifest_fingerprint_changes_when_partition_assignment_changes() {
     let records = vec![record("PEPTIDEK"), record("AAAAAAK"), record("CCCCCCK")];
     let mut manifest = build_foundation_benchmark_manifest(
         &records,
-        FoundationSplitConfig {
+        SplitConfig {
             validation_fraction: 0.0,
             test_fraction: 0.34,
-            ..FoundationSplitConfig::default()
+            ..SplitConfig::default()
         },
         false,
     )
     .unwrap();
     let before = manifest.manifest_fingerprint();
     manifest.entries[0].partition = match manifest.entries[0].partition {
-        FoundationPartition::Train => FoundationPartition::Test,
-        _ => FoundationPartition::Train,
+        Partition::Train => Partition::Test,
+        _ => Partition::Train,
     };
     assert_ne!(before, manifest.manifest_fingerprint());
 }

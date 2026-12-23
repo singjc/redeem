@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::acquisition_context::FoundationInstrumentContextSpec;
+use super::acquisition_context::InstrumentContextSpec;
 
 /// Non-negative output activation used by the forward MS2 intensity head.
 ///
@@ -11,7 +11,7 @@ use super::acquisition_context::FoundationInstrumentContextSpec;
 /// a learning signal without introducing a new hyperparameter sweep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationMs2OutputActivation {
+pub enum Ms2OutputActivation {
     /// Historical hard rectifier. Negative pre-activations have zero gradient.
     #[default]
     Relu,
@@ -20,7 +20,7 @@ pub enum FoundationMs2OutputActivation {
     Softplus,
 }
 
-impl FoundationMs2OutputActivation {
+impl Ms2OutputActivation {
     /// Stable CLI/config spelling.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -30,7 +30,7 @@ impl FoundationMs2OutputActivation {
     }
 }
 
-impl std::str::FromStr for FoundationMs2OutputActivation {
+impl std::str::FromStr for Ms2OutputActivation {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -45,15 +45,15 @@ impl std::str::FromStr for FoundationMs2OutputActivation {
 }
 
 /// Fixed Softplus beta used by the v0.13.8 controlled activation rescue.
-pub const FOUNDATION_MS2_SOFTPLUS_BETA: f64 = 5.0;
+pub const MS2_SOFTPLUS_BETA: f64 = 5.0;
 
 /// Canonical compact-v3 fixture shape: sequence length, atoms per residue, atom features.
-pub const FOUNDATION_V3_FIXTURE_SHAPE: [usize; 3] = [64, 24, 12];
+pub const V3_FIXTURE_SHAPE: [usize; 3] = [64, 24, 12];
 
 /// Scalar context supplied to the CCS prediction head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FoundationCcsContextMode {
+pub enum CcsContextMode {
     /// Historical CCS context: scaled charge plus an explicit charge-presence mask.
     #[default]
     ChargePresence,
@@ -82,7 +82,7 @@ pub enum FoundationCcsContextMode {
 /// a train-only partition keeps the shared peptide representation independent
 /// of dataset-specific calibration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct FoundationCcsPhysicsBaselineConfig {
+pub struct CcsPhysicsBaselineConfig {
     /// Native-unit linear coefficients in the feature order documented above.
     pub coefficients_native: [f64; 8],
     /// Train-partition native CCS mean used by target standardization.
@@ -94,7 +94,7 @@ pub struct FoundationCcsPhysicsBaselineConfig {
 /// Hyperparameters for [`crate::PeptideFoundationEncoder`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationConfig {
+pub struct Config {
     /// Maximum peptide length accepted by the encoder.
     pub max_sequence_len: usize,
     /// Maximum number of heavy/pseudo atoms retained per residue graph.
@@ -122,13 +122,13 @@ pub struct FoundationConfig {
     /// Number of MS2 fragment-intensity channels emitted per cleavage.
     pub ms2_fragment_channels: usize,
     /// Non-negative activation applied to raw MS2 head logits.
-    pub ms2_output_activation: FoundationMs2OutputActivation,
+    pub ms2_output_activation: Ms2OutputActivation,
     /// Scalar precursor context supplied only to the CCS head.
-    pub ccs_context_mode: FoundationCcsContextMode,
+    pub ccs_context_mode: CcsContextMode,
     /// Optional frozen train-derived physical CCS prior. When present, the
     /// trainable CCS head learns an additive residual in standardized target
     /// space rather than the entire CCS value from scratch.
-    pub ccs_physics_baseline: Option<FoundationCcsPhysicsBaselineConfig>,
+    pub ccs_physics_baseline: Option<CcsPhysicsBaselineConfig>,
     /// Make RT predictions independent of precursor context (charge, m/z, NCE, instrument).
     ///
     /// The pair encoder's CCS and MS2 task tokens carry precursor context. With this flag the
@@ -163,7 +163,7 @@ pub struct FoundationConfig {
     /// (model, series, vendor, analyzer, mobility, activation, FAIMS). Filled by training from the
     /// corpus `acquisition_context` vocabulary; omitted from serialized configs when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instrument_context: Option<FoundationInstrumentContextSpec>,
+    pub instrument_context: Option<InstrumentContextSpec>,
     /// Pair-state channel width of the pair encoder (`None` = 128, the historical width).
     ///
     /// Pair-state work grows with length squared and dominates inference time, so compact
@@ -176,7 +176,7 @@ pub struct FoundationConfig {
     pub pair_ff_dim: Option<usize>,
 }
 
-impl Default for FoundationConfig {
+impl Default for Config {
     fn default() -> Self {
         Self {
             max_sequence_len: 64,
@@ -192,8 +192,8 @@ impl Default for FoundationConfig {
             contrastive_dim: 128,
             instrument_vocab_size: 16,
             ms2_fragment_channels: 8,
-            ms2_output_activation: FoundationMs2OutputActivation::Relu,
-            ccs_context_mode: FoundationCcsContextMode::ChargePresence,
+            ms2_output_activation: Ms2OutputActivation::Relu,
+            ccs_context_mode: CcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
             charge_invariant_rt: false,
             acquisition_invariant_ccs: false,
@@ -209,7 +209,7 @@ pub const DEFAULT_PAIR_DIM: usize = 128;
 /// Historical pair-transition hidden width (checkpoints without `pair_ff_dim`).
 pub const DEFAULT_PAIR_FF_DIM: usize = 512;
 
-impl FoundationConfig {
+impl Config {
     /// Pair-state channel width.
     pub fn pair_dim(&self) -> usize {
         self.pair_dim.unwrap_or(DEFAULT_PAIR_DIM)
@@ -228,8 +228,8 @@ impl FoundationConfig {
     pub fn parameter_compatible_with(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
-        left.ms2_output_activation = FoundationMs2OutputActivation::Relu;
-        right.ms2_output_activation = FoundationMs2OutputActivation::Relu;
+        left.ms2_output_activation = Ms2OutputActivation::Relu;
+        right.ms2_output_activation = Ms2OutputActivation::Relu;
         // Context isolation is an attention mask plus zeroed RT context: no parameters.
         left.charge_invariant_rt = false;
         right.charge_invariant_rt = false;
@@ -293,8 +293,8 @@ impl FoundationConfig {
 }
 
 /// Shape-only view consumed by the graph featurizer.
-impl From<FoundationConfig> for redeem_foundation_featurizer::FoundationFeaturizerConfig {
-    fn from(config: FoundationConfig) -> Self {
+impl From<Config> for redeem_foundation_featurizer::FoundationFeaturizerConfig {
+    fn from(config: Config) -> Self {
         Self {
             max_sequence_len: config.max_sequence_len,
             max_atoms_per_residue: config.max_atoms_per_residue,

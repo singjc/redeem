@@ -1,52 +1,52 @@
 //! Production search-space materialization and batch-identification layer for the frozen practical identifier.
 //!
 //! v0.76.0 is an engineering integration only. It does not change the scientific behavior of
-//! [`FoundationPracticalIdentifier`] or the stable v0.75.2 request/result contract. It adds
+//! [`PracticalIdentifier`] or the stable v0.75.2 request/result contract. It adds
 //! deterministic expansion of peptidoforms across explicit charge states plus an ordered batch
 //! request/response contract around one prebuilt v0.75.2 service.
 
 use super::identifier_api::{
-    FoundationPracticalIdentifierCatalog, FoundationPracticalIdentifierCatalogCandidate,
-    FoundationPracticalIdentifierModification, FoundationPracticalIdentifierRequest,
-    FoundationPracticalIdentifierResponse, FoundationPracticalIdentifierService,
+    PracticalIdentifierCatalog, PracticalIdentifierCatalogCandidate,
+    PracticalIdentifierModification, PracticalIdentifierRequest, PracticalIdentifierResponse,
+    PracticalIdentifierService,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Public production integration version.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_VERSION: u32 = 760;
+pub const PRACTICAL_IDENTIFIER_BATCH_VERSION: u32 = 760;
 /// Stable search-space schema used before materialization into the v0.75.2 candidate catalog.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA: &str =
     "redeem.foundation.practical_identifier.search_space.v0760";
 /// Stable ordered batch-request schema.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_BATCH_SCHEMA: &str =
     "redeem.foundation.practical_identifier.batch.v0760";
 /// Stable ordered batch-response schema.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA: &str =
+pub const PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA: &str =
     "redeem.foundation.practical_identifier.batch_response.v0760";
 
 fn default_search_space_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA.to_string()
 }
 
 fn default_batch_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_BATCH_SCHEMA.to_string()
 }
 
 fn default_batch_response_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_BATCH_RESPONSE_SCHEMA.to_string()
 }
 
 /// One peptidoform search-space entry expanded deterministically over explicit charge states.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierSearchSpaceEntry {
+pub struct PracticalIdentifierSearchSpaceEntry {
     /// Stable caller-provided peptidoform identifier. Materialized candidate keys are `{id}|z{charge}`.
     pub id: String,
     pub sequence: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modifications: Vec<FoundationPracticalIdentifierModification>,
+    pub modifications: Vec<PracticalIdentifierModification>,
     /// Positive, strictly increasing charge states. Input order is preserved during materialization.
     pub charges: Vec<i32>,
 }
@@ -54,13 +54,13 @@ pub struct FoundationPracticalIdentifierSearchSpaceEntry {
 /// Serializable production search space that can be materialized into the frozen v0.75.2 catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierSearchSpace {
+pub struct PracticalIdentifierSearchSpace {
     pub schema: String,
-    pub peptidoforms: Vec<FoundationPracticalIdentifierSearchSpaceEntry>,
+    pub peptidoforms: Vec<PracticalIdentifierSearchSpaceEntry>,
 }
 
-impl FoundationPracticalIdentifierSearchSpace {
-    pub fn new(peptidoforms: Vec<FoundationPracticalIdentifierSearchSpaceEntry>) -> Self {
+impl PracticalIdentifierSearchSpace {
+    pub fn new(peptidoforms: Vec<PracticalIdentifierSearchSpaceEntry>) -> Self {
         Self {
             schema: default_search_space_schema(),
             peptidoforms,
@@ -78,11 +78,11 @@ impl FoundationPracticalIdentifierSearchSpace {
     }
 
     /// Expand every peptidoform over its explicit charge states in stable input order.
-    pub fn materialize_catalog(&self) -> Result<FoundationPracticalIdentifierCatalog> {
-        if self.schema != FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA {
+    pub fn materialize_catalog(&self) -> Result<PracticalIdentifierCatalog> {
+        if self.schema != PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA {
             bail!(
                 "v0.76.0 search-space schema mismatch: expected {}, observed {}",
-                FOUNDATION_PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
+                PRACTICAL_IDENTIFIER_SEARCH_SPACE_SCHEMA,
                 self.schema
             );
         }
@@ -125,7 +125,7 @@ impl FoundationPracticalIdentifierSearchSpace {
                 if !seen_candidate_keys.insert(key.clone()) {
                     bail!("v0.76.0 duplicate materialized candidate key {key:?}");
                 }
-                candidates.push(FoundationPracticalIdentifierCatalogCandidate {
+                candidates.push(PracticalIdentifierCatalogCandidate {
                     key,
                     sequence: entry.sequence.clone(),
                     modifications: entry.modifications.clone(),
@@ -134,20 +134,20 @@ impl FoundationPracticalIdentifierSearchSpace {
             }
         }
 
-        Ok(FoundationPracticalIdentifierCatalog::new(candidates))
+        Ok(PracticalIdentifierCatalog::new(candidates))
     }
 }
 
 /// One ordered batch of existing v0.75.2 spectrum requests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierBatchRequest {
+pub struct PracticalIdentifierBatchRequest {
     pub schema: String,
-    pub requests: Vec<FoundationPracticalIdentifierRequest>,
+    pub requests: Vec<PracticalIdentifierRequest>,
 }
 
-impl FoundationPracticalIdentifierBatchRequest {
-    pub fn new(requests: Vec<FoundationPracticalIdentifierRequest>) -> Self {
+impl PracticalIdentifierBatchRequest {
+    pub fn new(requests: Vec<PracticalIdentifierRequest>) -> Self {
         Self {
             schema: default_batch_schema(),
             requests,
@@ -168,17 +168,17 @@ impl FoundationPracticalIdentifierBatchRequest {
 /// Ordered production response for one v0.76.0 batch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierBatchResponse {
+pub struct PracticalIdentifierBatchResponse {
     pub schema: String,
     pub catalog_fingerprint: String,
     pub catalog_size: usize,
     pub request_count: usize,
     pub total_candidates_scored: usize,
     pub total_returned_hits: usize,
-    pub responses: Vec<FoundationPracticalIdentifierResponse>,
+    pub responses: Vec<PracticalIdentifierResponse>,
 }
 
-impl FoundationPracticalIdentifierBatchResponse {
+impl PracticalIdentifierBatchResponse {
     pub fn to_yaml_string(&self) -> Result<String> {
         serde_yaml::to_string(self)
             .context("failed to serialize v0.76.0 practical-identifier batch response YAML")
@@ -187,26 +187,24 @@ impl FoundationPracticalIdentifierBatchResponse {
 
 /// One prebuilt catalog/service reused across an ordered batch of spectra.
 #[derive(Debug, Clone)]
-pub struct FoundationPracticalIdentifierBatchService {
-    service: FoundationPracticalIdentifierService,
+pub struct PracticalIdentifierBatchService {
+    service: PracticalIdentifierService,
 }
 
-impl FoundationPracticalIdentifierBatchService {
-    pub fn from_catalog(catalog: FoundationPracticalIdentifierCatalog) -> Result<Self> {
+impl PracticalIdentifierBatchService {
+    pub fn from_catalog(catalog: PracticalIdentifierCatalog) -> Result<Self> {
         Ok(Self {
-            service: FoundationPracticalIdentifierService::new(catalog)?,
+            service: PracticalIdentifierService::new(catalog)?,
         })
     }
 
     pub fn from_catalog_yaml_str(input: &str) -> Result<Self> {
         Ok(Self {
-            service: FoundationPracticalIdentifierService::from_catalog_yaml_str(input)?,
+            service: PracticalIdentifierService::from_catalog_yaml_str(input)?,
         })
     }
 
-    pub fn from_search_space(
-        search_space: &FoundationPracticalIdentifierSearchSpace,
-    ) -> Result<Self> {
+    pub fn from_search_space(search_space: &PracticalIdentifierSearchSpace) -> Result<Self> {
         Self::from_catalog(search_space.materialize_catalog()?)
     }
 
@@ -221,8 +219,8 @@ impl FoundationPracticalIdentifierBatchService {
     /// Identify requests in caller-provided order using one frozen prebuilt identifier service.
     pub fn identify_batch(
         &self,
-        batch: &FoundationPracticalIdentifierBatchRequest,
-    ) -> Result<FoundationPracticalIdentifierBatchResponse> {
+        batch: &PracticalIdentifierBatchRequest,
+    ) -> Result<PracticalIdentifierBatchResponse> {
         validate_batch(batch)?;
         let responses = self.service.identify_many(&batch.requests)?;
         let total_candidates_scored = responses
@@ -234,7 +232,7 @@ impl FoundationPracticalIdentifierBatchService {
             .map(|response| response.returned_hits)
             .sum();
 
-        Ok(FoundationPracticalIdentifierBatchResponse {
+        Ok(PracticalIdentifierBatchResponse {
             schema: default_batch_response_schema(),
             catalog_fingerprint: self.service.catalog_fingerprint().to_string(),
             catalog_size: self.service.catalog_size(),
@@ -246,11 +244,11 @@ impl FoundationPracticalIdentifierBatchService {
     }
 }
 
-fn validate_batch(batch: &FoundationPracticalIdentifierBatchRequest) -> Result<()> {
-    if batch.schema != FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA {
+fn validate_batch(batch: &PracticalIdentifierBatchRequest) -> Result<()> {
+    if batch.schema != PRACTICAL_IDENTIFIER_BATCH_SCHEMA {
         bail!(
             "v0.76.0 batch schema mismatch: expected {}, observed {}",
-            FOUNDATION_PRACTICAL_IDENTIFIER_BATCH_SCHEMA,
+            PRACTICAL_IDENTIFIER_BATCH_SCHEMA,
             batch.schema
         );
     }
@@ -274,19 +272,19 @@ fn validate_batch(batch: &FoundationPracticalIdentifierBatchRequest) -> Result<(
 mod tests {
     use super::*;
     use crate::{
-        FoundationPracticalIdentifierPeak, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
-        FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+        PracticalIdentifierPeak, PRACTICAL_IDENTIFIER_API_SCHEMA,
+        PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
     };
 
-    fn search_space() -> FoundationPracticalIdentifierSearchSpace {
-        FoundationPracticalIdentifierSearchSpace::new(vec![
-            FoundationPracticalIdentifierSearchSpaceEntry {
+    fn search_space() -> PracticalIdentifierSearchSpace {
+        PracticalIdentifierSearchSpace::new(vec![
+            PracticalIdentifierSearchSpaceEntry {
                 id: "pep-a".into(),
                 sequence: "PEPTIDE".into(),
                 modifications: Vec::new(),
                 charges: vec![2, 3],
             },
-            FoundationPracticalIdentifierSearchSpaceEntry {
+            PracticalIdentifierSearchSpaceEntry {
                 id: "pep-b".into(),
                 sequence: "PEPTIDK".into(),
                 modifications: Vec::new(),
@@ -295,13 +293,13 @@ mod tests {
         ])
     }
 
-    fn request(query_id: &str, charge: i32, top_k: usize) -> FoundationPracticalIdentifierRequest {
-        FoundationPracticalIdentifierRequest {
-            schema: FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
+    fn request(query_id: &str, charge: i32, top_k: usize) -> PracticalIdentifierRequest {
+        PracticalIdentifierRequest {
+            schema: PRACTICAL_IDENTIFIER_API_SCHEMA.to_string(),
             query_id: query_id.into(),
             observed_precursor_mz: 400.0,
             observed_charge: charge,
-            peaks: vec![FoundationPracticalIdentifierPeak {
+            peaks: vec![PracticalIdentifierPeak {
                 mz: 100.0,
                 intensity: 1.0,
             }],
@@ -339,11 +337,10 @@ mod tests {
     #[test]
     fn batch_service_matches_direct_order_and_results() {
         let catalog = search_space().materialize_catalog().unwrap();
-        let direct = FoundationPracticalIdentifierService::new(catalog.clone()).unwrap();
-        let batch_service =
-            FoundationPracticalIdentifierBatchService::from_catalog(catalog).unwrap();
+        let direct = PracticalIdentifierService::new(catalog.clone()).unwrap();
+        let batch_service = PracticalIdentifierBatchService::from_catalog(catalog).unwrap();
         let requests = vec![request("q2", 2, 2), request("q3", 3, 1)];
-        let batch = FoundationPracticalIdentifierBatchRequest::new(requests.clone());
+        let batch = PracticalIdentifierBatchRequest::new(requests.clone());
         let response = batch_service.identify_batch(&batch).unwrap();
         let direct_responses = direct.identify_many(&requests).unwrap();
 
@@ -354,11 +351,11 @@ mod tests {
         assert_eq!(response.responses[1].query_id, "q3");
         assert_eq!(
             response.responses[0].candidate_pool,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
         assert_eq!(
             response.responses[1].candidate_pool,
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
         assert_eq!(response.total_candidates_scored, 3);
         assert_eq!(response.total_returned_hits, 3);
@@ -367,25 +364,22 @@ mod tests {
     #[test]
     fn yaml_contract_round_trips_search_space_and_batch() {
         let space = search_space();
-        let round_trip_space = FoundationPracticalIdentifierSearchSpace::from_yaml_str(
-            &space.to_yaml_string().unwrap(),
-        )
-        .unwrap();
+        let round_trip_space =
+            PracticalIdentifierSearchSpace::from_yaml_str(&space.to_yaml_string().unwrap())
+                .unwrap();
         assert_eq!(space, round_trip_space);
 
-        let batch = FoundationPracticalIdentifierBatchRequest::new(vec![request("q", 2, 1)]);
-        let round_trip_batch = FoundationPracticalIdentifierBatchRequest::from_yaml_str(
-            &batch.to_yaml_string().unwrap(),
-        )
-        .unwrap();
+        let batch = PracticalIdentifierBatchRequest::new(vec![request("q", 2, 1)]);
+        let round_trip_batch =
+            PracticalIdentifierBatchRequest::from_yaml_str(&batch.to_yaml_string().unwrap())
+                .unwrap();
         assert_eq!(batch, round_trip_batch);
     }
 
     #[test]
     fn batch_rejects_duplicate_query_ids() {
-        let service =
-            FoundationPracticalIdentifierBatchService::from_search_space(&search_space()).unwrap();
-        let batch = FoundationPracticalIdentifierBatchRequest::new(vec![
+        let service = PracticalIdentifierBatchService::from_search_space(&search_space()).unwrap();
+        let batch = PracticalIdentifierBatchRequest::new(vec![
             request("duplicate", 2, 1),
             request("duplicate", 3, 1),
         ]);

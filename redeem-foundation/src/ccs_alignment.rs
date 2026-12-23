@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use super::corpus::FoundationRecordProvenance;
-use super::data::FoundationTrainingRecord;
+use super::corpus::RecordProvenance;
+use super::data::TrainingRecord;
 use super::mobility_consensus::peptidoform_charge_key;
 
 const ITERATIONS: usize = 20;
@@ -62,7 +62,7 @@ pub struct CcsSourceAlignment {
     duplicate_indices: Vec<usize>,
 }
 
-fn ccs_label(record: &FoundationTrainingRecord) -> Option<f32> {
+fn ccs_label(record: &TrainingRecord) -> Option<f32> {
     record
         .ccs
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -86,8 +86,8 @@ fn median(values: &mut [f64]) -> f64 {
 /// order (for duplicate precedence) is the order of first appearance in `train_indices` after
 /// sorting by record index, i.e. corpus configuration order.
 pub fn fit_ccs_source_alignment(
-    records: &[FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &[TrainingRecord],
+    provenance: &[RecordProvenance],
     train_indices: &[usize],
     min_shared_identities: usize,
 ) -> CcsSourceAlignment {
@@ -247,11 +247,7 @@ impl CcsSourceAlignment {
     /// The same scale goes onto those records' 1/K0 (`context.ion_mobility`): at fixed charge
     /// and m/z CCS is proportional to 1/K0, so the mobility consensus built from it
     /// (curriculum stage D) is in the aligned frame too. Returns the number of rescaled labels.
-    pub fn apply(
-        &self,
-        records: &mut [FoundationTrainingRecord],
-        provenance: &[FoundationRecordProvenance],
-    ) -> usize {
+    pub fn apply(&self, records: &mut [TrainingRecord], provenance: &[RecordProvenance]) -> usize {
         for &i in &self.duplicate_indices {
             records[i].ccs = None;
         }
@@ -350,8 +346,8 @@ fn unescape_field(value: &str) -> anyhow::Result<String> {
 
 /// Multiply the CCS label of every record whose source is in `scales`. Returns the count.
 pub fn rescale_ccs_labels(
-    records: &mut [FoundationTrainingRecord],
-    provenance: &[FoundationRecordProvenance],
+    records: &mut [TrainingRecord],
+    provenance: &[RecordProvenance],
     scales: &BTreeMap<String, f64>,
 ) -> usize {
     let mut rescaled = 0;
@@ -396,8 +392,8 @@ mod tests {
     use super::*;
     use crate::Peptidoform;
 
-    fn record(sequence: &str, charge: i32, ccs: f32) -> FoundationTrainingRecord {
-        let mut r = FoundationTrainingRecord {
+    fn record(sequence: &str, charge: i32, ccs: f32) -> TrainingRecord {
+        let mut r = TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: Default::default(),
             ccs: Some(ccs),
@@ -410,8 +406,8 @@ mod tests {
         r
     }
 
-    fn origin(source: &str, i: usize) -> FoundationRecordProvenance {
-        FoundationRecordProvenance {
+    fn origin(source: &str, i: usize) -> RecordProvenance {
+        RecordProvenance {
             source_index: 0,
             source_id: source.to_string(),
             source_record_index: i,

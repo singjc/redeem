@@ -5,11 +5,11 @@
 //! change. This module stores stable per-record fingerprints alongside the
 //! deterministic split assignment and validates them before reuse.
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 use super::dataset::canonical_peptidoform_label;
 use super::split::{
-    foundation_split_group_key, split_foundation_record_indices, FoundationSplitConfig,
-    FoundationSplitIndices, FoundationSplitMode, FoundationSplitSummary,
+    split_foundation_record_indices, split_group_key, SplitConfig, SplitIndices, SplitMode,
+    SplitSummary,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,11 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Current on-disk benchmark-manifest format.
-pub const FOUNDATION_BENCHMARK_MANIFEST_VERSION: u32 = 1;
+pub const BENCHMARK_MANIFEST_VERSION: u32 = 1;
 
 /// Train/validation/test assignment stored in a benchmark manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum FoundationPartition {
+pub enum Partition {
     /// Optimization partition.
     Train,
     /// Hyperparameter/model-selection partition.
@@ -32,7 +32,7 @@ pub enum FoundationPartition {
     Test,
 }
 
-impl FoundationPartition {
+impl Partition {
     fn as_str(self) -> &'static str {
         match self {
             Self::Train => "train",
@@ -53,13 +53,13 @@ impl FoundationPartition {
 
 /// One materialized record assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundationBenchmarkEntry {
+pub struct BenchmarkEntry {
     /// Original index in the loaded record collection.
     pub record_index: usize,
     /// Stable fingerprint over peptidoform, labels, context, and fragments.
     pub record_fingerprint: u64,
     /// Assigned partition.
-    pub partition: FoundationPartition,
+    pub partition: Partition,
     /// Human-readable split identity for audit/debugging.
     pub identity_key: String,
     /// Naked peptide sequence retained for convenient leakage audits.
@@ -70,7 +70,7 @@ pub struct FoundationBenchmarkEntry {
 
 /// Reusable deterministic benchmark definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoundationBenchmarkManifest {
+pub struct BenchmarkManifest {
     /// On-disk format version.
     pub format_version: u32,
     /// Stable content fingerprint over the selected record collection.
@@ -88,14 +88,14 @@ pub struct FoundationBenchmarkManifest {
     /// distinct canonical PTM family.
     pub excluded_mixed_family_records: usize,
     /// Split parameters used to create the assignment.
-    pub split_config: FoundationSplitConfig,
+    pub split_config: SplitConfig,
     /// Realized partition/group counts.
-    pub summary: FoundationSplitSummary,
+    pub summary: SplitSummary,
     /// Materialized assignments.
-    pub entries: Vec<FoundationBenchmarkEntry>,
+    pub entries: Vec<BenchmarkEntry>,
 }
 
-impl FoundationBenchmarkManifest {
+impl BenchmarkManifest {
     /// Stable fingerprint over the exact split configuration and every
     /// materialized record-to-partition assignment. Unlike
     /// `dataset_fingerprint`, this changes when partition assignments change.
@@ -112,15 +112,15 @@ impl FoundationBenchmarkManifest {
         hash.u64(self.split_config.validation_fraction.to_bits());
         hash.u64(self.split_config.test_fraction.to_bits());
         hash.u64(self.split_config.seed);
-        let mut entries: Vec<&FoundationBenchmarkEntry> = self.entries.iter().collect();
+        let mut entries: Vec<&BenchmarkEntry> = self.entries.iter().collect();
         entries.sort_by_key(|entry| entry.record_index);
         for entry in entries {
             hash.usize(entry.record_index);
             hash.u64(entry.record_fingerprint);
             hash.bytes(&[match entry.partition {
-                FoundationPartition::Train => 0,
-                FoundationPartition::Validation => 1,
-                FoundationPartition::Test => 2,
+                Partition::Train => 0,
+                Partition::Validation => 1,
+                Partition::Test => 2,
             }]);
             hash.str(&entry.identity_key);
         }
@@ -128,7 +128,7 @@ impl FoundationBenchmarkManifest {
     }
 
     /// Return original record indices assigned to one partition.
-    pub fn partition_indices(&self, partition: FoundationPartition) -> Vec<usize> {
+    pub fn partition_indices(&self, partition: Partition) -> Vec<usize> {
         self.entries
             .iter()
             .filter(|entry| entry.partition == partition)
@@ -223,7 +223,7 @@ impl FoundationBenchmarkManifest {
             .with_context(|| format!("failed to open foundation benchmark {:?}", path))?;
         let reader = BufReader::new(file);
         let mut metadata = BTreeMap::<String, String>::new();
-        let mut entries = Vec::<FoundationBenchmarkEntry>::new();
+        let mut entries = Vec::<BenchmarkEntry>::new();
         let mut saw_header = false;
 
         for line in reader.lines() {
@@ -254,10 +254,10 @@ impl FoundationBenchmarkManifest {
                     fields.len()
                 ));
             }
-            entries.push(FoundationBenchmarkEntry {
+            entries.push(BenchmarkEntry {
                 record_index: fields[0].parse()?,
                 record_fingerprint: u64::from_str_radix(fields[1], 16)?,
-                partition: FoundationPartition::parse(fields[2])?,
+                partition: Partition::parse(fields[2])?,
                 identity_key: unescape_tsv(fields[3])?,
                 sequence: unescape_tsv(fields[4])?,
                 peptidoform: unescape_tsv(fields[5])?,
@@ -269,7 +269,7 @@ impl FoundationBenchmarkManifest {
         let fingerprint = required_meta(&metadata, "dataset_fingerprint")?
             .strip_prefix("fnv1a64:")
             .ok_or_else(|| anyhow!("unsupported dataset fingerprint encoding"))?;
-        let split_config = FoundationSplitConfig {
+        let split_config = SplitConfig {
             mode: parse_split_mode(required_meta(&metadata, "split_mode")?)?,
             validation_fraction: required_meta(&metadata, "validation_fraction")?.parse()?,
             test_fraction: required_meta(&metadata, "test_fraction")?.parse()?,
@@ -289,7 +289,7 @@ impl FoundationBenchmarkManifest {
                 entries.len()
             ));
         }
-        let summary = FoundationSplitSummary {
+        let summary = SplitSummary {
             total_records: selected_records,
             total_groups: required_meta(&metadata, "total_groups")?.parse()?,
             train_records: required_meta(&metadata, "train_records")?.parse()?,
@@ -322,11 +322,8 @@ impl FoundationBenchmarkManifest {
 
     /// Validate fingerprints and leakage boundaries against a loaded dataset,
     /// returning the original indices for each partition.
-    pub fn validate_against_records(
-        &self,
-        records: &[FoundationTrainingRecord],
-    ) -> Result<FoundationSplitIndices> {
-        if self.format_version != FOUNDATION_BENCHMARK_MANIFEST_VERSION {
+    pub fn validate_against_records(&self, records: &[TrainingRecord]) -> Result<SplitIndices> {
+        if self.format_version != BENCHMARK_MANIFEST_VERSION {
             return Err(anyhow!(
                 "unsupported foundation benchmark manifest version {}",
                 self.format_version
@@ -354,7 +351,7 @@ impl FoundationBenchmarkManifest {
                     entry.record_index
                 )
             })?;
-            let fingerprint = foundation_record_fingerprint(record);
+            let fingerprint = record_fingerprint(record);
             if fingerprint != entry.record_fingerprint {
                 return Err(anyhow!(
                     "foundation benchmark record {} fingerprint changed: expected {:016x}, observed {:016x}",
@@ -366,7 +363,7 @@ impl FoundationBenchmarkManifest {
             selected.push(entry.record_index);
         }
         let all_indices: Vec<usize> = (0..records.len()).collect();
-        let fingerprint = foundation_dataset_fingerprint(records, &all_indices)?;
+        let fingerprint = dataset_fingerprint(records, &all_indices)?;
         if fingerprint != self.dataset_fingerprint {
             return Err(anyhow!(
                 "foundation benchmark dataset fingerprint changed: expected {:016x}, observed {:016x}",
@@ -381,15 +378,15 @@ impl FoundationBenchmarkManifest {
         let mut test = Vec::new();
         for entry in &self.entries {
             match entry.partition {
-                FoundationPartition::Train => train.push(entry.record_index),
-                FoundationPartition::Validation => validation.push(entry.record_index),
-                FoundationPartition::Test => test.push(entry.record_index),
+                Partition::Train => train.push(entry.record_index),
+                Partition::Validation => validation.push(entry.record_index),
+                Partition::Test => test.push(entry.record_index),
             }
         }
         train.sort_unstable();
         validation.sort_unstable();
         test.sort_unstable();
-        Ok(FoundationSplitIndices {
+        Ok(SplitIndices {
             train,
             validation,
             test,
@@ -402,7 +399,7 @@ impl FoundationBenchmarkManifest {
 ///
 /// Rust's default `Display` for `f64` already emits the shortest decimal string
 /// that round-trips, so fraction metadata written here is read back unchanged by
-/// [`FoundationBenchmarkManifest::read_tsv`]. The assertion documents and guards
+/// [`BenchmarkManifest::read_tsv`]. The assertion documents and guards
 /// that contract (a fixed-precision `{:.12}` could round a just-valid fraction
 /// up to an invalid one, e.g. `0.4999999999999` -> `0.500000000000`).
 fn round_trip_f64(value: f64) -> String {
@@ -417,17 +414,16 @@ fn round_trip_f64(value: f64) -> String {
 
 /// Build a reusable benchmark manifest from loaded records.
 pub fn build_foundation_benchmark_manifest(
-    records: &[FoundationTrainingRecord],
-    split_config: FoundationSplitConfig,
+    records: &[TrainingRecord],
+    split_config: SplitConfig,
     modified_only: bool,
-) -> Result<FoundationBenchmarkManifest> {
-    if split_config.mode == FoundationSplitMode::ModificationFamily && !modified_only {
+) -> Result<BenchmarkManifest> {
+    if split_config.mode == SplitMode::ModificationFamily && !modified_only {
         return Err(anyhow!(
             "modification-family benchmarks must set modified_only=true so the unmodified corpus does not become one dominant identity group"
         ));
     }
-    let single_modification_family_only =
-        split_config.mode == FoundationSplitMode::ModificationFamily;
+    let single_modification_family_only = split_config.mode == SplitMode::ModificationFamily;
     let mut excluded_mixed_family_records = 0usize;
     let mut selected = Vec::<usize>::new();
     for (index, record) in records.iter().enumerate() {
@@ -449,35 +445,35 @@ pub fn build_foundation_benchmark_manifest(
         ));
     }
     let split = split_foundation_record_indices(records, &selected, &split_config)?;
-    let mut partition = BTreeMap::<usize, FoundationPartition>::new();
+    let mut partition = BTreeMap::<usize, Partition>::new();
     for &index in &split.train {
-        partition.insert(index, FoundationPartition::Train);
+        partition.insert(index, Partition::Train);
     }
     for &index in &split.validation {
-        partition.insert(index, FoundationPartition::Validation);
+        partition.insert(index, Partition::Validation);
     }
     for &index in &split.test {
-        partition.insert(index, FoundationPartition::Test);
+        partition.insert(index, Partition::Test);
     }
 
     let mut entries = Vec::with_capacity(selected.len());
     for &index in &selected {
         let record = &records[index];
-        entries.push(FoundationBenchmarkEntry {
+        entries.push(BenchmarkEntry {
             record_index: index,
-            record_fingerprint: foundation_record_fingerprint(record),
+            record_fingerprint: record_fingerprint(record),
             partition: partition[&index],
-            identity_key: foundation_split_group_key(record, split_config.mode, index)?,
+            identity_key: split_group_key(record, split_config.mode, index)?,
             sequence: record.peptidoform.sequence.clone(),
             peptidoform: canonical_peptidoform_label(&record.peptidoform),
         });
     }
     entries.sort_by_key(|entry| entry.record_index);
-    let manifest = FoundationBenchmarkManifest {
-        format_version: FOUNDATION_BENCHMARK_MANIFEST_VERSION,
+    let manifest = BenchmarkManifest {
+        format_version: BENCHMARK_MANIFEST_VERSION,
         dataset_fingerprint: {
             let all_indices: Vec<usize> = (0..records.len()).collect();
-            foundation_dataset_fingerprint(records, &all_indices)?
+            dataset_fingerprint(records, &all_indices)?
         },
         source_records: records.len(),
         selected_records: selected.len(),
@@ -493,7 +489,7 @@ pub fn build_foundation_benchmark_manifest(
 }
 
 /// Stable content fingerprint for one foundation training record.
-pub fn foundation_record_fingerprint(record: &FoundationTrainingRecord) -> u64 {
+pub fn record_fingerprint(record: &TrainingRecord) -> u64 {
     let mut hash = StableFnv64::new();
     hash.str(&record.peptidoform.sequence);
     let mut modifications = record.peptidoform.modifications.clone();
@@ -573,16 +569,13 @@ pub fn foundation_record_fingerprint(record: &FoundationTrainingRecord) -> u64 {
 }
 
 /// Stable order-independent fingerprint over selected records.
-pub fn foundation_dataset_fingerprint(
-    records: &[FoundationTrainingRecord],
-    selected_indices: &[usize],
-) -> Result<u64> {
+pub fn dataset_fingerprint(records: &[TrainingRecord], selected_indices: &[usize]) -> Result<u64> {
     let mut record_hashes = Vec::<u64>::with_capacity(selected_indices.len());
     for &index in selected_indices {
         let record = records.get(index).ok_or_else(|| {
             anyhow!("foundation dataset fingerprint index {index} is out of bounds")
         })?;
-        record_hashes.push(foundation_record_fingerprint(record));
+        record_hashes.push(record_fingerprint(record));
     }
     record_hashes.sort_unstable();
     let mut hash = StableFnv64::new();
@@ -594,7 +587,7 @@ pub fn foundation_dataset_fingerprint(
 }
 
 fn canonical_modification_families(
-    record: &FoundationTrainingRecord,
+    record: &TrainingRecord,
     record_index: usize,
 ) -> Result<BTreeSet<u32>> {
     let mut families = BTreeSet::<u32>::new();
@@ -609,10 +602,10 @@ fn canonical_modification_families(
     Ok(families)
 }
 
-fn validate_manifest_leakage(manifest: &FoundationBenchmarkManifest) -> Result<()> {
+fn validate_manifest_leakage(manifest: &BenchmarkManifest) -> Result<()> {
     match manifest.split_config.mode {
-        FoundationSplitMode::ModificationFamily => {
-            let mut family_partition = BTreeMap::<String, FoundationPartition>::new();
+        SplitMode::ModificationFamily => {
+            let mut family_partition = BTreeMap::<String, Partition>::new();
             for entry in &manifest.entries {
                 for family in entry
                     .identity_key
@@ -637,7 +630,7 @@ fn validate_manifest_leakage(manifest: &FoundationBenchmarkManifest) -> Result<(
             }
         }
         _ => {
-            let mut group_partition = BTreeMap::<String, FoundationPartition>::new();
+            let mut group_partition = BTreeMap::<String, Partition>::new();
             for entry in &manifest.entries {
                 if let Some(existing) =
                     group_partition.insert(entry.identity_key.clone(), entry.partition)
@@ -655,25 +648,25 @@ fn validate_manifest_leakage(manifest: &FoundationBenchmarkManifest) -> Result<(
     Ok(())
 }
 
-fn split_mode_name(mode: FoundationSplitMode) -> &'static str {
+fn split_mode_name(mode: SplitMode) -> &'static str {
     match mode {
-        FoundationSplitMode::Sequence => "sequence",
-        FoundationSplitMode::Peptidoform => "peptidoform",
-        FoundationSplitMode::Run => "run",
-        FoundationSplitMode::Instrument => "instrument",
-        FoundationSplitMode::ModificationSignature => "modification-signature",
-        FoundationSplitMode::ModificationFamily => "modification-family",
+        SplitMode::Sequence => "sequence",
+        SplitMode::Peptidoform => "peptidoform",
+        SplitMode::Run => "run",
+        SplitMode::Instrument => "instrument",
+        SplitMode::ModificationSignature => "modification-signature",
+        SplitMode::ModificationFamily => "modification-family",
     }
 }
 
-fn parse_split_mode(value: &str) -> Result<FoundationSplitMode> {
+fn parse_split_mode(value: &str) -> Result<SplitMode> {
     match value {
-        "sequence" => Ok(FoundationSplitMode::Sequence),
-        "peptidoform" => Ok(FoundationSplitMode::Peptidoform),
-        "run" => Ok(FoundationSplitMode::Run),
-        "instrument" => Ok(FoundationSplitMode::Instrument),
-        "modification-signature" => Ok(FoundationSplitMode::ModificationSignature),
-        "modification-family" => Ok(FoundationSplitMode::ModificationFamily),
+        "sequence" => Ok(SplitMode::Sequence),
+        "peptidoform" => Ok(SplitMode::Peptidoform),
+        "run" => Ok(SplitMode::Run),
+        "instrument" => Ok(SplitMode::Instrument),
+        "modification-signature" => Ok(SplitMode::ModificationSignature),
+        "modification-family" => Ok(SplitMode::ModificationFamily),
         other => Err(anyhow!("unknown foundation split mode '{other}'")),
     }
 }

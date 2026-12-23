@@ -1,43 +1,42 @@
 //! Production-facing request/result API for the frozen practical inverse identifier.
 //!
 //! v0.75.2 does not change identification science. It wraps the byte-equivalent
-//! [`FoundationPracticalIdentifier`] core with a serde-friendly catalog,
+//! [`PracticalIdentifier`] core with a serde-friendly catalog,
 //! request, response, and batch interface suitable for downstream callers.
 //! The scientific candidate pool remains fixed at 256; `top_k` only truncates
 //! already-ranked output returned to the caller.
 
 use super::featurize::{Modification, ModificationSite, Peptidoform};
 use super::identifier_core::{
-    FoundationPracticalIdentifier, FoundationPracticalIdentifierBuildTimings,
-    FoundationPracticalIdentifierCandidate, FoundationPracticalIdentifierHit,
-    FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE, FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY,
-    FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL, FOUNDATION_PRACTICAL_IDENTIFIER_SCORE,
+    PracticalIdentifier, PracticalIdentifierBuildTimings, PracticalIdentifierCandidate,
+    PracticalIdentifierHit, PRACTICAL_IDENTIFIER_ARCHITECTURE,
+    PRACTICAL_IDENTIFIER_CANDIDATE_POLICY, PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+    PRACTICAL_IDENTIFIER_SCORE,
 };
-use super::spectrum::FoundationSpectrum;
+use super::spectrum::Spectrum;
 use anyhow::{bail, Context, Result};
 use redeem_core::mass::precursor_neutral_mass;
 use serde::{Deserialize, Serialize};
 
 /// Public serialization/API contract version.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_API_VERSION: u32 = 752;
+pub const PRACTICAL_IDENTIFIER_API_VERSION: u32 = 752;
 /// Stable schema identifier embedded in serialized catalogs, requests, and responses.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA: &str =
-    "redeem.foundation.practical_identifier.v0752";
+pub const PRACTICAL_IDENTIFIER_API_SCHEMA: &str = "redeem.foundation.practical_identifier.v0752";
 /// Default number of already-ranked hits returned to callers.
-pub const FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K: usize = 10;
+pub const PRACTICAL_IDENTIFIER_DEFAULT_TOP_K: usize = 10;
 
 fn default_schema() -> String {
-    FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.to_string()
+    PRACTICAL_IDENTIFIER_API_SCHEMA.to_string()
 }
 
 fn default_top_k() -> usize {
-    FOUNDATION_PRACTICAL_IDENTIFIER_DEFAULT_TOP_K
+    PRACTICAL_IDENTIFIER_DEFAULT_TOP_K
 }
 
 /// Stable serialized modification-site representation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "site", rename_all = "snake_case", deny_unknown_fields)]
-pub enum FoundationPracticalIdentifierModificationSite {
+pub enum PracticalIdentifierModificationSite {
     /// Modification on one zero-based residue index.
     Residue { residue_index: usize },
     /// Modification on the peptide N terminus.
@@ -49,8 +48,8 @@ pub enum FoundationPracticalIdentifierModificationSite {
 /// Stable serialized modification representation for production catalogs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierModification {
-    pub location: FoundationPracticalIdentifierModificationSite,
+pub struct PracticalIdentifierModification {
+    pub location: PracticalIdentifierModificationSite,
     pub mass_delta: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unimod_id: Option<u32>,
@@ -59,25 +58,25 @@ pub struct FoundationPracticalIdentifierModification {
 /// One serializable peptidoform/charge candidate in a production catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierCatalogCandidate {
+pub struct PracticalIdentifierCatalogCandidate {
     pub key: String,
     pub sequence: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modifications: Vec<FoundationPracticalIdentifierModification>,
+    pub modifications: Vec<PracticalIdentifierModification>,
     pub charge: i32,
 }
 
 /// Serializable candidate catalog for constructing the frozen practical identifier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierCatalog {
+pub struct PracticalIdentifierCatalog {
     pub schema: String,
-    pub candidates: Vec<FoundationPracticalIdentifierCatalogCandidate>,
+    pub candidates: Vec<PracticalIdentifierCatalogCandidate>,
 }
 
-impl FoundationPracticalIdentifierCatalog {
+impl PracticalIdentifierCatalog {
     /// Construct a catalog using the v0.75.2 schema identifier.
-    pub fn new(candidates: Vec<FoundationPracticalIdentifierCatalogCandidate>) -> Self {
+    pub fn new(candidates: Vec<PracticalIdentifierCatalogCandidate>) -> Self {
         Self {
             schema: default_schema(),
             candidates,
@@ -98,7 +97,7 @@ impl FoundationPracticalIdentifierCatalog {
 /// One serializable observed centroided product-ion peak.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierPeak {
+pub struct PracticalIdentifierPeak {
     pub mz: f32,
     pub intensity: f32,
 }
@@ -106,18 +105,18 @@ pub struct FoundationPracticalIdentifierPeak {
 /// One production identification request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierRequest {
+pub struct PracticalIdentifierRequest {
     pub schema: String,
     pub query_id: String,
     pub observed_precursor_mz: f64,
     pub observed_charge: i32,
-    pub peaks: Vec<FoundationPracticalIdentifierPeak>,
+    pub peaks: Vec<PracticalIdentifierPeak>,
     /// Number of already-ranked hits to return. This never changes the frozen 256-candidate pool.
     #[serde(default = "default_top_k")]
     pub top_k: usize,
 }
 
-impl FoundationPracticalIdentifierRequest {
+impl PracticalIdentifierRequest {
     /// Deserialize one request from YAML.
     pub fn from_yaml_str(input: &str) -> Result<Self> {
         serde_yaml::from_str(input).context("failed to deserialize v0.75.2 identifier request YAML")
@@ -132,7 +131,7 @@ impl FoundationPracticalIdentifierRequest {
 /// One serializable ranked hit returned by the production API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierResultHit {
+pub struct PracticalIdentifierResultHit {
     pub rank: usize,
     pub candidate_index: usize,
     pub key: String,
@@ -142,8 +141,8 @@ pub struct FoundationPracticalIdentifierResultHit {
     pub geometry_score: f64,
 }
 
-impl From<FoundationPracticalIdentifierHit> for FoundationPracticalIdentifierResultHit {
-    fn from(hit: FoundationPracticalIdentifierHit) -> Self {
+impl From<PracticalIdentifierHit> for PracticalIdentifierResultHit {
+    fn from(hit: PracticalIdentifierHit) -> Self {
         Self {
             rank: hit.rank,
             candidate_index: hit.candidate_index,
@@ -159,7 +158,7 @@ impl From<FoundationPracticalIdentifierHit> for FoundationPracticalIdentifierRes
 /// Stable production response for one spectrum identification request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FoundationPracticalIdentifierResponse {
+pub struct PracticalIdentifierResponse {
     pub schema: String,
     pub query_id: String,
     pub architecture: String,
@@ -173,10 +172,10 @@ pub struct FoundationPracticalIdentifierResponse {
     pub observed_neutral_mass: f64,
     pub observed_charge: i32,
     pub returned_hits: usize,
-    pub hits: Vec<FoundationPracticalIdentifierResultHit>,
+    pub hits: Vec<PracticalIdentifierResultHit>,
 }
 
-impl FoundationPracticalIdentifierResponse {
+impl PracticalIdentifierResponse {
     /// Serialize one response using the stable serde field contract.
     pub fn to_yaml_string(&self) -> Result<String> {
         serde_yaml::to_string(self).context("failed to serialize v0.75.2 identifier response YAML")
@@ -185,24 +184,24 @@ impl FoundationPracticalIdentifierResponse {
 
 /// Production wrapper around the frozen, byte-equivalent v0.75.1 core.
 #[derive(Debug, Clone)]
-pub struct FoundationPracticalIdentifierService {
-    identifier: FoundationPracticalIdentifier,
+pub struct PracticalIdentifierService {
+    identifier: PracticalIdentifier,
     catalog_fingerprint: String,
     catalog_size: usize,
 }
 
-impl FoundationPracticalIdentifierService {
+impl PracticalIdentifierService {
     /// Build a production identifier service directly from catalog YAML.
     pub fn from_catalog_yaml_str(input: &str) -> Result<Self> {
-        Self::new(FoundationPracticalIdentifierCatalog::from_yaml_str(input)?)
+        Self::new(PracticalIdentifierCatalog::from_yaml_str(input)?)
     }
 
     /// Build a production identifier service from one serialized-domain catalog.
-    pub fn new(catalog: FoundationPracticalIdentifierCatalog) -> Result<Self> {
-        if catalog.schema != FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA {
+    pub fn new(catalog: PracticalIdentifierCatalog) -> Result<Self> {
+        if catalog.schema != PRACTICAL_IDENTIFIER_API_SCHEMA {
             bail!(
                 "v0.75.2 catalog schema mismatch: expected {}, observed {}",
-                FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
+                PRACTICAL_IDENTIFIER_API_SCHEMA,
                 catalog.schema
             );
         }
@@ -217,7 +216,7 @@ impl FoundationPracticalIdentifierService {
             .into_iter()
             .map(catalog_candidate_into)
             .collect::<Result<Vec<_>>>()?;
-        let identifier = FoundationPracticalIdentifier::new(candidates)?;
+        let identifier = PracticalIdentifier::new(candidates)?;
 
         Ok(Self {
             identifier,
@@ -237,20 +236,19 @@ impl FoundationPracticalIdentifierService {
     }
 
     /// Build-time index/geometry timings from the frozen v0.75.1 core.
-    pub fn build_timings(&self) -> FoundationPracticalIdentifierBuildTimings {
+    pub fn build_timings(&self) -> PracticalIdentifierBuildTimings {
         self.identifier.build_timings()
     }
 
     /// Identify one spectrum using the frozen v0.75.1 ranking semantics.
     pub fn identify(
         &self,
-        request: &FoundationPracticalIdentifierRequest,
-    ) -> Result<FoundationPracticalIdentifierResponse> {
+        request: &PracticalIdentifierRequest,
+    ) -> Result<PracticalIdentifierResponse> {
         validate_request(request)?;
 
-        let spectrum = FoundationSpectrum::from_pairs(
-            request.peaks.iter().map(|peak| (peak.mz, peak.intensity)),
-        );
+        let spectrum =
+            Spectrum::from_pairs(request.peaks.iter().map(|peak| (peak.mz, peak.intensity)));
         let observed_neutral_mass =
             precursor_neutral_mass(request.observed_precursor_mz, request.observed_charge)
                 .map_err(anyhow::Error::msg)?;
@@ -264,16 +262,16 @@ impl FoundationPracticalIdentifierService {
         core_hits.truncate(request.top_k);
         let hits = core_hits
             .into_iter()
-            .map(FoundationPracticalIdentifierResultHit::from)
+            .map(PracticalIdentifierResultHit::from)
             .collect::<Vec<_>>();
 
-        Ok(FoundationPracticalIdentifierResponse {
+        Ok(PracticalIdentifierResponse {
             schema: default_schema(),
             query_id: request.query_id.clone(),
-            architecture: FOUNDATION_PRACTICAL_IDENTIFIER_ARCHITECTURE.to_string(),
-            score: FOUNDATION_PRACTICAL_IDENTIFIER_SCORE.to_string(),
-            candidate_policy: FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POLICY.to_string(),
-            candidate_pool: FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
+            architecture: PRACTICAL_IDENTIFIER_ARCHITECTURE.to_string(),
+            score: PRACTICAL_IDENTIFIER_SCORE.to_string(),
+            candidate_policy: PRACTICAL_IDENTIFIER_CANDIDATE_POLICY.to_string(),
+            candidate_pool: PRACTICAL_IDENTIFIER_CANDIDATE_POOL,
             catalog_fingerprint: self.catalog_fingerprint.clone(),
             catalog_size: self.catalog_size,
             candidates_scored,
@@ -287,15 +285,15 @@ impl FoundationPracticalIdentifierService {
 
     /// Identify one YAML request and return one YAML response.
     pub fn identify_yaml_str(&self, input: &str) -> Result<String> {
-        let request = FoundationPracticalIdentifierRequest::from_yaml_str(input)?;
+        let request = PracticalIdentifierRequest::from_yaml_str(input)?;
         self.identify(&request)?.to_yaml_string()
     }
 
     /// Identify several requests in caller-provided order, failing closed on the first invalid item.
     pub fn identify_many(
         &self,
-        requests: &[FoundationPracticalIdentifierRequest],
-    ) -> Result<Vec<FoundationPracticalIdentifierResponse>> {
+        requests: &[PracticalIdentifierRequest],
+    ) -> Result<Vec<PracticalIdentifierResponse>> {
         requests
             .iter()
             .map(|request| self.identify(request))
@@ -304,8 +302,8 @@ impl FoundationPracticalIdentifierService {
 }
 
 fn catalog_candidate_into(
-    candidate: FoundationPracticalIdentifierCatalogCandidate,
-) -> Result<FoundationPracticalIdentifierCandidate> {
+    candidate: PracticalIdentifierCatalogCandidate,
+) -> Result<PracticalIdentifierCandidate> {
     if candidate.key.trim().is_empty() {
         bail!("v0.75.2 candidate key must be non-empty");
     }
@@ -323,7 +321,7 @@ fn catalog_candidate_into(
             bail!("v0.75.2 modification mass_delta must be finite");
         }
         let (site, residue_index) = match modification.location {
-            FoundationPracticalIdentifierModificationSite::Residue { residue_index } => {
+            PracticalIdentifierModificationSite::Residue { residue_index } => {
                 if residue_index >= residue_count {
                     bail!(
                         "v0.75.2 residue modification index {} is outside sequence length {}",
@@ -333,8 +331,8 @@ fn catalog_candidate_into(
                 }
                 (ModificationSite::Residue(residue_index), residue_index)
             }
-            FoundationPracticalIdentifierModificationSite::NTerm => (ModificationSite::NTerm, 0),
-            FoundationPracticalIdentifierModificationSite::CTerm => {
+            PracticalIdentifierModificationSite::NTerm => (ModificationSite::NTerm, 0),
+            PracticalIdentifierModificationSite::CTerm => {
                 (ModificationSite::CTerm, residue_count - 1)
             }
         };
@@ -347,7 +345,7 @@ fn catalog_candidate_into(
         modifications.push(internal);
     }
 
-    Ok(FoundationPracticalIdentifierCandidate::new(
+    Ok(PracticalIdentifierCandidate::new(
         candidate.key,
         Peptidoform {
             sequence: candidate.sequence,
@@ -357,11 +355,11 @@ fn catalog_candidate_into(
     ))
 }
 
-fn validate_request(request: &FoundationPracticalIdentifierRequest) -> Result<()> {
-    if request.schema != FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA {
+fn validate_request(request: &PracticalIdentifierRequest) -> Result<()> {
+    if request.schema != PRACTICAL_IDENTIFIER_API_SCHEMA {
         bail!(
             "v0.75.2 request schema mismatch: expected {}, observed {}",
-            FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA,
+            PRACTICAL_IDENTIFIER_API_SCHEMA,
             request.schema
         );
     }
@@ -374,10 +372,10 @@ fn validate_request(request: &FoundationPracticalIdentifierRequest) -> Result<()
     if !(request.observed_precursor_mz.is_finite() && request.observed_precursor_mz > 0.0) {
         bail!("v0.75.2 observed precursor m/z must be positive and finite");
     }
-    if !(1..=FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL).contains(&request.top_k) {
+    if !(1..=PRACTICAL_IDENTIFIER_CANDIDATE_POOL).contains(&request.top_k) {
         bail!(
             "v0.75.2 top_k must be in 1..={} and only truncates ranked output",
-            FOUNDATION_PRACTICAL_IDENTIFIER_CANDIDATE_POOL
+            PRACTICAL_IDENTIFIER_CANDIDATE_POOL
         );
     }
     if !request.peaks.iter().any(|peak| {
@@ -388,7 +386,7 @@ fn validate_request(request: &FoundationPracticalIdentifierRequest) -> Result<()
     Ok(())
 }
 
-fn fingerprint_catalog(candidates: &[FoundationPracticalIdentifierCatalogCandidate]) -> String {
+fn fingerprint_catalog(candidates: &[PracticalIdentifierCatalogCandidate]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     fn feed(hash: &mut u64, bytes: &[u8]) {
         for &byte in bytes {
@@ -397,10 +395,7 @@ fn fingerprint_catalog(candidates: &[FoundationPracticalIdentifierCatalogCandida
         }
     }
 
-    feed(
-        &mut hash,
-        FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA.as_bytes(),
-    );
+    feed(&mut hash, PRACTICAL_IDENTIFIER_API_SCHEMA.as_bytes());
     for candidate in candidates {
         feed(&mut hash, &[0xff]);
         feed(&mut hash, candidate.key.as_bytes());
@@ -413,14 +408,14 @@ fn fingerprint_catalog(candidates: &[FoundationPracticalIdentifierCatalogCandida
         );
         for modification in &candidate.modifications {
             match modification.location {
-                FoundationPracticalIdentifierModificationSite::Residue { residue_index } => {
+                PracticalIdentifierModificationSite::Residue { residue_index } => {
                     feed(&mut hash, &[0]);
                     feed(&mut hash, &(residue_index as u64).to_le_bytes());
                 }
-                FoundationPracticalIdentifierModificationSite::NTerm => {
+                PracticalIdentifierModificationSite::NTerm => {
                     feed(&mut hash, &[1]);
                 }
-                FoundationPracticalIdentifierModificationSite::CTerm => {
+                PracticalIdentifierModificationSite::CTerm => {
                     feed(&mut hash, &[2]);
                 }
             }
@@ -440,24 +435,24 @@ fn fingerprint_catalog(candidates: &[FoundationPracticalIdentifierCatalogCandida
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::foundation_fragment_cleavage_geometry;
+    use crate::fragment_cleavage_geometry;
     use redeem_core::mass::peptidoform_neutral_mass;
 
-    fn synthetic_catalog() -> FoundationPracticalIdentifierCatalog {
-        FoundationPracticalIdentifierCatalog::new(vec![
-            FoundationPracticalIdentifierCatalogCandidate {
+    fn synthetic_catalog() -> PracticalIdentifierCatalog {
+        PracticalIdentifierCatalog::new(vec![
+            PracticalIdentifierCatalogCandidate {
                 key: "PEPTIDE|z2".into(),
                 sequence: "PEPTIDE".into(),
                 modifications: Vec::new(),
                 charge: 2,
             },
-            FoundationPracticalIdentifierCatalogCandidate {
+            PracticalIdentifierCatalogCandidate {
                 key: "PEPTIDK|z2".into(),
                 sequence: "PEPTIDK".into(),
                 modifications: Vec::new(),
                 charge: 2,
             },
-            FoundationPracticalIdentifierCatalogCandidate {
+            PracticalIdentifierCatalogCandidate {
                 key: "PEPTIDE|z3".into(),
                 sequence: "PEPTIDE".into(),
                 modifications: Vec::new(),
@@ -466,13 +461,13 @@ mod tests {
         ])
     }
 
-    fn synthetic_request(top_k: usize) -> FoundationPracticalIdentifierRequest {
+    fn synthetic_request(top_k: usize) -> PracticalIdentifierRequest {
         let peptidoform = Peptidoform::unmodified("PEPTIDE");
-        let geometry = foundation_fragment_cleavage_geometry(&peptidoform).unwrap();
+        let geometry = fragment_cleavage_geometry(&peptidoform).unwrap();
         let neutral_mass = peptidoform_neutral_mass(&peptidoform).unwrap();
         let proton = 1.007_276_466_77f64;
         let precursor_mz = (neutral_mass + 2.0 * proton) / 2.0;
-        FoundationPracticalIdentifierRequest {
+        PracticalIdentifierRequest {
             schema: default_schema(),
             query_id: "query-1".into(),
             observed_precursor_mz: precursor_mz,
@@ -480,7 +475,7 @@ mod tests {
             peaks: geometry
                 .iter()
                 .flat_map(|row| row.core_mz)
-                .map(|mz| FoundationPracticalIdentifierPeak {
+                .map(|mz| PracticalIdentifierPeak {
                     mz: mz as f32,
                     intensity: 1.0,
                 })
@@ -499,12 +494,11 @@ mod tests {
             .map(catalog_candidate_into)
             .collect::<Result<Vec<_>>>()
             .unwrap();
-        let core = FoundationPracticalIdentifier::new(internal_candidates).unwrap();
-        let service = FoundationPracticalIdentifierService::new(catalog).unwrap();
+        let core = PracticalIdentifier::new(internal_candidates).unwrap();
+        let service = PracticalIdentifierService::new(catalog).unwrap();
         let request = synthetic_request(2);
-        let spectrum = FoundationSpectrum::from_pairs(
-            request.peaks.iter().map(|peak| (peak.mz, peak.intensity)),
-        );
+        let spectrum =
+            Spectrum::from_pairs(request.peaks.iter().map(|peak| (peak.mz, peak.intensity)));
         let core_hits = core
             .identify_precursor_mz(
                 request.observed_charge,
@@ -536,7 +530,7 @@ mod tests {
 
     #[test]
     fn top_k_only_truncates_already_ranked_output() {
-        let service = FoundationPracticalIdentifierService::new(synthetic_catalog()).unwrap();
+        let service = PracticalIdentifierService::new(synthetic_catalog()).unwrap();
         let top1 = service.identify(&synthetic_request(1)).unwrap();
         let top2 = service.identify(&synthetic_request(2)).unwrap();
         assert_eq!(top1.candidate_pool, 256);
@@ -549,22 +543,18 @@ mod tests {
     fn yaml_contract_round_trips_catalog_and_request() {
         let catalog = synthetic_catalog();
         let catalog_yaml = catalog.to_yaml_string().unwrap();
-        let round_trip_catalog =
-            FoundationPracticalIdentifierCatalog::from_yaml_str(&catalog_yaml).unwrap();
+        let round_trip_catalog = PracticalIdentifierCatalog::from_yaml_str(&catalog_yaml).unwrap();
         assert_eq!(round_trip_catalog, catalog);
 
         let request = synthetic_request(10);
         let request_yaml = request.to_yaml_string().unwrap();
-        let round_trip_request =
-            FoundationPracticalIdentifierRequest::from_yaml_str(&request_yaml).unwrap();
+        let round_trip_request = PracticalIdentifierRequest::from_yaml_str(&request_yaml).unwrap();
         assert_eq!(round_trip_request, request);
 
-        let service =
-            FoundationPracticalIdentifierService::from_catalog_yaml_str(&catalog_yaml).unwrap();
+        let service = PracticalIdentifierService::from_catalog_yaml_str(&catalog_yaml).unwrap();
         let response_yaml = service.identify_yaml_str(&request_yaml).unwrap();
-        let response: FoundationPracticalIdentifierResponse =
-            serde_yaml::from_str(&response_yaml).unwrap();
-        assert_eq!(response.schema, FOUNDATION_PRACTICAL_IDENTIFIER_API_SCHEMA);
+        let response: PracticalIdentifierResponse = serde_yaml::from_str(&response_yaml).unwrap();
+        assert_eq!(response.schema, PRACTICAL_IDENTIFIER_API_SCHEMA);
         assert_eq!(response.query_id, request.query_id);
         assert!(!response.hits.is_empty());
     }
@@ -572,8 +562,8 @@ mod tests {
     #[test]
     fn catalog_fingerprint_is_deterministic_and_order_sensitive() {
         let catalog = synthetic_catalog();
-        let service_a = FoundationPracticalIdentifierService::new(catalog.clone()).unwrap();
-        let service_b = FoundationPracticalIdentifierService::new(catalog.clone()).unwrap();
+        let service_a = PracticalIdentifierService::new(catalog.clone()).unwrap();
+        let service_b = PracticalIdentifierService::new(catalog.clone()).unwrap();
         assert_eq!(
             service_a.catalog_fingerprint(),
             service_b.catalog_fingerprint()
@@ -581,7 +571,7 @@ mod tests {
 
         let mut reordered = catalog;
         reordered.candidates.swap(0, 1);
-        let service_c = FoundationPracticalIdentifierService::new(reordered).unwrap();
+        let service_c = PracticalIdentifierService::new(reordered).unwrap();
         assert_ne!(
             service_a.catalog_fingerprint(),
             service_c.catalog_fingerprint()
@@ -591,13 +581,13 @@ mod tests {
     #[test]
     fn request_and_catalog_validation_fail_closed() {
         let missing_schema = "candidates: []\n";
-        assert!(FoundationPracticalIdentifierCatalog::from_yaml_str(missing_schema).is_err());
+        assert!(PracticalIdentifierCatalog::from_yaml_str(missing_schema).is_err());
 
         let mut wrong_schema = synthetic_catalog();
         wrong_schema.schema = "wrong.schema".into();
-        assert!(FoundationPracticalIdentifierService::new(wrong_schema).is_err());
+        assert!(PracticalIdentifierService::new(wrong_schema).is_err());
 
-        let service = FoundationPracticalIdentifierService::new(synthetic_catalog()).unwrap();
+        let service = PracticalIdentifierService::new(synthetic_catalog()).unwrap();
         let mut zero_top_k = synthetic_request(1);
         zero_top_k.top_k = 0;
         assert!(service.identify(&zero_top_k).is_err());
@@ -609,7 +599,7 @@ mod tests {
 
     #[test]
     fn identify_many_preserves_request_order() {
-        let service = FoundationPracticalIdentifierService::new(synthetic_catalog()).unwrap();
+        let service = PracticalIdentifierService::new(synthetic_catalog()).unwrap();
         let mut first = synthetic_request(1);
         first.query_id = "first".into();
         let mut second = synthetic_request(1);

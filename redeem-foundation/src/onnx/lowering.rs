@@ -4,20 +4,12 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
-use candle_core::{DType, Device, Tensor};
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
+use redeem_onnx::{Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 use std::collections::HashMap;
-use std::path::Path;
 
-use crate::config::FoundationMs2OutputActivation;
-use crate::FoundationExportManifest;
-
-use super::*;
-use super::{chemistry::*, composed::*, context::*, forward::*, heads::*, pair::*, tensor_table::*, transformer::*};
+use super::{chemistry::*, composed::*, forward::*, heads::*, tensor_table::*};
 
 pub(crate) fn splice_encoder_graph(
     graph: &mut OnnxGraph,
@@ -33,8 +25,8 @@ pub(crate) fn splice_encoder_graph(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_message_layer(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     layer: usize,
     hidden: &str,
     adjacency: &str,
@@ -60,8 +52,8 @@ pub(crate) fn append_graph_message_layer(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_to_residue_pooling(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     atom_hidden: &str,
     atom_mask: &str,
     raw_chemistry: &str,
@@ -82,158 +74,12 @@ pub(crate) fn append_graph_to_residue_pooling(
     Ok(())
 }
 
-/// Append residue identity/position embeddings, input normalization, and residue masking.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn append_sequence_embedding(
-    graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-    chemistry: &str,
-    residue_ids: &str,
-    residue_mask: &str,
-    output: &str,
-) -> redeem_onnx::Result<()> {
-    let fragment = build_foundation_residue_embedding_graph(metadata, tensors)?;
-    splice_encoder_graph(
-        graph,
-        &fragment,
-        "sequence_embedding",
-        HashMap::from([
-            ("residue_chemistry".to_string(), chemistry.to_string()),
-            ("residue_ids".to_string(), residue_ids.to_string()),
-            ("residue_mask".to_string(), residue_mask.to_string()),
-        ]),
-        HashMap::from([("residue_hidden".to_string(), output.to_string())]),
-    );
-    Ok(())
-}
-
-/// Append exact checkpoint-backed pair-state initialization and its explicit mask inputs.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn append_pair_initialization(
-    graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-    task_tokens: &str,
-    residue_embeddings: &str,
-    chemistry: &str,
-    relative_features: &str,
-    pair_mask: &str,
-    output: &str,
-) -> redeem_onnx::Result<()> {
-    let fragment = build_foundation_pair_initialization_graph(metadata, tensors)?;
-    splice_encoder_graph(
-        graph,
-        &fragment,
-        "pair_initialization",
-        HashMap::from([
-            (
-                "contextual_task_tokens".to_string(),
-                task_tokens.to_string(),
-            ),
-            (
-                "residue_embeddings".to_string(),
-                residue_embeddings.to_string(),
-            ),
-            ("relative_pair_chemistry".to_string(), chemistry.to_string()),
-            (
-                "relative_pair_features".to_string(),
-                relative_features.to_string(),
-            ),
-            ("pair_mask".to_string(), pair_mask.to_string()),
-        ]),
-        HashMap::from([("pair_state".to_string(), output.to_string())]),
-    );
-    Ok(())
-}
-
-/// Append the exact pair interaction chain and final residue output normalization.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn append_pair_interaction_chain(
-    graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-    task_tokens: &str,
-    residue_embeddings: &str,
-    chemistry: &str,
-    relative_features: &str,
-    token_mask: &str,
-    pair_mask: &str,
-    normalized_hidden: &str,
-    pair_state: &str,
-) -> redeem_onnx::Result<()> {
-    let fragment = build_foundation_post_encoder_graph(metadata, tensors)?;
-    splice_encoder_graph(
-        graph,
-        &fragment,
-        "post_encoder",
-        HashMap::from([
-            (
-                "contextual_task_tokens".to_string(),
-                task_tokens.to_string(),
-            ),
-            (
-                "residue_embeddings".to_string(),
-                residue_embeddings.to_string(),
-            ),
-            ("relative_pair_chemistry".to_string(), chemistry.to_string()),
-            (
-                "relative_pair_features".to_string(),
-                relative_features.to_string(),
-            ),
-            ("token_mask".to_string(), token_mask.to_string()),
-            ("pair_mask".to_string(), pair_mask.to_string()),
-        ]),
-        HashMap::from([
-            (
-                "normalized_hidden".to_string(),
-                normalized_hidden.to_string(),
-            ),
-            ("pair_state".to_string(), pair_state.to_string()),
-        ]),
-    );
-    Ok(())
-}
-
-/// Append checkpoint-backed contextual RT/CCS/MS2 task tokens from the public 13-input context.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn append_contextual_task_tokens(
-    graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-    output: &str,
-) -> redeem_onnx::Result<()> {
-    let fragment = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
-    let names = [
-        "charge",
-        "charge_present",
-        "precursor_mz",
-        "precursor_mz_present",
-        "nce",
-        "nce_present",
-        "instrument_ids",
-        "instrument_present",
-    ];
-    let input_map = names
-        .iter()
-        .map(|name| ((*name).to_string(), (*name).to_string()))
-        .collect();
-    splice_encoder_graph(
-        graph,
-        &fragment,
-        "contextual_task_tokens",
-        input_map,
-        HashMap::from([("contextual_task_tokens".to_string(), output.to_string())]),
-    );
-    Ok(())
-}
-
 /// Compose the validated contextual-task and pair-interaction fragments at their shared encoder
 /// boundary. Residue chemistry lowering remains an explicit input until the atom-to-residue bridge
 /// is wired into the owning model graph.
 pub(crate) fn build_foundation_encoder_backbone_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let task = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
     let post = build_foundation_post_encoder_graph(metadata, tensors)?;
@@ -331,8 +177,8 @@ pub(crate) fn build_foundation_encoder_backbone_graph(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_input_projection(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     atom_features_flat: &str,
     output: &str,
 ) -> redeem_onnx::Result<()> {
@@ -354,7 +200,7 @@ pub(crate) fn append_atom_input_projection(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_mask(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     atom_hidden: &str,
     atom_mask: &str,
     output: &str,
@@ -377,8 +223,8 @@ pub(crate) fn append_atom_mask(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_graph_message_loop(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     graph_layers: usize,
     adjacency: &str,
     atom_mask: &str,
@@ -409,7 +255,7 @@ pub(crate) fn append_graph_message_loop(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_atom_tensor_reshapes(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     atom_features: &str,
     adjacency: &str,
     atom_mask: &str,
@@ -456,8 +302,8 @@ pub(crate) fn append_atom_tensor_reshapes(
 /// Compose the exact atom chemistry path through graph-message pooling.
 #[cfg(feature = "onnx-export")]
 pub(crate) fn build_foundation_atom_residue_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let atoms = metadata.model.peptide.max_atoms_per_residue;
     let features = metadata.model.peptide.atom_feature_dim;
@@ -564,7 +410,7 @@ pub(crate) fn build_foundation_atom_residue_graph(
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_residue_sequence_reshape(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
+    metadata: &CheckpointMetadata,
     input: &str,
     output: &str,
 ) -> redeem_onnx::Result<()> {
@@ -659,8 +505,8 @@ pub(crate) fn append_residue_sequence_reshape(
 /// Compose the atom-residue chemistry path with sequence identity and masking.
 #[cfg(feature = "onnx-export")]
 pub(crate) fn build_foundation_public_residue_encoder_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let chemistry = build_foundation_atom_residue_graph(metadata, tensors)?;
     let sequence = build_foundation_residue_embedding_graph(metadata, tensors)?;
@@ -710,56 +556,12 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
     Ok(graph)
 }
 
-/// Compose public residue encoding with the contextual task and pair backbone.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn build_foundation_attached_encoder_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-) -> redeem_onnx::Result<OnnxGraph> {
-    let residue = build_foundation_public_residue_encoder_graph(metadata, tensors)?;
-    let backbone = build_foundation_encoder_backbone_graph(metadata, tensors)?;
-    let mut graph = OnnxGraph::new("redeem_foundation_attached_encoder");
-    for input in residue.inputs() {
-        graph.add_input(&input.name, input.elem_type, input.shape.clone());
-    }
-    for input in backbone.inputs() {
-        if input.name != "residue_embeddings" {
-            graph.add_input(&input.name, input.elem_type, input.shape.clone());
-        }
-    }
-    splice_encoder_graph(
-        &mut graph,
-        &residue,
-        "public_residue",
-        HashMap::from([
-            ("atom_features_flat".into(), "atom_features_flat".into()),
-            ("adjacency".into(), "adjacency".into()),
-            ("atom_mask".into(), "atom_mask".into()),
-            ("raw_chemistry".into(), "raw_chemistry".into()),
-            ("residue_ids".into(), "residue_ids".into()),
-            ("residue_mask".into(), "residue_mask".into()),
-        ]),
-        HashMap::from([("residue_embeddings".into(), "residue_embeddings".into())]),
-    );
-    splice_encoder_graph(
-        &mut graph,
-        &backbone,
-        "encoder_backbone",
-        HashMap::from([("residue_embeddings".into(), "residue_embeddings".into())]),
-        HashMap::from([
-            ("normalized_hidden".into(), "normalized_hidden".into()),
-            ("pair_state".into(), "pair_state".into()),
-        ]),
-    );
-    Ok(graph)
-}
-
 /// Append the checkpoint-backed RT specialist to the normalized encoder task-token state.
 #[cfg(feature = "onnx-export")]
 pub(crate) fn append_rt_specialist_output(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     normalized_hidden: &str,
     rt_context: &str,
     output: &str,
@@ -778,38 +580,6 @@ pub(crate) fn append_rt_specialist_output(
     Ok(())
 }
 
-/// Append the checkpoint-backed mobility/CCS specialist at its native representation boundary.
-#[cfg(feature = "onnx-export")]
-pub(crate) fn append_ccs_specialist_output(
-    graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
-    ccs_embedding: &str,
-    global_embedding: &str,
-    residue_embeddings: &str,
-    pair_embeddings: &str,
-    residue_mask: &str,
-    ccs_context: &str,
-    output: &str,
-) -> redeem_onnx::Result<()> {
-    let fragment = build_foundation_ccs_specialist_graph(metadata, tensors)?;
-    splice_encoder_graph(
-        graph,
-        &fragment,
-        "ccs_specialist",
-        HashMap::from([
-            ("ccs_embedding".into(), ccs_embedding.into()),
-            ("global_embedding".into(), global_embedding.into()),
-            ("residue_embeddings".into(), residue_embeddings.into()),
-            ("pair_embeddings".into(), pair_embeddings.into()),
-            ("residue_mask".into(), residue_mask.into()),
-            ("ccs_context".into(), ccs_context.into()),
-        ]),
-        HashMap::from([("ccs".into(), output.into())]),
-    );
-    Ok(())
-}
-
 /// Append the checkpoint-backed native MS2 composed path.
 ///
 /// The composed fragment owns the post-encoder context projection, configured context and
@@ -817,10 +587,11 @@ pub(crate) fn append_ccs_specialist_output(
 /// Callers provide the complete public input map so this helper cannot silently invent or
 /// substitute an encoder boundary.
 #[cfg(feature = "onnx-export")]
+#[cfg(test)]
 pub(crate) fn append_ms2_specialist_output(
     graph: &mut OnnxGraph,
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     input_map: HashMap<String, String>,
     output: &str,
 ) -> redeem_onnx::Result<()> {
@@ -834,4 +605,3 @@ pub(crate) fn append_ms2_specialist_output(
     );
     Ok(())
 }
-

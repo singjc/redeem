@@ -3,22 +3,22 @@
 //! Targets use TRAIN records only at the call site; they are composition/charge
 //! descriptors, NOT computed conformers or experimental peptide contacts.
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 use super::featurize::ModificationSite;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
 use redeem_core::mass::peptidoform_neutral_mass;
 
-const FOUNDATION_PAIR_CLASS_COUNT: usize = 6;
-const FOUNDATION_CHEMISTRY_SUMMARY_DIM: usize = 8;
-const FOUNDATION_CONFORMATION_PROXY_DIM: usize = 14;
+const PAIR_CLASS_COUNT: usize = 6;
+const CHEMISTRY_SUMMARY_DIM: usize = 8;
+const CONFORMATION_PROXY_DIM: usize = 14;
 
 pub(crate) fn chemistry_summary_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut values = Vec::with_capacity(records.len() * FOUNDATION_CHEMISTRY_SUMMARY_DIM);
+    let mut values = Vec::with_capacity(records.len() * CHEMISTRY_SUMMARY_DIM);
     for record in records {
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
@@ -63,20 +63,15 @@ pub(crate) fn chemistry_summary_targets(
             terminal_modifications as f32 / 2.0,
         ]);
     }
-    Tensor::from_vec(
-        values,
-        (records.len(), FOUNDATION_CHEMISTRY_SUMMARY_DIM),
-        device,
-    )
-    .map_err(Into::into)
+    Tensor::from_vec(values, (records.len(), CHEMISTRY_SUMMARY_DIM), device).map_err(Into::into)
 }
 
 pub(crate) fn pair_interaction_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
-    let classes = FOUNDATION_PAIR_CLASS_COUNT;
+    let classes = PAIR_CLASS_COUNT;
     let mut target = vec![0.0f32; records.len() * max_sequence_len * max_sequence_len * classes];
     let mut mask = vec![0.0f32; target.len()];
     for (batch_index, record) in records.iter().enumerate() {
@@ -135,11 +130,11 @@ pub(crate) fn pair_interaction_targets(
 }
 
 pub(crate) fn conformation_proxy_targets(
-    records: &[FoundationTrainingRecord],
+    records: &[TrainingRecord],
     max_sequence_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let mut values = Vec::with_capacity(records.len() * FOUNDATION_CONFORMATION_PROXY_DIM);
+    let mut values = Vec::with_capacity(records.len() * CONFORMATION_PROXY_DIM);
     for record in records {
         let sequence = &record.peptidoform.sequence;
         let length = sequence.chars().count().max(1);
@@ -193,12 +188,7 @@ pub(crate) fn conformation_proxy_targets(
             terminal_modifications as f32 / 2.0,
         ]);
     }
-    Tensor::from_vec(
-        values,
-        (records.len(), FOUNDATION_CONFORMATION_PROXY_DIM),
-        device,
-    )
-    .map_err(Into::into)
+    Tensor::from_vec(values, (records.len(), CONFORMATION_PROXY_DIM), device).map_err(Into::into)
 }
 
 pub(crate) fn masked_mse(prediction: &Tensor, target: &Tensor, mask: &Tensor) -> Result<Tensor> {
@@ -247,8 +237,8 @@ mod tests {
     use super::super::featurize::Peptidoform;
     use super::*;
 
-    fn sample(sequence: &str) -> FoundationTrainingRecord {
-        FoundationTrainingRecord {
+    fn sample(sequence: &str) -> TrainingRecord {
+        TrainingRecord {
             peptidoform: Peptidoform::unmodified(sequence),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,

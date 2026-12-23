@@ -5,13 +5,13 @@
 //! The latter would leak the answer into the inverse task and is therefore not
 //! used as a training adapter.
 
-use super::data::FoundationTrainingRecord;
+use super::data::TrainingRecord;
 use candle_core::{Device, Result, Tensor};
 use serde::{Deserialize, Serialize};
 
 /// One observed centroided MS/MS peak.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FoundationSpectrumPeak {
+pub struct SpectrumPeak {
     /// Peak mass-to-charge ratio.
     pub mz: f32,
     /// Observed peak intensity in arbitrary units.
@@ -20,18 +20,18 @@ pub struct FoundationSpectrumPeak {
 
 /// One observed MS/MS spectrum supplied to the inverse model.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct FoundationSpectrum {
+pub struct Spectrum {
     /// Centroided product-ion peaks.
-    pub peaks: Vec<FoundationSpectrumPeak>,
+    pub peaks: Vec<SpectrumPeak>,
 }
 
-impl FoundationSpectrum {
+impl Spectrum {
     /// Construct a spectrum from `(m/z, intensity)` pairs.
     pub fn from_pairs(peaks: impl IntoIterator<Item = (f32, f32)>) -> Self {
         Self {
             peaks: peaks
                 .into_iter()
-                .map(|(mz, intensity)| FoundationSpectrumPeak { mz, intensity })
+                .map(|(mz, intensity)| SpectrumPeak { mz, intensity })
                 .collect(),
         }
     }
@@ -41,7 +41,7 @@ impl FoundationSpectrum {
     ///
     /// Returns `None` when the source did not provide product m/z values. This
     /// function never calculates m/z from the known peptide sequence.
-    pub fn from_training_record(record: &FoundationTrainingRecord) -> Option<Self> {
+    pub fn from_training_record(record: &TrainingRecord) -> Option<Self> {
         let raw_peaks: Vec<_> = record
             .observed_spectrum_peaks
             .iter()
@@ -51,7 +51,7 @@ impl FoundationSpectrum {
                     && peak.intensity.is_finite()
                     && peak.intensity > 0.0
             })
-            .map(|peak| FoundationSpectrumPeak {
+            .map(|peak| SpectrumPeak {
                 mz: peak.mz,
                 intensity: peak.intensity,
             })
@@ -68,7 +68,7 @@ impl FoundationSpectrum {
                     .product_mz
                     .filter(|mz| mz.is_finite() && *mz > 0.0)
                     .filter(|_| fragment.intensity.is_finite() && fragment.intensity > 0.0)
-                    .map(|mz| FoundationSpectrumPeak {
+                    .map(|mz| SpectrumPeak {
                         mz,
                         intensity: fragment.intensity,
                     })
@@ -81,7 +81,7 @@ impl FoundationSpectrum {
 /// Spectrum preprocessing/packing configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundationSpectrumConfig {
+pub struct SpectrumConfig {
     /// Maximum number of peaks retained per spectrum.
     pub max_peaks: usize,
     /// Upper m/z scale used by the bounded continuous peak features.
@@ -90,7 +90,7 @@ pub struct FoundationSpectrumConfig {
     pub peak_feature_dim: usize,
 }
 
-impl Default for FoundationSpectrumConfig {
+impl Default for SpectrumConfig {
     fn default() -> Self {
         Self {
             max_peaks: 256,
@@ -100,7 +100,7 @@ impl Default for FoundationSpectrumConfig {
     }
 }
 
-impl FoundationSpectrumConfig {
+impl SpectrumConfig {
     /// Validate preprocessing dimensions.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.max_peaks == 0 {
@@ -118,7 +118,7 @@ impl FoundationSpectrumConfig {
 
 /// Tensorized observed spectra.
 #[derive(Debug, Clone)]
-pub struct FoundationSpectrumBatch {
+pub struct SpectrumBatch {
     /// Continuous peak features `[batch, peaks, 32]`.
     pub peak_features: Tensor,
     /// One for retained observed peaks, zero for padding `[batch, peaks]`.
@@ -131,19 +131,19 @@ pub struct FoundationSpectrumBatch {
 
 /// Deterministic observed-spectrum collator.
 #[derive(Debug, Clone)]
-pub struct FoundationSpectrumCollator {
-    config: FoundationSpectrumConfig,
+pub struct SpectrumCollator {
+    config: SpectrumConfig,
 }
 
-impl FoundationSpectrumCollator {
+impl SpectrumCollator {
     /// Construct a spectrum collator.
-    pub fn new(config: FoundationSpectrumConfig) -> Result<Self> {
+    pub fn new(config: SpectrumConfig) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         Ok(Self { config })
     }
 
     /// Return the active spectrum configuration.
-    pub fn config(&self) -> &FoundationSpectrumConfig {
+    pub fn config(&self) -> &SpectrumConfig {
         &self.config
     }
 
@@ -155,11 +155,7 @@ impl FoundationSpectrumCollator {
     /// per spectrum. The current 32-dimensional representation
     /// includes a multi-scale Fourier m/z embedding so self-attention can resolve
     /// chemically meaningful peak-to-peak mass differences across sparse spectra.
-    pub fn collate(
-        &self,
-        spectra: &[FoundationSpectrum],
-        device: &Device,
-    ) -> Result<FoundationSpectrumBatch> {
+    pub fn collate(&self, spectra: &[Spectrum], device: &Device) -> Result<SpectrumBatch> {
         if spectra.is_empty() {
             candle_core::bail!("foundation spectrum collation requires a non-empty batch");
         }
@@ -173,7 +169,7 @@ impl FoundationSpectrumCollator {
         let mut intensities = vec![0.0f32; b * p];
 
         for (batch_idx, spectrum) in spectra.iter().enumerate() {
-            let mut peaks: Vec<FoundationSpectrumPeak> = spectrum
+            let mut peaks: Vec<SpectrumPeak> = spectrum
                 .peaks
                 .iter()
                 .copied()
@@ -238,7 +234,7 @@ impl FoundationSpectrumCollator {
             }
         }
 
-        Ok(FoundationSpectrumBatch {
+        Ok(SpectrumBatch {
             peak_features: Tensor::from_vec(features, (b, p, f), device)?,
             peak_mask: Tensor::from_vec(mask, (b, p), device)?,
             mz: Tensor::from_vec(mz_values, (b, p), device)?,
@@ -254,9 +250,9 @@ impl FoundationSpectrumCollator {
 /// annotations are not used as inverse-model features, but m/z and intensity are
 /// part of the data-integrity contract because changing either changes the
 /// spectrum observed by the diffusion model.
-pub fn foundation_diffusion_record_fingerprint(record: &FoundationTrainingRecord) -> u64 {
+pub fn diffusion_record_fingerprint(record: &TrainingRecord) -> u64 {
     let mut hash = SpectrumFnv64::new();
-    hash.u64(super::experiment::foundation_record_fingerprint(record));
+    hash.u64(super::experiment::record_fingerprint(record));
     let mut peaks: Vec<(u32, u32)> = if !record.observed_spectrum_peaks.is_empty() {
         record
             .observed_spectrum_peaks
@@ -285,10 +281,10 @@ pub fn foundation_diffusion_record_fingerprint(record: &FoundationTrainingRecord
 
 /// Stable order-independent fingerprint over a selected inverse dataset.
 ///
-/// Unlike [`super::experiment::foundation_dataset_fingerprint`], this hash
+/// Unlike [`super::experiment::dataset_fingerprint`], this hash
 /// changes when explicitly observed/library product m/z values change.
-pub fn foundation_diffusion_dataset_fingerprint(
-    records: &[FoundationTrainingRecord],
+pub fn diffusion_dataset_fingerprint(
+    records: &[TrainingRecord],
     selected_indices: &[usize],
 ) -> anyhow::Result<u64> {
     let mut record_hashes = Vec::with_capacity(selected_indices.len());
@@ -296,7 +292,7 @@ pub fn foundation_diffusion_dataset_fingerprint(
         let record = records.get(index).ok_or_else(|| {
             anyhow::anyhow!("foundation diffusion fingerprint index {index} is out of bounds")
         })?;
-        record_hashes.push(foundation_diffusion_record_fingerprint(record));
+        record_hashes.push(diffusion_record_fingerprint(record));
     }
     record_hashes.sort_unstable();
     let mut hash = SpectrumFnv64::new();
@@ -345,10 +341,9 @@ mod tests {
     #[test]
     fn training_record_spectrum_uses_only_explicit_product_mz() {
         use crate::{
-            FoundationTrainingRecord, FragmentTarget, Peptidoform, RetentionTimeLabels,
-            TrainingContext,
+            FragmentTarget, Peptidoform, RetentionTimeLabels, TrainingContext, TrainingRecord,
         };
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -370,7 +365,7 @@ mod tests {
             context: TrainingContext::default(),
             run_id: None,
         };
-        let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
+        let spectrum = Spectrum::from_training_record(&record).unwrap();
         assert_eq!(spectrum.peaks.len(), 1);
         assert_eq!(spectrum.peaks[0].mz, 250.2);
     }
@@ -378,10 +373,10 @@ mod tests {
     #[test]
     fn training_record_spectrum_prefers_raw_observed_msp_peaks() {
         use crate::{
-            FoundationTrainingRecord, FragmentTarget, ObservedSpectrumPeak, Peptidoform,
-            RetentionTimeLabels, TrainingContext,
+            FragmentTarget, ObservedSpectrumPeak, Peptidoform, RetentionTimeLabels,
+            TrainingContext, TrainingRecord,
         };
-        let record = FoundationTrainingRecord {
+        let record = TrainingRecord {
             peptidoform: Peptidoform::unmodified("PEPTIDEK"),
             retention_time: RetentionTimeLabels::default(),
             ccs: None,
@@ -404,7 +399,7 @@ mod tests {
             context: TrainingContext::default(),
             run_id: None,
         };
-        let spectrum = FoundationSpectrum::from_training_record(&record).unwrap();
+        let spectrum = Spectrum::from_training_record(&record).unwrap();
         assert_eq!(spectrum.peaks.len(), 2);
         assert_eq!(spectrum.peaks[0].mz, 111.1);
         assert_eq!(spectrum.peaks[1].mz, 222.2);
@@ -413,17 +408,13 @@ mod tests {
     #[test]
     fn spectrum_collator_filters_truncates_and_normalizes() {
         let device = Device::Cpu;
-        let config = FoundationSpectrumConfig {
+        let config = SpectrumConfig {
             max_peaks: 2,
-            ..FoundationSpectrumConfig::default()
+            ..SpectrumConfig::default()
         };
-        let collator = FoundationSpectrumCollator::new(config.clone()).unwrap();
-        let spectrum = FoundationSpectrum::from_pairs([
-            (500.0, 10.0),
-            (100.0, 30.0),
-            (300.0, 20.0),
-            (-1.0, 99.0),
-        ]);
+        let collator = SpectrumCollator::new(config.clone()).unwrap();
+        let spectrum =
+            Spectrum::from_pairs([(500.0, 10.0), (100.0, 30.0), (300.0, 20.0), (-1.0, 99.0)]);
         let batch = collator.collate(&[spectrum], &device).unwrap();
         assert_eq!(batch.peak_features.dims(), &[1, 2, config.peak_feature_dim]);
         assert_eq!(

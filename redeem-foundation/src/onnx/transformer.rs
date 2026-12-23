@@ -4,24 +4,15 @@
 //! public model API unchanged while making the deployable tensor contract and checkpoint tensor
 //! names inspectable in tests and downstream exporters.
 
-use crate::{FoundationCheckpointMetadata, FoundationExportContext, FoundationExportInitializers};
+use crate::CheckpointMetadata;
 use redeem_onnx::graph::*;
-use candle_core::{DType, Device, Tensor};
-use redeem_onnx::{
-    ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
-};
-use std::collections::HashMap;
-use std::path::Path;
+use redeem_onnx::{ops, Attribute, Dim, OnnxGraph, Shape, TensorData, TensorElementType, Value};
 
-use crate::config::FoundationMs2OutputActivation;
-use crate::FoundationExportManifest;
-
-use super::*;
-use super::{chemistry::*, composed::*, context::*, forward::*, heads::*, lowering::*, pair::*, tensor_table::*};
+use super::tensor_table::*;
 
 pub fn build_foundation_transformer_feed_forward_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     namespace: &str,
 ) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
@@ -121,8 +112,8 @@ pub fn build_foundation_transformer_feed_forward_graph(
 /// call it, and model internals remain private.
 
 pub fn build_foundation_mobility_transformer_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_transformer_graph_with_namespace(
@@ -138,8 +129,8 @@ pub fn build_foundation_mobility_transformer_graph(
 /// The namespace is selected from the serialized specialist configuration. No block is emitted
 /// for a disabled path, and every parameter is required from the matching checkpoint namespace.
 pub fn build_foundation_ms2_transformer_graph(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     context: bool,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -174,8 +165,8 @@ pub fn build_foundation_ms2_transformer_graph(
 /// `ccs_input_norm`.  Every parameter is loaded from that exact checkpoint namespace and the
 /// graph preserves the masked `[B,L,D]` contract.
 pub(crate) fn build_foundation_transformer_graph_with_namespace(
-    metadata: &FoundationCheckpointMetadata,
-    tensors: &FoundationTensorTable,
+    metadata: &CheckpointMetadata,
+    tensors: &TensorTable,
     namespace: &str,
     index: usize,
 ) -> redeem_onnx::Result<OnnxGraph> {
@@ -188,7 +179,7 @@ pub(crate) fn build_foundation_transformer_graph_with_namespace(
         ));
     }
     let h = d / heads;
-    let sequence = if namespace.contains("fragment_transformer") {
+    let _sequence = if namespace.contains("fragment_transformer") {
         metadata.model.peptide.max_sequence_len.saturating_sub(1)
     } else {
         metadata.model.peptide.max_sequence_len
@@ -521,4 +512,3 @@ pub(crate) fn build_foundation_transformer_graph_with_namespace(
     ));
     Ok(graph)
 }
-
