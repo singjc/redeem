@@ -159,26 +159,49 @@ pub fn write_score_output<P: AsRef<Path>>(
     let input = std::fs::read_to_string(&pin_path)?;
     let mut lines = input.lines();
     let header = lines.next().context("PIN file is empty")?;
-    let mut text = String::new();
-    text.push_str(header);
-    text.push_str("\td_score\tspectrum_q\tpep\n");
-    for (row, line) in lines.enumerate() {
-        text.push_str(line);
-        if let (Some(score), Some(q), Some(pep)) = (
+    // Score columns go before Peptide: Proteins is last and may span several cells.
+    let peptide = header
+        .split('\t')
+        .position(|c| c.trim().eq_ignore_ascii_case("peptide"))
+        .filter(|&i| i > 0)
+        .context("PIN header has no Peptide column")?;
+    let splice = |line: &str, cells: &str| {
+        let at = line
+            .match_indices('\t')
+            .nth(peptide - 1)
+            .map_or(line.len(), |m| m.0);
+        format!("{}\t{cells}{}\n", &line[..at], &line[at..])
+    };
+    let mut text = splice(header, "d_score\tspectrum_q\tpep");
+    let mut row = 0;
+    for line in lines.map(|l| l.trim_end_matches('\r')) {
+        // The same lines the PIN reader skips: blank and DefaultDirection lines hold no PSM.
+        if line.is_empty() {
+            continue;
+        }
+        if line
+            .split('\t')
+            .next()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("defaultdirection"))
+        {
+            text.push_str(&splice(line, "\t\t"));
+            continue;
+        }
+        let cells = match (
             results.predictions.get(row).and_then(|x| *x),
             results.qvalues.get(row).and_then(|x| *x),
             results.peps.get(row).and_then(|x| *x),
         ) {
-            text.push('\t');
-            text.push_str(&redeem_scoring::fmt_g(score as f64, 6));
-            text.push('\t');
-            text.push_str(&redeem_scoring::fmt_g(q, 6));
-            text.push('\t');
-            text.push_str(&redeem_scoring::fmt_g(pep, 6));
-        } else {
-            text.push_str("\t\t\t");
-        }
-        text.push('\n');
+            (Some(score), Some(q), Some(pep)) => format!(
+                "{}\t{}\t{}",
+                redeem_scoring::fmt_g(score as f64, 6),
+                redeem_scoring::fmt_g(q, 6),
+                redeem_scoring::fmt_g(pep, 6)
+            ),
+            _ => "\t\t".into(),
+        };
+        text.push_str(&splice(line, &cells));
+        row += 1;
     }
     match output {
         Some(path) => std::fs::write(path, text)?,
@@ -228,4 +251,34 @@ pub fn write_score_report<P: AsRef<Path>>(results: &ScoreResult, path: P) -> Res
     report.add_section(section);
     report.save_to_file(path.as_ref().to_string_lossy().as_ref())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_cells_go_before_peptide_and_skip_non_psm_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pin, out) = (dir.path().join("x.pin"), dir.path().join("x.tsv"));
+        std::fs::write(
+            &pin,
+            "SpecId\tLabel\tf\tPeptide\tProteins\nDefaultDirection\t-\t1\n\na\t1\t2\tK.PEP.K\tP1\tP2\nb\t-1\t3\tK.PEP.K\tP3\n",
+        )
+        .unwrap();
+        let results = ScoreResult {
+            predictions: vec![Some(1.5), None],
+            qvalues: vec![Some(0.01), None],
+            peps: vec![Some(0.5), None],
+            ..Default::default()
+        };
+        write_score_output(&pin, &results, Some(&out)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "SpecId\tLabel\tf\td_score\tspectrum_q\tpep\tPeptide\tProteins\n\
+             DefaultDirection\t-\t1\t\t\t\n\
+             a\t1\t2\t1.5\t0.01\t0.5\tK.PEP.K\tP1\tP2\n\
+             b\t-1\t3\t\t\t\tK.PEP.K\tP3\n"
+        );
+    }
 }

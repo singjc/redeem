@@ -44,8 +44,13 @@ fn score_svm_matches_golden_and_report_is_written() {
     let pin_rows = fs::read_to_string(&pin).unwrap().lines().count() - 1;
     let output = fs::read_to_string(&out).unwrap();
     let mut lines = output.lines();
-    let header = lines.next().unwrap();
-    assert!(header.ends_with("d_score\tspectrum_q\tpep"));
+    let header: Vec<_> = lines.next().unwrap().split('\t').collect();
+    let col = |name| header.iter().position(|c| *c == name).unwrap();
+    let (d_score, spectrum_q) = (col("d_score"), col("spectrum_q"));
+    assert_eq!(
+        &header[d_score..d_score + 4],
+        ["d_score", "spectrum_q", "pep", "Peptide"]
+    );
     assert_eq!(lines.count(), pin_rows);
 
     let golden = read_psm_scores(&data_path("golden/svm_train_tdc/result.target.psms"));
@@ -58,10 +63,10 @@ fn score_svm_matches_golden_and_report_is_written() {
     let mut observed = Vec::new();
     for line in output.lines().skip(1) {
         let cells: Vec<_> = line.split('\t').collect();
-        if cells.len() >= 14 && !cells[12].is_empty() && cells[12].parse::<f64>().unwrap() <= 0.01 {
+        if !cells[spectrum_q].is_empty() && cells[spectrum_q].parse::<f64>().unwrap() <= 0.01 {
             observed.push(cells[0].to_string());
             let golden_score = golden.get(cells[0]).unwrap().0;
-            let score: f64 = cells[11].parse().unwrap();
+            let score: f64 = cells[d_score].parse().unwrap();
             assert!((score - golden_score).abs() <= 1e-6 * golden_score.abs().max(1.0));
         }
     }
@@ -94,6 +99,6 @@ fn score_lda_writes_valid_output() {
         text.lines()
             .next()
             .unwrap()
-            .ends_with("d_score\tspectrum_q\tpep")
+            .contains("d_score\tspectrum_q\tpep\tPeptide")
     );
 }
