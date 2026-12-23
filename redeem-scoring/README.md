@@ -15,7 +15,10 @@ the per-fold calibrated score. q-values come from target-decoy competition
 
 - `simd`: x86_64 SIMD `f64` dot product in `math`.
 
-## Usage
+## Attribution
+
+The native engine is derived from andes rescore (`cadc3172`) and Percolator (`a9783ee8`). See `NOTICE` for Apache-2.0 attribution.
+
 
 ```rust,ignore
 use redeem_scoring::config::ModelConfig;

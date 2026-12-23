@@ -1,0 +1,3 @@
+# NOTICE
+
+The native rescoring engine in this crate derives from the `andes` rescore crate at commit `cadc3172` and from Percolator (upstream commit `a9783ee8`). Those projects are licensed under the Apache License, Version 2.0. Their notices and license terms remain applicable to the derived portions of this crate.
