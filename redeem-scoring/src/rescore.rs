@@ -1,9 +1,11 @@
+use crate::direction::init_direction;
 use crate::learn::folds::{HashMix, HashedFolds};
 use crate::learn::learner::Learner;
 use crate::learn::pep::pep_from_q;
 use crate::learn::seed::{Purpose, SeedScheme, Seeds};
 use crate::learn::tdc::{descending_order, tdc_q};
 use crate::learn::train::{train, OnFailure, Round, Sample, Schedule, Select};
+use crate::normalize::stdv;
 use crate::pin::Pin;
 use crate::scores::tdc_winners;
 
@@ -34,6 +36,7 @@ struct PinSample {
     x: Vec<f32>,
     nf: usize,
     target: Vec<bool>,
+    train_target: Vec<bool>,
     meta: Vec<(u64, u32)>,
 }
 impl Sample for PinSample {
@@ -50,7 +53,7 @@ impl Sample for PinSample {
         self.meta[i].0
     }
     fn is_target(&self, i: usize) -> bool {
-        self.target[i]
+        self.train_target[i]
     }
     fn group(&self, i: usize) -> u32 {
         self.meta[i].1
@@ -80,10 +83,39 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         x[start * nf..start * nf + block.len()].copy_from_slice(block)
     });
     let target: Vec<bool> = pin.meta.iter().map(|m| m.label > 0).collect();
+    let norm = stdv(pin);
+    let direction = init_direction(
+        pin,
+        &norm,
+        &(0..n as u32).collect::<Vec<_>>(),
+        cfg.selection_fdr,
+        false,
+    )?;
+    let initial_scores: Vec<f32> = (0..n)
+        .map(|i| {
+            let row = &x[i * nf..(i + 1) * nf];
+            (direction[nf]
+                + row
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| direction[j] * (f64::from(v) - norm.mean[j]) * norm.inv_sd[j])
+                    .sum::<f64>()) as f32
+        })
+        .collect();
+    let initial_q = q_for_selection(&initial_scores, &target);
+    let mut initial_target: Vec<bool> = target
+        .iter()
+        .zip(initial_q)
+        .map(|(&t, q)| t && q <= cfg.selection_fdr)
+        .collect();
+    if initial_target.iter().filter(|&&t| t).count() < crate::FOLDS {
+        initial_target.clone_from(&target);
+    }
     let sample = PinSample {
         x,
         nf,
         target: target.clone(),
+        train_target: initial_target,
         meta: pin
             .meta
             .iter()
@@ -117,7 +149,7 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         scheme: SeedScheme::Percolator,
     };
     let folds = HashedFolds {
-        k: 2,
+        k: crate::FOLDS,
         seed: seeds.of(Purpose::Folds),
         mix: HashMix::Splitmix,
     };
@@ -134,7 +166,8 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
     let score: Vec<f32> = fitted
         .score(learner, &units, &rows)
         .into_iter()
-        .map(|s| s.unwrap_or(f32::NEG_INFINITY))
+        .enumerate()
+        .map(|(i, s)| s.unwrap_or(initial_scores[i]))
         .collect();
     let raw: Vec<f64> = score.iter().map(|&s| f64::from(s)).collect();
     let winners = tdc_winners(&pin.meta, &raw, |i| pin.text(i).map(|t| t.psm_id))?;
