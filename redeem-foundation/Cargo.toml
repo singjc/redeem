@@ -11,6 +11,7 @@ repository = "https://github.com/singjc/redeem"
 [dependencies]
 redeem-core.workspace = true
 redeem-nn.workspace = true
+redeem-onnx = { workspace = true, optional = true }
 redeem-foundation-featurizer.workspace = true
 anyhow.workspace = true
 csv.workspace = true
@@ -26,15 +27,9 @@ workspace = true
 [dependencies.candle-nn]
 workspace = true
 
-[dependencies.candle-onnx-export]
-package = "candle-onnx-export"
-git = "https://github.com/singjc/candle.git"
-branch = "add/candle-onnx-export"
-optional = true
-
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "redeem-nn/cuda"]
-onnx-export = ["dep:candle-onnx-export"]
+onnx-export = ["dep:redeem-onnx"]
 
 [[example]]
 name = "foundation_export_onnx"

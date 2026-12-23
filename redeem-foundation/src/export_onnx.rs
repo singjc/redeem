@@ -5,7 +5,7 @@
 //! names inspectable in tests and downstream exporters.
 
 use candle_core::{DType, Device, Tensor};
-use candle_onnx_export::{
+use redeem_onnx::{
     ops, Attribute, Dim, Node, OnnxGraph, Shape, TensorData, TensorElementType, Value,
 };
 use std::collections::HashMap;
@@ -432,7 +432,7 @@ impl<'a> FoundationExportContext<'a> {
     }
 
     /// Build the stable Foundation graph contract from this export context.
-    pub fn build_forward_graph(&self) -> candle_onnx_export::Result<OnnxGraph> {
+    pub fn build_forward_graph(&self) -> redeem_onnx::Result<OnnxGraph> {
         build_foundation_forward_graph(self.metadata, self.initializers)
     }
 
@@ -454,7 +454,7 @@ pub trait FoundationModelExport {
     fn export_forward(
         &self,
         context: FoundationExportContext<'_>,
-    ) -> candle_onnx_export::Result<OnnxGraph>;
+    ) -> redeem_onnx::Result<OnnxGraph>;
 }
 
 ///
@@ -465,16 +465,16 @@ pub trait FoundationModelExport {
 pub fn build_foundation_rt_head_graph(
     metadata: &FoundationCheckpointMetadata,
     initializers: &FoundationExportInitializers,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     if initializers.rt_weight.len() != model_dim {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "RT weight has {} values, expected {model_dim}",
             initializers.rt_weight.len()
         )));
     }
     if initializers.rt_bias.len() != 1 {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "RT bias has {} values, expected 1",
             initializers.rt_bias.len()
         )));
@@ -516,7 +516,7 @@ pub fn build_foundation_rt_head_graph(
 pub fn build_foundation_rt_specialist_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let hidden_dim = metadata.model.specialists.mlp_hidden_dim;
     let bottleneck_dim = metadata.model.specialists.mlp_bottleneck_dim;
@@ -544,9 +544,9 @@ pub fn build_foundation_rt_specialist_graph(
     for (name, expected) in names {
         let initializer = tensors
             .initializer(name, name)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if initializer.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "RT specialist tensor `{name}` has shape {:?}, expected {:?}",
                 initializer.dims, expected
             )));
@@ -636,7 +636,7 @@ pub fn build_foundation_rt_specialist_graph(
 pub fn build_foundation_ms2_specialist_head_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let d = metadata.model.peptide.model_dim;
     let channels = metadata.model.peptide.ms2_fragment_channels;
     let specs = [
@@ -675,9 +675,9 @@ pub fn build_foundation_ms2_specialist_head_graph(
     for (name, expected) in specs {
         let initializer = tensors
             .initializer(name, name)
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?;
         if initializer.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 initializer.dims
             )));
@@ -707,15 +707,15 @@ pub fn build_foundation_ms2_specialist_head_graph(
     let task = ops::unsqueeze_axes(&mut graph, task, &[1], "ms2_task_expanded")?;
     graph.add_initializer(
         TensorData::from_i64("ms2_task_batch_index", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_task_cleavage_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_task_shape_dim", &[1], &[d as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -750,7 +750,7 @@ pub fn build_foundation_ms2_specialist_head_graph(
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_cleavage_unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -967,9 +967,9 @@ pub fn build_foundation_ms2_specialist_head_graph(
 pub fn build_foundation_ccs_specialist_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     if metadata.model.specialists.mobility_length_mass {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "native CCS export does not support the mobility_length_mass prior; refusing to emit a graph that drops it".into(),
         ));
     }
@@ -1073,9 +1073,9 @@ pub fn build_foundation_ccs_specialist_graph(
     for (name, expected) in specs {
         let init = tensors
             .initializer(name, name)
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?;
         if init.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 init.dims
             )));
@@ -1133,7 +1133,7 @@ pub fn build_foundation_ccs_specialist_graph(
     // divide by zero.
     graph.add_initializer(
         TensorData::from_f32("residue_count_floor", &[], &[1.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -1386,7 +1386,7 @@ pub fn build_foundation_mobility_transformer_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     index: usize,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_transformer_graph_with_namespace(
         metadata,
         tensors,
@@ -1404,10 +1404,10 @@ pub fn build_foundation_ms2_transformer_graph(
     tensors: &FoundationTensorTable,
     context: bool,
     index: usize,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let specialist = &metadata.model.specialists;
     if !specialist.enabled || !specialist.ms2 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "native MS2 specialist is disabled in checkpoint configuration".into(),
         ));
     }
@@ -1417,7 +1417,7 @@ pub fn build_foundation_ms2_transformer_graph(
         specialist.ms2_fragment_layers
     };
     if index >= limit {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "native MS2 {} transformer index {index} exceeds configured layer count {limit}",
             if context { "context" } else { "fragment" }
         )));
@@ -1440,12 +1440,12 @@ fn build_foundation_transformer_graph_with_namespace(
     tensors: &FoundationTensorTable,
     namespace: &str,
     index: usize,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let d = metadata.model.peptide.model_dim;
     let heads = metadata.model.peptide.num_attention_heads;
     let ff = metadata.model.peptide.transformer_ff_dim;
     if d == 0 || heads == 0 || d % heads != 0 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "mobility transformer requires positive divisible model dimensions".into(),
         ));
     }
@@ -1504,9 +1504,9 @@ fn build_foundation_transformer_graph_with_namespace(
     for (name, expected) in names {
         let init = tensors
             .initializer(name.as_str(), name.as_str())
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?;
         if init.dims != expected.iter().map(|v| *v as i64).collect::<Vec<_>>() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 init.dims
             )));
@@ -1519,20 +1519,20 @@ fn build_foundation_transformer_graph_with_namespace(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[values.len() as i64], &values)
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     graph.add_initializer(
         TensorData::from_i64("shape.batch_index", &[], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("shape.sequence_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("shape.axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -1575,7 +1575,7 @@ fn build_foundation_transformer_graph_with_namespace(
     );
     graph.add_initializer(
         TensorData::from_i64(&format!("{namespace}.shape_dim"), &[1], &[d as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -1591,11 +1591,11 @@ fn build_foundation_transformer_graph_with_namespace(
     );
     graph.add_initializer(
         TensorData::from_i64(&format!("{namespace}.heads_dim"), &[1], &[heads as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64(&format!("{namespace}.head_dim"), &[1], &[h as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     for (name, value) in [
         ("scale", (h as f32).sqrt()),
@@ -1604,13 +1604,13 @@ fn build_foundation_transformer_graph_with_namespace(
     ] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     for (name, value) in [("axis.1", 1i64), ("axis.2", 2i64)] {
         graph.add_initializer(
             TensorData::from_i64(name, &[1], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     let p = format!("{namespace}.{index}");
@@ -1793,23 +1793,23 @@ fn build_foundation_transformer_graph_with_namespace(
 pub fn build_foundation_atom_input_gemm_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let features = metadata.model.peptide.atom_feature_dim;
     let hidden = metadata.model.peptide.graph_hidden_dim;
     let weight = tensors
         .initializer("chemistry.atom_input.weight", "chemistry.atom_input.weight")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let bias = tensors
         .initializer("chemistry.atom_input.bias", "chemistry.atom_input.bias")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     if weight.dims != vec![hidden as i64, features as i64] {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "atom input weight has shape {:?}, expected [{hidden}, {features}]",
             weight.dims
         )));
     }
     if bias.dims != vec![hidden as i64] {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "atom input bias has shape {:?}, expected [{hidden}]",
             bias.dims
         )));
@@ -1845,7 +1845,7 @@ pub fn build_foundation_atom_input_gemm_graph(
 /// boundary and uses ONNX broadcasting for `hidden * atom_mask[..., None]`.
 pub fn build_foundation_atom_mask_graph(
     metadata: &FoundationCheckpointMetadata,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let atom_count = metadata.model.peptide.max_atoms_per_residue;
     let hidden = metadata.model.peptide.graph_hidden_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_atom_mask");
@@ -1885,7 +1885,7 @@ pub fn build_foundation_atom_mask_graph(
 
 fn build_foundation_flat_atom_mask_graph(
     metadata: &FoundationCheckpointMetadata,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let atom_count = metadata.model.peptide.max_atoms_per_residue;
     let hidden = metadata.model.peptide.graph_hidden_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_flat_atom_mask");
@@ -1930,22 +1930,22 @@ pub fn build_foundation_masked_linear_residual_graph(
     tensors: &FoundationTensorTable,
     weight_name: &str,
     bias_name: &str,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let hidden = metadata.model.peptide.graph_hidden_dim;
     let weight = tensors
         .initializer(weight_name, "layer.weight")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let bias = tensors
         .initializer(bias_name, "layer.bias")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     if weight.dims != vec![hidden as i64, hidden as i64] {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "masked residual weight has shape {:?}, expected [{hidden}, {hidden}]",
             weight.dims
         )));
     }
     if bias.dims != vec![hidden as i64] {
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "masked residual bias has shape {:?}, expected [{hidden}]",
             bias.dims
         )));
@@ -1991,7 +1991,7 @@ pub fn build_foundation_graph_message_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     layer: usize,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let atoms = metadata.model.peptide.max_atoms_per_residue;
     let hidden = metadata.model.peptide.graph_hidden_dim;
     let prefix = format!("chemistry.graph.{layer}");
@@ -2015,9 +2015,9 @@ pub fn build_foundation_graph_message_graph(
         };
         let initializer = tensors
             .initializer(checkpoint_name, &format!("graph.{layer}.{short}"))
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if initializer.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "graph layer tensor `{checkpoint_name}` has shape {:?}, expected {:?}",
                 initializer.dims, expected
             )));
@@ -2048,13 +2048,13 @@ pub fn build_foundation_graph_message_graph(
     for (short, checkpoint_name) in &names {
         let initializer = tensors
             .initializer(checkpoint_name, &format!("graph.{layer}.{short}"))
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         graph.add_initializer(initializer);
     }
 
     let degrees = ops::reduce_sum_axes(&mut graph, adjacency.clone(), &[2], true, "degrees")?;
     let epsilon = TensorData::from_f32("degree_epsilon", &[], &[1e-6])
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     graph.add_initializer(epsilon);
     let epsilon = Value::new(
         "degree_epsilon",
@@ -2176,7 +2176,7 @@ pub fn build_foundation_graph_message_graph(
 pub fn build_foundation_graph_to_residue_pooling_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let atoms = metadata.model.peptide.max_atoms_per_residue;
     let graph_hidden = metadata.model.peptide.graph_hidden_dim;
     let features = metadata.model.peptide.atom_feature_dim;
@@ -2186,25 +2186,25 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
             "chemistry.graph_to_residue.weight",
             "chemistry.graph_to_residue.weight",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let graph_bias = tensors
         .initializer(
             "chemistry.graph_to_residue.bias",
             "chemistry.graph_to_residue.bias",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let raw_weight = tensors
         .initializer(
             "chemistry.raw_to_residue.weight",
             "chemistry.raw_to_residue.weight",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let raw_bias = tensors
         .initializer(
             "chemistry.raw_to_residue.bias",
             "chemistry.raw_to_residue.bias",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     for (name, initializer, expected) in [
         (
             "chemistry.graph_to_residue.weight",
@@ -2228,7 +2228,7 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
         ),
     ] {
         if initializer.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "pooling tensor `{name}` has shape {:?}, expected {:?}",
                 initializer.dims, expected
             )));
@@ -2266,7 +2266,7 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
     let sum = ops::reduce_sum_axes(&mut graph, masked, &[1], false, "atom_sum")?;
     let denominator = ops::reduce_sum_axes(&mut graph, atom_mask, &[1], true, "atom_count")?;
     let epsilon = TensorData::from_f32("pool_epsilon", &[], &[1.0])
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     graph.add_initializer(epsilon);
     let epsilon = Value::new(
         "pool_epsilon",
@@ -2324,7 +2324,7 @@ pub fn build_foundation_graph_to_residue_pooling_graph(
 pub fn build_foundation_residue_embedding_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     let model_dim = metadata.model.peptide.model_dim;
     let residue_weight = tensors
@@ -2332,19 +2332,19 @@ pub fn build_foundation_residue_embedding_graph(
             "sequence.residue_embedding.weight",
             "sequence.residue_embedding.weight",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let position_weight = tensors
         .initializer(
             "sequence.position_embedding.weight",
             "sequence.position_embedding.weight",
         )
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let norm_weight = tensors
         .initializer("sequence.input_norm.weight", "sequence.input_norm.weight")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let norm_bias = tensors
         .initializer("sequence.input_norm.bias", "sequence.input_norm.bias")
-        .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+        .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     for (name, initializer, expected) in [
         (
             "sequence.residue_embedding.weight",
@@ -2368,7 +2368,7 @@ pub fn build_foundation_residue_embedding_graph(
         ),
     ] {
         if initializer.dims != expected {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "residue embedding tensor `{name}` has shape {:?}, expected {:?}",
                 initializer.dims, expected
             )));
@@ -2419,7 +2419,7 @@ pub fn build_foundation_residue_embedding_graph(
         &[sequence as i64],
         &(0..sequence as i64).collect::<Vec<_>>(),
     )
-    .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+    .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
     let position_ids = ops::constant(&mut graph, position_ids, "position_ids")?;
     let position_embedding = ops::gather(
         &mut graph,
@@ -2430,23 +2430,23 @@ pub fn build_foundation_residue_embedding_graph(
     )?;
     graph.add_initializer(
         TensorData::from_i64("position_embedding.length_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("position_embedding.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("position_embedding.slice_start", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("position_embedding.slice_axis", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("position_embedding.slice_step", &[1], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -2531,7 +2531,7 @@ pub fn build_foundation_residue_embedding_graph(
 pub fn build_foundation_pair_initialization_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     let tokens = sequence + 4;
     let model_dim = metadata.model.peptide.model_dim;
@@ -2574,19 +2574,19 @@ pub fn build_foundation_pair_initialization_graph(
     )?;
     graph.add_initializer(
         TensorData::from_i64("pair_rows.batch", &[1], &[-1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_rows.tail", &[1], &[pair_dim as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_rows.token_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_rows.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -2653,9 +2653,9 @@ pub fn build_foundation_pair_initialization_graph(
     for (name, expected) in names {
         let initializer = tensors
             .initializer(name, name)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if initializer.dims != expected.iter().map(|&dim| dim as i64).collect::<Vec<_>>() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "pair initializer `{name}` has shape {:?}, expected {expected:?}",
                 initializer.dims
             )));
@@ -2757,7 +2757,7 @@ pub fn build_foundation_pair_initialization_graph(
     // task rows and changes the pair state before the first interaction block.
     let pair_zero = graph.add_initializer_value(
         TensorData::from_f32("pair_zero", &[], &[0.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     let chemistry_left_task = ops::slice_i64(
         &mut graph,
@@ -2846,19 +2846,19 @@ pub fn build_foundation_pair_initialization_graph(
     )?;
     graph.add_initializer(
         TensorData::from_i64("pair_shape.token_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_shape.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_shape.batch", &[1], &[-1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("pair_shape.tail", &[1], &[pair_dim as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -2951,7 +2951,7 @@ pub fn build_foundation_pair_initialization_graph(
 pub fn build_foundation_pair_interaction_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_pair_interaction_graph_at(metadata, tensors, 0)
 }
 
@@ -2959,7 +2959,7 @@ pub fn build_foundation_pair_interaction_graph(
 pub fn build_foundation_pair_interaction_1_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     build_foundation_pair_interaction_graph_at(metadata, tensors, 1)
 }
 
@@ -2971,10 +2971,10 @@ pub fn build_foundation_pair_interaction_1_graph(
 pub fn build_foundation_pair_interaction_chain_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let layers = metadata.model.peptide.transformer_layers;
     if layers == 0 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "Foundation export requires at least one pair interaction block".into(),
         ));
     }
@@ -3099,7 +3099,7 @@ pub fn build_foundation_pair_interaction_chain_graph(
 pub fn build_foundation_post_encoder_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let pair_chain = build_foundation_pair_interaction_chain_graph(metadata, tensors)?;
     let normalization = build_foundation_output_normalization_graph(metadata, tensors)?;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
@@ -3178,7 +3178,7 @@ pub fn build_foundation_post_encoder_graph(
 pub fn build_foundation_ms2_composed_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_ms2_specialist_head_graph(metadata, tensors)?;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
@@ -3186,17 +3186,17 @@ pub fn build_foundation_ms2_composed_graph(
     let channels = metadata.model.peptide.ms2_fragment_channels;
     let specialist_config = &metadata.model.specialists;
     if !specialist_config.enabled || !specialist_config.ms2 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "native MS2 specialist is disabled in checkpoint configuration".into(),
         ));
     }
     if specialist_config.ms2_fragment_tokens {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "native MS2 composed export does not support fragment-token mode".into(),
         ));
     }
     if !specialist_config.ms2_residual_blend {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "native MS2 composed export requires ms2_residual_blend; the unblended specialist output is not supported".into(),
         ));
     }
@@ -3253,9 +3253,9 @@ pub fn build_foundation_ms2_composed_graph(
     ] {
         let init = tensors
             .initializer(name, name)
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?;
         if init.dims != expected.iter().map(|v| *v as i64).collect::<Vec<_>>() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 init.dims
             )));
@@ -3269,7 +3269,7 @@ pub fn build_foundation_ms2_composed_graph(
     ] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
         );
     }
     compose_fragment(
@@ -3531,23 +3531,23 @@ pub fn build_foundation_ms2_composed_graph(
     let base_task = ops::unsqueeze_axes(&mut graph, base_task, &[1], "base_task_expanded")?;
     graph.add_initializer(
         TensorData::from_i64("base_task_batch_index", &[], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("base_task_shape_length_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("base_task_shape_minus_five", &[], &[5])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("base_task_shape_unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("base_task_shape_tail_dim", &[1], &[d as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -3651,15 +3651,15 @@ pub fn build_foundation_ms2_composed_graph(
     )?;
     graph.add_initializer(
         TensorData::from_i64("ms2_shape.index_batch", &[], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_shape.index_length", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_shape.axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64(
@@ -3667,11 +3667,11 @@ pub fn build_foundation_ms2_composed_graph(
             &[1],
             &[metadata.model.peptide.transformer_ff_dim as i64],
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("ms2_shape.channels", &[1], &[channels as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -3818,11 +3818,11 @@ pub fn build_foundation_ms2_composed_graph(
     let gate = ops::sigmoid(&mut graph, gate_logits, "blend_gate_sigmoid")?;
     graph.add_initializer(
         TensorData::from_f32("blend_gate_two", &[], &[2.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_f32("blend_gate_minus_one", &[], &[-1.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -3911,7 +3911,7 @@ pub fn build_foundation_ms2_composed_graph(
 pub fn build_foundation_rt_composed_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_rt_specialist_graph(metadata, tensors)?;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
@@ -4006,7 +4006,7 @@ pub fn build_foundation_rt_composed_graph(
 pub fn build_foundation_ccs_composed_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let post_encoder = build_foundation_post_encoder_graph(metadata, tensors)?;
     let specialist = build_foundation_ccs_specialist_graph(metadata, tensors)?;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
@@ -4262,7 +4262,7 @@ pub(crate) fn append_graph_message_layer(
     adjacency: &str,
     atom_mask: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_graph_message_graph(metadata, tensors, layer)?;
     splice_encoder_graph(
         graph,
@@ -4288,7 +4288,7 @@ pub(crate) fn append_graph_to_residue_pooling(
     atom_mask: &str,
     raw_chemistry: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_graph_to_residue_pooling_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -4314,7 +4314,7 @@ pub(crate) fn append_sequence_embedding(
     residue_ids: &str,
     residue_mask: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_residue_embedding_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -4342,7 +4342,7 @@ pub(crate) fn append_pair_initialization(
     relative_features: &str,
     pair_mask: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_pair_initialization_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -4383,7 +4383,7 @@ pub(crate) fn append_pair_interaction_chain(
     pair_mask: &str,
     normalized_hidden: &str,
     pair_state: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_post_encoder_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -4424,7 +4424,7 @@ pub(crate) fn append_contextual_task_tokens(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
     let names = [
         "charge",
@@ -4456,7 +4456,7 @@ pub(crate) fn append_contextual_task_tokens(
 pub(crate) fn build_foundation_encoder_backbone_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let task = build_foundation_contextual_task_tokens_graph(metadata, tensors)?;
     let post = build_foundation_post_encoder_graph(metadata, tensors)?;
     let mut graph = OnnxGraph::new("redeem_foundation_encoder_backbone");
@@ -4557,7 +4557,7 @@ pub(crate) fn append_atom_input_projection(
     tensors: &FoundationTensorTable,
     atom_features_flat: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_atom_input_gemm_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -4580,7 +4580,7 @@ pub(crate) fn append_atom_mask(
     atom_hidden: &str,
     atom_mask: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_flat_atom_mask_graph(metadata)?;
     splice_encoder_graph(
         graph,
@@ -4606,9 +4606,9 @@ pub(crate) fn append_graph_message_loop(
     atom_mask: &str,
     initial_hidden: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     if graph_layers == 0 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "Foundation encoder graph-message loop requires at least one configured layer".into(),
         ));
     }
@@ -4638,7 +4638,7 @@ pub(crate) fn append_atom_tensor_reshapes(
     features_output: &str,
     adjacency_output: &str,
     mask_output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let atoms = metadata.model.peptide.max_atoms_per_residue as i64;
     let features = metadata.model.peptide.atom_feature_dim as i64;
     for (name, values) in [
@@ -4648,7 +4648,7 @@ pub(crate) fn append_atom_tensor_reshapes(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[values.len() as i64], &values)
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     add_raw_node(
@@ -4680,7 +4680,7 @@ pub(crate) fn append_atom_tensor_reshapes(
 pub(crate) fn build_foundation_atom_residue_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let atoms = metadata.model.peptide.max_atoms_per_residue;
     let features = metadata.model.peptide.atom_feature_dim;
     let mut graph = OnnxGraph::new("redeem_foundation_atom_residue");
@@ -4710,7 +4710,7 @@ pub(crate) fn build_foundation_atom_residue_graph(
     );
     graph.add_initializer(
         TensorData::from_i64("atom_features_gemm_shape", &[2], &[-1, features as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -4736,7 +4736,7 @@ pub(crate) fn build_foundation_atom_residue_graph(
             &[3],
             &[-1, atoms as i64, hidden as i64],
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -4789,14 +4789,14 @@ pub(crate) fn append_residue_sequence_reshape(
     metadata: &FoundationCheckpointMetadata,
     input: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     graph.add_initializer(
         TensorData::from_i64("residue_sequence.batch_index", &[], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("residue_sequence.length_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64(
@@ -4804,11 +4804,11 @@ pub(crate) fn append_residue_sequence_reshape(
             &[1],
             &[metadata.model.peptide.model_dim as i64],
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("residue_sequence.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         graph,
@@ -4883,7 +4883,7 @@ pub(crate) fn append_residue_sequence_reshape(
 pub(crate) fn build_foundation_public_residue_encoder_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let chemistry = build_foundation_atom_residue_graph(metadata, tensors)?;
     let sequence = build_foundation_residue_embedding_graph(metadata, tensors)?;
     let mut graph = OnnxGraph::new("redeem_foundation_public_residue_encoder");
@@ -4937,7 +4937,7 @@ pub(crate) fn build_foundation_public_residue_encoder_graph(
 pub(crate) fn build_foundation_attached_encoder_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let residue = build_foundation_public_residue_encoder_graph(metadata, tensors)?;
     let backbone = build_foundation_encoder_backbone_graph(metadata, tensors)?;
     let mut graph = OnnxGraph::new("redeem_foundation_attached_encoder");
@@ -4985,7 +4985,7 @@ pub(crate) fn append_rt_specialist_output(
     normalized_hidden: &str,
     rt_context: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_rt_specialist_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -5013,7 +5013,7 @@ pub(crate) fn append_ccs_specialist_output(
     residue_mask: &str,
     ccs_context: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_ccs_specialist_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -5045,7 +5045,7 @@ pub(crate) fn append_ms2_specialist_output(
     tensors: &FoundationTensorTable,
     input_map: HashMap<String, String>,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let fragment = build_foundation_ms2_composed_graph(metadata, tensors)?;
     splice_encoder_graph(
         graph,
@@ -5064,7 +5064,7 @@ fn build_foundation_pair_interaction_graph_at(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     index: usize,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     let heads = metadata.model.peptide.num_attention_heads;
@@ -5229,10 +5229,10 @@ fn build_foundation_pair_interaction_graph_at(
     for (name, expected) in names {
         let init = tensors
             .initializer(name.as_str(), name.as_str())
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?;
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?;
         let expected_i64 = expected.iter().map(|&v| v as i64).collect::<Vec<_>>();
         if init.dims != expected_i64 {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 init.dims
             )));
@@ -5249,7 +5249,7 @@ fn build_foundation_pair_interaction_graph_at(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[values.len() as i64], &values)
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     for (name, value) in [
@@ -5259,7 +5259,7 @@ fn build_foundation_pair_interaction_graph_at(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     add_raw_node(
@@ -5305,11 +5305,11 @@ fn build_foundation_pair_interaction_graph_at(
     }
     graph.add_initializer(
         TensorData::from_i64("shape.runtime.model_dim", &[1], &[model_dim as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("shape.runtime.pair_dim", &[1], &[pair_dim as i64])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -5351,12 +5351,12 @@ fn build_foundation_pair_interaction_graph_at(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     graph.add_initializer(
         TensorData::from_i64("shape.pair.bias.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -5397,7 +5397,7 @@ fn build_foundation_pair_interaction_graph_at(
     );
     graph.add_initializer(
         TensorData::from_i64("shape.attention.batch", &[1], &[-1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64(
@@ -5405,7 +5405,7 @@ fn build_foundation_pair_interaction_graph_at(
             &[2],
             &[heads as i64, head_dim as i64],
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -5416,7 +5416,7 @@ fn build_foundation_pair_interaction_graph_at(
     );
     graph.add_initializer(
         TensorData::from_i64("shape.attention.token_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -5430,7 +5430,7 @@ fn build_foundation_pair_interaction_graph_at(
     );
     graph.add_initializer(
         TensorData::from_i64("shape.attention.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -5474,7 +5474,7 @@ fn build_foundation_pair_interaction_graph_at(
     ] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     for (name, axes) in [
@@ -5484,7 +5484,7 @@ fn build_foundation_pair_interaction_graph_at(
     ] {
         graph.add_initializer(
             TensorData::from_i64(name, &[1], &axes)
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     // The exporter crate exposes the required standard ONNX operations, but its helpers borrow the graph
@@ -5642,7 +5642,7 @@ fn build_foundation_pair_interaction_graph_at(
                 &[tokens as i64, tokens as i64],
                 &super::pair_encoder::context_isolation_bias_values(tokens),
             )
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
         // The token axis is dynamic: crop the max-length bias to the runtime [tokens, tokens].
         // Task tokens come first, so the top-left block is the bias for any shorter batch.
@@ -5652,7 +5652,7 @@ fn build_foundation_pair_interaction_graph_at(
         ] {
             graph.add_initializer(
                 TensorData::from_i64(name, &[2], &values)
-                    .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                    .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
             );
         }
         add_raw_node(
@@ -6022,7 +6022,7 @@ fn build_foundation_pair_interaction_graph_at(
 pub fn build_foundation_output_normalization_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let tokens = metadata.model.peptide.max_sequence_len + 4;
     for (name, expected) in [
@@ -6031,9 +6031,9 @@ pub fn build_foundation_output_normalization_graph(
     ] {
         let tensor = tensors
             .tensor(name)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if tensor.dims() != expected.as_slice() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {expected:?}",
                 tensor.dims()
             )));
@@ -6059,7 +6059,7 @@ pub fn build_foundation_output_normalization_graph(
         graph.add_initializer(
             tensors
                 .initializer(name, name)
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
         );
     }
     add_raw_node(
@@ -6123,7 +6123,7 @@ pub fn build_foundation_transformer_feed_forward_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
     namespace: &str,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let ff_dim = metadata.model.peptide.transformer_ff_dim;
     let names = [
@@ -6155,9 +6155,9 @@ pub fn build_foundation_transformer_feed_forward_graph(
     for (name, expected) in names {
         let initializer = tensors
             .initializer(&name, &name)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         if initializer.dims != expected.iter().map(|&dim| dim as i64).collect::<Vec<_>>() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "Transformer tensor `{name}` has shape {:?}, expected {expected:?}",
                 initializer.dims
             )));
@@ -6221,7 +6221,7 @@ pub fn build_foundation_transformer_feed_forward_graph(
 /// call it, and model internals remain private.
 pub fn export_foundation_forward_graph(
     context: FoundationExportContext<'_>,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     context.build_forward_graph()
 }
 
@@ -6252,7 +6252,7 @@ pub fn export_foundation_atom_input_graph(context: FoundationExportContext<'_>) 
 pub fn build_foundation_forward_graph(
     metadata: &FoundationCheckpointMetadata,
     _initializers: &FoundationExportInitializers,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
     if specialists.ms2_residual_blend || specialists.ms2_fragment_tokens {
         let mut unsupported = Vec::new();
@@ -6262,12 +6262,12 @@ pub fn build_foundation_forward_graph(
         if specialists.ms2_fragment_tokens {
             unsupported.push("MS2 fragment-token");
         }
-        return Err(candle_onnx_export::Error::InvalidGraph(format!(
+        return Err(redeem_onnx::Error::InvalidGraph(format!(
             "Foundation forward composition is blocked: the checkpoint configuration enables {} path(s), but those exact checkpoint-backed MS2 variants are not lowered; full 13-input RT/CCS/MS2 export remains disabled until they are lowered",
             unsupported.join(" and ")
         )));
     }
-    Err(candle_onnx_export::Error::InvalidGraph(
+    Err(redeem_onnx::Error::InvalidGraph(
         "Foundation forward composition is blocked: the exact chain from the native 13-input boundary is not yet lowered: atom/context inputs -> chemistry atom projection and graph message passing -> residue pooling and sequence embeddings -> pair initialization and pair-conditioned attention -> RT/CCS/MS2 task representations -> mobility/CCS transformer -> MS2 context and fragment transformers -> RT, CCS, and MS2 heads. Private-layer/API blocker: FoundationModel.peptide owns a private FoundationPeptideModel, PairTaskPeptideModel.encoder owns private Candle GraphMessageLayer and PeptideTransformerBlock values, existing specialist builders accept only produced tensors, and candle_onnx_export has no native Candle-module lowering or graph-splice API. The lowered MS2 residual/base-blend is not the blocker; these checkpoint-backed encoder and specialist slices cannot be replaced with identities, zero weights, or placeholder initializers".to_string(),
     ))
 }
@@ -6286,7 +6286,7 @@ const INSTRUMENT_PRESENT_RESOLVED: &str = "instrument_present_resolved";
 fn append_instrument_present_resolution(
     graph: &mut OnnxGraph,
     metadata: &FoundationCheckpointMetadata,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let vocab = metadata.model.peptide.instrument_vocab_size;
     let spec = metadata.model.peptide.instrument_context.as_ref();
     let known: Vec<f32> = (0..vocab as u32)
@@ -6301,7 +6301,7 @@ fn append_instrument_present_resolution(
         .collect();
     graph.add_initializer(
         TensorData::from_f32("instrument_present_resolve.known", &[vocab as i64], &known)
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         graph,
@@ -6367,22 +6367,22 @@ fn splice_resolved_context(
 pub fn build_foundation_forward_graph_from_tensors(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let specialists = &metadata.model.specialists;
     if !specialists.enabled || !specialists.rt || !specialists.mobility_ccs || !specialists.ms2 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "Foundation forward export requires RT, mobility/CCS, and MS2 specialists to be enabled".into(),
         ));
     }
     if specialists.ms2_fragment_tokens {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "Foundation forward export does not support MS2 fragment-token mode".into(),
         ));
     }
     if metadata.model.peptide.acquisition_invariant_ccs {
         // The graph implements neither the MS2-key attention mask nor the NCE/instrument-free
         // RT/CCS specialist context; refuse rather than diverge from native inference.
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "Foundation forward export does not implement peptide.acquisition_invariant_ccs yet"
                 .into(),
         ));
@@ -6467,7 +6467,7 @@ pub fn build_foundation_forward_graph_from_tensors(
     let raw_shape = "raw_chemistry_shape";
     graph.add_initializer(
         TensorData::from_i64(raw_shape, &[2], &[-1, features as i64])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -6677,7 +6677,7 @@ pub fn build_foundation_input_graph(metadata: &FoundationCheckpointMetadata) -> 
 /// `pair_encoder::relative_pair_features`.
 pub fn build_foundation_derived_pair_inputs_graph(
     metadata: &FoundationCheckpointMetadata,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     let features = metadata.model.peptide.atom_feature_dim;
     let tokens = sequence + 4;
@@ -6699,7 +6699,7 @@ pub fn build_foundation_derived_pair_inputs_graph(
     let denominator = ops::reduce_sum_axes(&mut graph, atom_mask, &[2], false, "chemistry_count")?;
     let one = graph.add_initializer_value(
         TensorData::from_f32("derived_one", &[], &[1.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     let denominator = {
         add_raw_node(
@@ -6730,7 +6730,7 @@ pub fn build_foundation_derived_pair_inputs_graph(
     )?;
     let zero = graph.add_initializer_value(
         TensorData::from_f32("derived_zero", &[], &[0.0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     let residue_row_expanded = ops::unsqueeze_axes(
         &mut graph,
@@ -6751,7 +6751,7 @@ pub fn build_foundation_derived_pair_inputs_graph(
             &[features as i64],
             &vec![0.0; features],
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         "derived_feature_zeros",
     )?;
     let zero_row = ops::mul(&mut graph, zero_row_scalar, feature_zeros, "zero_task_row")?;
@@ -6820,32 +6820,32 @@ pub fn build_foundation_derived_pair_inputs_graph(
             &[1, tokens as i64, tokens as i64, 6],
             &relative_values,
         )
-        .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+        .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         "relative_pair_features_full",
     )?;
     graph.add_initializer(
         TensorData::from_i64("relative.sequence_index", &[], &[1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("relative.task_count", &[], &[4])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("relative.starts", &[2], &[0, 0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("relative.axes", &[2], &[1, 2])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("relative.steps", &[2], &[1, 1])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("relative.unsqueeze_axes", &[1], &[0])
-            .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+            .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -6953,10 +6953,10 @@ pub fn build_foundation_derived_pair_inputs_graph(
 /// mask rows, matching the native `L - 1` cleavage contract.
 pub fn build_foundation_specialist_context_graph(
     metadata: &FoundationCheckpointMetadata,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let sequence = metadata.model.peptide.max_sequence_len;
     if sequence < 2 {
-        return Err(candle_onnx_export::Error::InvalidGraph(
+        return Err(redeem_onnx::Error::InvalidGraph(
             "specialist context bridge requires at least two residues".into(),
         ));
     }
@@ -6985,7 +6985,7 @@ pub fn build_foundation_specialist_context_graph(
     ] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
         );
     }
 
@@ -7030,31 +7030,31 @@ pub fn build_foundation_specialist_context_graph(
     // maximum is only an upper bound.
     graph.add_initializer(
         TensorData::from_i64("cleavage.shape_axis", &[], &[1])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.one", &[1], &[1])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.starts_left", &[1], &[0])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.starts_right", &[1], &[1])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.axes", &[1], &[1])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.steps", &[1], &[1])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     graph.add_initializer(
         TensorData::from_i64("cleavage.unsqueeze_axes", &[1], &[0])
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
     );
     add_raw_node(
         &mut graph,
@@ -7187,7 +7187,7 @@ pub fn build_foundation_specialist_context_graph(
 pub fn build_foundation_contextual_task_tokens_graph(
     metadata: &FoundationCheckpointMetadata,
     tensors: &FoundationTensorTable,
-) -> candle_onnx_export::Result<OnnxGraph> {
+) -> redeem_onnx::Result<OnnxGraph> {
     let model_dim = metadata.model.peptide.model_dim;
     let instrument_vocab = metadata.model.peptide.instrument_vocab_size;
     let instrument_dim = 32usize;
@@ -7205,10 +7205,10 @@ pub fn build_foundation_contextual_task_tokens_graph(
     ] {
         let tensor = tensors
             .tensor(name)
-            .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?;
+            .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?;
         let expected = shape.iter().map(|v| *v as usize).collect::<Vec<_>>();
         if tensor.dims() != expected.as_slice() {
-            return Err(candle_onnx_export::Error::InvalidGraph(format!(
+            return Err(redeem_onnx::Error::InvalidGraph(format!(
                 "{name} has shape {:?}, expected {shape:?}",
                 tensor.dims()
             )));
@@ -7216,7 +7216,7 @@ pub fn build_foundation_contextual_task_tokens_graph(
         graph.add_initializer(
             tensors
                 .initializer(name, name)
-                .map_err(|error| candle_onnx_export::Error::InvalidGraph(error.to_string()))?,
+                .map_err(|error| redeem_onnx::Error::InvalidGraph(error.to_string()))?,
         );
     }
     graph.add_initializer(TensorData::from_i64("task.ids", &[4], &[0, 1, 2, 3])?);
@@ -7462,14 +7462,14 @@ fn add_stable_softplus(
     prefix: &str,
     input: &str,
     output: &str,
-) -> candle_onnx_export::Result<()> {
+) -> redeem_onnx::Result<()> {
     let beta = format!("{prefix}_softplus_beta");
     let neg_beta = format!("{prefix}_softplus_neg_beta");
     let one = format!("{prefix}_softplus_one");
     for (name, value) in [(&beta, 5.0f32), (&neg_beta, -5.0), (&one, 1.0)] {
         graph.add_initializer(
             TensorData::from_f32(name, &[], &[value])
-                .map_err(|e| candle_onnx_export::Error::InvalidGraph(e.to_string()))?,
+                .map_err(|e| redeem_onnx::Error::InvalidGraph(e.to_string()))?,
         );
     }
     let positive = format!("{prefix}_softplus_positive");
