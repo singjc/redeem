@@ -3,9 +3,10 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use redeem_core::mass::ccs_to_mobility_bruker;
+use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
 use redeem_peptdeep::models::{
-    ccs_model::CCSModelWrapper, model_interface::PredictionResult, ms2_model::MS2ModelWrapper,
-    rt_model::RTModelWrapper,
+    peptide_encoder::PeptideEncoder,
+    property_model::{PropertyKind, PropertyModel},
 };
 use redeem_peptdeep::pretrained::{locate_pretrained_model, PretrainedModel};
 use redeem_peptdeep::utils::mz_utils;
@@ -206,7 +207,7 @@ fn download_pretrained_models() -> PyResult<String> {
 /// Python wrapper for the RT (retention time) prediction model.
 #[pyclass]
 struct RTModel {
-    inner: RTModelWrapper,
+    inner: PropertyModel,
 }
 
 #[pymethods]
@@ -227,7 +228,8 @@ impl RTModel {
         use_cuda: bool,
     ) -> PyResult<Self> {
         let device = get_device(use_cuda)?;
-        let wrapper = RTModelWrapper::new(
+        let wrapper = PropertyModel::load(
+            PropertyKind::RT,
             std::path::Path::new(&model_path),
             constants_path.as_deref().map(std::path::Path::new),
             &arch,
@@ -261,14 +263,7 @@ impl RTModel {
         let (arch, model_path) = resolve_pretrained(&name, "rt")?;
         let device = get_device(use_cuda)?;
         let wrapper = {
-            let call = || {
-                RTModelWrapper::new(
-                    &model_path,
-                    None::<std::path::PathBuf>.as_ref(),
-                    &arch,
-                    device,
-                )
-            };
+            let call = || PropertyModel::load(PropertyKind::RT, &model_path, None, &arch, device);
             match std::panic::catch_unwind(call) {
                 Ok(Ok(w)) => w,
                 Ok(Err(e)) => return Err(PyRuntimeError::new_err(e.to_string())),
@@ -313,15 +308,19 @@ impl RTModel {
         let mods_arc = strings_to_arcs(mods);
         let sites_arc = strings_to_arcs(sites);
 
-        let result = self
+        let inputs = seqs
+            .iter()
+            .map(|s| PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned()))
+            .collect::<Vec<_>>();
+        let outputs = self
             .inner
-            .predict(&seqs, &mods_arc, &sites_arc)
+            .predict(&inputs)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-        match result {
-            PredictionResult::RTResult(values) => Ok(PyArray1::from_slice(py, &values)),
-            _ => Err(PyRuntimeError::new_err("Unexpected prediction result type")),
-        }
+        let values = outputs
+            .into_iter()
+            .map(|output| output.rt.unwrap_or_default())
+            .collect::<Vec<_>>();
+        Ok(PyArray1::from_slice(py, &values))
     }
 
     /// Return the total number of parameters in the loaded model.
@@ -352,7 +351,7 @@ impl RTModel {
 /// Python wrapper for the CCS (collision cross section) prediction model.
 #[pyclass]
 struct CCSModel {
-    inner: CCSModelWrapper,
+    inner: PropertyModel,
 }
 
 #[pymethods]
@@ -378,8 +377,14 @@ impl CCSModel {
             constants_path.map(std::path::PathBuf::from);
         let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_deref();
 
-        let wrapper = CCSModelWrapper::new(model_path_arg, cpath_arg_opt, &arch, device)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let wrapper = PropertyModel::load(
+            PropertyKind::CCS,
+            model_path_arg,
+            cpath_arg_opt,
+            &arch,
+            device,
+        )
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self { inner: wrapper })
     }
 
@@ -413,10 +418,10 @@ impl CCSModel {
         // Build the wrapper while catching panics so we return a Python error
         let wrapper = {
             let call = || match constants_candidate.as_ref() {
-                Some(cpath) => CCSModelWrapper::new(&model_path, Some(cpath), &arch, device),
-                None => {
-                    CCSModelWrapper::new(&model_path, None::<&std::path::PathBuf>, &arch, device)
+                Some(cpath) => {
+                    PropertyModel::load(PropertyKind::CCS, &model_path, Some(cpath), &arch, device)
                 }
+                None => PropertyModel::load(PropertyKind::CCS, &model_path, None, &arch, device),
             };
 
             match std::panic::catch_unwind(call) {
@@ -470,31 +475,28 @@ impl CCSModel {
         let mods_arc = strings_to_arcs(mods);
         let sites_arc = strings_to_arcs(sites);
 
-        let result = self
+        let inputs = seqs
+            .iter()
+            .zip(&charges)
+            .map(|(s, charge)| {
+                let mut input =
+                    PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned());
+                input.charge = Some(*charge);
+                input
+            })
+            .collect::<Vec<_>>();
+        let outputs = self
             .inner
-            .predict(&seqs, &mods_arc, &sites_arc, charges.clone())
+            .predict(&inputs)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-        match result {
-            PredictionResult::CCSResult(values) => {
-                if values.len() != charges.len() {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "CCS prediction returned {} values but {} charges were provided",
-                        values.len(),
-                        charges.len()
-                    )));
-                }
-                let mut out = Vec::with_capacity(values.len());
-                for (ccs, charge) in values.into_iter().zip(charges) {
-                    let d = PyDict::new(py);
-                    d.set_item("ccs", ccs)?;
-                    d.set_item("charge", charge)?;
-                    out.push(d);
-                }
-                Ok(out)
-            }
-            _ => Err(PyRuntimeError::new_err("Unexpected prediction result type")),
+        let mut out = Vec::with_capacity(outputs.len());
+        for (output, charge) in outputs.into_iter().zip(charges) {
+            let d = PyDict::new(py);
+            d.set_item("ccs", output.ccs.unwrap_or_default())?;
+            d.set_item("charge", charge)?;
+            out.push(d);
         }
+        Ok(out)
     }
 
     /// Return the total number of parameters in the loaded model.
@@ -524,7 +526,7 @@ impl CCSModel {
 /// Python wrapper for the MS2 fragment intensity prediction model.
 #[pyclass]
 struct MS2Model {
-    inner: MS2ModelWrapper,
+    inner: PropertyModel,
 }
 
 #[pymethods]
@@ -550,8 +552,14 @@ impl MS2Model {
             constants_path.map(std::path::PathBuf::from);
         let cpath_arg_opt: Option<&std::path::Path> = cpath_buf_opt.as_deref();
 
-        let wrapper = MS2ModelWrapper::new(model_path_arg, cpath_arg_opt, &arch, device)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let wrapper = PropertyModel::load(
+            PropertyKind::MS2,
+            model_path_arg,
+            cpath_arg_opt,
+            &arch,
+            device,
+        )
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self { inner: wrapper })
     }
 
@@ -583,10 +591,10 @@ impl MS2Model {
 
         let wrapper = {
             let call = || match constants_candidate.as_ref() {
-                Some(cpath) => MS2ModelWrapper::new(&model_path, Some(cpath), &arch, device),
-                None => {
-                    MS2ModelWrapper::new(&model_path, None::<&std::path::PathBuf>, &arch, device)
+                Some(cpath) => {
+                    PropertyModel::load(PropertyKind::MS2, &model_path, Some(cpath), &arch, device)
                 }
+                None => PropertyModel::load(PropertyKind::MS2, &model_path, None, &arch, device),
             };
 
             match std::panic::catch_unwind(call) {
@@ -685,45 +693,44 @@ impl MS2Model {
             None => vec![None; n],
         };
 
-        let result = self
+        let inputs = seqs
+            .iter()
+            .zip(&charges)
+            .zip(&nces)
+            .map(|((s, charge), nce)| {
+                let mut input =
+                    PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned());
+                input.charge = Some(*charge);
+                input.nce = Some(*nce as f32);
+                input
+            })
+            .collect::<Vec<_>>();
+        let outputs = self
             .inner
-            .predict(&seqs, &mods_arc, &sites_arc, charges, nces, instr_vec)
+            .predict(&inputs)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         // Fixed column metadata for all 8 fragment type columns
-        // Order: b+1, b+2, y+1, y+2, b_nl+1, b_nl+2, y_nl+1, y_nl+2
         let ion_types: Vec<&str> = vec!["b", "b", "y", "y", "b_nl", "b_nl", "y_nl", "y_nl"];
         let ion_charges: Vec<i32> = vec![1, 2, 1, 2, 1, 2, 1, 2];
-
-        match result {
-            PredictionResult::MS2Result(matrices) => {
-                let mut out = Vec::with_capacity(matrices.len());
-                for matrix in matrices {
-                    let n_pos = matrix.len();
-
-                    // b ordinals: 1, 2, ..., n_pos
-                    let b_ords: Vec<i32> = (1..=(n_pos as i32)).collect();
-                    // y ordinals: n_pos, n_pos-1, ..., 1
-                    let y_ords: Vec<i32> = (1..=(n_pos as i32)).rev().collect();
-
-                    let d = PyDict::new(py);
-                    let intensities = PyArray2::from_vec2(py, &matrix).map_err(|e| {
-                        PyRuntimeError::new_err(format!(
-                            "Failed to create intensities array: {}",
-                            e
-                        ))
-                    })?;
-                    d.set_item("intensities", intensities)?;
-                    d.set_item("ion_types", ion_types.to_vec())?;
-                    d.set_item("ion_charges", ion_charges.to_vec())?;
-                    d.set_item("b_ordinals", PyArray1::from_slice(py, &b_ords))?;
-                    d.set_item("y_ordinals", PyArray1::from_slice(py, &y_ords))?;
-                    out.push(d);
-                }
-                Ok(out)
-            }
-            _ => Err(PyRuntimeError::new_err("Unexpected prediction result type")),
+        let mut out = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            let matrix = output.ms2.unwrap_or_default();
+            let n_pos = matrix.len();
+            let b_ords: Vec<i32> = (1..=(n_pos as i32)).collect();
+            let y_ords: Vec<i32> = (1..=(n_pos as i32)).rev().collect();
+            let d = PyDict::new(py);
+            let intensities = PyArray2::from_vec2(py, &matrix).map_err(|e| {
+                PyRuntimeError::new_err(format!("Failed to create intensities array: {}", e))
+            })?;
+            d.set_item("intensities", intensities)?;
+            d.set_item("ion_types", ion_types.to_vec())?;
+            d.set_item("ion_charges", ion_charges.to_vec())?;
+            d.set_item("b_ordinals", PyArray1::from_slice(py, &b_ords))?;
+            d.set_item("y_ordinals", PyArray1::from_slice(py, &y_ords))?;
+            out.push(d);
         }
+        Ok(out)
     }
 
     /// Return the total number of parameters in the loaded model.

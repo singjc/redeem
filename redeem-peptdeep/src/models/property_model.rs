@@ -87,6 +87,22 @@ impl PropertyModel {
         }
     }
 
+    pub fn param_count(&self) -> usize {
+        redeem_nn::summary::param_count(self.architecture.varmap())
+    }
+    pub fn summary_detailed(&self) -> String {
+        redeem_nn::summary::summary_detailed(
+            self.architecture.varmap(),
+            self.architecture.architecture_name(),
+        )
+    }
+    pub fn summary_pretty(&self) -> String {
+        redeem_nn::summary::summary_pretty(
+            self.architecture.varmap(),
+            self.architecture.architecture_name(),
+        )
+    }
+
     pub fn architecture(&self) -> &(dyn Architecture + Send + Sync) {
         &*self.architecture
     }
