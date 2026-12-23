@@ -1,3 +1,5 @@
+pub mod architecture;
+pub use architecture::Architecture;
 #[cfg(feature = "legacy-peptdeep-models")]
 pub mod ccs_cnn_lstm_model;
 pub mod ccs_cnn_tf_model;

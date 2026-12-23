@@ -354,3 +354,17 @@ mod tests {
         assert!(result.is_ok());
     }
 }
+
+impl crate::models::architecture::Architecture for CCSCNNTFModel {
+    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
+        <Self as ModelInterface>::forward(self, input)
+    }
+
+    fn varmap(&self) -> &VarMap {
+        <Self as ModelInterface>::get_varmap(self)
+    }
+
+    fn architecture_name(&self) -> &'static str {
+        "ccs_cnn_tf"
+    }
+}

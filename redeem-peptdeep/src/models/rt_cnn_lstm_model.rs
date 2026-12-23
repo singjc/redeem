@@ -529,3 +529,17 @@ mod tests {
         }
     }
 }
+
+impl crate::models::architecture::Architecture for RTCNNLSTMModel {
+    fn forward_t(&self, input: &Tensor, _train: bool) -> candle_core::Result<Tensor> {
+        <Self as ModelInterface>::forward(self, input)
+    }
+
+    fn varmap(&self) -> &VarMap {
+        <Self as ModelInterface>::get_varmap(self)
+    }
+
+    fn architecture_name(&self) -> &'static str {
+        "rt_cnn_lstm"
+    }
+}
