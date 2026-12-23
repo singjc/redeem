@@ -15,10 +15,12 @@ use redeem_foundation::SplitMode;
 use redeem_scoring::data_handling::RankGrouping;
 
 fn main() -> Result<()> {
-    env_logger::Builder::default()
+    let logger = env_logger::Builder::default()
         .filter_level(LevelFilter::Error)
         .parse_env(env_logger::Env::default().filter_or("REDEEM_LOG", "error,redeem=info"))
-        .init();
+        .build();
+    let level = logger.filter();
+    redeem_progress::install_logger(logger, level)?;
 
     let matches = Command::new("redeem")
         .version(clap::crate_version!())
