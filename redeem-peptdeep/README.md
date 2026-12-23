@@ -24,12 +24,15 @@ architecture names `rt_cnn_lstm`, `rt_cnn_tf`, `ccs_cnn_lstm`, `ccs_cnn_tf` and 
 ## Features
 
 - `legacy-peptdeep-models` (default): the AlphaPeptDeep CNN-LSTM RT/CCS architectures.
-- `pretrained-download` (default): download pretrained models into the local cache.
+- `pretrained-download` (default): `utils::peptdeep_utils::download_pretrained_models_exist`
+  downloads and unpacks the pretrained archive into `REDEEM_PRETRAINED_MODELS_DIR` or
+  `default_pretrained_models_dir()`.
 - `embed-pretrained`: embed `assets/pretrained_models` in the binary.
 - `cuda`: CUDA for Candle and `redeem-nn`.
 
-Pretrained files are searched in `REDEEM_PRETRAINED_MODELS_DIR`, then the user data
-directory (`default_pretrained_models_dir`).
+`locate_pretrained_model` searches `REDEEM_PRETRAINED_MODELS_DIR`, then
+`default_pretrained_models_dir()`, then `data/pretrained_models/` under
+`$CARGO_MANIFEST_DIR` and the working directory.
 
 ## Inference
 

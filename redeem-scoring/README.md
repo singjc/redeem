@@ -11,9 +11,13 @@ the per-fold calibrated score. q-values come from target-decoy competition
 - No plotting or file-format code: reading `.pin` files lives in `redeem-io`,
   reports live in `redeem-cli`.
 
+## Features
+
+- `simd`: x86_64 SIMD `f64` dot product in `math`.
+
 ## Usage
 
-```rust
+```rust,ignore
 use redeem_scoring::config::ModelConfig;
 use redeem_scoring::data_handling::RankGrouping;
 use redeem_scoring::psm_scorer::SemiSupervisedLearner;
@@ -29,6 +33,7 @@ let mut learner = SemiSupervisedLearner::new(
     RankGrouping::Percolator,
     42,                       // seed
 );
+// x: math::Array2<f32>, labels: math::Array1<i32>, metadata: data_handling::PsmMetadata
 let (scores, ranks) = learner.fit(x, labels, metadata)?;
 ```
 

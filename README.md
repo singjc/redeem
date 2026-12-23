@@ -21,17 +21,17 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | Crate | Description | Status | Docs |
 |-------|-------------|--------|------|
 | [`redeem-cli`](redeem-cli/) | Command-line interface for ReDeeM | [Releases](https://github.com/singjc/redeem/releases) | [README](redeem-cli/) |
-| [`redeem-properties`](redeem-properties/) | Peptide property prediction (RT, CCS, MS2); re-exports `redeem-peptdeep` and `redeem-foundation` | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/redeem-properties) | [README](redeem-properties/) |
+| [`redeem-properties`](redeem-properties/) | Peptide property prediction (RT, CCS, MS2); re-exports `redeem-peptdeep` and `redeem-foundation` | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](redeem-properties/) |
 | [`redeem-properties-py`](redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
-| [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | |
-| [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [Model notes](redeem-foundation/docs/) |
-| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | |
-| [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | |
+| [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | [README](redeem-peptdeep/) |
+| [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [README](redeem-foundation/) · [Model notes](redeem-foundation/docs/) |
+| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | [README](redeem-dquartic/) |
+| [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | [README](redeem-foundation-featurizer/) |
 | [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring (linear SVM, Percolator-style) | *Not published* | [README](redeem-scoring/) |
-| [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | |
-| [`redeem-onnx`](redeem-onnx/) | ONNX export primitives (tensor table, graph helpers); sole owner of the git `candle-onnx-export` dependency | *Not published* | |
-| [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | |
-| [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | |
+| [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | [README](redeem-io/) |
+| [`redeem-onnx`](redeem-onnx/) | ONNX export primitives (tensor table, graph helpers); sole owner of the git `candle-onnx-export` dependency | *Not published* | [README](redeem-onnx/) |
+| [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | [README](redeem-nn/) |
+| [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | [README](redeem-core/) |
 
 ## Installation
 
@@ -97,19 +97,17 @@ See the [Python bindings README](redeem-properties-py/README.md) for full usage,
 
 ### Rust
 
-```rust
-use redeem_properties::pretrained::{locate_pretrained_model, PretrainedModel};
-use redeem_properties::models::property_model::{PropertyKind, PropertyModel};
+```rust,ignore
 use candle_core::Device;
-use std::sync::Arc;
+use redeem_properties::core::PredictionInput;
+use redeem_properties::models::property_model::{PropertyKind, PropertyModel};
+use redeem_properties::pretrained::{locate_pretrained_model, PretrainedModel};
 
 let model_path = locate_pretrained_model(PretrainedModel::RedeemRtCnnTf)?;
 let model = PropertyModel::load(PropertyKind::RT, &model_path, None, "rt_cnn_tf", Device::Cpu)?;
 
-let sequences = vec![Arc::from(b"PEPTIDEK".as_slice())];
-let mods = vec![Arc::from(b"".as_slice())];
-let mod_sites = vec![Arc::from(b"".as_slice())];
-let result = model.predict(&[redeem_core::predict::PredictionInput::unmodified("PEPTIDEK")])?;
+let outputs = model.predict(&[PredictionInput::unmodified("PEPTIDEK")])?;
+println!("rt={:?}", outputs[0].rt);
 ```
 
 See each crate's README for detailed API documentation and examples.
