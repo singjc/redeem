@@ -68,9 +68,9 @@ if [ ! -x "$B" ]; then
 fi
 echo "BUILD_PASS $(sha256sum "$B") $(date -Is)"
 module load singularityce/4.1.0
-RUN=$D/run_${ARM}_s${SEED}_${MODE}_$SLURM_JOB_ID; mkdir -p "$RUN"
+RUN=$D/run_${ARM}${MS2TAG:-}_s${SEED}_${MODE}_$SLURM_JOB_ID; mkdir -p "$RUN"
 python3 - "$SRC_CFG" "$RUN/foundation_train.json" "$RUN/model" "$CORPUS" "$TEACHER" "$MODE" "$ARM" "$SEED" "$EPOCHS" "$RESUME_CKPT" "$RESUME_EPOCH" <<'PY'
-import copy, json, re, sys
+import copy, json, os, re, sys
 src, dst, model, corpus, teacher, mode, arm, seed, epochs, resume_ckpt, resume_epoch = sys.argv[1:12]
 c = json.load(open(src))
 c["output_file"] = model
@@ -90,7 +90,16 @@ if slim:
     p["graph_hidden_dim"] = p["graph_hidden_dim"] // 2
     p["transformer_ff_dim"] = p["transformer_ff_dim"] // 2
 p["graph_layers"] = 2
-m["specialists"].update(ms2_context_layers=1, ms2_fragment_layers=1, mobility_layers=1)
+# MS2-head ablation knobs. Removing these blocks accounts for ~10% of profiled
+# kernel time each on l2p32s. Actual wall-clock gain and trained fidelity must be
+# measured separately. Defaults reproduce the released 1/1 shape.
+ms2_ctx_layers = int(os.environ.get("MS2_CTX_LAYERS", "1"))
+ms2_frag_layers = int(os.environ.get("MS2_FRAG_LAYERS", "1"))
+m["specialists"].update(
+    ms2_context_layers=ms2_ctx_layers,
+    ms2_fragment_layers=ms2_frag_layers,
+    mobility_layers=1,
+)
 m["inverse"].update(spectrum_layers=2, decoder_layers=2)
 f["teacher_checkpoint"] = teacher
 f["teacher_initialization_checkpoint"] = teacher

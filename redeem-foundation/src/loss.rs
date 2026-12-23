@@ -60,6 +60,10 @@ pub struct DistillationConfig {
     pub ccs_weight: f64,
     pub ms2_weight: f64,
     pub inverse_token_weight: f64,
+    /// Relational (RKD) match of the student's residue embeddings to the teacher's
+    /// row-normalized self-similarity (Gram) matrix. Width-agnostic, so it works when the
+    /// student is narrower than the teacher. Zero disables it (and the teacher embedding pass).
+    pub embedding_weight: f64,
 }
 
 impl Default for DistillationConfig {
@@ -69,6 +73,7 @@ impl Default for DistillationConfig {
             ccs_weight: 0.0,
             ms2_weight: 0.0,
             inverse_token_weight: 0.0,
+            embedding_weight: 0.0,
         }
     }
 }
@@ -80,6 +85,7 @@ impl DistillationConfig {
             ("CCS", self.ccs_weight),
             ("MS2", self.ms2_weight),
             ("inverse token", self.inverse_token_weight),
+            ("embedding", self.embedding_weight),
         ] {
             if !(value >= 0.0 && value.is_finite()) {
                 candle_core::bail!(

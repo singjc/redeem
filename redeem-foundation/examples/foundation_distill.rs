@@ -27,6 +27,10 @@ use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {
     env_logger::init();
+    ensure!(
+        std::env::var_os("SLURM_JOB_ID").is_some(),
+        "BLOCKED: foundation_distill must run on Codon through Slurm; submit the job with sbatch instead of running this executable locally"
+    );
     let mut args = std::env::args().skip(1);
     let mut options = HashMap::new();
     while let Some(key) = args.next() {

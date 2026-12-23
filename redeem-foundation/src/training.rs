@@ -16,7 +16,7 @@ use super::corpus::{load_foundation_corpus, Corpus, CorpusConfig};
 use super::data::{RetentionTimeObjective, TrainingRecord};
 use super::diffusion::OPEN_PTM_MASS_SCALE_DA;
 use super::epoch_sampling::{EpochSampler, EpochSamplingConfig};
-use super::experiment::{BenchmarkManifest, Partition};
+use super::experiment::{build_foundation_benchmark_manifest, BenchmarkManifest, Partition};
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
     DistillationConfig, LossWeights, Ms2LossConfig, Targets, TeacherOutputs,
@@ -30,6 +30,7 @@ use super::normalization::{
 };
 use super::runtime::{CheckpointMetadata, InverseDecodeConfig, Model, ModelConfig};
 use super::spectrum::Spectrum;
+use super::split::SplitConfig;
 use super::telemetry::{TelemetryConfig, TelemetryEpochContext, TelemetryWriter};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -186,6 +187,10 @@ pub struct TrainingConfig {
     pub generation_evaluation_records: usize,
     pub forward_loss_weights: LossWeights,
     pub ms2_loss: Ms2LossConfig,
+    /// Optional checkpoint directory whose validated target-normalization statistics are frozen for this run.
+    /// `None` preserves historical TRAIN-only fitting.
+    #[serde(default)]
+    pub normalization_checkpoint: Option<PathBuf>,
     /// Optional frozen teacher checkpoint used for RT/CCS/MS2 distillation.
     #[serde(default)]
     pub teacher_checkpoint: Option<PathBuf>,
@@ -270,6 +275,7 @@ impl Default for TrainingConfig {
                 pearson_weight: 0.25,
                 cosine_epsilon: 1.0e-8,
             },
+            normalization_checkpoint: None,
             teacher_checkpoint: None,
             teacher_initialization_checkpoint: None,
             teacher_model: None,
@@ -432,6 +438,9 @@ impl TrainingConfig {
         }
         self.ms2_loss.validate()?;
         self.distillation.validate().map_err(anyhow::Error::msg)?;
+        if self.distillation.embedding_weight > 0.0 && self.teacher_checkpoint.is_none() {
+            anyhow::bail!("foundation distillation embedding_weight requires teacher_checkpoint");
+        }
         Ok(())
     }
 }
@@ -440,7 +449,31 @@ impl TrainingConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct TrainingSource {
     corpus: CorpusConfig,
-    benchmark_manifest: PathBuf,
+    /// Prebuilt benchmark manifest. Optional when `benchmark_build` is set so that
+    /// small-corpus smoke runs do not need a full-corpus manifest.
+    #[serde(default)]
+    benchmark_manifest: Option<PathBuf>,
+    /// Opt-in: build the benchmark split from the loaded corpus instead of reading a
+    /// prebuilt manifest. Because the manifest is derived from exactly the records the
+    /// loader produced, source-record counts and fingerprints match by construction,
+    /// which unblocks small-corpus smoke runs (QAT, pruning, distillation experiments).
+    #[serde(default)]
+    benchmark_build: Option<BenchmarkBuildSpec>,
+}
+
+/// Opt-in specification to derive a benchmark manifest from the loaded corpus.
+#[derive(Debug, Clone, Deserialize)]
+struct BenchmarkBuildSpec {
+    /// Deterministic split configuration (defaults to the standard sequence split).
+    #[serde(default)]
+    split: SplitConfig,
+    /// Restrict the benchmark selection to modified records.
+    #[serde(default)]
+    modified_only: bool,
+    /// Optional path to persist the generated manifest for provenance. Defaults to
+    /// `benchmark_manifest` when that field is also set.
+    #[serde(default)]
+    write_to: Option<PathBuf>,
 }
 
 /// Load materialized foundation records from the same prepared-run YAML used by training.
@@ -482,12 +515,53 @@ fn load_foundation_run(
     )
     .with_context(|| format!("parse foundation run YAML {}", run_yaml.display()))?;
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = BenchmarkManifest::read_tsv(&source.benchmark_manifest)
-        .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
-    benchmark.validate_against_records(&corpus.records)?;
-    // Manifests fingerprint records as loaded; structured acquisition context comes after.
+    // Manifests fingerprint records as loaded; structured acquisition context is applied
+    // only after the benchmark is read or built, so both paths agree on fingerprints.
+    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
     corpus.apply_acquisition_context();
     Ok((benchmark, corpus.records))
+}
+
+/// Read a prebuilt benchmark manifest, or build one from the loaded corpus when the
+/// run opts in via `benchmark_build`. Building from the corpus keeps source-record
+/// counts and fingerprints consistent by construction, which is what lets small-corpus
+/// smoke runs proceed without a full-corpus manifest.
+fn resolve_foundation_benchmark(
+    source: &TrainingSource,
+    records: &[TrainingRecord],
+) -> Result<BenchmarkManifest> {
+    match &source.benchmark_build {
+        Some(spec) => {
+            let benchmark = build_foundation_benchmark_manifest(
+                records,
+                spec.split.clone(),
+                spec.modified_only,
+            )
+            .context("build foundation benchmark manifest from corpus")?;
+            if let Some(path) = spec
+                .write_to
+                .as_ref()
+                .or(source.benchmark_manifest.as_ref())
+            {
+                benchmark
+                    .write_tsv(path)
+                    .with_context(|| format!("write generated benchmark {}", path.display()))?;
+            }
+            // Derived from these exact records, so this always holds; kept as a guard
+            // against future divergence between build and validate.
+            benchmark.validate_against_records(records)?;
+            Ok(benchmark)
+        }
+        None => {
+            let path = source.benchmark_manifest.as_ref().context(
+                "foundation run requires either `benchmark_manifest` or `benchmark_build`",
+            )?;
+            let benchmark = BenchmarkManifest::read_tsv(path)
+                .with_context(|| format!("read benchmark {}", path.display()))?;
+            benchmark.validate_against_records(records)?;
+            Ok(benchmark)
+        }
+    }
 }
 
 /// One epoch's aggregate optimization/evaluation losses.
@@ -577,6 +651,63 @@ pub struct EvaluationMetrics {
     pub generation_mean_length: Option<f64>,
 }
 
+fn resolve_target_normalization(
+    checkpoint: Option<&Path>,
+    records: &[TrainingRecord],
+    train_indices: &[usize],
+    rt_objective: RetentionTimeObjective,
+) -> Result<TargetNormalizationConfig> {
+    if let Some(checkpoint) = checkpoint {
+        let metadata_path = checkpoint.join("metadata.yaml");
+        let metadata: CheckpointMetadata =
+            serde_yaml::from_str(&fs::read_to_string(&metadata_path).with_context(|| {
+                format!(
+                    "read normalization checkpoint metadata {}",
+                    metadata_path.display()
+                )
+            })?)
+            .with_context(|| {
+                format!(
+                    "parse normalization checkpoint metadata {}",
+                    metadata_path.display()
+                )
+            })?;
+        metadata
+            .target_normalization
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        if metadata.model.rt_objective != rt_objective {
+            anyhow::bail!(
+                "normalization checkpoint RT objective {:?} does not match training objective {:?}",
+                metadata.model.rt_objective,
+                rt_objective
+            );
+        }
+        eprintln!(
+            "foundation_target_normalization source=checkpoint:{} rt_objective={:?}",
+            metadata_path.display(),
+            rt_objective
+        );
+        return Ok(metadata.target_normalization);
+    }
+
+    let mut normalization = TargetNormalizationConfig {
+        rt: RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
+        },
+        ccs: RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            ..RegressionNormalization::default()
+        },
+    };
+    normalization.resolve_from_training_partition(records, train_indices, rt_objective)?;
+    eprintln!(
+        "foundation_target_normalization source=train_partition rt_objective={rt_objective:?}"
+    );
+    Ok(normalization)
+}
+
 struct BatchLoss {
     total: Tensor,
     scalars: BatchLossScalars,
@@ -644,9 +775,7 @@ pub fn train_foundation_model(
         );
     }
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = BenchmarkManifest::read_tsv(&source.benchmark_manifest)
-        .with_context(|| format!("read benchmark {}", source.benchmark_manifest.display()))?;
-    benchmark.validate_against_records(&corpus.records)?;
+    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
     corpus.apply_acquisition_context();
 
@@ -761,18 +890,13 @@ pub fn train_foundation_model(
         }
     }
 
-    let mut normalization = TargetNormalizationConfig {
-        rt: RegressionNormalization {
-            strategy: RegressionNormalizationStrategy::TrainStandardize,
-            ..RegressionNormalization::default()
-        },
-        ccs: RegressionNormalization {
-            strategy: RegressionNormalizationStrategy::TrainStandardize,
-            ..RegressionNormalization::default()
-        },
-    };
     let rt_objective = training.model.rt_objective;
-    normalization.resolve_from_training_partition(&corpus.records, &train_indices, rt_objective)?;
+    let normalization = resolve_target_normalization(
+        training.normalization_checkpoint.as_deref(),
+        &corpus.records,
+        &train_indices,
+        rt_objective,
+    )?;
 
     let mut model_config = training.model.clone();
     apply_corpus_instrument_vocabulary(&mut model_config.peptide, &source.corpus, &corpus);
@@ -1950,6 +2074,47 @@ fn scheduled_learning_rate(config: &TrainingConfig, update: usize, planned_updat
     config.learning_rate * ratio
 }
 
+/// Relational knowledge-distillation loss on residue embeddings.
+///
+/// Matches the student's row-normalized residue self-similarity (Gram) matrix to the teacher's.
+/// Because the comparison is in the `[L, L]` similarity space, it is independent of the embedding
+/// width, so a narrow student (e.g. model_dim 160) can be matched to the 320-wide teacher with no
+/// projection parameters. Padded residues are masked out on both axes.
+fn residue_relational_distillation(
+    student: &Tensor,
+    teacher: &Tensor,
+    residue_mask: &Tensor,
+) -> candle_core::Result<Tensor> {
+    // student/teacher: [B, L, D_s] / [B, L, D_t]; residue_mask: [B, L].
+    let (batch, length, _) = student.dims3()?;
+    let (teacher_batch, teacher_length, _) = teacher.dims3()?;
+    let (mask_batch, mask_length) = residue_mask.dims2()?;
+    if (batch, length) != (teacher_batch, teacher_length)
+        || (batch, length) != (mask_batch, mask_length)
+    {
+        candle_core::bail!(
+            "relational distillation shape mismatch: student [{batch}, {length}, _], teacher [{teacher_batch}, {teacher_length}, _], mask [{mask_batch}, {mask_length}]"
+        );
+    }
+    // eps inside the sqrt keeps the gradient finite for all-zero (e.g. padded) rows.
+    let normalize = |e: &Tensor| -> candle_core::Result<Tensor> {
+        let norm = (e.sqr()?.sum_keepdim(2)? + 1e-12)?.sqrt()?; // [B, L, 1]
+        e.broadcast_div(&norm)
+    };
+    let sn = normalize(student)?;
+    let tn = normalize(&teacher.detach())?;
+    let gs = sn.matmul(&sn.transpose(1, 2)?.contiguous()?)?; // [B, L, L]
+    let gt = tn.matmul(&tn.transpose(1, 2)?.contiguous()?)?;
+    let diff = (gs - gt)?.sqr()?; // [B, L, L]
+                                  // Pairwise mask m_i * m_j over valid residues.
+    let m = residue_mask.to_dtype(diff.dtype())?; // [B, L]
+    let pair_mask = m.unsqueeze(2)?.broadcast_mul(&m.unsqueeze(1)?)?; // [B, L, L]
+    let masked = (diff * &pair_mask)?;
+    // Tensor-side denominator: no host sync, and an all-padding batch yields 0, not NaN.
+    let denom = pair_mask.sum_all()?.clamp(1.0, f64::INFINITY)?;
+    masked.sum_all()?.div(&denom)
+}
+
 fn batch_loss(
     model: &Model,
     records: &[TrainingRecord],
@@ -1980,15 +2145,20 @@ fn batch_loss(
     let targets = normalized_targets(&views.first.targets, model.target_normalization())?;
     let d = config.distillation;
     let forward_distillation = d.rt_weight > 0.0 || d.ccs_weight > 0.0 || d.ms2_weight > 0.0;
-    // Skip the forward teacher pass entirely when no forward term is weighted.
-    let forward_teacher = teacher.filter(|_| forward_distillation);
+    let embedding_distillation = d.embedding_weight > 0.0;
+    // Skip the forward teacher pass entirely when no forward/embedding term is weighted.
+    let forward_teacher = teacher.filter(|_| forward_distillation || embedding_distillation);
+    let mut teacher_residue_embeddings: Option<Tensor> = None;
     let teacher_outputs = if let Some(teacher) = forward_teacher {
         let output =
             teacher.forward_properties_t(&views.first.input, &views.first.context, false)?;
+        if embedding_distillation {
+            teacher_residue_embeddings = Some(output.foundation.residue_embeddings.detach());
+        }
         TeacherOutputs {
-            rt: Some(output.rt.detach()),
-            ccs: Some(output.ccs.detach()),
-            ms2: Some(output.ms2.detach()),
+            rt: forward_distillation.then(|| output.rt.detach()),
+            ccs: forward_distillation.then(|| output.ccs.detach()),
+            ms2: forward_distillation.then(|| output.ms2.detach()),
             inverse_token_logits: None,
         }
     } else {
@@ -2007,10 +2177,25 @@ fn batch_loss(
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
     let mut terms: Vec<(&'static str, Tensor)> = Vec::new();
-    if forward_teacher.is_some() {
+    if forward_teacher.is_some() && forward_distillation {
         let weighted = (distilled.total - &forward.total)?;
         terms.push(("distillation", weighted.clone()));
         total = (total + weighted)?;
+    }
+    // Relational (RKD) residue-embedding distillation: match the teacher's row-normalized
+    // residue self-similarity. Width-agnostic, so a narrower student can be matched to the
+    // 320-wide teacher without any projection parameters.
+    if embedding_distillation {
+        if let Some(teacher_emb) = teacher_residue_embeddings.as_ref() {
+            let rkd = residue_relational_distillation(
+                &first.foundation.residue_embeddings,
+                teacher_emb,
+                &views.first.input.residue_mask,
+            )?;
+            let weighted = rkd.affine(d.embedding_weight, 0.0)?;
+            terms.push(("embedding", weighted.clone()));
+            total = (total + weighted)?;
+        }
     }
     // Weighted terms in the same order they are summed. Forward terms use the configured
     // task weights, exactly as in multi_task_loss_with_ms2_config.
@@ -2983,8 +3168,158 @@ fn append_history(
 }
 
 #[cfg(test)]
+#[path = "relational_distillation_tests.rs"]
+mod relational_distillation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalization_checkpoint_fixture(label: &str) -> (PathBuf, CheckpointMetadata) {
+        let path = std::env::temp_dir().join(format!(
+            "redeem_normalization_{label}_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let mut config = ModelConfig::default();
+        config.rt_objective = RetentionTimeObjective::Normalized;
+        let fitted = |mean, standard_deviation| RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            mean: Some(mean),
+            standard_deviation: Some(standard_deviation),
+            label_count: 1_000,
+            ..Default::default()
+        };
+        let metadata = CheckpointMetadata::new(
+            config,
+            TargetNormalizationConfig {
+                rt: fitted(30.0, 10.0),
+                ccs: fitted(400.0, 50.0),
+            },
+            Vec::new(),
+        );
+        fs::write(
+            path.join("metadata.yaml"),
+            serde_yaml::to_string(&metadata).unwrap(),
+        )
+        .unwrap();
+        (path, metadata)
+    }
+
+    #[test]
+    fn normalization_checkpoint_default_fits_only_training_partition() {
+        let mut records = spectrum_records();
+        records[0].ccs = Some(350.0);
+        records[1].retention_time.normalized = Some(10_000.0);
+        records[1].ccs = Some(10_000.0);
+        let fitted =
+            resolve_target_normalization(None, &records, &[0], RetentionTimeObjective::Normalized)
+                .unwrap();
+        assert_eq!(fitted.rt.mean, Some(25.0));
+        assert_eq!(fitted.ccs.mean, Some(350.0));
+        assert_eq!(fitted.rt.label_count, 1);
+        assert_eq!(fitted.ccs.label_count, 1);
+    }
+
+    #[test]
+    fn normalization_checkpoint_preserves_fitted_stats_on_ms2_only_records() {
+        let (path, metadata) = normalization_checkpoint_fixture("frozen");
+        let mut records = spectrum_records();
+        for record in &mut records {
+            record.retention_time = Default::default();
+            record.ccs = None;
+        }
+        let before = fs::read(path.join("metadata.yaml")).unwrap();
+        let frozen = resolve_target_normalization(
+            Some(&path),
+            &records,
+            &[0, 1],
+            RetentionTimeObjective::Normalized,
+        )
+        .unwrap();
+        assert_eq!(frozen, metadata.target_normalization);
+        assert_eq!(before, fs::read(path.join("metadata.yaml")).unwrap());
+        let refitted = resolve_target_normalization(
+            None,
+            &records,
+            &[0, 1],
+            RetentionTimeObjective::Normalized,
+        )
+        .unwrap();
+        assert!(!refitted.rt.is_active() && !refitted.ccs.is_active());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_invalid_statistics() {
+        let (path, mut metadata) = normalization_checkpoint_fixture("invalid");
+        for (scale, expected) in [(Some(-1.0), "positive scale"), (None, "resolved together")] {
+            metadata.target_normalization.rt.standard_deviation = scale;
+            fs::write(
+                path.join("metadata.yaml"),
+                serde_yaml::to_string(&metadata).unwrap(),
+            )
+            .unwrap();
+            let error = resolve_target_normalization(
+                Some(&path),
+                &[],
+                &[],
+                RetentionTimeObjective::Normalized,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_rt_objective_mismatch() {
+        let (path, _) = normalization_checkpoint_fixture("objective");
+        let error =
+            resolve_target_normalization(Some(&path), &[], &[], RetentionTimeObjective::Harmonized)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("does not match training objective"),
+            "{error}"
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_rejects_missing_and_malformed_metadata() {
+        let (path, _) = normalization_checkpoint_fixture("missing");
+        fs::remove_file(path.join("metadata.yaml")).unwrap();
+        let resolve = || {
+            resolve_target_normalization(Some(&path), &[], &[], RetentionTimeObjective::Normalized)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(resolve().contains("read normalization checkpoint metadata"));
+        fs::write(path.join("metadata.yaml"), "model: [not-valid-yaml").unwrap();
+        assert!(resolve().contains("parse normalization checkpoint metadata"));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn normalization_checkpoint_config_is_opt_in_and_round_trips() {
+        let mut config = TrainingConfig::default();
+        let mut serialized = serde_json::to_value(&config).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("normalization_checkpoint");
+        let historical: TrainingConfig = serde_json::from_value(serialized).unwrap();
+        assert!(historical.normalization_checkpoint.is_none());
+        config.normalization_checkpoint = Some(PathBuf::from("reference/epoch_040"));
+        let restored: TrainingConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            restored.normalization_checkpoint,
+            config.normalization_checkpoint
+        );
+    }
 
     #[test]
     fn holdout_accessions_remove_whole_sources_and_reject_typos() {
@@ -3137,6 +3472,7 @@ mod tests {
             ccs_weight: 0.3,
             ms2_weight: 0.4,
             inverse_token_weight: 0.5,
+            embedding_weight: 0.6,
         };
         config.teacher_initialization_checkpoint = Some(PathBuf::from("teacher/initialization"));
         config.inverse_weight = 0.0;
@@ -3613,6 +3949,150 @@ mod tests {
         vec![record("PEPTIDEK", 25.0, 0.0), record("ACDEFGHK", 41.0, 3.0)]
     }
 
+    /// Small-corpus smoke gate: a benchmark built from the loaded corpus must round-trip
+    /// through write/read and validate against those exact records, with no prebuilt
+    /// full-corpus manifest. This is what unblocks QAT / pruning / distillation smokes.
+    #[test]
+    fn benchmark_built_from_small_corpus_round_trips_and_validates() {
+        use super::super::data::RetentionTimeLabels;
+        use super::super::featurize::Peptidoform;
+
+        let residues = [
+            "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
+        ];
+        let records: Vec<TrainingRecord> = residues
+            .iter()
+            .enumerate()
+            .map(|(i, r)| TrainingRecord {
+                peptidoform: Peptidoform::unmodified(format!("{r}EPTIDEK{r}")),
+                retention_time: RetentionTimeLabels {
+                    normalized: Some(10.0 + i as f32),
+                    harmonized: None,
+                    observed_seconds: None,
+                },
+                ccs: None,
+                fragments: Vec::new(),
+                observed_spectrum_peaks: Vec::new(),
+                context: Default::default(),
+                run_id: None,
+            })
+            .collect();
+
+        let split = SplitConfig {
+            validation_fraction: 0.2,
+            test_fraction: 0.2,
+            ..SplitConfig::default()
+        };
+        let manifest = build_foundation_benchmark_manifest(&records, split, false)
+            .expect("build benchmark from small corpus");
+        assert_eq!(manifest.source_records, records.len());
+        // No modified_only filter, so every record is selected.
+        assert_eq!(manifest.selected_records, records.len());
+
+        let path = std::env::temp_dir().join(format!(
+            "redeem_smoke_benchmark_{}_{}.tsv",
+            std::process::id(),
+            records.len()
+        ));
+        manifest
+            .write_tsv(&path)
+            .expect("write generated benchmark");
+        let reloaded = BenchmarkManifest::read_tsv(&path).expect("read generated benchmark");
+        reloaded
+            .validate_against_records(&records)
+            .expect("generated benchmark validates against its own corpus");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn benchmark_build_spec_deserializes_defaults_and_overrides() {
+        // Empty mapping: every field must default, so a run can opt in with just
+        // `benchmark_build: {}` and get the standard sequence split.
+        let defaults: BenchmarkBuildSpec =
+            serde_yaml::from_str("{}").expect("empty benchmark_build spec deserializes");
+        assert!(!defaults.modified_only);
+        assert!(defaults.write_to.is_none());
+
+        let populated: BenchmarkBuildSpec = serde_yaml::from_str(
+            "modified_only: true\nwrite_to: /tmp/derived_benchmark.tsv\nsplit:\n  validation_fraction: 0.2\n  test_fraction: 0.2\n",
+        )
+        .expect("populated benchmark_build spec deserializes");
+        assert!(populated.modified_only);
+        assert_eq!(
+            populated.write_to.as_deref(),
+            Some(std::path::Path::new("/tmp/derived_benchmark.tsv"))
+        );
+        assert!((populated.split.validation_fraction - 0.2).abs() < 1e-6);
+        assert!((populated.split.test_fraction - 0.2).abs() < 1e-6);
+    }
+
+    // Reproduces the prior small-corpus blocker end to end: the real corpus loader
+    // materializes records, the benchmark is built from them, and it must validate
+    // against those same records (matching source_records count and fingerprints).
+    #[test]
+    fn benchmark_build_resolves_through_real_corpus_loader() {
+        use super::super::corpus::{load_foundation_corpus, CorpusConfig, CorpusSourceSpec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "redeem_smoke_resolve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("PXD000002_lib.tsv");
+        let mut tsv = String::from(
+            "ModifiedPeptide\tPrecursorCharge\tNormalizedRetentionTime\tInstrument\tRun\n",
+        );
+        let residues = ["A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N"];
+        for (i, r) in residues.iter().enumerate() {
+            tsv.push_str(&format!(
+                "{r}EPTIDEK{r}\t2\t{:.1}\tq exactive hf\tRun_{i}.raw\n",
+                10.0 + i as f32
+            ));
+        }
+        std::fs::write(&source_path, tsv).unwrap();
+
+        let config = CorpusConfig {
+            sources: vec![CorpusSourceSpec {
+                id: "lib".into(),
+                path: source_path,
+                ..CorpusSourceSpec::default()
+            }],
+            ..CorpusConfig::default()
+        };
+        let corpus = load_foundation_corpus(&config).expect("load tiny corpus");
+        assert_eq!(corpus.records.len(), residues.len());
+
+        let source = TrainingSource {
+            corpus: config,
+            benchmark_manifest: None,
+            benchmark_build: Some(BenchmarkBuildSpec {
+                split: SplitConfig {
+                    validation_fraction: 0.2,
+                    test_fraction: 0.2,
+                    ..SplitConfig::default()
+                },
+                modified_only: false,
+                write_to: None,
+            }),
+        };
+        // The real blocker: build from loader records, then validate against them.
+        let benchmark = resolve_foundation_benchmark(&source, &corpus.records)
+            .expect("benchmark built from real loader records validates");
+        assert_eq!(benchmark.source_records, corpus.records.len());
+        assert_eq!(benchmark.selected_records, corpus.records.len());
+        // Mirror the training entrypoint's gate: both partitions must be populated.
+        assert!(!benchmark.partition_indices(Partition::Train).is_empty());
+        assert!(!benchmark
+            .partition_indices(Partition::Validation)
+            .is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Inverse distillation must run when only its own weight is positive, and must
     /// not add the native inverse loss in that case.
     #[test]
@@ -3643,6 +4123,64 @@ mod tests {
             "no forward teacher pass: {names:?}"
         );
         assert!(loss.scalars.inverse.is_none());
+    }
+
+    /// Relational embedding distillation must run when the student is narrower than the
+    /// teacher (different model_dim), proving the loss is width-agnostic, and must add an
+    /// "embedding" term that scales with the configured weight.
+    #[test]
+    fn relational_embedding_distillation_is_width_agnostic_and_weighted() {
+        // Student model_dim 16, teacher model_dim 32: a projection-free match is only possible
+        // because the RKD loss compares [L, L] self-similarity, not raw embeddings.
+        let student = tiny_distillation_model_with(1, 1, |config| {
+            config.peptide.model_dim = 16;
+            config.peptide.num_attention_heads = 2;
+        });
+        let teacher = tiny_distillation_model(2, 1);
+        assert_ne!(
+            student.config().peptide.model_dim,
+            teacher.config().peptide.model_dim
+        );
+        let records = spectrum_records();
+        let base = staged_training_config(&TrainingConfig::default(), CurriculumStage::Property);
+        let run = |embedding_weight: f64| {
+            let mut staged = base.clone();
+            staged.distillation = DistillationConfig {
+                embedding_weight,
+                ..DistillationConfig::default()
+            };
+            batch_loss(
+                &student,
+                &records,
+                student.peptide_collator(),
+                &staged,
+                7,
+                false,
+                &Device::Cpu,
+                Some(&teacher),
+            )
+            .unwrap()
+        };
+        let weighted = run(0.5);
+        let names: Vec<_> = weighted.terms.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"embedding"), "{names:?}");
+        // No forward teacher term when only embedding distillation is enabled.
+        assert!(!names.contains(&"distillation"), "{names:?}");
+        assert!(weighted.total.to_scalar::<f32>().unwrap().is_finite());
+        // The embedding term scales linearly with the weight.
+        let term = |loss: &BatchLoss| {
+            loss.terms
+                .iter()
+                .find(|(name, _)| *name == "embedding")
+                .map(|(_, t)| t.to_scalar::<f32>().unwrap())
+                .unwrap()
+        };
+        let half = term(&weighted);
+        let full = term(&run(1.0));
+        assert!(
+            (full - 2.0 * half).abs() <= 1e-4 * full.abs().max(1.0),
+            "embedding term should scale with weight: half={half} full={full}"
+        );
     }
 
     /// RT-only distillation must not trip the shape check on an inactive MS2 term
@@ -3863,6 +4401,7 @@ mod tests {
                 ccs_weight: weight,
                 ms2_weight: weight,
                 inverse_token_weight: 0.0,
+                embedding_weight: 0.0,
             };
             batch_loss(
                 &student,
