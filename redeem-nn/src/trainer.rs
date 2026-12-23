@@ -1,12 +1,22 @@
 //! Reusable training primitives for Candle models.
 use crate::{
-    optim::{AdamW, AdamWConfig},
+    progress::Progress,
     schedule::{CosineWithWarmup, LRScheduler},
 };
 use anyhow::{Context, Result};
 use candle_core::Tensor;
-use candle_nn::VarMap;
+use candle_core::Var;
+use candle_nn::{Optimizer, ParamsAdamW, VarMap};
 use std::path::PathBuf;
+
+/// Optional per-batch quality metrics computed alongside the loss.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BatchMetrics {
+    pub accuracy: Option<f32>,
+    pub mae: Option<f32>,
+    pub rmse: Option<f32>,
+    pub r2: Option<f32>,
+}
 
 /// A model whose loss can be evaluated for one batch.
 ///
@@ -17,6 +27,14 @@ pub trait Trainable {
     type Batch;
     fn loss(&self, batch: &Self::Batch, train: bool) -> candle_core::Result<Tensor>;
     fn varmap(&self) -> &VarMap;
+    /// Loss plus metrics from one forward pass. Defaults to no metrics.
+    fn loss_with_metrics(
+        &self,
+        batch: &Self::Batch,
+        train: bool,
+    ) -> candle_core::Result<(Tensor, BatchMetrics)> {
+        Ok((self.loss(batch, train)?, BatchMetrics::default()))
+    }
 }
 
 /// Configuration shared by the generic supervised trainer.
@@ -39,16 +57,35 @@ pub struct EpochReport {
     pub val_loss: Option<f64>,
 }
 
+/// One optimizer (or validation) step, as recorded by the legacy trainer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepReport {
+    pub epoch: usize,
+    pub step: usize,
+    pub learning_rate: f64,
+    pub loss: f32,
+    pub validation: bool,
+    pub metrics: BatchMetrics,
+}
+
 /// Summary of a completed or early-stopped training run.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrainReport {
     pub epochs: Vec<EpochReport>,
+    pub steps: Vec<StepReport>,
     pub best_epoch: Option<usize>,
     pub best_val_loss: Option<f64>,
 }
 
+fn mean_std(values: &[f32]) -> (f32, f32) {
+    let avg = values.iter().sum::<f32>() / values.len() as f32;
+    let var = values.iter().map(|v| (v - avg).powi(2)).sum::<f32>() / values.len() as f32;
+    (avg, var.sqrt())
+}
+
 /// Train a model with AdamW, cosine warmup, validation early stopping and
-/// optional epoch checkpoints.
+/// optional epoch checkpoints. Step order, checkpointing and logging follow
+/// the legacy peptdeep `ModelInterface::train`.
 pub fn train<M, F, V>(
     model: &M,
     config: &TrainConfig,
@@ -63,87 +100,133 @@ where
     let mut first_batches = Some(train_batches(0));
     let steps_per_epoch = first_batches.as_ref().map_or(1, Vec::len).max(1);
     let total_steps = steps_per_epoch.saturating_mul(config.epochs).max(1);
-    let warmup_steps = config
-        .warmup_fraction
-        .unwrap_or(0.12)
-        .clamp(0.0, 1.0)
-        .mul_add(total_steps as f64, 0.0)
+    let warmup_steps = (config.warmup_fraction.unwrap_or(0.12).clamp(0.0, 1.0)
+        * total_steps as f64)
         .ceil() as usize;
     // Same selection as the legacy peptdeep trainer: never train metadata
     // tensors, an empty prefix list trains everything, and prefixes that match
     // nothing fall back to all variables.
-    let adamw = AdamWConfig {
-        learning_rate: config.learning_rate,
+    let prefixes = config.trainable_prefixes.as_deref().unwrap_or_default();
+    let vars = {
+        let data = model.varmap().data().lock().unwrap();
+        let pick = |all: bool| -> Vec<Var> {
+            data.iter()
+                .filter(|(n, _)| !is_metadata(n))
+                .filter(|(n, _)| all || prefixes.iter().any(|p| n.starts_with(p.as_str())))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        let selected = pick(prefixes.is_empty());
+        if selected.is_empty() {
+            pick(true)
+        } else {
+            selected
+        }
+    };
+    anyhow::ensure!(!vars.is_empty(), "No trainable model variables found");
+    let params = ParamsAdamW {
+        lr: config.learning_rate,
         ..Default::default()
     };
-    let prefixes = config.trainable_prefixes.as_deref().unwrap_or_default();
-    let selected = |name: &str| prefixes.iter().any(|p| name.starts_with(p.as_str()));
-    let any_selected = model
-        .varmap()
-        .data()
-        .lock()
-        .unwrap()
-        .keys()
-        .any(|n| !is_metadata(n) && selected(n));
-    let mut optimizer = AdamW::new_matching(model.varmap(), adamw, |name| {
-        !is_metadata(name) && (!any_selected || selected(name))
-    })?;
+    let mut optimizer = candle_nn::AdamW::new(vars, params)?;
     let mut scheduler = CosineWithWarmup::new(config.learning_rate, warmup_steps, total_steps, 0.5);
     let mut report = TrainReport::default();
-    let mut best = f64::INFINITY;
+    let mut best = f32::INFINITY;
     let mut stale = 0usize;
+    let mut step = 0usize;
+    let mut val_step = 0usize;
 
     for epoch in 0..config.epochs {
-        let batches = if epoch == 0 {
-            first_batches
-                .take()
-                .expect("first epoch batches unavailable")
-        } else {
-            train_batches(epoch)
+        let batches = match first_batches.take() {
+            Some(batches) => batches,
+            None => train_batches(epoch),
         };
-        let mut train_sum = 0.0;
+        let progress = Progress::new(batches.len(), &format!("[training] Epoch {}: ", epoch));
+        let mut losses = Vec::with_capacity(batches.len());
         for batch in &batches {
-            let loss = model.loss(batch, true)?;
-            train_sum += loss.to_scalar::<f32>()? as f64;
-            optimizer.set_learning_rate(scheduler.get_last_lr())?;
-            optimizer.backward_step(&loss, None)?;
+            let (loss, metrics) = model.loss_with_metrics(batch, true)?;
+            optimizer.backward_step(&loss)?;
+            optimizer.set_learning_rate(scheduler.get_last_lr());
             scheduler.step();
-        }
-        let train_loss = train_sum / batches.len().max(1) as f64;
-        let val_loss = val_batches
-            .as_mut()
-            .map(|make_batches| -> Result<f64> {
-                let batches = make_batches(epoch);
-                let mut sum = 0.0;
-                for batch in &batches {
-                    sum += model.loss(batch, false)?.to_scalar::<f32>()? as f64;
-                }
-                Ok(sum / batches.len().max(1) as f64)
-            })
-            .transpose()?;
-
-        if let Some(value) = val_loss {
-            if value < best {
-                best = value;
-                stale = 0;
-                report.best_epoch = Some(epoch);
-                report.best_val_loss = Some(value);
-                save_checkpoint(model.varmap(), config, epoch, true)?;
-            } else {
-                save_checkpoint(model.varmap(), config, epoch, false)?;
-                stale += 1;
-                if stale >= config.early_stopping_patience {
-                    break;
-                }
+            let loss = loss.to_vec0::<f32>().unwrap_or(999.0);
+            losses.push(loss);
+            report.steps.push(StepReport {
+                epoch,
+                step,
+                learning_rate: scheduler.get_last_lr(),
+                loss,
+                validation: false,
+                metrics,
+            });
+            step += 1;
+            progress.update_description(&format!("[training] Epoch {}: Loss: {:.4}", epoch, loss));
+            progress.inc();
+            if loss.is_nan() {
+                log::error!("Loss is NaN, stopping training.");
+                anyhow::bail!("Loss is NaN, stopping training.");
             }
-        } else {
-            save_checkpoint(model.varmap(), config, epoch, false)?;
         }
+        let (train_loss, train_std) = mean_std(&losses);
+
+        let Some(make_val) = val_batches.as_mut() else {
+            report.epochs.push(EpochReport {
+                epoch,
+                train_loss: train_loss as f64,
+                val_loss: None,
+            });
+            progress.update_description(&format!(
+                "Epoch {}: Avg. Train Loss: {:.4} (±{:.4})",
+                epoch, train_loss, train_std
+            ));
+            progress.finish();
+            save_checkpoint(model.varmap(), config, epoch, false)?;
+            continue;
+        };
+        let val = make_val(epoch);
+        let mut val_losses = Vec::with_capacity(val.len());
+        for (idx, batch) in val.iter().enumerate() {
+            let (loss, metrics) = model.loss_with_metrics(batch, false)?;
+            let loss = loss.to_vec0::<f32>()?;
+            val_losses.push(loss);
+            report.steps.push(StepReport {
+                epoch,
+                step: val_step + idx,
+                learning_rate: scheduler.get_last_lr(),
+                loss,
+                validation: true,
+                metrics,
+            });
+        }
+        val_step += val.len();
+        let (val_loss, val_std) = mean_std(&val_losses);
         report.epochs.push(EpochReport {
             epoch,
-            train_loss,
-            val_loss,
+            train_loss: train_loss as f64,
+            val_loss: Some(val_loss as f64),
         });
+        progress.update_description(&format!(
+            "Epoch {}: Avg. Train Loss: {:.4} (±{:.4}) | Avg. Val. Loss: {:.4} (±{:.4})",
+            epoch, train_loss, train_std, val_loss, val_std
+        ));
+        progress.finish();
+
+        if val_loss < best {
+            best = val_loss;
+            stale = 0;
+            report.best_epoch = Some(epoch);
+            report.best_val_loss = Some(val_loss as f64);
+            save_checkpoint(model.varmap(), config, epoch, true)?;
+        } else {
+            stale += 1;
+            if stale >= config.early_stopping_patience {
+                log::info!(
+                    "Early stopping triggered after {} epochs without validation loss improvement.",
+                    config.early_stopping_patience
+                );
+                break;
+            }
+            save_checkpoint(model.varmap(), config, epoch, false)?;
+        }
     }
     Ok(report)
 }

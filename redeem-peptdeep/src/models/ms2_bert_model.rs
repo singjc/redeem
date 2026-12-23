@@ -35,6 +35,11 @@ pub struct MS2BertModel {
 }
 
 impl MS2BertModel {
+    /// Randomly initialized model with default constants.
+    pub fn new_untrained(device: Device) -> Result<Self> {
+        Self::from_varmap(VarMap::new(), ModelConstants::default(), 0, 8, 4, true, device)
+    }
+
     fn from_varmap(
         varmap: VarMap,
         constants: ModelConstants,
@@ -360,5 +365,9 @@ impl crate::models::architecture::Architecture for MS2BertModel {
 
     fn architecture_name(&self) -> &'static str {
         "ms2_bert"
+    }
+
+    fn min_pred_intensity(&self) -> f32 {
+        self.min_inten
     }
 }

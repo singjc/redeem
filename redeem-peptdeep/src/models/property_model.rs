@@ -4,11 +4,12 @@ use std::path::Path;
 use candle_core::Tensor;
 use candle_nn::VarMap;
 use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
-use redeem_nn::trainer::Trainable;
+use redeem_nn::trainer::{BatchMetrics, Trainable};
 
 use crate::models::{architecture::Architecture, peptide_encoder::PeptideEncoder};
 use crate::utils::data_handling::PeptideData;
 use crate::utils::data_handling::TargetNormalization;
+use crate::utils::stats::Metrics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyKind {
@@ -49,12 +50,9 @@ impl PropertyModel {
         macro_rules! build {
             ($ty:ty) => {{
                 let model = <$ty>::new(model_path, constants_path, 0, 8, 4, true, device.clone())?;
-                return Ok(Self::new(
-                    Box::new(model),
-                    encoder.clone(),
-                    kind,
-                    TargetNormalization::None,
-                ));
+                let norm = crate::models::common::stored_output_normalization(Architecture::varmap(&model), arch)
+                    .unwrap_or(TargetNormalization::None);
+                return Ok(Self::new(Box::new(model), encoder.clone(), kind, norm));
             }};
         }
         match arch {
@@ -134,24 +132,39 @@ impl PropertyModel {
                 peptide.nce,
                 peptide.instrument.as_ref(),
             )?;
-            let values = self
-                .forward_t(&encoded, false)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
             let mut output = peptide.clone();
             match self.kind {
-                PropertyKind::RT => {
-                    output.retention_time = values.first().copied().map(|v| self.denormalize(v))
+                PropertyKind::RT => output.retention_time = Some(self.scalar(&encoded)?),
+                PropertyKind::CCS => output.ccs = Some(self.scalar(&encoded)?),
+                PropertyKind::MS2 => {
+                    let mut rows = self.ms2(&encoded)?;
+                    rows.truncate(peptide.naked_sequence.len().saturating_sub(1));
+                    output.ms2_intensities = Some(rows)
                 }
-                PropertyKind::CCS => {
-                    output.ccs = values.first().copied().map(|v| self.denormalize(v))
-                }
-                PropertyKind::MS2 => output.ms2_intensities = Some(vec![values]),
             }
             outputs.push(output);
         }
         Ok(outputs)
     }
+    fn scalar(&self, encoded: &Tensor) -> Result<f32> {
+        let values = self.forward_t(encoded, false)?.flatten_all()?.to_vec1::<f32>()?;
+        Ok(self.denormalize(values[0]))
+    }
+
+    /// Apex-scaled, min-intensity-clamped [position][8] MS2 matrix.
+    fn ms2(&self, encoded: &Tensor) -> Result<Vec<Vec<f32>>> {
+        let output = self.forward_t(encoded, false)?;
+        let processed = crate::models::common::process_ms2_predictions(
+            &output,
+            self.architecture.min_pred_intensity(),
+        )?;
+        let mut rows = processed.to_vec3::<f32>()?.swap_remove(0);
+        rows.iter_mut()
+            .flatten()
+            .for_each(|v| *v = self.denormalize(*v));
+        Ok(rows)
+    }
+
     fn denormalize(&self, value: f32) -> f32 {
         match self.normalization {
             TargetNormalization::None => value,
@@ -186,41 +199,62 @@ impl Trainable for PropertyModel {
     type Batch = PropertyBatch;
 
     fn loss(&self, batch: &Self::Batch, train: bool) -> candle_core::Result<Tensor> {
-        let prediction = self.forward_t(&batch.input, train)?;
-        let target = if prediction.shape() == batch.target.shape() {
-            batch.target.clone()
-        } else if batch.target.elem_count() == prediction.elem_count() {
-            batch.target.reshape(prediction.shape())?
-        } else if batch.target.elem_count() == 1 {
-            batch.target.broadcast_as(prediction.shape())?
-        } else {
-            Tensor::zeros_like(&prediction)?
-        };
-        match self.normalization {
-            TargetNormalization::ZScore(_, _) => {
-                let diff = prediction.sub(&target)?;
-                let abs = diff.abs()?;
-                let quadratic = abs.le(1.0)?.to_dtype(candle_core::DType::F32)?;
-                let linear = abs.gt(1.0)?.to_dtype(candle_core::DType::F32)?;
-                Ok((diff
-                    .sqr()?
-                    .broadcast_mul(&quadratic)?
-                    .broadcast_mul(
-                        &Tensor::new(0.5f32, prediction.device())?
-                            .broadcast_as(prediction.shape())?,
-                    )?
-                    .add(
-                        &abs.sub(&Tensor::new(1.0f32, prediction.device())?)?
-                            .broadcast_mul(&linear)?,
-                    )?)
-                .mean_all()?)
-            }
-            _ => Ok(prediction.sub(&target)?.abs()?.mean_all()?),
-        }
+        Ok(self.loss_with_metrics(batch, train)?.0)
     }
 
     fn varmap(&self) -> &VarMap {
         self.architecture.varmap()
+    }
+
+    /// Legacy loss (Huber for z-score targets, else L1) plus the legacy
+    /// per-batch metrics: denormalized RT MAE/RMSE/R², CCS MAE/RMSE/R² and
+    /// 2% accuracy on the raw targets, none for MS2.
+    fn loss_with_metrics(
+        &self,
+        batch: &Self::Batch,
+        train: bool,
+    ) -> candle_core::Result<(Tensor, BatchMetrics)> {
+        let prediction = self.forward_t(&batch.input, train)?.flatten_all()?;
+        let target = batch.target.flatten_all()?;
+        let target = if target.elem_count() == prediction.elem_count() {
+            target
+        } else {
+            target.broadcast_as(prediction.shape())?
+        };
+        let diff = prediction.sub(&target)?;
+        let abs = diff.abs()?;
+        let loss = match self.normalization {
+            TargetNormalization::ZScore(_, _) => {
+                // Huber, delta = 1: 0.5 d² if |d| <= 1 else |d| - 0.5.
+                let quadratic = abs.le(1.0)?.to_dtype(candle_core::DType::F32)?;
+                let linear = abs.gt(1.0)?.to_dtype(candle_core::DType::F32)?;
+                ((diff.sqr()? * 0.5)?.mul(&quadratic)? + (abs - 0.5)?.mul(&linear)?)?
+                    .mean_all()?
+            }
+            _ => abs.mean_all()?,
+        };
+        let metrics = match self.kind {
+            PropertyKind::MS2 => BatchMetrics::default(),
+            kind => {
+                let mut pred = prediction.to_vec1::<f32>()?;
+                let mut tgt = target.to_vec1::<f32>()?;
+                let accuracy = (kind == PropertyKind::CCS).then(|| {
+                    let tol: Vec<f32> = tgt.iter().map(|t| t * 0.02).collect();
+                    Metrics::accuracy_dynamic(&pred, &tgt, &tol)
+                });
+                if kind == PropertyKind::RT {
+                    pred.iter_mut().for_each(|v| *v = self.denormalize(*v));
+                    tgt.iter_mut().for_each(|v| *v = self.denormalize(*v));
+                }
+                BatchMetrics {
+                    accuracy,
+                    mae: Some(Metrics::mae(&pred, &tgt)),
+                    rmse: Some(Metrics::rmse(&pred, &tgt)),
+                    r2: Some(Metrics::r2(&pred, &tgt)),
+                }
+            }
+        };
+        Ok((loss, metrics))
     }
 }
 
@@ -245,22 +279,11 @@ impl PredictionModel for PropertyModel {
                     .map(|s| std::sync::Arc::from(s.as_bytes().to_vec().into_boxed_slice()))
                     .as_ref(),
             )?;
-            let output = self.forward_t(&encoded, false)?;
-            let values = output.flatten_all()?.to_vec1::<f32>()?;
             let mut prediction = PredictionOutput::default();
             match self.kind {
-                PropertyKind::RT => {
-                    prediction.rt = values.first().copied().map(|v| self.denormalize(v))
-                }
-                PropertyKind::CCS => {
-                    prediction.ccs = values.first().copied().map(|v| self.denormalize(v))
-                }
-                PropertyKind::MS2 => {
-                    prediction.ms2 = Some(vec![values
-                        .into_iter()
-                        .map(|v| self.denormalize(v))
-                        .collect()])
-                }
+                PropertyKind::RT => prediction.rt = Some(self.scalar(&encoded)?),
+                PropertyKind::CCS => prediction.ccs = Some(self.scalar(&encoded)?),
+                PropertyKind::MS2 => prediction.ms2 = Some(self.ms2(&encoded)?),
             }
             outputs.push(prediction);
         }

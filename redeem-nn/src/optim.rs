@@ -113,8 +113,7 @@ impl AdamW {
         })
     }
 
-    /// Create AdamW state only for floating-point variables accepted by `matches`.
-    pub fn new_matching<F>(varmap: &VarMap, config: AdamWConfig, mut matches: F) -> Result<Self>
+    fn new_matching<F>(varmap: &VarMap, config: AdamWConfig, mut matches: F) -> Result<Self>
     where
         F: FnMut(&str) -> bool,
     {

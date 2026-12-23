@@ -129,6 +129,11 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
             &redeem_peptdeep::utils::peptdeep_utils::ModelConstants::default(),
         )
         .expect("default model constants");
+        let normalization = redeem_peptdeep::models::common::stored_output_normalization(
+            model.varmap(),
+            model.architecture_name(),
+        )
+        .unwrap_or(normalization);
         PropertyModel::new(Box::new(model), encoder, kind, normalization)
     }
 

@@ -3,12 +3,13 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use redeem_core::mass::ccs_to_mobility_bruker;
-use redeem_core::predict::{PredictionInput, PredictionModel, PredictionOutput};
+
 use redeem_peptdeep::models::{
-    peptide_encoder::PeptideEncoder,
+
     property_model::{PropertyKind, PropertyModel},
 };
 use redeem_peptdeep::pretrained::{locate_pretrained_model, PretrainedModel};
+use redeem_peptdeep::utils::data_handling::PeptideData;
 use redeem_peptdeep::utils::mz_utils;
 use redeem_peptdeep::utils::peptdeep_utils::{
     get_modification_indices, get_modification_string, remove_mass_shift, MODIFICATION_MAP,
@@ -16,30 +17,36 @@ use redeem_peptdeep::utils::peptdeep_utils::{
 use std::io::Read;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 
-fn strings_to_arcs(strings: Vec<String>) -> Vec<Arc<[u8]>> {
-    strings
-        .into_iter()
-        .map(|s| Arc::from(s.into_bytes()))
+
+/// Parse inline-modified peptides into the `PeptideData` the model encodes.
+fn peptide_data(
+    peptides: &[String],
+    charges: Option<&[i32]>,
+    nces: Option<&[i32]>,
+    instruments: Option<&[Option<String>]>,
+) -> Vec<PeptideData> {
+    let (naked, mods, sites) = parse_peptides(peptides);
+    (0..peptides.len())
+        .map(|i| {
+            PeptideData::new(
+                &peptides[i],
+                &naked[i],
+                &mods[i],
+                &sites[i],
+                charges.and_then(|c| c.get(i).copied()),
+                None,
+                nces.and_then(|n| n.get(i).copied()),
+                instruments.and_then(|v| v.get(i)?.as_deref()),
+                None,
+                None,
+                None,
+                None,
+            )
+        })
         .collect()
 }
 
-fn opt_strings_to_arcs(strings: Vec<Option<String>>) -> Vec<Option<Arc<[u8]>>> {
-    strings
-        .into_iter()
-        .map(|opt| opt.map(|s| Arc::from(s.into_bytes())))
-        .collect()
-}
-
-/// Decompose a list of (possibly modified) peptides into naked sequences, mod strings,
-/// and mod site strings that the Rust model API expects.
-///
-/// Each peptide may contain inline modification annotations, e.g.:
-///   `"SEQU[+42.0106]ENCE"` — mass-shift notation
-///   `"SEQUEN(UniMod:4)CE"` — UniMod notation
-///
-/// Unmodified peptides are handled transparently.
 fn parse_peptides(peptides: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mod_map = &*MODIFICATION_MAP;
     let mut naked_seqs = Vec::with_capacity(peptides.len());
@@ -303,22 +310,13 @@ impl RTModel {
         py: Python<'py>,
         peptides: Vec<String>,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
-        let (naked, mods, sites) = parse_peptides(&peptides);
-        let seqs = strings_to_arcs(naked);
-        let mods_arc = strings_to_arcs(mods);
-        let sites_arc = strings_to_arcs(sites);
-
-        let inputs = seqs
-            .iter()
-            .map(|s| PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned()))
-            .collect::<Vec<_>>();
         let outputs = self
             .inner
-            .predict(&inputs)
+            .inference_peptides(&peptide_data(&peptides, None, None, None))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let values = outputs
             .into_iter()
-            .map(|output| output.rt.unwrap_or_default())
+            .map(|output| output.retention_time.unwrap_or_default())
             .collect::<Vec<_>>();
         Ok(PyArray1::from_slice(py, &values))
     }
@@ -470,24 +468,9 @@ impl CCSModel {
         peptides: Vec<String>,
         charges: Vec<i32>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let (naked, mods, sites) = parse_peptides(&peptides);
-        let seqs = strings_to_arcs(naked);
-        let mods_arc = strings_to_arcs(mods);
-        let sites_arc = strings_to_arcs(sites);
-
-        let inputs = seqs
-            .iter()
-            .zip(&charges)
-            .map(|(s, charge)| {
-                let mut input =
-                    PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned());
-                input.charge = Some(*charge);
-                input
-            })
-            .collect::<Vec<_>>();
         let outputs = self
             .inner
-            .predict(&inputs)
+            .inference_peptides(&peptide_data(&peptides, Some(&charges), None, None))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let mut out = Vec::with_capacity(outputs.len());
         for (output, charge) in outputs.into_iter().zip(charges) {
@@ -683,31 +666,10 @@ impl MS2Model {
         nces: Vec<i32>,
         instruments: Option<Vec<Option<String>>>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let (naked, mods, sites) = parse_peptides(&peptides);
-        let n = naked.len();
-        let seqs = strings_to_arcs(naked);
-        let mods_arc = strings_to_arcs(mods);
-        let sites_arc = strings_to_arcs(sites);
-        let instr_vec = match instruments {
-            Some(v) => opt_strings_to_arcs(v),
-            None => vec![None; n],
-        };
-
-        let inputs = seqs
-            .iter()
-            .zip(&charges)
-            .zip(&nces)
-            .map(|((s, charge), nce)| {
-                let mut input =
-                    PredictionInput::unmodified(String::from_utf8_lossy(s).into_owned());
-                input.charge = Some(*charge);
-                input.nce = Some(*nce as f32);
-                input
-            })
-            .collect::<Vec<_>>();
+        let data = peptide_data(&peptides, Some(&charges), Some(&nces), instruments.as_deref());
         let outputs = self
             .inner
-            .predict(&inputs)
+            .inference_peptides(&data)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
         // Fixed column metadata for all 8 fragment type columns
@@ -715,7 +677,7 @@ impl MS2Model {
         let ion_charges: Vec<i32> = vec![1, 2, 1, 2, 1, 2, 1, 2];
         let mut out = Vec::with_capacity(outputs.len());
         for output in outputs {
-            let matrix = output.ms2.unwrap_or_default();
+            let matrix = output.ms2_intensities.unwrap_or_default();
             let n_pos = matrix.len();
             let b_ords: Vec<i32> = (1..=(n_pos as i32)).collect();
             let y_ords: Vec<i32> = (1..=(n_pos as i32)).rev().collect();

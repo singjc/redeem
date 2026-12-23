@@ -1,29 +1,10 @@
-use crate::{
-    building_blocks::featurize::{aa_indices_tensor_from_arc, get_mod_features_from_parsed_arc},
-    utils::{
-        data_handling::TargetNormalization,
-        peptdeep_utils::parse_instrument_index,
-        stats::{compute_loss_stats, Metrics, TrainingPhase, TrainingStepMetrics},
-    },
-};
+use crate::utils::data_handling::TargetNormalization;
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, Tensor, Var};
-use candle_nn::{Optimizer, VarMap};
-use log::info;
-use rayon::prelude::*;
-use redeem_nn::{
-    device::get_tensor_stats,
-    progress::Progress,
-    schedule::{CosineWithWarmup, LRScheduler},
-};
+use candle_core::{Device, Tensor, Var};
+use candle_nn::VarMap;
+use std::ops::Index;
 use std::path::Path;
-use std::{collections::HashMap, path::PathBuf};
-use std::{ops::Index, sync::Arc};
 
-// Constants
-const CHARGE_FACTOR: f64 = 0.1;
-const NCE_FACTOR: f64 = 0.01;
-const REDEEM_METADATA_PREFIX: &str = "__redeem_metadata.";
 const OUTPUT_NORM_KIND_TENSOR: &str = "__redeem_metadata.output_normalization.kind";
 const OUTPUT_NORM_VALUES_TENSOR: &str = "__redeem_metadata.output_normalization.values";
 
@@ -178,10 +159,6 @@ pub fn create_var_map(
     Ok(())
 }
 
-fn is_redeem_metadata_tensor(name: &str) -> bool {
-    name.starts_with(REDEEM_METADATA_PREFIX)
-}
-
 fn normalization_kind(norm: TargetNormalization) -> f32 {
     match norm {
         TargetNormalization::None => 0.0,
@@ -199,7 +176,7 @@ fn normalization_values(norm: TargetNormalization) -> [f32; 2] {
 }
 
 pub fn write_output_normalization_to_varmap(
-    varmap: &mut VarMap,
+    varmap: &VarMap,
     device: &Device,
     norm: TargetNormalization,
 ) -> Result<()> {
@@ -241,28 +218,28 @@ pub fn read_output_normalization_from_varmap(varmap: &VarMap) -> Option<TargetNo
     }
 }
 
-fn denormalize_scalar(value: f32, norm: TargetNormalization) -> f32 {
-    match norm {
-        TargetNormalization::ZScore(mean, std) => value * std + mean,
-        TargetNormalization::MinMax(min, max) => value * (max - min) + min,
-        TargetNormalization::None => value,
-    }
+/// Output normalization stored in the weights, else the per-arch default
+/// used by the published ReDeeM CNN-Transformer checkpoints.
+pub fn stored_output_normalization(varmap: &VarMap, arch: &str) -> Option<TargetNormalization> {
+    read_output_normalization_from_varmap(varmap).or(match arch {
+        "ccs_cnn_tf" => Some(TargetNormalization::MinMax(275.4189_f32, 1118.786_f32)),
+        "rt_cnn_tf" => Some(TargetNormalization::MinMax(0.1764_f32, 60.031_f32)),
+        _ => None,
+    })
 }
 
-fn denormalize_tensor(tensor: &Tensor, norm: TargetNormalization) -> Result<Tensor> {
-    match norm {
-        TargetNormalization::None => Ok(tensor.clone()),
-        TargetNormalization::ZScore(mean, std) => {
-            let std_t = Tensor::new(std, tensor.device())?.broadcast_as(tensor.shape())?;
-            let mean_t = Tensor::new(mean, tensor.device())?.broadcast_as(tensor.shape())?;
-            Ok(tensor.broadcast_mul(&std_t)?.broadcast_add(&mean_t)?)
-        }
-        TargetNormalization::MinMax(min, max) => {
-            let range_t = Tensor::new(max - min, tensor.device())?.broadcast_as(tensor.shape())?;
-            let min_t = Tensor::new(min, tensor.device())?.broadcast_as(tensor.shape())?;
-            Ok(tensor.broadcast_mul(&range_t)?.broadcast_add(&min_t)?)
-        }
-    }
+/// Scale MS2 predictions by their apex and zero values below `min_inten`.
+pub fn process_ms2_predictions(predicts: &Tensor, min_inten: f32) -> Result<Tensor> {
+    let (batch_size, _seq_len, _feature_size) = predicts.shape().dims3()?;
+    let apex_intens = predicts.reshape((batch_size, ()))?.max(1)?;
+    let eps = Tensor::full(1e-12f32, apex_intens.shape(), apex_intens.device())?;
+    let apex_intens = apex_intens.maximum(&eps)?.reshape(((), 1, 1))?;
+    let normalized = predicts.div(&apex_intens.broadcast_as(predicts.shape())?)?;
+    let zeros = Tensor::zeros_like(&normalized)?;
+    let min_inten_tensor = Tensor::full(min_inten, normalized.shape(), normalized.device())?;
+    Ok(normalized
+        .ge(&min_inten_tensor)?
+        .where_cond(&normalized, &zeros)?)
 }
 
 /// Hyperparameters inferred from a loaded checkpoint's tensor shapes.
