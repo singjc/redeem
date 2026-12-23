@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{init::Init, linear, ops::log_softmax, Linear, VarBuilder};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-use redeem_properties::foundation::layers::FoundationLayerNorm as LayerNorm;
+use redeem_nn::layers::LayerNorm;
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{ISOTOPE_DA, ISOTOPE_PPM};

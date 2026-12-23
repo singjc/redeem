@@ -21,9 +21,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
-use redeem_properties::foundation::FoundationModel;
-use redeem_properties::models::model_interface::{
-    PredictionInput, PredictionModel, PredictionModification, PredictionModificationSite,
+use redeem_foundation::Model as FoundationModel;
+use redeem_core::{
+    ModificationSite, PredictionInput, PredictionModel, PredictionModification,
 };
 
 use crate::extract::{item, list};
@@ -189,7 +189,7 @@ pub fn build(a: &LibraryArgs) -> Result<()> {
                     .enumerate()
                     .filter_map(|(i, m)| {
                         m.map(|(unimod, mass)| PredictionModification {
-                            site: PredictionModificationSite::Residue(i),
+                            site: ModificationSite::Residue(i),
                             mass_delta: mass as f32,
                             unimod_id: Some(unimod),
                         })

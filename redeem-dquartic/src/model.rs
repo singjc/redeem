@@ -33,11 +33,11 @@
 
 use candle_core::{DType, Module, Result, Tensor, D};
 use candle_nn::{init::Init, linear, ops::softmax, Linear, VarBuilder};
-use redeem_properties::foundation::layers::FoundationLayerNorm as LayerNorm;
+use redeem_nn::layers::LayerNorm;
 use serde::{Deserialize, Serialize};
 
-use redeem_properties::foundation::acquisition_context::FoundationInstrumentContextSpec;
-use redeem_properties::foundation::layers::InstrumentContextEmbedding;
+use redeem_foundation::acquisition_context::InstrumentContextSpec;
+use redeem_foundation::layers::InstrumentContextEmbedding;
 
 use crate::batch::{Batch, ISOTOPE_DA, ISOTOPE_PPM};
 
@@ -61,7 +61,7 @@ pub struct ModelConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instrument_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instrument_spec: Option<FoundationInstrumentContextSpec>,
+    pub instrument_spec: Option<InstrumentContextSpec>,
     /// Ignore the library input (peptide-free shares, safe for discovery searches).
     #[serde(default)]
     pub no_lib: bool,
@@ -589,7 +589,7 @@ mod tests {
         assert!(dead.is_empty(), "no gradient: {dead:?}");
 
         // Instrument context: unknown keys map to 0, and the zero-initialised gate is trainable.
-        let vocab = redeem_properties::foundation::acquisition_context::InstrumentContextVocabulary::from_reader(
+        let vocab = redeem_foundation::acquisition_context::InstrumentContextVocabulary::from_reader(
             "id\tkey\tparent_id\tseries_id\tvendor_id\n0\tunknown\t0\t0\t0\n1\tvendor:thermo\t0\t0\t1\n2\tOrbitrap Astral\t1\t1\t1\n".as_bytes(),
         )
         .unwrap();

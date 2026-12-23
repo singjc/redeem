@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::batch::{collate, Batch};
 use crate::extract::Run;
 use crate::model::{elution, loss, ms1_consistency, spectrum_cosine, DeconvModel, ModelConfig};
-use redeem_properties::foundation::acquisition_context::InstrumentContextVocabulary;
+use redeem_foundation::acquisition_context::InstrumentContextVocabulary;
 use crate::library::{self, Library};
 use crate::telemetry;
 use crate::window::{overlay, pair, Params, Query, Sample};
