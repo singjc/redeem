@@ -60,6 +60,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY redeem-scoring ./redeem-scoring
 COPY redeem-cli ./redeem-cli
 COPY redeem-core ./redeem-core
+COPY redeem-progress ./redeem-progress
 COPY redeem-foundation ./redeem-foundation
 COPY redeem-dquartic ./redeem-dquartic
 COPY redeem-foundation-featurizer ./redeem-foundation-featurizer

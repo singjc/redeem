@@ -12,6 +12,7 @@ repository = "https://github.com/singjc/redeem"
 [dependencies]
 redeem-core.workspace = true
 redeem-nn.workspace = true
+redeem-progress.workspace = true
 redeem-foundation-featurizer.workspace = true
 anyhow.workspace = true
 csv.workspace = true

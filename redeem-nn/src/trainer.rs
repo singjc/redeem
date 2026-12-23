@@ -1,12 +1,10 @@
 //! Reusable training primitives for Candle models.
-use crate::{
-    progress::Progress,
-    schedule::{CosineWithWarmup, LRScheduler},
-};
+use crate::schedule::{CosineWithWarmup, LRScheduler};
 use anyhow::{Context, Result};
 use candle_core::Tensor;
 use candle_core::Var;
 use candle_nn::{Optimizer, ParamsAdamW, VarMap};
+use redeem_progress::bar;
 use std::path::PathBuf;
 
 /// Optional per-batch quality metrics computed alongside the loss.
@@ -140,7 +138,10 @@ where
             Some(batches) => batches,
             None => train_batches(epoch),
         };
-        let progress = Progress::new(batches.len(), &format!("[training] Epoch {}: ", epoch));
+        let progress = bar(
+            batches.len() as u64,
+            &format!("[training] Epoch {}:", epoch),
+        );
         let mut losses = Vec::with_capacity(batches.len());
         for batch in &batches {
             let (loss, metrics) = model.loss_with_metrics(batch, true)?;
@@ -158,8 +159,8 @@ where
                 metrics,
             });
             step += 1;
-            progress.update_description(&format!("[training] Epoch {}: Loss: {:.4}", epoch, loss));
-            progress.inc();
+            progress.set_message(format!("Loss: {:.4}", loss));
+            progress.inc(1);
             if loss.is_nan() {
                 log::error!("Loss is NaN, stopping training.");
                 anyhow::bail!("Loss is NaN, stopping training.");
@@ -173,9 +174,9 @@ where
                 train_loss: train_loss as f64,
                 val_loss: None,
             });
-            progress.update_description(&format!(
-                "Epoch {}: Avg. Train Loss: {:.4} (±{:.4})",
-                epoch, train_loss, train_std
+            progress.set_message(format!(
+                "Avg. Train Loss: {:.4} (±{:.4})",
+                train_loss, train_std
             ));
             progress.finish();
             save_checkpoint(model.varmap(), config, epoch, false)?;
@@ -203,9 +204,9 @@ where
             train_loss: train_loss as f64,
             val_loss: Some(val_loss as f64),
         });
-        progress.update_description(&format!(
-            "Epoch {}: Avg. Train Loss: {:.4} (±{:.4}) | Avg. Val. Loss: {:.4} (±{:.4})",
-            epoch, train_loss, train_std, val_loss, val_std
+        progress.set_message(format!(
+            "Avg. Train Loss: {:.4} (±{:.4}) | Avg. Val. Loss: {:.4} (±{:.4})",
+            train_loss, train_std, val_loss, val_std
         ));
         progress.finish();
 
