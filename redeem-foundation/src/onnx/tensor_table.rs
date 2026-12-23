@@ -133,7 +133,9 @@ impl FoundationTensorTable {
         self.inner.tensors_mut()
     }
     pub fn tensor(&self, name: &str) -> candle_core::Result<&Tensor> {
-        self.inner.tensor(name)
+        self.inner.tensor(name).map_err(|_| {
+            candle_core::Error::Msg(format!("missing Foundation checkpoint tensor `{name}`"))
+        })
     }
 
     pub fn initializer(
