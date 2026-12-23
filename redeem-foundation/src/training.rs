@@ -1073,11 +1073,14 @@ pub fn train_foundation_model(
         );
     }
 
-    redeem_progress::set_enabled(training.progress);
-    let progress = bar(
-        training.epochs.saturating_sub(start_epoch) as u64,
-        "[foundation]",
-    );
+    let progress = if training.progress {
+        bar(
+            training.epochs.saturating_sub(start_epoch) as u64,
+            "[foundation]",
+        )
+    } else {
+        redeem_progress::ProgressBar::hidden()
+    };
     for epoch in start_epoch..training.epochs {
         let order = epoch_order(
             &train_indices,

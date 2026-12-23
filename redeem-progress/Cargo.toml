@@ -10,3 +10,5 @@ repository = "https://github.com/singjc/redeem"
 
 [dependencies]
 indicatif = "0.17"
+indicatif-log-bridge = "0.2"
+log.workspace = true

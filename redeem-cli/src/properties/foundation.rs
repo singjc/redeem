@@ -23,7 +23,6 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         );
     }
 
-    redeem_progress::set_enabled(config.progress);
     let training = config.foundation.clone().unwrap_or_else(|| TrainingConfig {
         batch_size: config.batch_size,
         learning_rate: f64::from(config.learning_rate),
@@ -107,8 +106,11 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
         "record_index\tsequence\tcharge\tpredicted_rt\tpredicted_ccs\tpredicted_ms2\tinverse_mean_nll\tgeneration_succeeded\tgenerated_sequence\tgenerated_modifications"
     )?;
 
-    redeem_progress::set_enabled(config.progress);
-    let progress = redeem_progress::bar(records.len() as u64, "[foundation inference]");
+    let progress = if config.progress {
+        redeem_progress::bar(records.len() as u64, "[foundation inference]")
+    } else {
+        redeem_progress::ProgressBar::hidden()
+    };
     let mut written = 0usize;
     for (chunk_index, chunk) in records.chunks(config.batch_size).enumerate() {
         let predictions = model.infer_records(chunk)?;
