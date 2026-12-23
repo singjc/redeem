@@ -31,6 +31,7 @@ pub use cv::{train, CvConfig, CvResult};
 pub use direction::init_direction;
 pub use folds::{fold_groups, folds_by_precursor, folds_by_spectrum};
 pub use lda::{Lda, LdaModel};
+pub use learn::learner::Learner;
 pub use learner::{Svm, SvmModel};
 pub use merge::{merge_folds, normalize_fold_scores, MIN_FOLD_DECOYS};
 pub use normalize::{raw_weights, score, stdv, Norm};
