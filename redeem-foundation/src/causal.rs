@@ -816,10 +816,7 @@ impl PeptideSpectrumCausalModel {
     }
 }
 
-pub fn foundation_causal_next_token_loss(
-    output: &CausalOutput,
-    batch: &CausalBatch,
-) -> Result<Tensor> {
+pub fn causal_next_token_loss(output: &CausalOutput, batch: &CausalBatch) -> Result<Tensor> {
     let (b, l, classes) = output.token_logits.dims3()?;
     if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
@@ -835,15 +832,12 @@ pub fn foundation_causal_next_token_loss(
 
 /// Return one teacher-forced mean next-token NLL per candidate row.
 ///
-/// Unlike [`foundation_causal_next_token_loss`], this preserves the candidate
+/// Unlike [`causal_next_token_loss`], this preserves the candidate
 /// axis so sequence-level reward objectives can weight complete hypotheses.
 /// Active lengths are read from the binary token mask; slicing decisions are
 /// non-differentiable metadata, while every returned NLL remains connected to
 /// the causal logits.
-pub fn foundation_causal_sequence_mean_nlls(
-    output: &CausalOutput,
-    batch: &CausalBatch,
-) -> Result<Tensor> {
+pub fn causal_sequence_mean_nlls(output: &CausalOutput, batch: &CausalBatch) -> Result<Tensor> {
     let (rows, width, classes) = output.token_logits.dims3()?;
     if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(

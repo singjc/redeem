@@ -451,7 +451,7 @@ pub fn contrastive_info_nce_loss(
 }
 
 /// Compute the configured MS2 objective for one dense prediction/target/mask tensor.
-pub fn foundation_ms2_loss(
+pub fn ms2_loss(
     prediction: &Tensor,
     target: &Tensor,
     mask: &Tensor,
@@ -534,9 +534,7 @@ fn paired_ms2_loss(
     config: Ms2LossConfig,
 ) -> Result<Option<Ms2Losses>> {
     match (target, mask) {
-        (Some(target), Some(mask)) => {
-            Ok(Some(foundation_ms2_loss(prediction, target, mask, config)?))
-        }
+        (Some(target), Some(mask)) => Ok(Some(ms2_loss(prediction, target, mask, config)?)),
         (None, None) => Ok(None),
         _ => candle_core::bail!(
             "foundation MS2 target and observation mask must be supplied together"
@@ -618,8 +616,7 @@ mod tests {
         )
         .unwrap();
         let losses =
-            foundation_ms2_loss(&prediction, &target, &mask, Ms2LossConfig::spectral_shape())
-                .unwrap();
+            ms2_loss(&prediction, &target, &mask, Ms2LossConfig::spectral_shape()).unwrap();
         let cosine = losses.cosine.to_scalar::<f32>().unwrap();
         // First spectrum cosine=1, second cosine=0 -> mean shape loss 0.5.
         assert!((cosine - 0.5).abs() < 1e-5);
@@ -637,8 +634,7 @@ mod tests {
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();
-        let configured =
-            foundation_ms2_loss(&prediction, &target, &mask, Ms2LossConfig::default()).unwrap();
+        let configured = ms2_loss(&prediction, &target, &mask, Ms2LossConfig::default()).unwrap();
         let total = configured.total.to_scalar::<f32>().unwrap();
         let pointwise = configured.pointwise.to_scalar::<f32>().unwrap();
         assert!((total - legacy).abs() < 1e-7);

@@ -14,8 +14,8 @@
 //! the historical forward target aggregates their fragment charge.
 
 use super::diffusion::{
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue,
-    FoundationDiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_PAD,
+    diffusion_token_mass_da, foundation_diffusion_token_residue, FoundationDiffusionVocabulary,
+    DIFFUSION_EOS, DIFFUSION_PAD,
 };
 use super::featurize::Peptidoform;
 use super::spectrum::{FoundationSpectrum, FoundationSpectrumPeak};
@@ -168,7 +168,7 @@ fn peptide_residue_mass(peptide: &Peptidoform) -> std::result::Result<f64, Strin
     Ok(tokens
         .into_iter()
         .take_while(|&token| token != DIFFUSION_PAD && token != DIFFUSION_EOS)
-        .filter_map(foundation_diffusion_token_mass_da)
+        .filter_map(diffusion_token_mass_da)
         .sum())
 }
 
@@ -188,7 +188,7 @@ fn cleavage_prefix_masses(peptide: &Peptidoform) -> std::result::Result<Vec<f64>
             }
             residue_count += 1;
         }
-        if let Some(mass) = foundation_diffusion_token_mass_da(token) {
+        if let Some(mass) = diffusion_token_mass_da(token) {
             prefix_mass += mass;
         }
     }

@@ -718,7 +718,7 @@ impl PeptideSpectrumDiffusionModel {
 
 /// Cross-entropy x0 reconstruction objective over all non-padding clean tokens.
 /// Masked MSE for open-PTM signed mass prediction in normalized mass units.
-pub fn foundation_diffusion_open_ptm_mass_loss(
+pub fn diffusion_open_ptm_mass_loss(
     output: &DiffusionOutput,
     batch: &DiffusionBatch,
 ) -> Result<Tensor> {
@@ -737,7 +737,7 @@ pub fn foundation_diffusion_open_ptm_mass_loss(
 }
 
 /// Mean absolute open-PTM mass error in Daltons.
-pub fn foundation_diffusion_open_ptm_mass_mae_da(
+pub fn diffusion_open_ptm_mass_mae_da(
     output: &DiffusionOutput,
     batch: &DiffusionBatch,
     mass_scale_da: f64,
@@ -760,10 +760,7 @@ pub fn foundation_diffusion_open_ptm_mass_mae_da(
     Ok(Some(absolute / count * mass_scale_da))
 }
 
-pub fn foundation_diffusion_x0_loss(
-    output: &DiffusionOutput,
-    batch: &DiffusionBatch,
-) -> Result<Tensor> {
+pub fn diffusion_x0_loss(output: &DiffusionOutput, batch: &DiffusionBatch) -> Result<Tensor> {
     let (b, l, classes) = output.token_logits.dims3()?;
     if classes != DIFFUSION_VOCAB_SIZE && classes != OPEN_PTM_VOCAB_SIZE {
         candle_core::bail!(
@@ -782,10 +779,7 @@ pub fn foundation_diffusion_x0_loss(
 /// Class `k` corresponds to `k + 1` active residue/PTM/EOS tokens. The target is
 /// derived from the clean sequence during training but the prediction itself depends
 /// only on the observed spectrum and precursor context.
-pub fn foundation_diffusion_length_loss(
-    output: &DiffusionOutput,
-    batch: &DiffusionBatch,
-) -> Result<Tensor> {
+pub fn diffusion_length_loss(output: &DiffusionOutput, batch: &DiffusionBatch) -> Result<Tensor> {
     let (_, classes) = output.length_logits.dims2()?;
     if classes == 0 {
         candle_core::bail!("diffusion length head exposes zero classes");
@@ -921,7 +915,7 @@ mod tests {
             .iter()
             .copied()
             .take_while(|&token| token != DIFFUSION_PAD)
-            .map(|token| foundation_diffusion_token_mass_da(token).unwrap())
+            .map(|token| diffusion_token_mass_da(token).unwrap())
             .sum();
         let peptide_mass = peptidoform_neutral_mass(&peptide).unwrap();
         assert!((token_mass + WATER_MASS_DA - peptide_mass).abs() < 1e-5);
@@ -1004,7 +998,7 @@ mod tests {
             &[2, config.spectrum.max_peaks + 1, config.model_dim]
         );
         assert_eq!(output.spectrum_embedding.dims(), &[2, config.model_dim]);
-        let value = foundation_diffusion_x0_loss(&output, &diffusion_batch)
+        let value = diffusion_x0_loss(&output, &diffusion_batch)
             .unwrap()
             .to_scalar::<f32>()
             .unwrap();

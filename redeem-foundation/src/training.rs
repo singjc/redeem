@@ -9,9 +9,7 @@ use super::auxiliary_supervision::{
     chemistry_summary_targets, conformation_proxy_targets, masked_bce_with_logits, masked_mse,
     pair_interaction_targets,
 };
-use super::causal::{
-    foundation_causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy,
-};
+use super::causal::{causal_sequence_mean_nlls, foundation_causal_sequence_token_accuracy};
 use super::ccs_alignment::fit_ccs_source_alignment;
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
 use super::corpus::{load_foundation_corpus, FoundationCorpus, FoundationCorpusConfig};
@@ -2141,10 +2139,8 @@ fn batch_loss(
                 } else {
                     inverse_output.clone()
                 };
-            let token_loss = super::causal::foundation_causal_next_token_loss(
-                &token_logits_source,
-                &causal_batch,
-            )?;
+            let token_loss =
+                super::causal::causal_next_token_loss(&token_logits_source, &causal_batch)?;
             let weighted = token_loss.affine(config.inverse_weight, 0.0)?;
             terms.push(("inverse", weighted.clone()));
             total = (total + weighted)?;
@@ -2625,8 +2621,8 @@ fn evaluate_partition(
         let inverse_output =
             model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, false)?;
 
-        let sequence_nlls = foundation_causal_sequence_mean_nlls(&inverse_output, &causal_batch)?
-            .to_vec1::<f32>()?;
+        let sequence_nlls =
+            causal_sequence_mean_nlls(&inverse_output, &causal_batch)?.to_vec1::<f32>()?;
         for value in sequence_nlls {
             if value.is_finite() {
                 aggregate.inverse_nll_sum += f64::from(value);

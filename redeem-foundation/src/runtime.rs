@@ -5,7 +5,7 @@
 //! learned projection aligns both modalities in one contrastive space.
 
 use super::causal::{
-    foundation_causal_sequence_mean_nlls, CausalBatch, CausalInputBatch, CausalOutput,
+    causal_sequence_mean_nlls, CausalBatch, CausalInputBatch, CausalOutput,
     PeptideSpectrumCausalModel,
 };
 use super::collate::{FoundationCollator, FoundationCollatorConfig, FoundationCorruptionConfig};
@@ -14,7 +14,7 @@ use super::data::{
     FoundationTrainingRecord, RetentionTimeLabels, RetentionTimeObjective, TrainingContext,
 };
 use super::diffusion::{
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
+    diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
     FoundationDiffusionVocabulary, DIFFUSION_EOS, DIFFUSION_MASK, DIFFUSION_OPEN_CTERM_MOD,
     DIFFUSION_OPEN_NTERM_MOD, DIFFUSION_OPEN_RESIDUE_MOD, DIFFUSION_PAD, OPEN_PTM_MASS_SCALE_DA,
     OPEN_PTM_VOCAB_SIZE,
@@ -1372,7 +1372,7 @@ impl Model {
             self.peptide_collator
                 .collate(std::slice::from_ref(record), &self.device, 0)?;
         let output = self.inverse_forward_t(&causal, &spectrum, &peptide.context, false)?;
-        let losses = foundation_causal_sequence_mean_nlls(&output, &causal)?;
+        let losses = causal_sequence_mean_nlls(&output, &causal)?;
         Ok(Some(losses.to_vec1::<f32>()?[0]))
     }
 
@@ -1601,7 +1601,7 @@ impl Model {
                             anyhow::anyhow!("open-PTM decoder is missing its mass head")
                         })?) * OPEN_PTM_MASS_SCALE_DA
                     } else {
-                        foundation_diffusion_token_mass_da(token).ok_or_else(|| {
+                        diffusion_token_mass_da(token).ok_or_else(|| {
                             anyhow::anyhow!("inverse decoder produced a massless non-EOS token")
                         })?
                     };

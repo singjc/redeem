@@ -637,7 +637,7 @@ pub fn foundation_diffusion_token_residue(token: u32) -> Option<char> {
 /// Residue tokens contribute residue masses, PTM markers contribute their
 /// UniMod mass deltas, and EOS contributes zero. PAD/MASK do not describe a
 /// clean peptide and therefore return `None`.
-pub fn foundation_diffusion_token_mass_da(token: u32) -> Option<f64> {
+pub fn diffusion_token_mass_da(token: u32) -> Option<f64> {
     if token == DIFFUSION_EOS {
         return Some(0.0);
     }
@@ -678,7 +678,7 @@ pub fn foundation_diffusion_residue_ptm_valid(token: u32, residue: char) -> bool
 }
 
 /// Whether a token is one of the generic open-modification site markers.
-pub fn foundation_diffusion_is_open_modification_token(token: u32) -> bool {
+pub fn diffusion_is_open_modification_token(token: u32) -> bool {
     matches!(
         token,
         DIFFUSION_OPEN_NTERM_MOD | DIFFUSION_OPEN_RESIDUE_MOD | DIFFUSION_OPEN_CTERM_MOD

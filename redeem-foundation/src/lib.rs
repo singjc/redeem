@@ -94,8 +94,8 @@ pub use dataset::{
 };
 
 pub use diffusion::{
-    foundation_diffusion_is_open_modification_token, foundation_diffusion_residue_ptm_valid,
-    foundation_diffusion_token_mass_da, foundation_diffusion_token_residue, DiffusionConfig,
+    diffusion_is_open_modification_token, diffusion_token_mass_da,
+    foundation_diffusion_residue_ptm_valid, foundation_diffusion_token_residue, DiffusionConfig,
     FoundationDiffusionVocabulary, FoundationSpectrumEncoder, FoundationSpectrumEncoding,
     SpectrumConditionedDiffusionBlock, DIFFUSION_CARBAMIDOMETHYL, DIFFUSION_DEAMIDATED,
     DIFFUSION_EOS, DIFFUSION_FIRST_RESIDUE, DIFFUSION_MASK, DIFFUSION_NTERM_ACETYL,
@@ -182,10 +182,9 @@ pub use identifier_core::{
 };
 
 pub use loss::{
-    contrastive_info_nce_loss, foundation_ms2_loss, multi_task_loss,
-    multi_task_loss_with_distillation, multi_task_loss_with_ms2_config, DistillationConfig,
-    DistillationLosses, FoundationTargets, FoundationTeacherOutputs, LossWeights, Losses,
-    Ms2LossConfig, Ms2Losses,
+    contrastive_info_nce_loss, ms2_loss, multi_task_loss, multi_task_loss_with_distillation,
+    multi_task_loss_with_ms2_config, DistillationConfig, DistillationLosses, FoundationTargets,
+    FoundationTeacherOutputs, LossWeights, Losses, Ms2LossConfig, Ms2Losses,
 };
 
 pub use metadata::{

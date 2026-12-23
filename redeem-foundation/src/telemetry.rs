@@ -401,11 +401,8 @@ impl FoundationTelemetryWriter {
             let inverse_output =
                 model.inverse_forward_t(&causal_batch, &spectrum_batch, &clean.context, false)?;
             nlls.extend(
-                super::causal::foundation_causal_sequence_mean_nlls(
-                    &inverse_output,
-                    &causal_batch,
-                )?
-                .to_vec1::<f32>()?,
+                super::causal::causal_sequence_mean_nlls(&inverse_output, &causal_batch)?
+                    .to_vec1::<f32>()?,
             );
             let peptide_output = model.forward_properties_t(&clean.input, &clean.context, false)?;
             peptide_projection.extend(peptide_output.contrastive_projection.to_vec2::<f32>()?);
