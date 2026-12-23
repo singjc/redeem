@@ -16,10 +16,13 @@ use super::corpus::{load_foundation_corpus, Corpus, CorpusConfig};
 use super::data::{RetentionTimeObjective, TrainingRecord};
 use super::diffusion::OPEN_PTM_MASS_SCALE_DA;
 use super::epoch_sampling::{EpochSampler, EpochSamplingConfig};
-use super::experiment::{build_foundation_benchmark_manifest, BenchmarkManifest, Partition};
+use super::experiment::{
+    resolve_benchmark_manifest, BenchmarkBuildSpec, BenchmarkManifest, Partition,
+};
 use super::loss::{
     contrastive_info_nce_loss, inverse_token_distillation_loss, multi_task_loss_with_distillation,
-    DistillationConfig, LossWeights, Ms2LossConfig, Targets, TeacherOutputs,
+    residue_relational_distillation_loss, DistillationConfig, LossWeights, Ms2LossConfig, Targets,
+    TeacherOutputs,
 };
 use super::mobility_consensus::{
     bruker_ccs_factor_from_values, build_train_consensus_supervision, deterministic_example_order,
@@ -30,7 +33,6 @@ use super::normalization::{
 };
 use super::runtime::{CheckpointMetadata, InverseDecodeConfig, Model, ModelConfig};
 use super::spectrum::Spectrum;
-use super::split::SplitConfig;
 use super::telemetry::{TelemetryConfig, TelemetryEpochContext, TelemetryWriter};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -461,21 +463,6 @@ struct TrainingSource {
     benchmark_build: Option<BenchmarkBuildSpec>,
 }
 
-/// Opt-in specification to derive a benchmark manifest from the loaded corpus.
-#[derive(Debug, Clone, Deserialize)]
-struct BenchmarkBuildSpec {
-    /// Deterministic split configuration (defaults to the standard sequence split).
-    #[serde(default)]
-    split: SplitConfig,
-    /// Restrict the benchmark selection to modified records.
-    #[serde(default)]
-    modified_only: bool,
-    /// Optional path to persist the generated manifest for provenance. Defaults to
-    /// `benchmark_manifest` when that field is also set.
-    #[serde(default)]
-    write_to: Option<PathBuf>,
-}
-
 /// Load materialized foundation records from the same prepared-run YAML used by training.
 pub fn load_foundation_records_from_run(run_yaml: impl AsRef<Path>) -> Result<Vec<TrainingRecord>> {
     let (_, records) = load_foundation_run(run_yaml)?;
@@ -517,51 +504,13 @@ fn load_foundation_run(
     let mut corpus = load_foundation_corpus(&source.corpus)?;
     // Manifests fingerprint records as loaded; structured acquisition context is applied
     // only after the benchmark is read or built, so both paths agree on fingerprints.
-    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
+    let benchmark = resolve_benchmark_manifest(
+        source.benchmark_manifest.as_deref(),
+        source.benchmark_build.as_ref(),
+        &corpus.records,
+    )?;
     corpus.apply_acquisition_context();
     Ok((benchmark, corpus.records))
-}
-
-/// Read a prebuilt benchmark manifest, or build one from the loaded corpus when the
-/// run opts in via `benchmark_build`. Building from the corpus keeps source-record
-/// counts and fingerprints consistent by construction, which is what lets small-corpus
-/// smoke runs proceed without a full-corpus manifest.
-fn resolve_foundation_benchmark(
-    source: &TrainingSource,
-    records: &[TrainingRecord],
-) -> Result<BenchmarkManifest> {
-    match &source.benchmark_build {
-        Some(spec) => {
-            let benchmark = build_foundation_benchmark_manifest(
-                records,
-                spec.split.clone(),
-                spec.modified_only,
-            )
-            .context("build foundation benchmark manifest from corpus")?;
-            if let Some(path) = spec
-                .write_to
-                .as_ref()
-                .or(source.benchmark_manifest.as_ref())
-            {
-                benchmark
-                    .write_tsv(path)
-                    .with_context(|| format!("write generated benchmark {}", path.display()))?;
-            }
-            // Derived from these exact records, so this always holds; kept as a guard
-            // against future divergence between build and validate.
-            benchmark.validate_against_records(records)?;
-            Ok(benchmark)
-        }
-        None => {
-            let path = source.benchmark_manifest.as_ref().context(
-                "foundation run requires either `benchmark_manifest` or `benchmark_build`",
-            )?;
-            let benchmark = BenchmarkManifest::read_tsv(path)
-                .with_context(|| format!("read benchmark {}", path.display()))?;
-            benchmark.validate_against_records(records)?;
-            Ok(benchmark)
-        }
-    }
 }
 
 /// One epoch's aggregate optimization/evaluation losses.
@@ -775,7 +724,11 @@ pub fn train_foundation_model(
         );
     }
     let mut corpus = load_foundation_corpus(&source.corpus)?;
-    let benchmark = resolve_foundation_benchmark(&source, &corpus.records)?;
+    let benchmark = resolve_benchmark_manifest(
+        source.benchmark_manifest.as_deref(),
+        source.benchmark_build.as_ref(),
+        &corpus.records,
+    )?;
     // Manifests fingerprint records as loaded; structured acquisition context comes after.
     corpus.apply_acquisition_context();
 
@@ -2074,47 +2027,6 @@ fn scheduled_learning_rate(config: &TrainingConfig, update: usize, planned_updat
     config.learning_rate * ratio
 }
 
-/// Relational knowledge-distillation loss on residue embeddings.
-///
-/// Matches the student's row-normalized residue self-similarity (Gram) matrix to the teacher's.
-/// Because the comparison is in the `[L, L]` similarity space, it is independent of the embedding
-/// width, so a narrow student (e.g. model_dim 160) can be matched to the 320-wide teacher with no
-/// projection parameters. Padded residues are masked out on both axes.
-fn residue_relational_distillation(
-    student: &Tensor,
-    teacher: &Tensor,
-    residue_mask: &Tensor,
-) -> candle_core::Result<Tensor> {
-    // student/teacher: [B, L, D_s] / [B, L, D_t]; residue_mask: [B, L].
-    let (batch, length, _) = student.dims3()?;
-    let (teacher_batch, teacher_length, _) = teacher.dims3()?;
-    let (mask_batch, mask_length) = residue_mask.dims2()?;
-    if (batch, length) != (teacher_batch, teacher_length)
-        || (batch, length) != (mask_batch, mask_length)
-    {
-        candle_core::bail!(
-            "relational distillation shape mismatch: student [{batch}, {length}, _], teacher [{teacher_batch}, {teacher_length}, _], mask [{mask_batch}, {mask_length}]"
-        );
-    }
-    // eps inside the sqrt keeps the gradient finite for all-zero (e.g. padded) rows.
-    let normalize = |e: &Tensor| -> candle_core::Result<Tensor> {
-        let norm = (e.sqr()?.sum_keepdim(2)? + 1e-12)?.sqrt()?; // [B, L, 1]
-        e.broadcast_div(&norm)
-    };
-    let sn = normalize(student)?;
-    let tn = normalize(&teacher.detach())?;
-    let gs = sn.matmul(&sn.transpose(1, 2)?.contiguous()?)?; // [B, L, L]
-    let gt = tn.matmul(&tn.transpose(1, 2)?.contiguous()?)?;
-    let diff = (gs - gt)?.sqr()?; // [B, L, L]
-                                  // Pairwise mask m_i * m_j over valid residues.
-    let m = residue_mask.to_dtype(diff.dtype())?; // [B, L]
-    let pair_mask = m.unsqueeze(2)?.broadcast_mul(&m.unsqueeze(1)?)?; // [B, L, L]
-    let masked = (diff * &pair_mask)?;
-    // Tensor-side denominator: no host sync, and an all-padding batch yields 0, not NaN.
-    let denom = pair_mask.sum_all()?.clamp(1.0, f64::INFINITY)?;
-    masked.sum_all()?.div(&denom)
-}
-
 fn batch_loss(
     model: &Model,
     records: &[TrainingRecord],
@@ -2187,7 +2099,7 @@ fn batch_loss(
     // 320-wide teacher without any projection parameters.
     if embedding_distillation {
         if let Some(teacher_emb) = teacher_residue_embeddings.as_ref() {
-            let rkd = residue_relational_distillation(
+            let rkd = residue_relational_distillation_loss(
                 &first.foundation.residue_embeddings,
                 teacher_emb,
                 &views.first.input.residue_mask,
@@ -3168,10 +3080,6 @@ fn append_history(
 }
 
 #[cfg(test)]
-#[path = "relational_distillation_tests.rs"]
-mod relational_distillation_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3949,89 +3857,10 @@ mod tests {
         vec![record("PEPTIDEK", 25.0, 0.0), record("ACDEFGHK", 41.0, 3.0)]
     }
 
-    /// Small-corpus smoke gate: a benchmark built from the loaded corpus must round-trip
-    /// through write/read and validate against those exact records, with no prebuilt
-    /// full-corpus manifest. This is what unblocks QAT / pruning / distillation smokes.
-    #[test]
-    fn benchmark_built_from_small_corpus_round_trips_and_validates() {
-        use super::super::data::RetentionTimeLabels;
-        use super::super::featurize::Peptidoform;
-
-        let residues = [
-            "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
-        ];
-        let records: Vec<TrainingRecord> = residues
-            .iter()
-            .enumerate()
-            .map(|(i, r)| TrainingRecord {
-                peptidoform: Peptidoform::unmodified(format!("{r}EPTIDEK{r}")),
-                retention_time: RetentionTimeLabels {
-                    normalized: Some(10.0 + i as f32),
-                    harmonized: None,
-                    observed_seconds: None,
-                },
-                ccs: None,
-                fragments: Vec::new(),
-                observed_spectrum_peaks: Vec::new(),
-                context: Default::default(),
-                run_id: None,
-            })
-            .collect();
-
-        let split = SplitConfig {
-            validation_fraction: 0.2,
-            test_fraction: 0.2,
-            ..SplitConfig::default()
-        };
-        let manifest = build_foundation_benchmark_manifest(&records, split, false)
-            .expect("build benchmark from small corpus");
-        assert_eq!(manifest.source_records, records.len());
-        // No modified_only filter, so every record is selected.
-        assert_eq!(manifest.selected_records, records.len());
-
-        let path = std::env::temp_dir().join(format!(
-            "redeem_smoke_benchmark_{}_{}.tsv",
-            std::process::id(),
-            records.len()
-        ));
-        manifest
-            .write_tsv(&path)
-            .expect("write generated benchmark");
-        let reloaded = BenchmarkManifest::read_tsv(&path).expect("read generated benchmark");
-        reloaded
-            .validate_against_records(&records)
-            .expect("generated benchmark validates against its own corpus");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn benchmark_build_spec_deserializes_defaults_and_overrides() {
-        // Empty mapping: every field must default, so a run can opt in with just
-        // `benchmark_build: {}` and get the standard sequence split.
-        let defaults: BenchmarkBuildSpec =
-            serde_yaml::from_str("{}").expect("empty benchmark_build spec deserializes");
-        assert!(!defaults.modified_only);
-        assert!(defaults.write_to.is_none());
-
-        let populated: BenchmarkBuildSpec = serde_yaml::from_str(
-            "modified_only: true\nwrite_to: /tmp/derived_benchmark.tsv\nsplit:\n  validation_fraction: 0.2\n  test_fraction: 0.2\n",
-        )
-        .expect("populated benchmark_build spec deserializes");
-        assert!(populated.modified_only);
-        assert_eq!(
-            populated.write_to.as_deref(),
-            Some(std::path::Path::new("/tmp/derived_benchmark.tsv"))
-        );
-        assert!((populated.split.validation_fraction - 0.2).abs() < 1e-6);
-        assert!((populated.split.test_fraction - 0.2).abs() < 1e-6);
-    }
-
-    // Reproduces the prior small-corpus blocker end to end: the real corpus loader
-    // materializes records, the benchmark is built from them, and it must validate
-    // against those same records (matching source_records count and fingerprints).
     #[test]
     fn benchmark_build_resolves_through_real_corpus_loader() {
         use super::super::corpus::{load_foundation_corpus, CorpusConfig, CorpusSourceSpec};
+        use super::super::split::SplitConfig;
 
         let dir = std::env::temp_dir().join(format!(
             "redeem_smoke_resolve_{}_{}",
@@ -4080,8 +3909,12 @@ mod tests {
             }),
         };
         // The real blocker: build from loader records, then validate against them.
-        let benchmark = resolve_foundation_benchmark(&source, &corpus.records)
-            .expect("benchmark built from real loader records validates");
+        let benchmark = resolve_benchmark_manifest(
+            source.benchmark_manifest.as_deref(),
+            source.benchmark_build.as_ref(),
+            &corpus.records,
+        )
+        .expect("benchmark built from real loader records validates");
         assert_eq!(benchmark.source_records, corpus.records.len());
         assert_eq!(benchmark.selected_records, corpus.records.len());
         // Mirror the training entrypoint's gate: both partitions must be populated.
@@ -4521,5 +4354,38 @@ mod tests {
         assert!(inverse[1]["generated_exact"].is_null());
         assert_eq!(inverse[1]["peaks"].as_array().unwrap().len(), 4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distillation_embedding_gate_and_legacy_defaults_are_safe() -> anyhow::Result<()> {
+        let mut config = DistillationConfig::default();
+        assert_eq!(config.embedding_weight, 0.0);
+        assert!(config.validate().is_ok());
+        config.embedding_weight = -1.0;
+        assert!(config.validate().is_err());
+        config.embedding_weight = f64::NAN;
+        assert!(config.validate().is_err());
+
+        let mut value = serde_yaml::to_value(DistillationConfig::default()).unwrap();
+        value
+            .as_mapping_mut()
+            .expect("mapping")
+            .remove(&serde_yaml::Value::String("embedding_weight".into()));
+        let restored: DistillationConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(restored.embedding_weight, 0.0);
+
+        let training = TrainingConfig::default();
+        assert_eq!(training.distillation.embedding_weight, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_distillation_requires_teacher_checkpoint() {
+        let mut config = TrainingConfig::default();
+        config.distillation.embedding_weight = 0.1;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("requires teacher_checkpoint"), "{error}");
+        config.teacher_checkpoint = Some(PathBuf::from("teacher"));
+        assert!(config.validate().is_ok());
     }
 }

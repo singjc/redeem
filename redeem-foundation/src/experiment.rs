@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Current on-disk benchmark-manifest format.
 pub const BENCHMARK_MANIFEST_VERSION: u32 = 1;
@@ -412,6 +412,58 @@ fn round_trip_f64(value: f64) -> String {
     text
 }
 
+/// Opt-in specification to derive a benchmark manifest from the loaded corpus.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BenchmarkBuildSpec {
+    /// Deterministic split configuration (defaults to the standard sequence split).
+    #[serde(default)]
+    pub split: SplitConfig,
+    /// Restrict the benchmark selection to modified records.
+    #[serde(default)]
+    pub modified_only: bool,
+    /// Optional path to persist the generated manifest for provenance. Defaults to
+    /// `benchmark_manifest` when that field is also set.
+    #[serde(default)]
+    pub write_to: Option<PathBuf>,
+}
+
+/// Read a prebuilt benchmark manifest, or build one from the loaded corpus when the
+/// run opts in via `build`. Building from the corpus keeps source-record counts and
+/// fingerprints consistent by construction, which is what lets small-corpus smoke runs
+/// proceed without a full-corpus manifest.
+pub fn resolve_benchmark_manifest(
+    manifest: Option<&Path>,
+    build: Option<&BenchmarkBuildSpec>,
+    records: &[TrainingRecord],
+) -> Result<BenchmarkManifest> {
+    let benchmark = match build {
+        Some(spec) => {
+            let benchmark = build_foundation_benchmark_manifest(
+                records,
+                spec.split.clone(),
+                spec.modified_only,
+            )
+            .context("build foundation benchmark manifest from corpus")?;
+            if let Some(path) = spec.write_to.as_deref().or(manifest) {
+                benchmark
+                    .write_tsv(path)
+                    .with_context(|| format!("write generated benchmark {}", path.display()))?;
+            }
+            benchmark
+        }
+        None => {
+            let path = manifest.context(
+                "foundation run requires either `benchmark_manifest` or `benchmark_build`",
+            )?;
+            BenchmarkManifest::read_tsv(path)
+                .with_context(|| format!("read benchmark {}", path.display()))?
+        }
+    };
+    // Always holds for built manifests; kept as a guard against build/validate divergence.
+    benchmark.validate_against_records(records)?;
+    Ok(benchmark)
+}
+
 /// Build a reusable benchmark manifest from loaded records.
 pub fn build_foundation_benchmark_manifest(
     records: &[TrainingRecord],
@@ -786,7 +838,10 @@ impl StableFnv64 {
 
 #[cfg(test)]
 mod tests {
-    use super::round_trip_f64;
+    use super::{
+        build_foundation_benchmark_manifest, round_trip_f64, BenchmarkBuildSpec, BenchmarkManifest,
+        SplitConfig,
+    };
 
     #[test]
     fn fractions_round_trip_without_crossing_validity_boundary() {
@@ -811,4 +866,85 @@ mod tests {
         let b: f64 = round_trip_f64(0.4999999999999).parse().unwrap();
         assert!(a + b < 1.0, "serialized fractions must remain < 1.0");
     }
+
+    /// Small-corpus smoke gate: a benchmark built from the loaded corpus must round-trip
+    /// through write/read and validate against those exact records, with no prebuilt
+    /// full-corpus manifest. This is what unblocks QAT / pruning / distillation smokes.
+    #[test]
+    fn benchmark_built_from_small_corpus_round_trips_and_validates() {
+        use super::super::data::{RetentionTimeLabels, TrainingRecord};
+        use super::super::featurize::Peptidoform;
+
+        let residues = [
+            "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S",
+        ];
+        let records: Vec<TrainingRecord> = residues
+            .iter()
+            .enumerate()
+            .map(|(i, r)| TrainingRecord {
+                peptidoform: Peptidoform::unmodified(format!("{r}EPTIDEK{r}")),
+                retention_time: RetentionTimeLabels {
+                    normalized: Some(10.0 + i as f32),
+                    harmonized: None,
+                    observed_seconds: None,
+                },
+                ccs: None,
+                fragments: Vec::new(),
+                observed_spectrum_peaks: Vec::new(),
+                context: Default::default(),
+                run_id: None,
+            })
+            .collect();
+
+        let split = SplitConfig {
+            validation_fraction: 0.2,
+            test_fraction: 0.2,
+            ..SplitConfig::default()
+        };
+        let manifest = build_foundation_benchmark_manifest(&records, split, false)
+            .expect("build benchmark from small corpus");
+        assert_eq!(manifest.source_records, records.len());
+        // No modified_only filter, so every record is selected.
+        assert_eq!(manifest.selected_records, records.len());
+
+        let path = std::env::temp_dir().join(format!(
+            "redeem_smoke_benchmark_{}_{}.tsv",
+            std::process::id(),
+            records.len()
+        ));
+        manifest
+            .write_tsv(&path)
+            .expect("write generated benchmark");
+        let reloaded = BenchmarkManifest::read_tsv(&path).expect("read generated benchmark");
+        reloaded
+            .validate_against_records(&records)
+            .expect("generated benchmark validates against its own corpus");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn benchmark_build_spec_deserializes_defaults_and_overrides() {
+        // Empty mapping: every field must default, so a run can opt in with just
+        // `benchmark_build: {}` and get the standard sequence split.
+        let defaults: BenchmarkBuildSpec =
+            serde_yaml::from_str("{}").expect("empty benchmark_build spec deserializes");
+        assert!(!defaults.modified_only);
+        assert!(defaults.write_to.is_none());
+
+        let populated: BenchmarkBuildSpec = serde_yaml::from_str(
+            "modified_only: true\nwrite_to: /tmp/derived_benchmark.tsv\nsplit:\n  validation_fraction: 0.2\n  test_fraction: 0.2\n",
+        )
+        .expect("populated benchmark_build spec deserializes");
+        assert!(populated.modified_only);
+        assert_eq!(
+            populated.write_to.as_deref(),
+            Some(std::path::Path::new("/tmp/derived_benchmark.tsv"))
+        );
+        assert!((populated.split.validation_fraction - 0.2).abs() < 1e-6);
+        assert!((populated.split.test_fraction - 0.2).abs() < 1e-6);
+    }
+
+    // Reproduces the prior small-corpus blocker end to end: the real corpus loader
+    // materializes records, the benchmark is built from them, and it must validate
+    // against those same records (matching source_records count and fingerprints).
 }

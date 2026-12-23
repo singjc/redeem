@@ -69,6 +69,12 @@ corpus:
       metadata: {}
 
 benchmark_manifest: /path/to/foundation_combined_sequence_split.tsv
+# Alternative for small-corpus smoke runs: derive the split from the loaded corpus instead
+# (experiment::resolve_benchmark_manifest). `write_to` (or benchmark_manifest) persists it.
+# benchmark_build:
+#   modified_only: false
+#   split: {validation_fraction: 0.1, test_fraction: 0.1}
+#   write_to: /path/to/derived_split.tsv
 checkpoint_root: /path/to/foundation_training_checkpoints
 resume: false
 experiment_id: combined-foundation-pretraining

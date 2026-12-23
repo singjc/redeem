@@ -10,6 +10,11 @@ The foundation model predicts three peptide properties:
 
 The full model trains from scratch. A compact student can optionally use the full model as a frozen teacher for RT, CCS, and MS2 distillation. The default training recipe keeps distillation disabled.
 
+Two opt-in knobs support small-student experiments:
+
+- `distillation.embedding_weight` (requires `teacher_checkpoint`) adds a relational loss that matches the student's normalized residue self-similarity matrix to the teacher's (`loss::residue_relational_distillation_loss`). The comparison lives in `[L, L]` space, so a narrower student (for example `model_dim` 160) distils from a wider teacher without projection parameters. It adds no inference cost.
+- `normalization_checkpoint` freezes RT/CCS target normalization from an existing checkpoint (for example the teacher) instead of refitting on TRAIN.
+
 ## Architecture
 
 A shared peptide encoder produces pair representations. Three task heads use these representations:
