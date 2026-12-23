@@ -8,9 +8,10 @@ andes and Percolator. See `NOTICE` for attribution and licensing.
 - `percolate(&Pin, &PercolatorConfig)` is the Percolator-compatible linear SVM
   path. It preserves the native Percolator training, fold, score, q-value, and
   PEP behavior.
-- `rescore(&Pin, &Learner, &RescoreConfig)` is the generic path for any model
-  implementing `learn::Learner`. It cross-fits the model, then computes
-  target-decoy q-values and posterior error probabilities in PIN row order.
+- `rescore(&Pin, &Learner, &RescoreConfig)` supports the native LDA and histogram
+  gradient-boosted decision tree (`Gbdt`) learners, as well as custom learners.
+  It cross-fits the model, then computes target-decoy q-values and posterior
+  error probabilities in PIN row order.
 
 Both paths are library APIs and do not require constructing an argument vector.
 The `run` function remains as the command-compatible wrapper that parses native

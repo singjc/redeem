@@ -90,6 +90,7 @@ impl Gbdt {
         (edges, binned)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grow_tree(
         &self,
         edges: &[Vec<f32>],
@@ -119,6 +120,7 @@ impl Gbdt {
         tree
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grow_node(
         &self,
         tree: &mut Tree,
@@ -168,10 +170,10 @@ impl Gbdt {
                 let mut hl = 0.0;
                 let mut nl = 0usize;
                 let mut best = None;
-                for b in 0..nbin.saturating_sub(1) {
-                    gl += hist[f][b].g;
-                    hl += hist[f][b].h;
-                    nl += hist[f][b].n;
+                for (b, stat) in hist[f].iter().enumerate().take(nbin.saturating_sub(1)) {
+                    gl += stat.g;
+                    hl += stat.h;
+                    nl += stat.n;
                     let nr = rows.len() - nl;
                     if nl < self.min_leaf || nr < self.min_leaf {
                         continue;
@@ -283,7 +285,7 @@ impl Learner for Gbdt {
             rows.push(row.to_vec());
             y.push(usize::from(target));
         });
-        let base = ((pos as f64 + 0.5) / ((n - pos) as f64 + 0.5)).ln();
+        let base = (pos as f64 / (n - pos) as f64).ln();
         let columns: Vec<Vec<f32>> = (0..nf)
             .map(|f| rows.iter().map(|r| r[f]).collect())
             .collect();
