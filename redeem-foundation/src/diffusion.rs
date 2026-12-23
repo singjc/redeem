@@ -1,14 +1,10 @@
-//! Spectrum-conditioned discrete diffusion for inverse peptide generation.
+//! Shared discrete-diffusion building blocks for inverse (spectrum to peptide) decoding.
 //!
-//! The first implementation operates in residue/PTM token space and keeps the
-//! existing chemistry-aware peptide graph encoder unchanged. The inverse model
-//! consumes *observed* centroided MS/MS peaks, precursor m/z/charge, a noised
-//! peptide-token sequence, and a diffusion timestep. It predicts the clean token
-//! identity at every active sequence position.
-//!
-//! This is intentionally an x0-parameterized multinomial denoising scaffold.
-//! Candidate initialization, exact reverse-posterior sampling, top-k generation,
-//! cycle consistency, and forward-model rescoring are subsequent milestones.
+//! Holds the residue/PTM token vocabulary (`DiffusionVocabulary`, token constants and helpers),
+//! `DiffusionConfig`, the observed-peak `SpectrumEncoder`, and `SpectrumConditionedDiffusionBlock`.
+//! The foundation inverse/causal decoder (`causal.rs`, `runtime.rs`, `fragment_likelihood.rs`)
+//! uses them directly; the standalone diffusion de novo model (training batches, reverse
+//! sampling, losses) lives in the `redeem-dquartic` crate and builds on these blocks.
 
 use super::chemistry::common_unimod_definition;
 use super::featurize::{exact_graph_modification_for, Modification, ModificationSite, Peptidoform};
