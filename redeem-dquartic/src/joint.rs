@@ -738,16 +738,7 @@ impl JointModel {
 
     pub fn infer(&self, b: &JointBatch, steps: usize, samples: usize, seed: u64) -> Result<(JointOut, Option<Tensor>)> {
         if self.recycle.is_some() {
-            let outs = self.recycle_chains(b, steps, samples.max(1), seed)?;
-            if outs.len() == 1 { return Ok((outs.into_iter().next().unwrap(), None)); }
-            let n = outs.len() as f64;
-            let ps: Vec<Tensor> = outs.iter().map(|o| o.log_shares.exp()).collect::<Result<_>>()?;
-            let mean = (Tensor::stack(&ps, 0)?.sum(0)? / n)?;
-            let tracks: Vec<Tensor> = ps.iter().map(|p| p.sum(2)).collect::<Result<_>>()?;
-            let ts = Tensor::stack(&tracks, 0)?;
-            let variance = ((ts.sqr()?.sum(0)? / n)? - (ts.sum(0)? / n)?.sqr()?)?.relu()?;
-            let presence = (Tensor::stack(&outs.iter().map(|o| o.presence.clone()).collect::<Vec<_>>(), 0)?.sum(0)? / n)?;
-            return Ok((JointOut { log_shares: mean.clamp(1e-30f32, 1f32)?.log()?, presence }, Some(variance)));
+            return Self::summarise_chains(&self.recycle_chains(b, steps, samples.max(1), seed)?);
         }
         if !self.diffusion || steps == 0 { return Ok((self.forward(b)?, None)); }
         let (bs, n, t) = b.ms2.dims3()?;
@@ -802,6 +793,19 @@ impl JointModel {
         let avg = (shares.unwrap() / samples as f64)?;
         let log_shares = avg.clamp(1e-30f32, 1f32)?.log()?;
         Ok((JointOut { log_shares, presence: last.unwrap().presence }, variance))
+    }
+
+    /// Mean shares, mean presence and per-track share variance across chains (None for one chain).
+    pub fn summarise_chains(outs: &[JointOut]) -> Result<(JointOut, Option<Tensor>)> {
+        if outs.len() == 1 { return Ok((outs[0].clone(), None)); }
+        let n = outs.len() as f64;
+        let ps: Vec<Tensor> = outs.iter().map(|o| o.log_shares.exp()).collect::<Result<_>>()?;
+        let mean = (Tensor::stack(&ps, 0)?.sum(0)? / n)?;
+        let tracks: Vec<Tensor> = ps.iter().map(|p| p.sum(2)).collect::<Result<_>>()?;
+        let ts = Tensor::stack(&tracks, 0)?;
+        let variance = ((ts.sqr()?.sum(0)? / n)? - (ts.sum(0)? / n)?.sqr()?)?.relu()?;
+        let presence = (Tensor::stack(&outs.iter().map(|o| o.presence.clone()).collect::<Vec<_>>(), 0)?.sum(0)? / n)?;
+        Ok((JointOut { log_shares: mean.clamp(1e-30f32, 1f32)?.log()?, presence }, Some(variance)))
     }
 }
 

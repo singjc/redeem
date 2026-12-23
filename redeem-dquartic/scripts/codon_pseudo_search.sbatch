@@ -40,6 +40,7 @@ for mode in ${MODES:-model raw}; do
  "precursor_tol": {"ppm": [-10, 10]}, "fragment_tol": {"ppm": [-20, 20]},
  "isotope_errors": [-1, 3], "mzml_paths": ["$OUT/$mode.mgf"], "predict_rt": false}
 EOF
-  $SAGE "$OUT/sage_$mode.json" -o "$OUT/sage_$mode" --batch-size 32 2>&1 | tail -3
+  sage_args=(); [ "${SAGE_WRITE_PIN:-0}" = 1 ] && sage_args+=(--write-pin "$OUT/$mode.pin")
+  $SAGE "$OUT/sage_$mode.json" -o "$OUT/sage_$mode" --batch-size 32 "${sage_args[@]}" 2>&1 | tail -3
 done
 venv/bin/python redeem/redeem-dquartic/scripts/compare_search.py "$OUT"
