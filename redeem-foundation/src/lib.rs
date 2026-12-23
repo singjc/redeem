@@ -23,6 +23,8 @@ pub mod epoch_sampling;
 pub mod experiment;
 pub mod export;
 #[cfg(feature = "onnx-export")]
+pub mod onnx;
+#[cfg(feature = "onnx-export")]
 pub mod export_onnx;
 pub mod featurize;
 pub mod fragment_likelihood;
