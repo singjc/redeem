@@ -7,6 +7,11 @@
 //!
 //! `<model>` is one of `redeem_learners::MODELS`. With several seeds it prints one line per
 //! seed and the mean.
+//!
+//! With `--entrapment-ratio r` (a PIN from `andes --add-entrapment`, `r` the entrapment to
+//! target peptide ratio of its run summary) it also prints the combined entrapment FDP of the
+//! accepted targets, `N_E (1 + 1/r) / (N_T + N_E)` (Wen et al. 2025), where an entrapment PSM is
+//! a target whose proteins are all `ENTRAP_`.
 use redeem_learners::rescore_with;
 use redeem_scoring::{read_pin, MemLimit, RescoreConfig, Sizing};
 
@@ -19,7 +24,7 @@ fn main() -> Result<(), String> {
     };
     let [pin, model, ..] = &args[..] else {
         return Err(
-            "usage: bench <pin> <model> [--params JSON] [--iterations N] [--seeds A,B] [--reset]"
+            "usage: bench <pin> <model> [--params JSON] [--iterations N] [--seeds A,B] [--reset] [--entrapment-ratio R]"
                 .into(),
         );
     };
@@ -36,6 +41,9 @@ fn main() -> Result<(), String> {
         .map(|s| s.parse().map_err(|e| format!("{e}")))
         .collect::<Result<_, _>>()?;
     let reset = args.iter().any(|a| a == "--reset");
+    let ratio: Option<f64> = flag("--entrapment-ratio")
+        .map(|v| v.parse().map_err(|e| format!("{e}")))
+        .transpose()?;
     let spill = std::env::temp_dir().join("redeem-bench");
     std::fs::create_dir_all(&spill).map_err(|e| e.to_string())?;
     let pin = read_pin(
@@ -46,6 +54,17 @@ fn main() -> Result<(), String> {
             sizing: Sizing::Fixed,
         },
     )?;
+    let entrapment: Vec<bool> = match ratio {
+        Some(_) => (0..pin.meta.len())
+            .map(|i| {
+                let t = pin.text(i)?;
+                Ok(t.proteins
+                    .split(['\t', ';'])
+                    .all(|p| p.starts_with("ENTRAP_")))
+            })
+            .collect::<Result<_, String>>()?,
+        None => Vec::new(),
+    };
     let mut total = 0;
     for &seed in &seeds {
         let cfg = RescoreConfig {
@@ -56,15 +75,18 @@ fn main() -> Result<(), String> {
         };
         let start = std::time::Instant::now();
         let scored = rescore_with(&pin, model, &params, &cfg)?;
-        let found = pin
-            .meta
-            .iter()
-            .zip(&scored.q)
-            .filter(|(m, q)| m.label > 0 && **q <= 0.01)
-            .count();
+        let accepted: Vec<usize> = (0..pin.meta.len())
+            .filter(|&i| pin.meta[i].label > 0 && scored.q[i] <= 0.01)
+            .collect();
+        let found = accepted.len();
         total += found;
+        let fdp = ratio.map_or(String::new(), |r| {
+            let e = accepted.iter().filter(|&&i| entrapment[i]).count();
+            let fdp = e as f64 * (1.0 + 1.0 / r) / found.max(1) as f64;
+            format!(" entrapment={e} combined_fdp={fdp:.4}")
+        });
         println!(
-            "{model} reset={reset} seed={seed} {:.1}s targets@1%={found}",
+            "{model} reset={reset} seed={seed} {:.1}s targets@1%={found}{fdp}",
             start.elapsed().as_secs_f64()
         );
     }
