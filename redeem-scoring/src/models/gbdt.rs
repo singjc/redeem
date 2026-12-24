@@ -1,9 +1,11 @@
 use crate::learn::learner::{FitError, Learner, RowsView, TrainView};
 use crate::learn::train::Sample;
+use crate::models::lda::Lda;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from an LDA margin.
 #[derive(Debug, Clone)]
 pub struct Gbdt {
     pub trees: usize,
@@ -14,23 +16,29 @@ pub struct Gbdt {
     pub l2: f64,
     pub max_bins: usize,
 }
+/// Defaults are small, regularised trees: on PXD003881 PINs, 100 trees of 31 leaves found
+/// 15% fewer PSMs at 1% FDR than the linear start on one run and 4% more on another, while
+/// 10 trees of 8 leaves stayed within 6% of it on every run tried.
 impl Default for Gbdt {
     fn default() -> Self {
         Self {
-            trees: 100,
+            trees: 10,
             learning_rate: 0.1,
-            max_leaves: 31,
+            max_leaves: 8,
             max_depth: 8,
-            min_leaf: 20,
+            min_leaf: 100,
             l2: 1.0,
             max_bins: 255,
         }
     }
 }
 
+/// Trees boosted from a linear margin: an LDA direction calibrated to log-odds (feature
+/// weights, then the bias). Starting from it, the trees refine a continuous score rather than
+/// relearning the threshold that selected the training targets.
 #[derive(Debug, Clone)]
 pub struct GbdtModel {
-    pub base: f64,
+    pub linear: Vec<f64>,
     pub trees: Vec<Tree>,
 }
 #[derive(Debug, Clone)]
@@ -89,8 +97,50 @@ fn sigmoid(x: f64) -> f64 {
         e / (1.0 + e)
     }
 }
+fn linear(w: &[f64], row: impl Iterator<Item = f32>) -> f64 {
+    let nf = w.len() - 1;
+    w[nf]
+        + row
+            .zip(&w[..nf])
+            .map(|(x, w)| f64::from(x) * w)
+            .sum::<f64>()
+}
+
+/// `(a, b)` fitting `y ~ sigmoid(a * s + b)` by Newton's method, ridge-penalised on `a` so a
+/// score that separates the labels keeps a finite slope.
+fn calibrate(s: &[f64], y: &[usize]) -> (f64, f64) {
+    let (mut a, mut b) = (1.0, 0.0);
+    for _ in 0..25 {
+        let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (a, 0.0, 1.0, 0.0, 0.0);
+        for (&x, &t) in s.iter().zip(y) {
+            let p = sigmoid(a * x + b);
+            let (g, h) = (p - t as f64, (p * (1.0 - p)).max(1e-12));
+            ga += g * x;
+            gb += g;
+            haa += h * x * x;
+            hab += h * x;
+            hbb += h;
+        }
+        let det = haa * hbb - hab * hab;
+        if det <= 0.0 {
+            break;
+        }
+        let (da, db) = ((hbb * ga - hab * gb) / det, (haa * gb - hab * ga) / det);
+        a -= da;
+        b -= db;
+        if da.abs() + db.abs() < 1e-9 {
+            break;
+        }
+    }
+    (a, b)
+}
+
 fn gain(g: f64, h: f64, l2: f64) -> f64 {
     g * g / (h + l2)
+}
+/// Sums of gradients and hessians over one feature's bins: the totals of the leaf.
+fn totals(h: &[BinStat]) -> (f64, f64) {
+    h.iter().fold((0.0, 0.0), |(g, s), b| (g + b.g, s + b.h))
 }
 
 impl Gbdt {
@@ -120,6 +170,7 @@ impl Gbdt {
         (edges, bins)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn histogram(
         &self,
         rows: &[usize],
@@ -152,21 +203,17 @@ impl Gbdt {
         for f in 0..nf {
             let h = &hist[f * nbin..(f + 1) * nbin];
             let (mut gl, mut hl, mut nl) = (0.0, 0.0, 0);
-            let parent = gain(
-                h.iter().map(|x| x.g).sum(),
-                h.iter().map(|x| x.h).sum(),
-                self.l2,
-            );
-            for b in 0..nbin.saturating_sub(1) {
-                gl += h[b].g;
-                hl += h[b].h;
-                nl += h[b].n;
+            let (g, hs) = totals(h);
+            let parent = gain(g, hs, self.l2);
+            for (b, bin) in h[..nbin.saturating_sub(1)].iter().enumerate() {
+                gl += bin.g;
+                hl += bin.h;
+                nl += bin.n;
                 let nr = rows.saturating_sub(nl);
                 if nl < min_leaf || nr < min_leaf {
                     continue;
                 }
-                let gr = h.iter().map(|x| x.g).sum::<f64>() - gl;
-                let hr = h.iter().map(|x| x.h).sum::<f64>() - hl;
+                let (gr, hr) = (g - gl, hs - hl);
                 let score = gain(gl, hl, self.l2) + gain(gr, hr, self.l2) - parent;
                 if score > 0.0
                     && best.is_none_or(|x: Split| {
@@ -194,6 +241,7 @@ impl Gbdt {
         hess: &[f64],
         nf: usize,
         nbin: usize,
+        raw: &mut [f64],
     ) -> Tree {
         struct Leaf {
             rows: Vec<usize>,
@@ -233,22 +281,18 @@ impl Gbdt {
             let Some(item) = open.pop() else {
                 break;
             };
-            let (leaf_rows, leaf_hist, leaf_depth, leaf_node, split) = {
-                let leaf = &leaves[item.id];
-                (
-                    leaf.rows.clone(),
-                    leaf.hist.clone(),
-                    leaf.depth,
-                    leaf.node,
-                    leaf.split,
-                )
-            };
+            let leaf = &mut leaves[item.id];
+            let (leaf_depth, leaf_node, split) = (leaf.depth, leaf.node, leaf.split);
             let Some(split) = split else {
                 continue;
             };
             if leaf_depth >= self.max_depth {
                 continue;
             }
+            let (leaf_rows, leaf_hist) = (
+                std::mem::take(&mut leaf.rows),
+                std::mem::take(&mut leaf.hist),
+            );
             let mut left_rows = Vec::new();
             let mut right_rows = Vec::new();
             for &row in &leaf_rows {
@@ -259,6 +303,7 @@ impl Gbdt {
                 }
             }
             if left_rows.len() < self.min_leaf.max(1) || right_rows.len() < self.min_leaf.max(1) {
+                leaves[item.id].rows = leaf_rows;
                 continue;
             }
             let (small, small_left) = if left_rows.len() <= right_rows.len() {
@@ -278,12 +323,11 @@ impl Gbdt {
             } else {
                 (large_hist, small_hist)
             };
-            let left_value = (-left_rows.iter().map(|&r| grad[r]).sum::<f64>()
-                / (left_rows.iter().map(|&r| hess[r]).sum::<f64>() + self.l2)
-                * self.learning_rate) as f32;
-            let right_value = (-right_rows.iter().map(|&r| grad[r]).sum::<f64>()
-                / (right_rows.iter().map(|&r| hess[r]).sum::<f64>() + self.l2)
-                * self.learning_rate) as f32;
+            let value = |h: &[BinStat]| {
+                let (g, s) = totals(&h[..nbin]);
+                (-g / (s + self.l2) * self.learning_rate) as f32
+            };
+            let (left_value, right_value) = (value(&left_hist), value(&right_hist));
             let left_node = tree.nodes.len();
             tree.nodes.push(Node {
                 feature: u32::MAX,
@@ -338,6 +382,14 @@ impl Gbdt {
                 });
             }
         }
+        for leaf in &leaves {
+            let node = &tree.nodes[leaf.node];
+            if node.feature == u32::MAX {
+                for &r in &leaf.rows {
+                    raw[r] += f64::from(node.value);
+                }
+            }
+        }
         tree
     }
     fn tree_score(tree: &Tree, row: &[f32]) -> f32 {
@@ -364,7 +416,7 @@ impl Learner for Gbdt {
     fn fit<S: Sample>(
         &self,
         view: &TrainView<'_, S>,
-        warm: Option<&Self::Model>,
+        _warm: Option<&Self::Model>,
         _seed: u64,
     ) -> Result<Self::Model, FitError> {
         let (n, pos) = view.counts();
@@ -380,39 +432,32 @@ impl Learner for Gbdt {
             }
             y.push(usize::from(target));
         });
-        let base = (pos as f64 / (n - pos) as f64).ln();
+        let mut w = Lda.fit(view, None, 0)?.w;
+        let s: Vec<f64> = (0..n)
+            .map(|i| linear(&w, columns.iter().map(|c| c[i])))
+            .collect();
+        let (a, b) = calibrate(&s, &y);
+        w.iter_mut().for_each(|x| *x *= a);
+        w[nf] += b;
+        let mut raw: Vec<f64> = s.iter().map(|&x| a * x + b).collect();
         let (edges, bins) = self.make_bins(&columns, n);
         let nbin = edges.iter().map(|e| e.len() + 1).max().unwrap_or(1);
-        let mut raw = vec![base; n];
         let mut grad = vec![0.0; n];
         let mut hess = vec![0.0; n];
-        let rounds = if warm.is_some() {
-            self.trees.min(20)
-        } else {
-            self.trees
-        };
-        let mut trees = Vec::with_capacity(rounds);
-        let mut row = vec![0.0f32; nf];
-        for _ in 0..rounds {
+        let mut trees = Vec::with_capacity(self.trees);
+        for _ in 0..self.trees {
             for i in 0..n {
                 let p = sigmoid(raw[i]);
                 grad[i] = p - y[i] as f64;
                 hess[i] = (p * (1.0 - p)).max(1e-6);
             }
-            let tree = self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin);
-            for i in 0..n {
-                for f in 0..nf {
-                    row[f] = columns[f][i];
-                }
-                raw[i] += f64::from(Self::tree_score(&tree, &row));
-            }
-            trees.push(tree);
+            trees.push(self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin, &mut raw));
         }
-        Ok(GbdtModel { base, trees })
+        Ok(GbdtModel { linear: w, trees })
     }
     fn score(&self, model: &Self::Model, rows: &RowsView<'_>, out: &mut [f32]) {
         for i in 0..rows.len().min(out.len()) {
-            out[i] = (model.base
+            out[i] = (linear(&model.linear, rows.row(i).iter().copied())
                 + model
                     .trees
                     .iter()

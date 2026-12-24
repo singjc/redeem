@@ -109,34 +109,35 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         warnings,
     };
     if config.model_type.eq_ignore_ascii_case("lda") {
-        score_native(&pin, &config, &mut out, n, redeem_scoring::Lda)
-            .map_err(anyhow::Error::msg)?;
+        score_native(&pin, config, &mut out, n, redeem_scoring::Lda).map_err(anyhow::Error::msg)?;
         return Ok(out);
     }
     if config.model_type.eq_ignore_ascii_case("gbdt") {
-        let get = |key: &str| config.model.get(key);
-        let learner = redeem_scoring::Gbdt {
-            trees: get("trees")
+        let d = redeem_scoring::Gbdt::default();
+        let int = |key: &str, v: usize| {
+            config
+                .model
+                .get(key)
                 .and_then(serde_json::Value::as_u64)
-                .map_or(100, |v| v as usize),
-            learning_rate: get("learning_rate")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.1),
-            max_leaves: get("max_leaves")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(31, |v| v as usize),
-            max_depth: get("max_depth")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(8, |v| v as usize),
-            min_leaf: get("min_leaf")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(20, |v| v as usize),
-            l2: get("l2").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
-            max_bins: get("max_bins")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(255, |v| v as usize),
+                .map_or(v, |x| x as usize)
         };
-        score_native(&pin, &config, &mut out, n, learner).map_err(anyhow::Error::msg)?;
+        let real = |key: &str, v: f64| {
+            config
+                .model
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(v)
+        };
+        let learner = redeem_scoring::Gbdt {
+            trees: int("trees", d.trees),
+            learning_rate: real("learning_rate", d.learning_rate),
+            max_leaves: int("max_leaves", d.max_leaves),
+            max_depth: int("max_depth", d.max_depth),
+            min_leaf: int("min_leaf", d.min_leaf),
+            l2: real("l2", d.l2),
+            max_bins: int("max_bins", d.max_bins),
+        };
+        score_native(&pin, config, &mut out, n, learner).map_err(anyhow::Error::msg)?;
         return Ok(out);
     }
     let cfg = PercolatorConfig {
