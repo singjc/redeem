@@ -87,6 +87,9 @@ pub struct Schedule<'a> {
     /// Called once per round, after the round's failures are known and before the failure
     /// rule acts.
     pub on_round: Option<&'a (dyn Fn(&RoundReport<'_>) + Sync)>,
+    /// The q-values a first round of [`Select::TargetsAtQ`] selects by; without them the
+    /// first round trains every target.
+    pub initial_q: Option<&'a [f64]>,
 }
 
 /// What a round left: its index, the held-out scores (when the schedule computes them), their
@@ -450,7 +453,7 @@ pub fn train<L: Learner, S: Sample>(
     };
     let mut records = Vec::new();
     let mut last: Option<Kept<L::Model>> = None;
-    let mut last_q: Option<Vec<f64>> = None;
+    let mut last_q: Option<Vec<f64>> = sched.initial_q.map(<[f64]>::to_vec);
     let mut failed = Vec::new();
     let mut rounds_done = 0;
     for (r, round) in sched.rounds.iter().enumerate() {

@@ -176,6 +176,7 @@ fn schedule<'a>(
         min_positives: 0,
         reject_constant: false,
         on_round: None,
+        initial_q: None,
     }
 }
 

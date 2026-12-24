@@ -5,6 +5,7 @@ use crate::learn::seed::{Purpose, SeedScheme, Seeds};
 use crate::learn::train::{train, OnFailure, Round, Sample, Schedule, Select};
 use crate::memory::normalize::stdv;
 use crate::percolator::direction::init_direction;
+use crate::percolator::merge::normalize_fold_scores;
 use crate::stats::pep::pep_from_q;
 use crate::stats::scores::tdc_winners;
 use crate::stats::tdc::{descending_order, tdc_q};
@@ -36,7 +37,6 @@ struct PinSample {
     x: Vec<f32>,
     nf: usize,
     target: Vec<bool>,
-    train_target: Vec<bool>,
     meta: Vec<(u64, u32)>,
 }
 impl Sample for PinSample {
@@ -53,7 +53,7 @@ impl Sample for PinSample {
         self.meta[i].0
     }
     fn is_target(&self, i: usize) -> bool {
-        self.train_target[i]
+        self.target[i]
     }
     fn group(&self, i: usize) -> u32 {
         self.meta[i].1
@@ -102,20 +102,18 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
                     .sum::<f64>()) as f32
         })
         .collect();
+    // The first round trains the targets the initial direction accepts, as Percolator does;
+    // with too few of them it trains every target.
     let initial_q = q_for_selection(&initial_scores, &target);
-    let mut initial_target: Vec<bool> = target
+    let accepted = target
         .iter()
-        .zip(initial_q)
-        .map(|(&t, q)| t && q <= cfg.selection_fdr)
-        .collect();
-    if initial_target.iter().filter(|&&t| t).count() < crate::FOLDS {
-        initial_target.clone_from(&target);
-    }
+        .zip(&initial_q)
+        .filter(|&(&t, &q)| t && q <= cfg.selection_fdr)
+        .count();
     let sample = PinSample {
         x,
         nf,
         target: target.clone(),
-        train_target: initial_target,
         meta: pin
             .meta
             .iter()
@@ -125,11 +123,7 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
     let names = pin.feature_names.clone();
     let rounds = (0..cfg.iterations.max(1))
         .map(|i| Round {
-            select: if i == 0 {
-                Select::AllTargets
-            } else {
-                Select::TargetsAtQ(cfg.selection_fdr)
-            },
+            select: Select::TargetsAtQ(cfg.selection_fdr),
             warm: i > 0,
         })
         .collect();
@@ -143,6 +137,7 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         min_positives: 0,
         reject_constant: false,
         on_round: None,
+        initial_q: (accepted >= crate::FOLDS).then_some(initial_q.as_slice()),
     };
     let seeds = Seeds {
         root: cfg.seed,
@@ -163,12 +158,25 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
     .map_err(|e| e.to_string())?;
     let rows: Vec<&[f32]> = (0..n).map(|i| sample.row(i)).collect();
     let units: Vec<u64> = (0..n).map(|i| sample.unit(i)).collect();
-    let score: Vec<f32> = fitted
+    let mut score: Vec<f32> = fitted
         .score(learner, &units, &rows)
         .into_iter()
         .enumerate()
         .map(|(i, s)| s.unwrap_or(initial_scores[i]))
         .collect();
+    // Each fold's model scores on its own scale; put the folds on one scale as Percolator
+    // does: the fold's score at the selection FDR goes to 0 and its median decoy to -1.
+    for f in 0..folds.k {
+        let at: Vec<usize> = (0..n).filter(|&i| folds.fold_of(units[i]) == f).collect();
+        let s: Vec<f64> = at.iter().map(|&i| f64::from(score[i])).collect();
+        let d: Vec<bool> = at.iter().map(|&i| !target[i]).collect();
+        let (sub, scale) = normalize_fold_scores(&s, &d, cfg.selection_fdr);
+        if scale > 0.0 {
+            for &i in &at {
+                score[i] = ((f64::from(score[i]) - sub) / scale) as f32;
+            }
+        }
+    }
     let raw: Vec<f64> = score.iter().map(|&s| f64::from(s)).collect();
     let winners = tdc_winners(&pin.meta, &raw, |i| pin.text(i).map(|t| t.psm_id))?;
     let mut winner = vec![false; n];
