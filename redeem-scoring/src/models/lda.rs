@@ -102,14 +102,11 @@ impl Learner for Lda {
         for x in &mut sw {
             *x /= denom;
         }
-        let trace: f64 = (0..nf).map(|i| sw[i * nf + i]).sum();
-        let lambda = if trace > 0.0 {
-            1e-9 * trace / nf.max(1) as f64
-        } else {
-            1e-9
-        };
+        // A ridge relative to each feature's own variance: features span many orders of
+        // magnitude (ion currents near 1e6, ratios near 1e-2), so one shared ridge would swamp
+        // the small ones.
         for i in 0..nf {
-            sw[i * nf + i] += lambda;
+            sw[i * nf + i] += 1e-9 * sw[i * nf + i] + 1e-12;
         }
         let delta: Vec<f64> = pos.iter().zip(&neg).map(|(a, b)| a - b).collect();
         let w = cholesky_solve(sw, delta, nf);
@@ -156,5 +153,57 @@ mod tests {
         let mut out = [0.0; 2];
         Lda.score(&LdaModel { w: vec![1.0, 0.0] }, &view, &mut out);
         assert!(out[0] > out[1]);
+    }
+    struct Data(Vec<Vec<f32>>, Vec<bool>);
+    impl Sample for Data {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn nf(&self) -> usize {
+            2
+        }
+        fn row(&self, i: usize) -> &[f32] {
+            &self.0[i]
+        }
+        fn unit(&self, i: usize) -> u64 {
+            i as u64
+        }
+        fn is_target(&self, i: usize) -> bool {
+            self.1[i]
+        }
+        fn group(&self, _: usize) -> u32 {
+            0
+        }
+    }
+    #[test]
+    fn a_large_feature_does_not_swamp_a_small_one() {
+        // A separating feature near 1e-2 next to pure noise near 1e6, like an ion ratio next
+        // to an ion current: the small feature must still carry the score.
+        let rows: Vec<Vec<f32>> = (0..400)
+            .map(|i| {
+                let t = i % 2 == 0;
+                let small = if t { 0.02 } else { 0.0 } + 0.005 * ((i * 7 % 13) as f32 / 13.0);
+                vec![small, 1e6 * ((i * 31 % 17) as f32 / 17.0)]
+            })
+            .collect();
+        let target: Vec<bool> = (0..400).map(|i| i % 2 == 0).collect();
+        let data = Data(rows, target);
+        let folds = vec![1; data.len()];
+        let names = vec!["small".to_string(), "large".to_string()];
+        let model = Lda
+            .fit(&TrainView::new(&data, &folds, 0, None, &names), None, 0)
+            .unwrap();
+        let refs: Vec<&[f32]> = data.0.iter().map(Vec::as_slice).collect();
+        let mut out = vec![0.0; refs.len()];
+        Lda.score(&model, &RowsView::Refs { rows: &refs }, &mut out);
+        let min_target = (0..400)
+            .filter(|i| i % 2 == 0)
+            .map(|i| out[i])
+            .fold(f32::MAX, f32::min);
+        let max_decoy = (0..400)
+            .filter(|i| i % 2 == 1)
+            .map(|i| out[i])
+            .fold(f32::MIN, f32::max);
+        assert!(min_target > max_decoy, "{min_target} <= {max_decoy}");
     }
 }

@@ -75,6 +75,28 @@ fn scaled_q(scores: &[f32], target: &[bool], per_decoy: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Each fold's (offset, scale) that puts the folds on one scale, as Percolator does: the
+/// fold's score at the selection FDR goes to 0 and its median decoy to -1.
+fn fold_scales(score: &[f32], fold: &[usize], target: &[bool], fdr: f64) -> Vec<(f64, f64)> {
+    (0..crate::FOLDS)
+        .map(|f| {
+            let at: Vec<usize> = (0..fold.len()).filter(|&i| fold[i] == f).collect();
+            let s: Vec<f64> = at.iter().map(|&i| f64::from(score[i])).collect();
+            let d: Vec<bool> = at.iter().map(|&i| !target[i]).collect();
+            normalize_fold_scores(&s, &d, fdr)
+        })
+        .collect()
+}
+
+fn apply_scales(score: &mut [f32], fold: &[usize], scales: &[(f64, f64)]) {
+    for (x, &f) in score.iter_mut().zip(fold) {
+        let (sub, scale) = scales[f];
+        if scale > 0.0 {
+            *x = ((f64::from(*x) - sub) / scale) as f32;
+        }
+    }
+}
+
 const RESET_SALT: u64 = 0x7265_7365_745f_7370;
 
 pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Result<Scored, String> {
@@ -136,11 +158,35 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         .iter()
         .map(|&i| target[i] || (cfg.reset && !train_decoy[i]))
         .collect();
-    let q_for_selection = move |s: &[f32], t: &[bool]| scaled_q(s, t, per_decoy);
+    let seeds = Seeds {
+        root: cfg.seed,
+        scheme: SeedScheme::Percolator,
+    };
+    let folds = HashedFolds {
+        k: crate::FOLDS,
+        seed: seeds.of(Purpose::Folds),
+        mix: HashMix::Splitmix,
+    };
+    let units: Vec<u64> = pin
+        .meta
+        .iter()
+        .map(|m| m.scan ^ (u64::from(m.file) << 32))
+        .collect();
+    let all_fold: Vec<usize> = units.iter().map(|&u| folds.fold_of(u)).collect();
+    let kept_fold: Vec<usize> = keep.iter().map(|&i| all_fold[i]).collect();
+    // Selection reads the held-out scores of all folds at once, so they go on one scale first;
+    // otherwise a fold whose model scores low can lose every selected target.
+    let (fold, fdr) = (kept_fold.clone(), cfg.selection_fdr);
+    let q_for_selection = move |s: &[f32], t: &[bool]| {
+        let mut s = s.to_vec();
+        let scales = fold_scales(&s, &fold, t, fdr);
+        apply_scales(&mut s, &fold, &scales);
+        scaled_q(&s, t, per_decoy)
+    };
     // The first round trains the targets the initial direction accepts, as Percolator does;
     // with too few of them it trains every target.
     let kept_initial: Vec<f32> = keep.iter().map(|&i| initial_scores[i]).collect();
-    let initial_q = q_for_selection(&kept_initial, &pseudo);
+    let initial_q = scaled_q(&kept_initial, &pseudo, per_decoy);
     let accepted = pseudo
         .iter()
         .zip(&initial_q)
@@ -184,15 +230,6 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         on_round: None,
         initial_q: (accepted >= crate::FOLDS).then_some(initial_q.as_slice()),
     };
-    let seeds = Seeds {
-        root: cfg.seed,
-        scheme: SeedScheme::Percolator,
-    };
-    let folds = HashedFolds {
-        k: crate::FOLDS,
-        seed: seeds.of(Purpose::Folds),
-        mix: HashMix::Splitmix,
-    };
     let fitted = train(
         learner,
         std::slice::from_ref(&sample),
@@ -208,33 +245,17 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
                 .map_or_else(|| sample.row(i), |x| &x[i * nf..(i + 1) * nf])
         })
         .collect();
-    let units: Vec<u64> = pin
-        .meta
-        .iter()
-        .map(|m| m.scan ^ (u64::from(m.file) << 32))
-        .collect();
     let mut score: Vec<f32> = fitted
         .score(learner, &units, &rows)
         .into_iter()
         .enumerate()
         .map(|(i, s)| s.unwrap_or(initial_scores[i]))
         .collect();
-    // Each fold's model scores on its own scale; put the folds on one scale as Percolator
-    // does: the fold's score at the selection FDR goes to 0 and its median decoy to -1. Only
-    // the training labels are used, so RESET's estimating decoys stay unseen.
-    for f in 0..folds.k {
-        let at: Vec<usize> = (0..keep.len())
-            .filter(|&k| folds.fold_of(units[keep[k]]) == f)
-            .collect();
-        let s: Vec<f64> = at.iter().map(|&k| f64::from(score[keep[k]])).collect();
-        let d: Vec<bool> = at.iter().map(|&k| !pseudo[k]).collect();
-        let (sub, scale) = normalize_fold_scores(&s, &d, cfg.selection_fdr);
-        if scale > 0.0 {
-            for i in (0..n).filter(|&i| folds.fold_of(units[i]) == f) {
-                score[i] = ((f64::from(score[i]) - sub) / scale) as f32;
-            }
-        }
-    }
+    // The scales come from the kept rows and their training labels only, so RESET's
+    // estimating decoys stay unseen; they apply to every row.
+    let kept_score: Vec<f32> = keep.iter().map(|&i| score[i]).collect();
+    let scales = fold_scales(&kept_score, &kept_fold, &pseudo, cfg.selection_fdr);
+    apply_scales(&mut score, &all_fold, &scales);
     let raw: Vec<f64> = score.iter().map(|&s| f64::from(s)).collect();
     // RESET keeps its pre-training winners and estimates the FDR from the estimating decoys
     // alone, each standing for two false targets; training decoys get q = 1.
