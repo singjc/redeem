@@ -20,6 +20,8 @@ pub struct ScoreConfig {
     pub deduplicate: bool,
     pub progress: bool,
     pub class_pct: Option<(f64, f64)>,
+    /// Percolator-RESET FDR control: train on half of the decoys, estimate the FDR with the rest.
+    pub reset: bool,
 }
 impl Default for ScoreConfig {
     fn default() -> Self {
@@ -36,6 +38,7 @@ impl Default for ScoreConfig {
             deduplicate: false,
             progress: true,
             class_pct: None,
+            reset: false,
         }
     }
 }
@@ -140,6 +143,15 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         score_native(&pin, config, &mut out, n, learner).map_err(anyhow::Error::msg)?;
         return Ok(out);
     }
+    if config.reset {
+        let svm = redeem_scoring::Svm {
+            opts: redeem_scoring::MfnOpts::default(),
+            cpos: 1.0,
+            cneg: 1.0,
+        };
+        score_native(&pin, config, &mut out, n, svm).map_err(anyhow::Error::msg)?;
+        return Ok(out);
+    }
     let cfg = PercolatorConfig {
         seed: config.seed,
         target: None,
@@ -179,6 +191,7 @@ fn score_native<L: redeem_scoring::Learner>(
             selection_fdr: config.train_fdr as f64,
             iterations: config.max_iterations,
             seed: config.seed,
+            reset: config.reset,
         },
     )?;
     for row in 0..n {

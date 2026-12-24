@@ -1,6 +1,7 @@
 use crate::io::pin::Pin;
 use crate::learn::folds::{HashMix, HashedFolds};
 use crate::learn::learner::Learner;
+use crate::learn::sample::sample_hash;
 use crate::learn::seed::{Purpose, SeedScheme, Seeds};
 use crate::learn::train::{train, OnFailure, Round, Sample, Schedule, Select};
 use crate::memory::normalize::stdv;
@@ -15,6 +16,9 @@ pub struct RescoreConfig {
     pub selection_fdr: f64,
     pub iterations: usize,
     pub seed: u64,
+    /// Percolator-RESET (Freestone et al. 2024): half of the winning decoys train the model as
+    /// the negatives, the other half estimate the FDR, each counting as two false targets.
+    pub reset: bool,
 }
 impl Default for RescoreConfig {
     fn default() -> Self {
@@ -22,6 +26,7 @@ impl Default for RescoreConfig {
             selection_fdr: 0.01,
             iterations: 10,
             seed: 1,
+            reset: false,
         }
     }
 }
@@ -60,10 +65,17 @@ impl Sample for PinSample {
     }
 }
 
-fn q_for_selection(scores: &[f32], target: &[bool]) -> Vec<f64> {
+/// Target-decoy q-values with each decoy counting as `per_decoy` false targets.
+fn scaled_q(scores: &[f32], target: &[bool], per_decoy: f64) -> Vec<f64> {
     let s: Vec<f64> = scores.iter().map(|&x| f64::from(x)).collect();
-    tdc_q(&s, &target.iter().map(|&x| !x).collect::<Vec<_>>(), false)
+    let d: Vec<bool> = target.iter().map(|&x| !x).collect();
+    tdc_q(&s, &d, false)
+        .into_iter()
+        .map(|q| (q * per_decoy).min(1.0))
+        .collect()
 }
+
+const RESET_SALT: u64 = 0x7265_7365_745f_7370;
 
 pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Result<Scored, String> {
     let n = pin.rows.len();
@@ -102,21 +114,54 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
                     .sum::<f64>()) as f32
         })
         .collect();
+    let psm_id = |i: usize| pin.text(i).map(|t| t.psm_id);
+    // RESET competes targets and decoys on the initial score before training, keeps only the
+    // winners, and splits the winning decoys by peptide. Training sees targets and estimating
+    // decoys as one pseudo-target class against the training decoys, so per training decoy
+    // there are three null pseudo-targets (null targets plus estimating decoys).
+    let (keep, train_decoy, per_decoy) = if cfg.reset {
+        let initial: Vec<f64> = initial_scores.iter().map(|&s| f64::from(s)).collect();
+        let mut keep = tdc_winners(&pin.meta, &initial, psm_id)?;
+        keep.sort_unstable();
+        let mut train_decoy = vec![false; n];
+        for &i in &keep {
+            train_decoy[i] = !target[i]
+                && sample_hash(u64::from(pin.meta[i].sequence), cfg.seed ^ RESET_SALT) & 1 == 0;
+        }
+        (keep, train_decoy, 3.0)
+    } else {
+        ((0..n).collect(), vec![false; n], 1.0)
+    };
+    let pseudo: Vec<bool> = keep
+        .iter()
+        .map(|&i| target[i] || (cfg.reset && !train_decoy[i]))
+        .collect();
+    let q_for_selection = move |s: &[f32], t: &[bool]| scaled_q(s, t, per_decoy);
     // The first round trains the targets the initial direction accepts, as Percolator does;
     // with too few of them it trains every target.
-    let initial_q = q_for_selection(&initial_scores, &target);
-    let accepted = target
+    let kept_initial: Vec<f32> = keep.iter().map(|&i| initial_scores[i]).collect();
+    let initial_q = q_for_selection(&kept_initial, &pseudo);
+    let accepted = pseudo
         .iter()
         .zip(&initial_q)
         .filter(|&(&t, &q)| t && q <= cfg.selection_fdr)
         .count();
-    let sample = PinSample {
-        x,
-        nf,
-        target: target.clone(),
-        meta: pin
-            .meta
+    let (sample_x, all_x) = if keep.len() == n {
+        (x, None)
+    } else {
+        let kept = keep
             .iter()
+            .flat_map(|&i| x[i * nf..(i + 1) * nf].iter().copied())
+            .collect();
+        (kept, Some(x))
+    };
+    let sample = PinSample {
+        x: sample_x,
+        nf,
+        target: pseudo.clone(),
+        meta: keep
+            .iter()
+            .map(|&i| &pin.meta[i])
             .map(|m| (m.scan ^ (u64::from(m.file) << 32), m.sequence))
             .collect(),
     };
@@ -156,8 +201,18 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         &seeds,
     )
     .map_err(|e| e.to_string())?;
-    let rows: Vec<&[f32]> = (0..n).map(|i| sample.row(i)).collect();
-    let units: Vec<u64> = (0..n).map(|i| sample.unit(i)).collect();
+    let rows: Vec<&[f32]> = (0..n)
+        .map(|i| {
+            all_x
+                .as_ref()
+                .map_or_else(|| sample.row(i), |x| &x[i * nf..(i + 1) * nf])
+        })
+        .collect();
+    let units: Vec<u64> = pin
+        .meta
+        .iter()
+        .map(|m| m.scan ^ (u64::from(m.file) << 32))
+        .collect();
     let mut score: Vec<f32> = fitted
         .score(learner, &units, &rows)
         .into_iter()
@@ -165,29 +220,39 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         .map(|(i, s)| s.unwrap_or(initial_scores[i]))
         .collect();
     // Each fold's model scores on its own scale; put the folds on one scale as Percolator
-    // does: the fold's score at the selection FDR goes to 0 and its median decoy to -1.
+    // does: the fold's score at the selection FDR goes to 0 and its median decoy to -1. Only
+    // the training labels are used, so RESET's estimating decoys stay unseen.
     for f in 0..folds.k {
-        let at: Vec<usize> = (0..n).filter(|&i| folds.fold_of(units[i]) == f).collect();
-        let s: Vec<f64> = at.iter().map(|&i| f64::from(score[i])).collect();
-        let d: Vec<bool> = at.iter().map(|&i| !target[i]).collect();
+        let at: Vec<usize> = (0..keep.len())
+            .filter(|&k| folds.fold_of(units[keep[k]]) == f)
+            .collect();
+        let s: Vec<f64> = at.iter().map(|&k| f64::from(score[keep[k]])).collect();
+        let d: Vec<bool> = at.iter().map(|&k| !pseudo[k]).collect();
         let (sub, scale) = normalize_fold_scores(&s, &d, cfg.selection_fdr);
         if scale > 0.0 {
-            for &i in &at {
+            for i in (0..n).filter(|&i| folds.fold_of(units[i]) == f) {
                 score[i] = ((f64::from(score[i]) - sub) / scale) as f32;
             }
         }
     }
     let raw: Vec<f64> = score.iter().map(|&s| f64::from(s)).collect();
-    let winners = tdc_winners(&pin.meta, &raw, |i| pin.text(i).map(|t| t.psm_id))?;
-    let mut winner = vec![false; n];
-    for i in winners {
-        winner[i] = true;
-    }
+    // RESET keeps its pre-training winners and estimates the FDR from the estimating decoys
+    // alone, each standing for two false targets; training decoys get q = 1.
+    let win_indices: Vec<usize> = if cfg.reset {
+        keep.iter().copied().filter(|&i| !train_decoy[i]).collect()
+    } else {
+        let mut w = tdc_winners(&pin.meta, &raw, psm_id)?;
+        w.sort_unstable();
+        w
+    };
     let mut q = vec![1.0; n];
-    let win_indices: Vec<usize> = (0..n).filter(|&i| winner[i]).collect();
-    let compact_scores: Vec<f64> = win_indices.iter().map(|&i| raw[i]).collect();
-    let compact_decoys: Vec<bool> = win_indices.iter().map(|&i| !target[i]).collect();
-    let compact_q = tdc_q(&compact_scores, &compact_decoys, false);
+    let compact_scores: Vec<f32> = win_indices.iter().map(|&i| score[i]).collect();
+    let compact_targets: Vec<bool> = win_indices.iter().map(|&i| target[i]).collect();
+    let compact_q = scaled_q(
+        &compact_scores,
+        &compact_targets,
+        if cfg.reset { 2.0 } else { 1.0 },
+    );
     for (k, &i) in win_indices.iter().enumerate() {
         q[i] = compact_q[k];
     }

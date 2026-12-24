@@ -309,6 +309,12 @@ fn main() -> Result<()> {
                                 .action(ArgAction::SetTrue),
                         )
                         .arg(
+                            Arg::new("reset")
+                                .long("reset")
+                                .help("Percolator-RESET FDR control: train on half of the decoys, estimate the FDR with the rest.")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
                             Arg::new("config")
                                 .help("Path to classifier JSON configuration file")
                                 .required(false)
@@ -523,6 +529,9 @@ fn handle_score(matches: &ArgMatches) -> Result<()> {
     }
     if matches.get_flag("deduplicate") {
         config.deduplicate = true;
+    }
+    if matches.get_flag("reset") {
+        config.reset = true;
     }
     let result = score_pin(pin_path, &config)?;
     write_score_output(pin_path, &result, output_path)?;

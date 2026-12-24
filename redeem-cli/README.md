@@ -102,15 +102,23 @@ This runs the `foundation_identify_stream` executable, which must be installed n
 
 ### Classifiers: score
 
-Scores a Percolator `.pin` file with the semi-supervised linear SVM from `redeem-scoring`.
+Scores a Percolator `.pin` file with the semi-supervised linear SVM from `redeem-scoring`,
+or with LDA or a gradient-boosted tree model (`--model-type lda|gbdt`).
 
 ```bash
 redeem score <PIN> [CONFIG] [-o <OUTPUT>] [--rank-grouping <percolator|spec-id>] \
-    [--model-type svm] [--dedup] [--no-report]
+    [--model-type svm|lda|gbdt] [--reset] [--dedup] [--no-report]
 ```
 
 `-o` defaults to stdout. `--no-report` disables the HTML report. `--dedup` deduplicates
 PSMs by the rank grouping.
+
+`--reset` (config `"reset": true`) switches FDR control to Percolator-RESET
+([Freestone et al.](https://doi.org/10.1101/2023.10.26.564068)): targets and decoys compete
+on the initial score first, half of the winning decoy peptides train the model, and the other
+half estimate the FDR, each counting as two false targets. Training decoys get q = 1. Its FDR
+control does not rely on cross-validation, so prefer it for nonlinear models. With `--reset`
+the SVM is the generic `Svm` learner (fixed C) instead of the exact Percolator port.
 
 ## Environment variables
 

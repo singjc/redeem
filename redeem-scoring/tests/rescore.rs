@@ -70,3 +70,21 @@ fn rescore_gbdt_is_bounded_and_deterministic() {
     assert_eq!(a.pep, b.pep);
     // The svm, lda, and gbdt fixture counts are intentionally only bounded here.
 }
+
+#[test]
+fn rescore_reset_is_bounded_deterministic_and_seeded() {
+    let p = pin();
+    let cfg = |seed| RescoreConfig {
+        seed,
+        reset: true,
+        ..RescoreConfig::default()
+    };
+    let a = rescore(&p, &Lda, &cfg(1)).unwrap();
+    let b = rescore(&p, &Lda, &cfg(1)).unwrap();
+    check(&a, p.rows.len(), false);
+    assert_eq!(a.q, b.q);
+    assert_eq!(a.pep, b.pep);
+    // The decoy split follows the seed, and RESET differs from plain target-decoy competition.
+    assert_ne!(a.q, rescore(&p, &Lda, &cfg(2)).unwrap().q);
+    assert_ne!(a.q, rescore(&p, &Lda, &RescoreConfig::default()).unwrap().q);
+}
