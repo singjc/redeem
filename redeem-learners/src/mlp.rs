@@ -1,10 +1,11 @@
 //! A multilayer perceptron learner on candle (CPU).
 
-use candle_core::{DType, Device, Tensor};
-use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
+use candle_core::{DType, Device, Tensor, Var};
+use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
 
+/// MLP hyperparameters: ReLU hidden layers of widths `hidden`, class-balanced BCE, AdamW.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mlp {
@@ -26,9 +27,13 @@ impl Default for Mlp {
     }
 }
 
+/// One layer: inputs, outputs, row-major weights, biases.
+pub type Layer = (usize, usize, Vec<f32>, Vec<f32>);
+
+/// A fitted MLP: its layers and the feature standardisation.
 #[derive(Debug, Clone)]
 pub struct MlpModel {
-    pub layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
+    pub layers: Vec<Layer>,
     pub mean: Vec<f32>,
     pub sd: Vec<f32>,
 }
@@ -42,175 +47,146 @@ fn mix(mut x: u64) -> u64 {
 fn uniform(seed: u64, i: usize) -> f32 {
     ((mix(seed.wrapping_add(i as u64)) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
 }
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
 impl Learner for Mlp {
     type Model = MlpModel;
     fn name(&self) -> &'static str {
         "mlp"
     }
+    /// Trains from a fresh seeded initialisation each round; `warm` is ignored.
     fn fit<S: Sample>(
         &self,
         view: &TrainView<'_, S>,
         _warm: Option<&MlpModel>,
         seed: u64,
     ) -> Result<MlpModel, FitError> {
-        let nf = view.nf();
-        let mut rows = Vec::new();
-        let mut labels: Vec<f32> = Vec::new();
-        view.for_each(|row, target, _| {
-            rows.push(row.to_vec());
-            labels.push(if target { 1.0 } else { 0.0 });
-        });
-        let np = labels.iter().filter(|&&x| x > 0.5).count();
-        let nn = labels.len() - np;
-        if np == 0 || nn == 0 {
-            return Err(FitError::SingleClass {
-                pos: np,
-                n: labels.len(),
-            });
+        let (n, np) = view.counts();
+        if np == 0 || np == n {
+            return Err(FitError::SingleClass { pos: np, n });
         }
-        let trained = || -> candle_core::Result<MlpModel> {
-            let mut mean = vec![0.0f32; nf];
-            for row in &rows {
-                for (m, &x) in mean.iter_mut().zip(row) {
-                    *m += x;
-                }
+        let nf = view.nf();
+        let mut x = Vec::with_capacity(n * nf);
+        let mut y = Vec::with_capacity(n);
+        view.for_each(|row, target, _| {
+            x.extend_from_slice(row);
+            y.push(f32::from(u8::from(target)));
+        });
+        let mut mean = vec![0.0f32; nf];
+        let mut sd = vec![0.0f32; nf];
+        for row in x.chunks(nf) {
+            mean.iter_mut()
+                .zip(row)
+                .for_each(|(m, &v)| *m += v / n as f32);
+        }
+        for row in x.chunks(nf) {
+            for ((s, &v), &m) in sd.iter_mut().zip(row).zip(&mean) {
+                *s += (v - m) * (v - m) / n as f32;
             }
-            for m in &mut mean {
-                *m /= rows.len() as f32;
+        }
+        sd.iter_mut()
+            .for_each(|s| *s = if *s > 0.0 { s.sqrt() } else { 1.0 });
+        for row in x.chunks_mut(nf) {
+            for ((v, &m), &s) in row.iter_mut().zip(&mean).zip(&sd) {
+                *v = (*v - m) / s;
             }
-            let mut sd = vec![0.0f32; nf];
-            for row in &rows {
-                for ((s, &x), &m) in sd.iter_mut().zip(row).zip(&mean) {
-                    let d = x - m;
-                    *s += d * d;
-                }
-            }
-            for s in &mut sd {
-                *s = (*s / rows.len() as f32).sqrt();
-                if *s == 0.0 {
-                    *s = 1.0;
-                }
-            }
+        }
+        let pos_weight = (n - np) as f32 / np as f32;
+        let train = || -> candle_core::Result<Vec<Layer>> {
+            let dev = Device::Cpu;
             let mut dims = vec![nf];
-            dims.extend(self.hidden.iter().copied().filter(|&x| x > 0));
+            dims.extend(self.hidden.iter().copied().filter(|&h| h > 0));
             dims.push(1);
-            let device = Device::Cpu;
-            let mut vm = VarMap::new();
-            let vb = VarBuilder::from_varmap(&vm, DType::F32, &device);
-            for l in 0..dims.len() - 1 {
-                let fan = dims[l] as f32;
-                let scale = (2.0 / fan).sqrt();
-                let _w = vb.get((dims[l + 1], dims[l]), &format!("l{l}.w"))?;
-                let _b = vb.get(dims[l + 1], &format!("l{l}.b"))?;
-                let wv: Vec<f32> = (0..dims[l + 1] * dims[l])
+            // He-uniform weights from the seed, zero biases.
+            let mut params = Vec::new();
+            for (l, d) in dims.windows(2).enumerate() {
+                let scale = (6.0 / d[0] as f32).sqrt();
+                let w: Vec<f32> = (0..d[0] * d[1])
                     .map(|i| uniform(seed ^ ((l as u64) << 32), i) * scale)
                     .collect();
-                vm.set_one(
-                    format!("l{l}.w"),
-                    &Tensor::from_vec(wv, (dims[l + 1], dims[l]), &device)?,
-                )?;
-                vm.set_one(
-                    format!("l{l}.b"),
-                    &Tensor::zeros(dims[l + 1], DType::F32, &device)?,
-                )?;
+                params.push(Var::from_tensor(&Tensor::from_vec(w, (d[1], d[0]), &dev)?)?);
+                params.push(Var::zeros(d[1], DType::F32, &dev)?);
             }
             let mut opt = AdamW::new(
-                vm.all_vars(),
+                params.clone(),
                 ParamsAdamW {
                     lr: self.learning_rate,
                     weight_decay: self.weight_decay,
                     ..Default::default()
                 },
             )?;
-            let mut order: Vec<usize> = (0..rows.len()).collect();
-            let pos_weight = nn as f32 / np as f32;
-            let batch_size = self.batch_size.max(1);
+            let mut order: Vec<usize> = (0..n).collect();
             for epoch in 0..self.epochs {
                 order.sort_by_key(|&i| mix(seed ^ ((epoch as u64) << 32) ^ i as u64));
-                for batch in order.chunks(batch_size) {
-                    let mut x = Vec::with_capacity(batch.len() * nf);
-                    let mut y = Vec::with_capacity(batch.len());
-                    let mut weights = Vec::with_capacity(batch.len());
-                    for &i in batch {
-                        for j in 0..nf {
-                            x.push((rows[i][j] - mean[j]) / sd[j]);
-                        }
-                        y.push(labels[i]);
-                        weights.push(if labels[i] > 0.5 { pos_weight } else { 1.0 });
-                    }
-                    let input = Tensor::from_vec(x, (batch.len(), nf), &device)?;
-                    let target = Tensor::from_vec(y, batch.len(), &device)?;
-                    let weight = Tensor::from_vec(weights, batch.len(), &device)?;
-                    let mut z = input;
-                    for l in 0..dims.len() - 1 {
-                        let w = vm.data().lock().unwrap()[&format!("l{l}.w")]
-                            .as_tensor()
-                            .clone();
-                        let b = vm.data().lock().unwrap()[&format!("l{l}.b")]
-                            .as_tensor()
-                            .clone();
-                        z = z.matmul(&w.t()?)?.broadcast_add(&b)?;
-                        if l + 1 < dims.len() - 1 {
+                for batch in order.chunks(self.batch_size.max(1)) {
+                    let b = batch.len();
+                    let xb: Vec<f32> = batch
+                        .iter()
+                        .flat_map(|&i| x[i * nf..(i + 1) * nf].iter().copied())
+                        .collect();
+                    let yb: Vec<f32> = batch.iter().map(|&i| y[i]).collect();
+                    let wb: Vec<f32> = yb
+                        .iter()
+                        .map(|&t| if t > 0.5 { pos_weight } else { 1.0 })
+                        .collect();
+                    let mut z = Tensor::from_vec(xb, (b, nf), &dev)?;
+                    for (l, p) in params.chunks(2).enumerate() {
+                        z = z
+                            .matmul(&p[0].as_tensor().t()?)?
+                            .broadcast_add(p[1].as_tensor())?;
+                        if l + 2 < dims.len() {
                             z = z.relu()?;
                         }
                     }
-                    let logits = z.reshape(batch.len())?;
-                    let abs = logits.abs()?;
-                    let zero = Tensor::zeros(batch.len(), DType::F32, &device)?;
-                    let one = Tensor::ones(batch.len(), DType::F32, &device)?;
-                    let stable = logits.maximum(&zero)? - (&logits * &target)?
-                        + (abs.neg()?.exp()? + &one)?.log()?;
-                    let loss = (stable * weight)?.mean_all()?;
+                    let z = z.reshape(b)?;
+                    let t = Tensor::from_vec(yb, b, &dev)?;
+                    // Weighted, numerically stable BCE with logits: max(z,0) - z t + ln(1 + e^-|z|).
+                    let bce = (z.relu()? - (&z * &t)?)? + (z.abs()?.neg()?.exp()? + 1.0)?.log()?;
+                    let loss = (bce * Tensor::from_vec(wb, b, &dev)?)?.mean_all()?;
                     opt.backward_step(&loss)?;
                 }
             }
-            let mut layers = Vec::new();
-            let data = vm.data().lock().unwrap();
-            for l in 0..dims.len() - 1 {
-                layers.push((
-                    dims[l],
-                    dims[l + 1],
-                    data[&format!("l{l}.w")]
-                        .as_tensor()
-                        .flatten_all()?
-                        .to_vec1()?,
-                    data[&format!("l{l}.b")].as_tensor().to_vec1()?,
-                ));
-            }
-            Ok(MlpModel { layers, mean, sd })
+            params
+                .chunks(2)
+                .zip(dims.windows(2))
+                .map(|(p, d)| {
+                    Ok((
+                        d[0],
+                        d[1],
+                        p[0].as_tensor().flatten_all()?.to_vec1()?,
+                        p[1].as_tensor().to_vec1()?,
+                    ))
+                })
+                .collect()
         };
-        trained().map_err(|error| FitError::Learner(error.to_string()))
+        let layers = train().map_err(|e| FitError::Learner(e.to_string()))?;
+        Ok(MlpModel { layers, mean, sd })
     }
+    /// The output logit: a sigmoid would saturate to 1.0 in f32 and tie the best PSMs.
     fn score(&self, model: &MlpModel, rows: &RowsView<'_>, out: &mut [f32]) {
         for (i, o) in out.iter_mut().enumerate().take(rows.len()) {
             let mut a: Vec<f32> = rows
                 .row(i)
                 .iter()
-                .enumerate()
-                .map(|(j, &x)| (x - model.mean[j]) / model.sd[j])
+                .zip(model.mean.iter().zip(&model.sd))
+                .map(|(&v, (&m, &s))| (v - m) / s)
                 .collect();
-            for (li, &(nin, nout, ref w, ref b)) in model.layers.iter().enumerate() {
-                let mut z = vec![0.0; nout];
-                for j in 0..nout {
-                    z[j] = b[j] + (0..nin).map(|k| w[j * nin + k] * a[k]).sum::<f32>();
-                }
-                if li + 1 < model.layers.len() {
-                    for x in &mut z {
-                        *x = x.max(0.0);
-                    }
-                }
-                a = z;
+            for (li, (nin, nout, w, b)) in model.layers.iter().enumerate() {
+                a = (0..*nout)
+                    .map(|j| {
+                        let z = b[j]
+                            + w[j * nin..(j + 1) * nin]
+                                .iter()
+                                .zip(&a)
+                                .map(|(w, x)| w * x)
+                                .sum::<f32>();
+                        if li + 1 < model.layers.len() {
+                            z.max(0.0)
+                        } else {
+                            z
+                        }
+                    })
+                    .collect();
             }
-            *o = sigmoid(a[0]);
+            *o = a[0];
         }
     }
 }
