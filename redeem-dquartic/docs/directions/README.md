@@ -63,6 +63,35 @@ flow matching / consistency models alone (they change the sampler, not the infor
 them only as fast samplers inside 1-3 or to distil B); Dirichlet/simplex share diffusion
 (only as an ablation of B).
 
+## First result: lost-peptide attribution (G1, CPU only, 2026-12-24)
+
+`scripts/lost_peptides.py` on the single-query model (`56576931`, search
+`search_discovery_pxd046285_w8_nolibneg_long_feat_pseudo`) vs plain joint `60235673`
+(`search_joint_60235673_steps_1`), same 260,464 candidate precursors, peptides at 1% q:
+
+| | Single-query | Joint |
+|---|---|---|
+| Peptides at 1% q | 40,390 | 16,708 |
+| Shared | 16,162 | 16,162 |
+| Empty pseudo-spectra | 11.4% | 55.9% |
+| Median peaks per pseudo-spectrum | 66 | 0 |
+
+The joint model's peptides are almost a subset of the single-query ones (546 joint-only). For
+the 24,228 it loses, the joint pseudo-spectrum of the same precursor is:
+
+- empty in 8,487 (35%): the fragments went to other candidates or to "unexplained";
+- 20+ peaks in 14,149 (58%), with a median of **250 peaks vs 103** in the single-query
+  spectrum: the joint model kept *too much*, i.e. a chimeric spectrum that no longer scores.
+
+So the joint model fails in both directions per candidate (all or nothing), not only by
+winner-take-all. That points at per-candidate presence/assignment calibration, which supports
+G2 and the set-level direction (2), and argues against blaming the sampler. A confound to keep
+in mind: `56576931` was trained with library-narrowed peptide targets and overlay on wide
+stores (DESIGN.md experiment 1 note), so its labels and data differ, not only the architecture.
+
+Still open in G1: the merged-vs-real artefact probe and the checkpoint curve (both need
+Codon jobs).
+
 ## Recommended order
 
 1. G1 now, while A/B train (analysis and inference only).
