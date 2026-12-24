@@ -21,7 +21,6 @@ pub use io::text::{RowText, Texts};
 pub use io::write::{fmt_fixed, fmt_g, write_results, write_weights, Results};
 pub use memory::normalize::{raw_weights, score, stdv, Norm};
 pub use memory::store::Store;
-pub use models::gbdt::{Gbdt, GbdtModel};
 pub use models::lda::{Lda, LdaModel};
 pub use models::svm::solver::{l2_svm_mfn, MfnOpts, Rows};
 pub use models::svm::{Svm, SvmModel};

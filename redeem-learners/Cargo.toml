@@ -1,0 +1,18 @@
+[package]
+name = "redeem-learners"
+version.workspace = true
+authors = ["Justin Sing <justincsing@gmail.com>"]
+edition = "2021"
+rust-version = "1.88"
+description = "Pluggable PSM rescoring models (gradient-boosted trees, neural networks) for redeem-scoring"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+candle-core.workspace = true
+candle-nn.workspace = true
+rayon.workspace = true
+redeem-scoring.workspace = true
+serde.workspace = true
+serde_json.workspace = true

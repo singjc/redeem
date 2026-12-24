@@ -111,45 +111,20 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
         labels: pin.meta.iter().map(|m| m.label).collect(),
         warnings,
     };
-    if config.model_type.eq_ignore_ascii_case("lda") {
-        score_native(&pin, config, &mut out, n, redeem_scoring::Lda).map_err(anyhow::Error::msg)?;
-        return Ok(out);
-    }
-    if config.model_type.eq_ignore_ascii_case("gbdt") {
-        let d = redeem_scoring::Gbdt::default();
-        let int = |key: &str, v: usize| {
-            config
-                .model
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .map_or(v, |x| x as usize)
+    // The default `svm` is the exact Percolator port; every other model, and RESET, goes
+    // through the generic cross-fitted `rescore` with a model from `redeem_learners`.
+    if !config.model_type.eq_ignore_ascii_case("svm") || config.reset {
+        let cfg = redeem_scoring::RescoreConfig {
+            selection_fdr: config.train_fdr as f64,
+            iterations: config.max_iterations,
+            seed: config.seed,
+            reset: config.reset,
         };
-        let real = |key: &str, v: f64| {
-            config
-                .model
-                .get(key)
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(v)
-        };
-        let learner = redeem_scoring::Gbdt {
-            trees: int("trees", d.trees),
-            learning_rate: real("learning_rate", d.learning_rate),
-            max_leaves: int("max_leaves", d.max_leaves),
-            max_depth: int("max_depth", d.max_depth),
-            min_leaf: int("min_leaf", d.min_leaf),
-            l2: real("l2", d.l2),
-            max_bins: int("max_bins", d.max_bins),
-        };
-        score_native(&pin, config, &mut out, n, learner).map_err(anyhow::Error::msg)?;
-        return Ok(out);
-    }
-    if config.reset {
-        let svm = redeem_scoring::Svm {
-            opts: redeem_scoring::MfnOpts::default(),
-            cpos: 1.0,
-            cneg: 1.0,
-        };
-        score_native(&pin, config, &mut out, n, svm).map_err(anyhow::Error::msg)?;
+        let result = redeem_learners::rescore_with(&pin, &config.model_type, &config.model, &cfg)
+            .map_err(anyhow::Error::msg)?;
+        out.predictions = result.score.into_iter().map(Some).collect();
+        out.qvalues = result.q.into_iter().map(Some).collect();
+        out.peps = result.pep.into_iter().map(Some).collect();
         return Ok(out);
     }
     let cfg = PercolatorConfig {
@@ -177,30 +152,6 @@ pub fn score_pin<P: AsRef<Path>>(pin_path: P, config: &ScoreConfig) -> Result<Sc
     Ok(out)
 }
 
-fn score_native<L: redeem_scoring::Learner>(
-    pin: &redeem_scoring::Pin,
-    config: &ScoreConfig,
-    out: &mut ScoreResult,
-    n: usize,
-    learner: L,
-) -> Result<(), String> {
-    let result = redeem_scoring::rescore(
-        pin,
-        &learner,
-        &redeem_scoring::RescoreConfig {
-            selection_fdr: config.train_fdr as f64,
-            iterations: config.max_iterations,
-            seed: config.seed,
-            reset: config.reset,
-        },
-    )?;
-    for row in 0..n {
-        out.predictions[row] = result.score.get(row).copied();
-        out.qvalues[row] = result.q.get(row).copied();
-        out.peps[row] = result.pep.get(row).copied();
-    }
-    Ok(())
-}
 pub fn write_score_output<P: AsRef<Path>>(
     pin_path: P,
     results: &ScoreResult,

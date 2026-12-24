@@ -2,7 +2,7 @@ name: Publish Crates to crates.io
 
 # Manual only. Publish in dependency order: redeem-core, redeem-progress, redeem-nn, redeem-io,
 # redeem-foundation-featurizer, redeem-peptdeep, redeem-foundation, redeem-properties,
-# redeem-scoring. `redeem-onnx` and `redeem-foundation-onnx` depend on the git-only
+# redeem-scoring, redeem-learners. `redeem-onnx` and `redeem-foundation-onnx` depend on the git-only
 # `candle-onnx-export` fork and are `publish = false`; nothing publishable depends on them.
 on:
   workflow_dispatch:

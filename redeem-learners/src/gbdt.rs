@@ -1,12 +1,13 @@
-use crate::learn::learner::{FitError, Learner, RowsView, TrainView};
-use crate::learn::train::Sample;
-use crate::models::lda::Lda;
 use rayon::prelude::*;
+use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
+use redeem_scoring::learn::train::Sample;
+use redeem_scoring::Lda;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 /// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from an LDA margin.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
     pub trees: usize,
     pub learning_rate: f64,
