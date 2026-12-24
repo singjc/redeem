@@ -103,11 +103,13 @@ This runs the `foundation_identify_stream` executable, which must be installed n
 ### Classifiers: score
 
 Scores a Percolator `.pin` file with the semi-supervised linear SVM from `redeem-scoring`,
-or with LDA or a gradient-boosted tree model (`--model-type lda|gbdt`).
+or with any model from `redeem-learners` (`--model-type lda|gbdt|mlp`). The model's
+hyperparameters come from the config's `model` object, for example
+`{"model_type": "gbdt", "model": {"trees": 30}}`.
 
 ```bash
 redeem score <PIN> [CONFIG] [-o <OUTPUT>] [--rank-grouping <percolator|spec-id>] \
-    [--model-type svm|lda|gbdt] [--reset] [--dedup] [--no-report]
+    [--model-type svm|lda|gbdt|mlp] [--reset] [--dedup] [--no-report]
 ```
 
 `-o` defaults to stdout. `--no-report` disables the HTML report. `--dedup` deduplicates

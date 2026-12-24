@@ -8,10 +8,10 @@ andes and Percolator. See `NOTICE` for attribution and licensing.
 - `percolate(&Pin, &PercolatorConfig)` is the Percolator-compatible linear SVM
   path. It preserves the native Percolator training, fold, score, q-value, and
   PEP behavior.
-- `rescore(&Pin, &Learner, &RescoreConfig)` supports the native LDA and histogram
-  gradient-boosted decision tree (`Gbdt`) learners, as well as custom learners.
-  It cross-fits the model, then computes target-decoy q-values and posterior
-  error probabilities in PIN row order.
+- `rescore(&Pin, &Learner, &RescoreConfig)` cross-fits any `Learner` (the built-in
+  `Svm` and `Lda`, the models in `redeem-learners`, or your own), then computes
+  target-decoy q-values and posterior error probabilities in PIN row order.
+  `RescoreConfig.reset` switches FDR control to Percolator-RESET.
 
 Both paths are library APIs and do not require constructing an argument vector.
 The `run` function remains as the command-compatible wrapper that parses native
@@ -30,7 +30,9 @@ struct MyModel;
 let scored = rescore(&pin, &MyModel, &RescoreConfig::default())?;
 ```
 
-A learner supplies model fitting and scoring. The generic engine owns the
+Non-linear models (gradient-boosted trees, an MLP) live in `redeem-learners`, which
+also has the by-name model registry and a `bench` example. A learner supplies model
+fitting and scoring. The generic engine owns the
 cross-fitted training loop and statistical post-processing, so new models do
 not need to duplicate fold handling or q-value/PEP calculation.
 
