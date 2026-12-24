@@ -1,5 +1,5 @@
 use redeem_scoring::MfnOpts;
-use redeem_scoring::{read_pin, rescore, Lda, MemLimit, RescoreConfig, Sizing, Svm};
+use redeem_scoring::{read_pin, rescore, Gbdt, Lda, MemLimit, RescoreConfig, Sizing, Svm};
 use std::path::PathBuf;
 
 fn pin() -> redeem_scoring::Pin {
@@ -53,4 +53,20 @@ fn rescore_svm_is_bounded_and_deterministic() {
     assert_eq!(a.score, b.score);
     assert_eq!(a.q, b.q);
     assert_eq!(a.pep, b.pep);
+}
+
+#[test]
+fn rescore_gbdt_is_bounded_and_deterministic() {
+    let p = pin();
+    let cfg = RescoreConfig {
+        iterations: 1,
+        ..RescoreConfig::default()
+    };
+    let a = rescore(&p, &Gbdt::default(), &cfg).unwrap();
+    let b = rescore(&p, &Gbdt::default(), &cfg).unwrap();
+    check(&a, p.rows.len(), false);
+    assert_eq!(a.score, b.score);
+    assert_eq!(a.q, b.q);
+    assert_eq!(a.pep, b.pep);
+    // The svm, lda, and gbdt fixture counts are intentionally only bounded here.
 }

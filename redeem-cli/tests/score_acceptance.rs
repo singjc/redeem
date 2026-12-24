@@ -102,3 +102,24 @@ fn score_lda_writes_valid_output() {
             .contains("d_score\tspectrum_q\tpep\tPeptide")
     );
 }
+
+#[test]
+fn score_gbdt_writes_valid_output() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("score.tsv");
+    Command::cargo_bin("redeem")
+        .unwrap()
+        .args(["score"])
+        .arg(data_path("svm_ref.pin"))
+        .args(["--model-type", "gbdt", "--no-report", "-o"])
+        .arg(&out)
+        .assert()
+        .success();
+    let text = fs::read_to_string(out).unwrap();
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .contains("d_score\tspectrum_q\tpep\tPeptide")
+    );
+}
