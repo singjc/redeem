@@ -1,6 +1,6 @@
 //! A multilayer perceptron learner on candle (CPU).
 
-use candle_core::{DType, Device, Tensor, Var};
+use candle_core::{Device, Tensor, Var};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
@@ -11,6 +11,8 @@ use redeem_scoring::learn::train::Sample;
 pub struct Mlp {
     pub hidden: Vec<usize>,
     pub epochs: usize,
+    /// Epochs of a round that continues from the previous round's model.
+    pub warm_epochs: usize,
     pub batch_size: usize,
     pub learning_rate: f64,
     pub weight_decay: f64,
@@ -20,6 +22,7 @@ impl Default for Mlp {
         Self {
             hidden: vec![32, 16],
             epochs: 20,
+            warm_epochs: 5,
             batch_size: 512,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
@@ -52,11 +55,12 @@ impl Learner for Mlp {
     fn name(&self) -> &'static str {
         "mlp"
     }
-    /// Trains from a fresh seeded initialisation each round; `warm` is ignored.
+    /// Trains `epochs` from a seeded initialisation, or `warm_epochs` continuing from `warm`
+    /// (keeping its standardisation, so its weights stay valid).
     fn fit<S: Sample>(
         &self,
         view: &TrainView<'_, S>,
-        _warm: Option<&MlpModel>,
+        warm: Option<&MlpModel>,
         seed: u64,
     ) -> Result<MlpModel, FitError> {
         let (n, np) = view.counts();
@@ -70,20 +74,26 @@ impl Learner for Mlp {
             x.extend_from_slice(row);
             y.push(f32::from(u8::from(target)));
         });
-        let mut mean = vec![0.0f32; nf];
-        let mut sd = vec![0.0f32; nf];
-        for row in x.chunks(nf) {
-            mean.iter_mut()
-                .zip(row)
-                .for_each(|(m, &v)| *m += v / n as f32);
-        }
-        for row in x.chunks(nf) {
-            for ((s, &v), &m) in sd.iter_mut().zip(row).zip(&mean) {
-                *s += (v - m) * (v - m) / n as f32;
+        let (mean, sd) = match warm {
+            Some(w) => (w.mean.clone(), w.sd.clone()),
+            None => {
+                let mut mean = vec![0.0f32; nf];
+                let mut sd = vec![0.0f32; nf];
+                for row in x.chunks(nf) {
+                    mean.iter_mut()
+                        .zip(row)
+                        .for_each(|(m, &v)| *m += v / n as f32);
+                }
+                for row in x.chunks(nf) {
+                    for ((s, &v), &m) in sd.iter_mut().zip(row).zip(&mean) {
+                        *s += (v - m) * (v - m) / n as f32;
+                    }
+                }
+                sd.iter_mut()
+                    .for_each(|s| *s = if *s > 0.0 { s.sqrt() } else { 1.0 });
+                (mean, sd)
             }
-        }
-        sd.iter_mut()
-            .for_each(|s| *s = if *s > 0.0 { s.sqrt() } else { 1.0 });
+        };
         for row in x.chunks_mut(nf) {
             for ((v, &m), &s) in row.iter_mut().zip(&mean).zip(&sd) {
                 *v = (*v - m) / s;
@@ -95,15 +105,21 @@ impl Learner for Mlp {
             let mut dims = vec![nf];
             dims.extend(self.hidden.iter().copied().filter(|&h| h > 0));
             dims.push(1);
-            // He-uniform weights from the seed, zero biases.
+            // The warm model's weights, or He-uniform weights from the seed and zero biases.
             let mut params = Vec::new();
             for (l, d) in dims.windows(2).enumerate() {
-                let scale = (6.0 / d[0] as f32).sqrt();
-                let w: Vec<f32> = (0..d[0] * d[1])
-                    .map(|i| uniform(seed ^ ((l as u64) << 32), i) * scale)
-                    .collect();
+                let (w, b) = match warm {
+                    Some(m) => (m.layers[l].2.clone(), m.layers[l].3.clone()),
+                    None => {
+                        let scale = (6.0 / d[0] as f32).sqrt();
+                        let w = (0..d[0] * d[1])
+                            .map(|i| uniform(seed ^ ((l as u64) << 32), i) * scale)
+                            .collect();
+                        (w, vec![0.0; d[1]])
+                    }
+                };
                 params.push(Var::from_tensor(&Tensor::from_vec(w, (d[1], d[0]), &dev)?)?);
-                params.push(Var::zeros(d[1], DType::F32, &dev)?);
+                params.push(Var::from_tensor(&Tensor::from_vec(b, d[1], &dev)?)?);
             }
             let mut opt = AdamW::new(
                 params.clone(),
@@ -114,7 +130,12 @@ impl Learner for Mlp {
                 },
             )?;
             let mut order: Vec<usize> = (0..n).collect();
-            for epoch in 0..self.epochs {
+            let epochs = if warm.is_some() {
+                self.warm_epochs
+            } else {
+                self.epochs
+            };
+            for epoch in 0..epochs {
                 order.sort_by_key(|&i| mix(seed ^ ((epoch as u64) << 32) ^ i as u64));
                 for batch in order.chunks(self.batch_size.max(1)) {
                     let b = batch.len();
@@ -157,7 +178,15 @@ impl Learner for Mlp {
                 })
                 .collect()
         };
-        let layers = train().map_err(|e| FitError::Learner(e.to_string()))?;
+        // candle splits every matmul across all cores; these are tiny, so that is mostly
+        // work-stealing overhead. One thread per fit, and the folds run in parallel instead.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(|e| FitError::Learner(e.to_string()))?;
+        let layers = pool
+            .install(train)
+            .map_err(|e| FitError::Learner(e.to_string()))?;
         Ok(MlpModel { layers, mean, sd })
     }
     /// The output logit: a sigmoid would saturate to 1.0 in f32 and tie the best PSMs.
@@ -230,6 +259,7 @@ mod tests {
         let m = Mlp {
             hidden: vec![8],
             epochs: 100,
+            warm_epochs: 0,
             batch_size: 32,
             learning_rate: 0.01,
             weight_decay: 0.0,
