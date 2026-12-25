@@ -726,3 +726,13 @@ sigmas for design 2. sweep.tsv gains `share_mae` and `share_mae_amb` columns.
 Planned run (needs go-ahead): 1-epoch fine-tune from `runs/train_joint_59546507/best.safetensors`
 (batch 16, lr 3e-4, mix-prob 0.5, 2-day limit), then sweep 1/8/32 steps (eta 0 and 1), and
 8 Th discovery against plain / A / B on peptides at 1% q with entrapment.
+
+Submitted 2026-12-25 from pinned `experiments/994cbbd6` (build `61573092`) by
+`scripts/codon_submit_source.sh`:
+
+| Job | What |
+|---|---|
+| 61573093 | design 2 fine-tune, 1 epoch from `59546507`, no library |
+| 61573094 | sweep 1/8/32 steps, eta 0, teacher sigmas 0.05/0.2/1/5/20 |
+| 61573095 | sweep 1/8/32 steps, eta 1 |
+| 61573096 / 61573097 | 8 Th discovery at 1 / 8 steps (eta 0) |
