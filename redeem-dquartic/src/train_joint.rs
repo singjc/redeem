@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::extract::Run;
 use crate::joint::{
-    assign_hints, collate_joint, evaluate_joint, evaluate_joint_teacher, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
+    assign_hints, collate_joint, evaluate_joint, evaluate_joint_oracle, evaluate_joint_teacher, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
     JointSample,
 };
 use crate::joint_mix::{donors_for, mixed_joint_pair};
@@ -147,6 +147,10 @@ pub struct TrainJointArgs {
     /// `0.1,0.25,0.5,1`, on the `--sweep-batches` subset. Written to teacher.tsv.
     #[arg(long, value_delimiter = ',')]
     pub sweep_teacher: Vec<f32>,
+    /// Diagnostic G2 (docs/directions): on the `--sweep-batches` subset, evaluate normally and
+    /// with oracle presence (only truly present candidates visible). Written to oracle.tsv.
+    #[arg(long)]
+    pub sweep_oracle: bool,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -411,7 +415,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             vm.save(a.out.join("best.safetensors"))?;
         }
     }
-    if !a.sweep_steps.is_empty() || !a.sweep_teacher.is_empty() {
+    if !a.sweep_steps.is_empty() || !a.sweep_teacher.is_empty() || a.sweep_oracle {
         let best_path = a.out.join("best.safetensors");
         if best_path.exists() {
             vm.load(&best_path)?;
@@ -426,6 +430,17 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
                 eprintln!("teacher t {t}: per window {:.4} (raw {:.4}, {})", m.cosine_src, m.cosine_src_raw, m.n_src);
                 writeln!(tw, "{t}\t{:.5}\t{:.5}\t{}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
                 tw.flush()?;
+            }
+        }
+        if a.sweep_oracle {
+            let steps = steps_n;
+            let mut ow = OpenOptions::new().create(true).append(true).open(a.out.join("oracle.tsv"))?;
+            writeln!(ow, "candidates\tcosine_src\tcosine_src_raw\tn_src")?;
+            for (name, oracle) in [("all", false), ("present_only", true)] {
+                let m = if oracle { evaluate_joint_oracle(&model, sub, &dev, a.presence_weight, steps)? } else { evaluate_joint(&model, sub, &dev, a.presence_weight, steps)? };
+                eprintln!("oracle {name}: per window {:.4} (raw {:.4}, {})", m.cosine_src, m.cosine_src_raw, m.n_src);
+                writeln!(ow, "{name}\t{:.5}\t{:.5}\t{}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
+                ow.flush()?;
             }
         }
         if a.sweep_steps.is_empty() {

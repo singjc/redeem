@@ -154,6 +154,7 @@ pub fn assign_hints(cands: &mut [Candidate], lib: &crate::library::Library, keys
 }
 
 /// Padded joint batch.
+#[derive(Clone)]
 pub struct JointBatch {
     /// `[B, N, T]` ln(1 + I), m/z `[B, N]`, mask `[B, N]`.
     pub ms2: Tensor,
@@ -900,6 +901,17 @@ pub fn evaluate_joint(model: &JointModel, val: &[JointBatch], dev: &Device, pres
     evaluate_joint_with(val, dev, presence_weight, &|b| Ok(model.infer(b, steps, 1, 0)?.0))
 }
 
+/// Oracle-presence diagnostic (docs/directions G2): the model sees only the truly present
+/// candidates (absent ones masked out like padding), so shares can only go to present
+/// candidates or "unexplained". The gap to the normal evaluation bounds what a perfect
+/// candidate-set decision could add.
+pub fn evaluate_joint_oracle(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, steps: usize) -> Result<JointMetrics> {
+    evaluate_joint_with(val, dev, presence_weight, &|b| {
+        let oracle = JointBatch { cand_mask: (&b.cand_mask * &b.present)?, ..b.clone() };
+        Ok(model.infer(&oracle, steps, 1, 0)?.0)
+    })
+}
+
 /// Teacher-forced diagnostic (DESIGN "Rethink", D1): a diffusion model given the label-derived
 /// state at time `t` (as in training). Near-perfect cosine at small t means it copies the state.
 pub fn evaluate_joint_teacher(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, t: f32) -> Result<JointMetrics> {
@@ -1265,6 +1277,26 @@ mod tests {
             let diff = p0.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             assert!(diff < 1e-5, "noise {noise}: recycled pass differs from pass 0 by {diff}");
         }
+    }
+
+    /// G2 oracle presence: absent candidates are masked like padding, so they get no share, and
+    /// the evaluation covers the same windows as the normal one.
+    #[test]
+    fn oracle_presence_masks_absent_candidates() {
+        let (batch, _) = toy_two_candidates();
+        let vm = VarMap::new();
+        let model = JointModel::new(&recycle_cfg(0, 0.0), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let oracle = JointBatch { cand_mask: (&batch.cand_mask * &batch.present).unwrap(), ..batch.clone() };
+        let (bs, n, t, k1) = model.forward(&oracle).unwrap().log_shares.dims4().unwrap();
+        let p = model.forward(&oracle).unwrap().log_shares.exp().unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let keep = flat(&oracle.cand_mask);
+        for i in 0..bs { for x in 0..n * t { for c in 0..k1 - 1 {
+            if keep[i * (k1 - 1) + c] == 0.0 { assert!(p[(i * n * t + x) * k1 + c] < 1e-6); }
+        } } }
+        let all = evaluate_joint(&model, std::slice::from_ref(&batch), &Device::Cpu, 0.5, 1).unwrap();
+        let orc = evaluate_joint_oracle(&model, std::slice::from_ref(&batch), &Device::Cpu, 0.5, 1).unwrap();
+        assert_eq!(all.n_src, orc.n_src);
+        assert!(orc.cosine_src.is_finite());
     }
 
     /// Option A/B: training gives gradients to the recycle weights; deterministic inference is

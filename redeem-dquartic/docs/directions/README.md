@@ -89,8 +89,14 @@ G2 and the set-level direction (2), and argues against blaming the sampler. A co
 in mind: `56576931` was trained with library-narrowed peptide targets and overlay on wide
 stores (DESIGN.md experiment 1 note), so its labels and data differ, not only the architecture.
 
-Still open in G1: the merged-vs-real artefact probe and the checkpoint curve (both need
-Codon jobs).
+Still open in G1: the merged-vs-real artefact probe. The checkpoint curve already exists in
+DESIGN.md ("Long plain baseline"): held-out 8 Th peptides fall monotonically with training,
+25,475 (3k steps) -> 17,367 (2 epochs, `59546507`) -> 16,708 (+1 epoch fine-tune, `60235673`),
+while narrow-window cosine rises 0.430 -> 0.591. That is the overfitting signature the
+eval-data memo asked for, so no new job is needed for it.
+
+G2 is implemented and ready to run (`train-joint --epochs 0 --init <ckpt> --sweep-oracle`,
+writes oracle.tsv; `evaluate_joint_oracle` in src/joint.rs). One short GPU job on the sweep set.
 
 ## Recommended order
 
