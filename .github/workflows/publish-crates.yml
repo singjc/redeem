@@ -1,16 +1,17 @@
 name: Publish Crates to crates.io
 
-# Manual only. Publish in dependency order: redeem-core, redeem-progress, redeem-nn, redeem-io,
-# redeem-foundation-featurizer, redeem-peptdeep, redeem-foundation, redeem-properties,
-# redeem-scoring, redeem-learners. `redeem-onnx` and `redeem-foundation-onnx` depend on the git-only
-# `candle-onnx-export` fork and are `publish = false`; nothing publishable depends on them.
+# Manual only. The default list is every publishable crate in dependency order. `redeem-onnx` and
+# `redeem-foundation-onnx` depend on the git-only `candle-onnx-export` fork and are
+# `publish = false`; nothing publishable depends on them. `redeem-properties-py` ships to PyPI.
+# Re-running is safe: versions already on crates.io are skipped, and a failed upload (e.g. the
+# crates.io rate limit on brand-new crates) is retried every 10 minutes.
 on:
   workflow_dispatch:
     inputs:
       crates:
         description: 'Comma-separated crate names, in dependency order'
         required: false
-        default: 'redeem-core,redeem-progress,redeem-nn,redeem-foundation-featurizer,redeem-foundation,redeem-peptdeep,redeem-properties'
+        default: 'redeem-core,redeem-progress,redeem-nn,redeem-io,redeem-foundation-featurizer,redeem-foundation,redeem-peptdeep,redeem-properties,redeem-scoring,redeem-learners,redeem-dquartic,redeem-cli'
 
 env:
   RUST_BACKTRACE: 1
@@ -19,6 +20,7 @@ jobs:
   publish:
     name: Publish to crates.io
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -33,10 +35,20 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           IFS=',' read -ra CRATES <<< "${{ github.event.inputs.crates }}"
           for crate in "${CRATES[@]}"; do
             crate=$(echo "$crate" | xargs)
-            echo "Publishing $crate..."
-            cargo publish --allow-dirty -p "$crate"
-            sleep 10  # let the index pick it up before dependents publish
+            if curl -sf -A "redeem-publish (github.com/singjc/redeem)" \
+                "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then
+              echo "$crate $version is already on crates.io, skipping"
+              continue
+            fi
+            echo "Publishing $crate $version..."
+            for attempt in 1 2 3 4 5 6; do
+              cargo publish --allow-dirty -p "$crate" && break
+              [ "$attempt" = 6 ] && exit 1
+              echo "Upload failed, retrying in 10 minutes"
+              sleep 600
+            done
           done

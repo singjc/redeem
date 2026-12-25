@@ -6,7 +6,7 @@ inference, foundation benchmark preparation, spectrum identification and PSM sco
 The `redeem` binary uses [`redeem-peptdeep`](../redeem-peptdeep/) and
 [`redeem-foundation`](../redeem-foundation/) for property models,
 [`redeem-scoring`](../redeem-scoring/) for PSM scoring, [`redeem-io`](../redeem-io/) for
-PIN and library input, and [`redeem-nn`](../redeem-nn/) for device selection and the
+library input, and [`redeem-nn`](../redeem-nn/) for device selection and the
 peptdeep training loop.
 
 > [!NOTE]
@@ -15,9 +15,11 @@ peptdeep training loop.
 ## Installation
 
 ```bash
+cargo install redeem-cli
+# from a checkout
 cargo install --path .
 # with GPU support (requires the CUDA toolkit)
-cargo install --path . --features cuda
+cargo install redeem-cli --features cuda
 ```
 
 ## Usage

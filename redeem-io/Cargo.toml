@@ -2,7 +2,7 @@
 name = "redeem-io"
 version.workspace = true
 edition = "2021"
-description = "Shared PIN, library TSV and transition-table IO for ReDeeM"
+description = "Shared header lookup, spectral-library and transition-table IO for ReDeeM"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
