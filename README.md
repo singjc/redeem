@@ -17,20 +17,21 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 
 | Crate | Description | Status | Docs |
 |-------|-------------|--------|------|
-| [`redeem-cli`](redeem-cli/) | Command-line interface for ReDeeM | [Releases](https://github.com/singjc/redeem/releases) | [README](redeem-cli/) |
+| [`redeem-cli`](redeem-cli/) | Command-line interface for ReDeeM | [![Crates.io](https://img.shields.io/crates/v/redeem-cli.svg)](https://crates.io/crates/redeem-cli) | [README](redeem-cli/) · [Releases](https://github.com/singjc/redeem/releases) |
 | [`redeem-properties`](redeem-properties/) | Peptide property prediction (RT, CCS, MS2); re-exports `redeem-peptdeep` and `redeem-foundation` | [![Crates.io](https://img.shields.io/crates/v/redeem-properties.svg)](https://crates.io/crates/redeem-properties) | [README](redeem-properties/) |
 | [`redeem-properties-py`](redeem-properties-py/) | Python bindings for `redeem-properties` via PyO3 | [![PyPI](https://img.shields.io/pypi/v/redeem_properties.svg)](https://pypi.org/project/redeem_properties/) | [README](redeem-properties-py/) · [Docs](https://redeem-properties.readthedocs.io/) |
-| [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | *Not published* | [README](redeem-peptdeep/) |
-| [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [README](redeem-foundation/) · [Model notes](redeem-foundation/docs/) |
-| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | [README](redeem-dquartic/) |
-| [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | [README](redeem-foundation-featurizer/) |
-| [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring: in-process Percolator (byte-identical to andes) plus a generic `Learner` path (LDA, add your own) | *Not published* | [README](redeem-scoring/) |
-| [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | [README](redeem-io/) |
+| [`redeem-peptdeep`](redeem-peptdeep/) | AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) | [![Crates.io](https://img.shields.io/crates/v/redeem-peptdeep.svg)](https://crates.io/crates/redeem-peptdeep) | [README](redeem-peptdeep/) |
+| [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | [![Crates.io](https://img.shields.io/crates/v/redeem-foundation.svg)](https://crates.io/crates/redeem-foundation) | [README](redeem-foundation/) · [Model notes](redeem-foundation/docs/) |
+| [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | [![Crates.io](https://img.shields.io/crates/v/redeem-dquartic.svg)](https://crates.io/crates/redeem-dquartic) | [README](redeem-dquartic/) |
+| [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | [![Crates.io](https://img.shields.io/crates/v/redeem-foundation-featurizer.svg)](https://crates.io/crates/redeem-foundation-featurizer) | [README](redeem-foundation-featurizer/) |
+| [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring: in-process Percolator (byte-identical to andes) plus a generic `Learner` path (LDA, add your own) | [![Crates.io](https://img.shields.io/crates/v/redeem-scoring.svg)](https://crates.io/crates/redeem-scoring) | [README](redeem-scoring/) |
+| [`redeem-learners`](redeem-learners/) | Non-linear rescoring models for `redeem-scoring` (gradient-boosted trees, MLP) | [![Crates.io](https://img.shields.io/crates/v/redeem-learners.svg)](https://crates.io/crates/redeem-learners) | [README](redeem-learners/) |
+| [`redeem-io`](redeem-io/) | Header aliasing, MS2 library and transition-table parsing | [![Crates.io](https://img.shields.io/crates/v/redeem-io.svg)](https://crates.io/crates/redeem-io) | [README](redeem-io/) |
 | [`redeem-foundation-onnx`](redeem-foundation-onnx/) | ONNX export of trained Foundation checkpoints (`foundation_export_onnx`) | *Not published* | [README](redeem-foundation-onnx/) |
 | [`redeem-onnx`](redeem-onnx/) | ONNX export primitives (tensor table, graph helpers); sole owner of the git `candle-onnx-export` dependency | *Not published* | [README](redeem-onnx/) |
-| [`redeem-progress`](redeem-progress/) | Shared indicatif progress bars for ReDeeM crates | *Not published* | [README](redeem-progress/) |
-| [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | [README](redeem-nn/) |
-| [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | [README](redeem-core/) |
+| [`redeem-progress`](redeem-progress/) | Shared indicatif progress bars for ReDeeM crates | [![Crates.io](https://img.shields.io/crates/v/redeem-progress.svg)](https://crates.io/crates/redeem-progress) | [README](redeem-progress/) |
+| [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | [![Crates.io](https://img.shields.io/crates/v/redeem-nn.svg)](https://crates.io/crates/redeem-nn) | [README](redeem-nn/) |
+| [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | [![Crates.io](https://img.shields.io/crates/v/redeem-core.svg)](https://crates.io/crates/redeem-core) | [README](redeem-core/) |
 
 All crates and the Python package share one version, `[workspace.package] version` in the root `Cargo.toml`. To release, create a GitHub release in the UI (or `gh release create vX.Y.Z`) with a new tag `vX.Y.Z`; no bump commit is needed first. The release builds (wheels, CLI binaries, Docker) stamp the tag's version, and the *Version* workflow commits it back to the default branch. Pushing a bare tag is not enough, because a release created by a workflow does not start the release workflows. Builds fail if the version is below what PyPI or crates.io already have. crates.io stays manual: run *Publish Crates* from the release tag. To bump by hand, run `python scripts/set_version.py minor` (or `major`, `patch`, `X.Y.Z`), or run the *Version* workflow.
 
@@ -38,12 +39,12 @@ All crates and the Python package share one version, `[workspace.package] versio
 
 ### Rust
 
-`redeem-properties` is available on crates.io. Other crates are still in development.
+All crates except `redeem-properties-py` (PyPI) and the two ONNX export crates are on crates.io.
 
 ```toml
 [dependencies]
-redeem-properties = "0.1"
-redeem-scoring = { git = "https://github.com/singjc/redeem.git", branch = "develop" }
+redeem-properties = "0.2"
+redeem-scoring = "0.2"
 ```
 
 ### Python

@@ -3,10 +3,10 @@ name = "redeem-scoring"
 version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
-rust-version = "1.88"
+rust-version.workspace = true
 description = "Semi-supervised PSM rescoring: in-process Percolator and pluggable learners (LDA, ...)"
 readme = "README.md"
-license = "BSD-3-Clause"
+license = "BSD-3-Clause AND Apache-2.0"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]

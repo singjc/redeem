@@ -2,7 +2,9 @@
 name = "redeem-properties-py"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Python bindings for redeem-properties peptide property prediction models"
+publish = false  # ships to PyPI via maturin
 
 [lib]
 name = "redeem_properties"

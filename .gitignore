@@ -39,6 +39,7 @@ Thumbs.db
 **/data/**
 **/generic/**
 scripts/*
+!scripts/set_version.py
 tools/*
 scratch/*
 examples/*

@@ -2,8 +2,12 @@
 name = "redeem-cli"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
-description = "A repository of deep-learning models for mass spectrometry data"
+description = "The `redeem` command line: peptide property prediction, model training, and PSM rescoring"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
 
 [[bin]]
 name = "redeem"

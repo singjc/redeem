@@ -1,5 +1,4 @@
 use indicatif::{MultiProgress, ProgressStyle};
-use indicatif_log_bridge::LogWrapper;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
@@ -12,11 +11,30 @@ pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+/// Hides the progress bars while `L` writes a log line, so lines and bars don't interleave.
+struct Suspend<L>(L);
+
+impl<L: log::Log> log::Log for Suspend<L> {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.0.enabled(record.metadata()) {
+            MULTI.suspend(|| self.0.log(record));
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush()
+    }
+}
+
 pub fn install_logger<L>(logger: L, max_level: log::LevelFilter) -> Result<(), log::SetLoggerError>
 where
     L: log::Log + 'static,
 {
-    LogWrapper::new(MULTI.clone(), logger).try_init()?;
+    log::set_boxed_logger(Box::new(Suspend(logger)))?;
     log::set_max_level(max_level);
     Ok(())
 }

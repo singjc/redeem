@@ -2,7 +2,7 @@
 name = "redeem-foundation-featurizer"
 version.workspace = true
 edition = "2021"
-rust-version = "1.76"
+rust-version.workspace = true
 description = "Slim canonical Foundation peptide chemistry and tensor featurizer"
 readme = "README.md"
 license = "BSD-3-Clause"
