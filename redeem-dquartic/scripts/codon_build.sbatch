@@ -12,6 +12,8 @@ W=/nfs/research/juan/singj/dquartic
 export RUSTUP_HOME=$W/rustup CARGO_HOME=$W/cargo-home
 export PATH=$CARGO_HOME/bin:$PATH
 BIN_DIR=${DQ_BIN_DIR:-$W/bin}
+# Relative to $W (the cd below would otherwise move it into the source tree).
+case $BIN_DIR in /*) ;; *) BIN_DIR=$W/$BIN_DIR;; esac
 cd "${DQ_SOURCE:-$W/redeem}"
 CARGO_TARGET_DIR=$W/target cargo test -p redeem-dquartic -j 16
 CARGO_TARGET_DIR=$W/target cargo build --release -p redeem-dquartic -j 16
