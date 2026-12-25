@@ -1,6 +1,7 @@
 //! A multilayer perceptron learner, trained by hand: each minibatch's gradient is split
 //! across cores in fixed row chunks.
 
+use gemm::{gemm, Parallelism};
 use rayon::prelude::*;
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
@@ -150,15 +151,21 @@ impl Learner for Mlp {
                 let parts: Vec<Vec<f32>> = batch
                     .par_chunks(CHUNK)
                     .map(|rows| {
-                        let mut g = vec![0.0; size];
-                        let mut pass = Pass::new(&dims);
-                        for &i in rows {
-                            let w = if y[i] > 0.5 { pos_weight } else { 1.0 };
-                            pass.acts[0].copy_from_slice(&x[i * nf..(i + 1) * nf]);
-                            pass.forward(&layers, &wt);
-                            pass.backprop(&layers, y[i], w * coef, &mut g);
-                        }
-                        g
+                        let input = rows
+                            .iter()
+                            .flat_map(|&i| x[i * nf..(i + 1) * nf].iter().copied())
+                            .collect();
+                        let acts = forward(input, rows.len(), &layers, &wt);
+                        // d loss / d logit of each row: coef * class weight * (sigmoid(z) - y).
+                        let delta = rows
+                            .iter()
+                            .zip(&acts[layers.len()])
+                            .map(|(&i, &z)| {
+                                let w = if y[i] > 0.5 { pos_weight } else { 1.0 };
+                                coef * w * (sigmoid(z) - y[i])
+                            })
+                            .collect();
+                        backward(&acts, delta, &layers, size)
                     })
                     .collect();
                 let mut grad = vec![0.0; size];
@@ -173,17 +180,19 @@ impl Learner for Mlp {
     /// The output logit: a sigmoid would saturate to 1.0 in f32 and tie the best PSMs.
     fn score(&self, model: &MlpModel, rows: &RowsView<'_>, out: &mut [f32]) {
         let wt = transposed(&model.layers);
-        let mut dims: Vec<usize> = model.layers.iter().map(|l| l.0).collect();
-        dims.push(1);
-        let mut pass = Pass::new(&dims);
-        for (i, o) in out.iter_mut().enumerate().take(rows.len()) {
-            let x = rows.row(i).iter().zip(model.mean.iter().zip(&model.sd));
-            for (a, (&v, (&m, &s))) in pass.acts[0].iter_mut().zip(x) {
-                *a = (v - m) / s;
-            }
-            pass.forward(&model.layers, &wt);
-            *o = pass.acts[model.layers.len()][0];
-        }
+        let nf = model.mean.len();
+        let input = (0..rows.len())
+            .flat_map(|i| {
+                rows.row(i)
+                    .iter()
+                    .zip(&model.mean)
+                    .zip(&model.sd)
+                    .map(|((&v, &m), &s)| (v - m) / s)
+            })
+            .collect::<Vec<_>>();
+        debug_assert_eq!(input.len(), rows.len() * nf);
+        let acts = forward(input, rows.len(), &model.layers, &wt);
+        out[..rows.len()].copy_from_slice(&acts[model.layers.len()]);
     }
 }
 
@@ -203,80 +212,117 @@ fn transposed(layers: &[Layer]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// The buffers of one row's forward and backward pass, reused across rows.
-struct Pass {
-    /// The input of every layer, then the output logit.
-    acts: Vec<Vec<f32>>,
-    delta: Vec<f32>,
-    prev: Vec<f32>,
-}
-impl Pass {
-    fn new(dims: &[usize]) -> Self {
-        Self {
-            acts: dims.iter().map(|&d| vec![0.0; d]).collect(),
-            delta: Vec::new(),
-            prev: Vec::new(),
-        }
+/// `c = a b` for row-major `c` (m x n) and `a` (m x k), `b` (k x n) given by their (row,
+/// column) strides; single-threaded, as each chunk already has its own core.
+fn matmul(
+    c: &mut [f32],
+    (m, n, k): (usize, usize, usize),
+    a: &[f32],
+    sa: (isize, isize),
+    b: &[f32],
+    sb: (isize, isize),
+) {
+    debug_assert!(c.len() >= m * n);
+    // SAFETY: the strides and sizes describe `c`, `a` and `b` within their lengths.
+    unsafe {
+        gemm(
+            m,
+            n,
+            k,
+            c.as_mut_ptr(),
+            1,
+            n as isize,
+            false,
+            a.as_ptr(),
+            sa.1,
+            sa.0,
+            b.as_ptr(),
+            sb.1,
+            sb.0,
+            0.0,
+            1.0,
+            false,
+            false,
+            false,
+            Parallelism::None,
+        );
     }
+}
 
-    /// Fills `acts` from `acts[0]`; hidden layers are ReLU.
-    fn forward(&mut self, layers: &[Layer], wt: &[Vec<f32>]) {
-        for (l, ((_, nout, _, b), wt)) in layers.iter().zip(wt).enumerate() {
-            let (done, rest) = self.acts.split_at_mut(l + 1);
-            let z = &mut rest[0];
-            z.copy_from_slice(b);
-            for (k, &a) in done[l].iter().enumerate() {
-                if a != 0.0 {
-                    axpy(z, a, &wt[k * nout..(k + 1) * nout]);
-                }
-            }
+fn sigmoid(z: f32) -> f32 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        z.exp() / (1.0 + z.exp())
+    }
+}
+
+/// The activations of `rows` input rows (row-major): the input of every layer, then the output
+/// logits; hidden layers are ReLU.
+fn forward(input: Vec<f32>, rows: usize, layers: &[Layer], wt: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let mut acts = vec![input];
+    for (l, ((nin, nout, _, bias), w)) in layers.iter().zip(wt).enumerate() {
+        let mut z = vec![0.0; rows * nout];
+        matmul(
+            &mut z,
+            (rows, *nout, *nin),
+            &acts[l],
+            (*nin as isize, 1),
+            w,
+            (*nout as isize, 1),
+        );
+        for row in z.chunks_mut(*nout) {
+            row.iter_mut().zip(bias).for_each(|(z, &b)| *z += b);
             if l + 1 < layers.len() {
-                z.iter_mut().for_each(|v| *v = v.max(0.0));
+                row.iter_mut().for_each(|z| *z = z.max(0.0));
             }
         }
+        acts.push(z);
     }
-
-    /// Adds `coef` times the gradient of the binary cross-entropy with logits of the row of the
-    /// last `forward` to `g` (each layer's weights, then its biases, in layer order).
-    fn backprop(&mut self, layers: &[Layer], y: f32, coef: f32, g: &mut [f32]) {
-        let z = self.acts[layers.len()][0];
-        let p = if z >= 0.0 {
-            1.0 / (1.0 + (-z).exp())
-        } else {
-            z.exp() / (1.0 + z.exp())
-        };
-        self.delta.clear();
-        self.delta.push(coef * (p - y));
-        let mut end = g.len();
-        for (li, (nin, nout, w, _)) in layers.iter().enumerate().rev() {
-            let start = end - nin * nout - nout;
-            let (gw, gb) = g[start..end].split_at_mut(nin * nout);
-            end = start;
-            let a = &self.acts[li];
-            for (j, &d) in self.delta.iter().enumerate() {
-                gb[j] += d;
-                axpy(&mut gw[j * nin..(j + 1) * nin], d, a);
-            }
-            if li > 0 {
-                self.prev.clear();
-                self.prev.resize(*nin, 0.0);
-                for (j, &d) in self.delta.iter().enumerate().take(*nout) {
-                    axpy(&mut self.prev, d, &w[j * nin..(j + 1) * nin]);
-                }
-                for (d, &x) in self.prev.iter_mut().zip(a) {
-                    if x <= 0.0 {
-                        *d = 0.0;
-                    }
-                }
-                std::mem::swap(&mut self.delta, &mut self.prev);
-            }
-        }
-    }
+    acts
 }
 
-/// `y += a x`.
-fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
-    y.iter_mut().zip(x).for_each(|(y, x)| *y += a * x);
+/// The gradient (each layer's weights row-major, then its biases, in layer order) from the
+/// activations of a chunk and the loss gradient of each row's logit.
+fn backward(acts: &[Vec<f32>], mut delta: Vec<f32>, layers: &[Layer], size: usize) -> Vec<f32> {
+    let rows = delta.len();
+    let mut g = vec![0.0; size];
+    let mut end = size;
+    for (li, (nin, nout, w, _)) in layers.iter().enumerate().rev() {
+        let start = end - nin * nout - nout;
+        let (gw, gb) = g[start..end].split_at_mut(nin * nout);
+        end = start;
+        for d in delta.chunks(*nout) {
+            gb.iter_mut().zip(d).for_each(|(g, d)| *g += d);
+        }
+        // dW = delta^T a: delta^T is delta read column-wise.
+        matmul(
+            gw,
+            (*nout, *nin, rows),
+            &delta,
+            (1, *nout as isize),
+            &acts[li],
+            (*nin as isize, 1),
+        );
+        if li > 0 {
+            let mut prev = vec![0.0; rows * nin];
+            matmul(
+                &mut prev,
+                (rows, *nin, *nout),
+                &delta,
+                (*nout as isize, 1),
+                w,
+                (*nin as isize, 1),
+            );
+            prev.iter_mut().zip(&acts[li]).for_each(|(d, &a)| {
+                if a <= 0.0 {
+                    *d = 0.0
+                }
+            });
+            delta = prev;
+        }
+    }
+    g
 }
 
 /// AdamW with decoupled weight decay (beta 0.9 / 0.999, eps 1e-8).

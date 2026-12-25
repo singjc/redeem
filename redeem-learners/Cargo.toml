@@ -10,6 +10,7 @@ license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
+gemm = "0.17"
 rayon.workspace = true
 redeem-scoring.workspace = true
 serde.workspace = true
