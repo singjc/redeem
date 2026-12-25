@@ -571,3 +571,32 @@ B1 and B2 are then post hoc on 60926609's outputs: filter on spectrum_cv / agree
 rescore with and without the two columns (`scripts/join_uncertainty_psms.py`, joined on Sage
 `scannr` = MGF TITLE = precursor id). Stochastic chains are seed-reproducible on CUDA only
 (candle cannot seed its CPU generator).
+
+### A/B results (2026-12-25)
+
+Both arms trained 1 epoch from `59546507` exactly like plain `60235673` (A `60926601` 27h14m,
+B `60926605` 27h19m). Epoch-1 validation (1,024 windows): per-window cosine A 0.766, B 0.765,
+plain 0.766.
+
+Sweep set (2,482 windows, per-window cosine; plain one-shot 0.7881):
+
+| Recycled passes | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| A (`60926602`) | 0.7875 | 0.7886 | 0.7886 | 0.7886 | 0.7886 | 0.7886 | 0.7886 |
+| B deterministic (`60926606`) | 0.7878 | 0.7880 | 0.7880 | 0.7880 | 0.7880 | 0.7880 | 0.7880 |
+
+Discovery, PXD046285 8 Th, peptides at 1% q (entrapment share):
+
+| Model | Passes 0 | Passes 3 |
+|---|---|---|
+| Plain `60235673` | 16,708 (0.009) | |
+| A | 16,668 (0.009) | 16,596 (0.009) |
+| B | 16,559 (0.008) | 16,534 (0.010) |
+
+Conclusion for A: recycling is stable (unlike diffusion it does not degrade with passes), and
+the first pass adds +0.001 cosine, then nothing. That is within noise of plain, and IDs do not
+move (A and B are 40-170 peptides below plain, also within run-to-run noise). The model has
+nothing to correct on its own output with these features, which matches the lost-peptide
+attribution (docs/directions/README.md): the 16k vs 40k gap is a per-candidate presence /
+data problem, not an iteration problem. B's value can only be as an uncertainty signal; see
+the chains evaluation (`60926609`).
