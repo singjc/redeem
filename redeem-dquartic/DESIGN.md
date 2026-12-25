@@ -738,3 +738,8 @@ catch it), dependents cancelled. Resubmitted from pinned `experiments/6bf3516c` 
 | 61576948 | sweep 1/8/32 steps, eta 0, teacher sigmas 0.05/0.2/1/5/20 |
 | 61576949 | sweep 1/8/32 steps, eta 1 |
 | 61576950 / 61576951 | 8 Th discovery at 1 / 8 steps (eta 0) |
+
+Start check (61576947): 0.48 steps/s, ~18 h for the 30,416-step epoch. Warm-start validation:
+1 step 0.5702 per-window cosine, equal to the plain base (0.5703, the zero-init design 2
+variables leave it unchanged); 8 steps 0.4534 before training (the sampler with untrained
+x-features). The plain fine-tune reached 0.766 after the same epoch.
