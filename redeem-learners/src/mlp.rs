@@ -13,6 +13,8 @@ pub struct Mlp {
     pub epochs: usize,
     /// Epochs of a round that continues from the previous round's model.
     pub warm_epochs: usize,
+    /// Rows each epoch trains on, a fresh shuffled subset per epoch; 0 trains on all rows.
+    pub max_rows: usize,
     pub batch_size: usize,
     pub learning_rate: f64,
     pub weight_decay: f64,
@@ -23,6 +25,7 @@ impl Default for Mlp {
             hidden: vec![32, 16],
             epochs: 20,
             warm_epochs: 5,
+            max_rows: 0,
             batch_size: 512,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
@@ -134,7 +137,12 @@ impl Learner for Mlp {
         let mut order: Vec<usize> = (0..n).collect();
         for epoch in 0..epochs {
             order.sort_by_key(|&i| mix(seed ^ ((epoch as u64) << 32) ^ i as u64));
-            for batch in order.chunks(self.batch_size.max(1)) {
+            let rows = if self.max_rows == 0 {
+                n
+            } else {
+                self.max_rows.min(n)
+            };
+            for batch in order[..rows].chunks(self.batch_size.max(1)) {
                 let coef = 1.0 / batch.len() as f32;
                 // Each fixed chunk of rows gets its own gradient on its own core; summing them
                 // in chunk order keeps the result independent of the thread count.
@@ -336,6 +344,7 @@ mod tests {
             hidden: vec![8],
             epochs: 100,
             warm_epochs: 0,
+            max_rows: 0,
             batch_size: 32,
             learning_rate: 0.01,
             weight_decay: 0.0,
