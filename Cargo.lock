@@ -2884,7 +2884,7 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "redeem-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-dquartic"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "candle-core 0.8.4",
  "candle-nn 0.8.4",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-foundation"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "candle-core 0.8.4",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-foundation-featurizer"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "candle-core 0.8.4",
  "redeem-core",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-foundation-onnx"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "candle-core 0.8.4",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-io"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "csv",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-learners"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "gemm 0.17.1",
  "rayon",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-nn"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "candle-core 0.8.4",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-onnx"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "candle-core 0.8.4",
  "candle-onnx-export",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-peptdeep"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "candle-core 0.8.4",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-progress"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "indicatif",
  "log",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-properties"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "redeem-core",
  "redeem-foundation",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-properties-py"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "candle-core 0.8.4",
  "numpy",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "redeem-scoring"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "log",
  "rayon",
