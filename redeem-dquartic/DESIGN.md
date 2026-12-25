@@ -600,3 +600,26 @@ nothing to correct on its own output with these features, which matches the lost
 attribution (docs/directions/README.md): the 16k vs 40k gap is a per-candidate presence /
 data problem, not an iteration problem. B's value can only be as an uncertainty signal; see
 the chains evaluation (`60926609`).
+
+### B chains result (2026-12-25)
+
+`60926609`: B checkpoint, K = 8 chains, S = 4 passes. Deconvolution took 12,923 s (3.6 h) for
+260,464 candidates, about 20x the deterministic eval. Sage then crashed on a script bug
+(`--write-pin` takes no argument; fixed in 4738f9bb), so the search and analysis were rerun on the
+saved outputs as CPU job `61404862`.
+
+- Discovery: 16,527 peptides at 1% q (entrapment 0.009), the same as every other joint arm.
+- The chains barely disagree. `agreement` is effectively binary (191,563 candidates at 0 and
+  68,745 at 1, only 156 in between), and `spectrum_cv` has median 0 and 90th percentile 0.078.
+  With these features, the noise the model was trained with does not change what it assigns.
+- B1 (filter, `scripts/b_uncertainty_eval.py`): no gain anywhere on the grid. Requiring
+  agreement >= 0.5 drops about 3,000 peptides (16,530 -> 13,550) for 0.0093 -> 0.0089 entrapment.
+  CV thresholds remove almost nothing until 0.25, and then lose peptides.
+- B2 (3-fold LDA rescoring): with Sage features only, 16,669 (0.0096); adding spectrum_cv and
+  agreement, 16,696 (0.0099). +27 peptides (+0.16%) at slightly higher entrapment, well below the
+  2% bar set in docs/directions/eval-data.md.
+
+Conclusion for B: in this form, chain uncertainty carries almost no information beyond the
+deterministic output and is ~20x slower. Together with A this closes the "iterate on the
+share state" line. Next steps are the gated directions in docs/directions/README.md, starting
+with the data/presence diagnostics.

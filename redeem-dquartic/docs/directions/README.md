@@ -99,3 +99,10 @@ Codon jobs).
 3. G4 when `60926609` finishes.
 4. Then at most one 1-epoch fine-tune of the winning direction (1 if G1 is clean, else after
    the data fix), judged against plain, A and B on peptides at 1% q at equal entrapment.
+
+## Outcome of A and B (2026-12-25)
+
+A (recycling) is stable but flat: +0.001 cosine, IDs unchanged. B (noised chains): chains
+almost never disagree, B1 filtering only loses peptides, and B2 rescoring adds 27 peptides
+(+0.16%). See DESIGN.md "A/B results" and "B chains result". G4 is therefore answered
+negatively for this B, which moves G1-G3 (data, presence, prior) to the front.
