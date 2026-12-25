@@ -24,10 +24,11 @@ ReDeeM is a Rust workspace for mass spectrometry proteomics, providing deep lear
 | [`redeem-foundation`](redeem-foundation/) | Foundation peptide model: multi-task prediction, identification, ONNX export | *Not published* | [README](redeem-foundation/) · [Model notes](redeem-foundation/docs/) |
 | [`redeem-dquartic`](redeem-dquartic/) | Spectrum-conditioned de novo peptide diffusion (model, sampling, losses) | *Not published* | [README](redeem-dquartic/) |
 | [`redeem-foundation-featurizer`](redeem-foundation-featurizer/) | Candle-free peptide graph featurizer for the Foundation model | *Not published* | [README](redeem-foundation-featurizer/) |
-| [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring (linear SVM, Percolator-style) | *Not published* | [README](redeem-scoring/) |
+| [`redeem-scoring`](redeem-scoring/) | Semi-supervised PSM rescoring: in-process Percolator (byte-identical to andes) plus a generic `Learner` path (LDA, add your own) | *Not published* | [README](redeem-scoring/) |
 | [`redeem-io`](redeem-io/) | PIN reader, header aliasing, MS2 library and transition-table parsing | *Not published* | [README](redeem-io/) |
 | [`redeem-foundation-onnx`](redeem-foundation-onnx/) | ONNX export of trained Foundation checkpoints (`foundation_export_onnx`) | *Not published* | [README](redeem-foundation-onnx/) |
 | [`redeem-onnx`](redeem-onnx/) | ONNX export primitives (tensor table, graph helpers); sole owner of the git `candle-onnx-export` dependency | *Not published* | [README](redeem-onnx/) |
+| [`redeem-progress`](redeem-progress/) | Shared indicatif progress bars for ReDeeM crates | *Not published* | [README](redeem-progress/) |
 | [`redeem-nn`](redeem-nn/) | Reusable candle building blocks: layers, attention, transformer, BiLSTM, AdamW, LR schedules | *Not published* | [README](redeem-nn/) |
 | [`redeem-core`](redeem-core/) | Peptide types, modified-sequence parsing, masses, CCS/mobility, prediction traits (no candle) | *Not published* | [README](redeem-core/) |
 

@@ -42,6 +42,12 @@ pub struct PropertyInferenceConfig {
     /// Optional explicit decoder head selection (e.g., "small", "mlp", "linear") to force
     /// a given head layout when loading checkpoints.
     pub head_type: Option<String>,
+    #[serde(default = "default_progress")]
+    pub progress: bool,
+}
+
+fn default_progress() -> bool {
+    true
 }
 
 impl Default for PropertyInferenceConfig {
@@ -68,6 +74,7 @@ impl Default for PropertyInferenceConfig {
             normalization_override_mean: None,
             normalization_override_std: None,
             head_type: None,
+            progress: true,
         }
     }
 }
@@ -122,6 +129,7 @@ impl PropertyInferenceConfig {
         load_or_default!(normalization_override_mean);
         load_or_default!(normalization_override_std);
         load_or_default!(head_type);
+        load_or_default!(progress);
 
         // Apply CLI overrides
         if let Some(model_path) = matches.get_one::<PathBuf>("model_path") {

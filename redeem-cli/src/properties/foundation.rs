@@ -28,6 +28,7 @@ pub fn run_training(config: &PropertyTrainConfig) -> Result<()> {
         learning_rate: f64::from(config.learning_rate),
         epochs: config.epochs,
         early_stopping_patience: config.early_stopping_patience,
+        progress: config.progress,
         ..TrainingConfig::default()
     });
     let device = get_device(&config.device)?;
@@ -105,6 +106,11 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
         "record_index\tsequence\tcharge\tpredicted_rt\tpredicted_ccs\tpredicted_ms2\tinverse_mean_nll\tgeneration_succeeded\tgenerated_sequence\tgenerated_modifications"
     )?;
 
+    let progress = if config.progress {
+        redeem_progress::bar(records.len() as u64, "[foundation inference]")
+    } else {
+        redeem_progress::ProgressBar::hidden()
+    };
     let mut written = 0usize;
     for (chunk_index, chunk) in records.chunks(config.batch_size).enumerate() {
         let predictions = model.infer_records(chunk)?;
@@ -148,8 +154,10 @@ pub fn run_inference(config: &PropertyInferenceConfig) -> Result<()> {
                 generated_modifications,
             )?;
             written += 1;
+            progress.inc(1);
         }
     }
+    progress.finish();
     writer.flush()?;
 
     println!("foundation_inference=PASS");

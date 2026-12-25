@@ -3,20 +3,19 @@ name = "redeem-scoring"
 version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
-rust-version = "1.76"
-description = "Linear SVM rescoring for mass-spectrometry PSMs"
+rust-version = "1.88"
+description = "Semi-supervised PSM rescoring: in-process Percolator and pluggable learners (LDA, ...)"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/singjc/redeem"
 
 [dependencies]
-anyhow.workspace = true
 log.workspace = true
-rand.workspace = true
-serde.workspace = true
 rayon.workspace = true
-num-traits = "0.2"
-light-svm = "0.1.0"
+redeem-progress.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 default = []

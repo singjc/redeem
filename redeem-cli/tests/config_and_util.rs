@@ -5,10 +5,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use redeem_cli::classifiers::score::score::ScoreConfig;
 use redeem_cli::properties::inference::input::PropertyInferenceConfig;
 use redeem_cli::properties::train::input::PropertyTrainConfig;
 use redeem_cli::properties::util::validate_tsv_or_csv_file;
+use redeem_cli::score::ScoreConfig;
 
 static PRETRAINED_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -121,10 +121,8 @@ fn score_config_with_removed_gbdt_model_loads_as_default_svm() {
     let json =
         r#"{"model":{"model_type":{"GBDT":{"max_depth":6,"num_boost_round":3,"debug":false}}}}"#;
     let cfg: ScoreConfig = serde_json::from_str(json).unwrap();
-    assert_eq!(
-        cfg.model.max_epochs,
-        ScoreConfig::default().model.max_epochs
-    );
+    assert_eq!(cfg.model["model_type"]["GBDT"]["max_depth"], 6);
+    assert_eq!(cfg.model_type, ScoreConfig::default().model_type);
 }
 
 // ---------------------------------------------------------------------------
