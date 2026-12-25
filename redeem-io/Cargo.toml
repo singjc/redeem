@@ -2,6 +2,7 @@
 name = "redeem-io"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Shared header lookup, spectral-library and transition-table IO for ReDeeM"
 readme = "README.md"
 license = "BSD-3-Clause"

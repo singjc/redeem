@@ -2,6 +2,7 @@
 name = "redeem-cli"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 description = "The `redeem` command line: peptide property prediction, model training, and PSM rescoring"
 readme = "README.md"

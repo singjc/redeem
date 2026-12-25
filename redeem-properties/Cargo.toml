@@ -3,6 +3,7 @@ name = "redeem-properties"
 version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
+rust-version.workspace = true
 description = "Peptide property prediction (RT, CCS, MS2) for mass spectrometry: re-exports redeem-peptdeep and redeem-foundation"
 readme = "README.md"
 license = "BSD-3-Clause"
