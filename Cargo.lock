@@ -2991,7 +2991,6 @@ dependencies = [
  "anyhow",
  "csv",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
