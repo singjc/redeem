@@ -2,6 +2,101 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-25
+
+### 🚀 Features
+
+- *(foundation)* Scheduled sampling for inverse decoder training
+- *(foundation)* Teacher-forced inverse token/sequence accuracy metrics
+- *(foundation)* Mass-aware beam decoder for inverse generation
+- *(foundation)* Prepare dynamic ONNX sequence and layer export
+- *(foundation)* Expose symbolic cleavage output dimensions
+- *(foundation)* Derive cleavage slices from runtime sequence
+- *(foundation)* Derive MS2 residue slices from runtime length
+- *(foundation)* Derive MS2 task expansion length dynamically
+- *(foundation)* Slice relative pair features by runtime tokens
+- *(foundation)* Derive residue chemistry reshape dimensions
+- *(foundation)* Write instrument context vocabulary next to ONNX export
+- *(f2-scorecard)* Targets subcommand dumps the cohort's observed RT/CCS/MS2 labels
+- *(foundation)* Configurable pair-state widths (pair_dim, pair_ff_dim) for slim deployment students
+- [**breaking**] Indicatif progress bars and Percolator-exact scoring engine (#44)
+
+### 🐛 Bug Fixes
+
+- *(docker)* COPY redeem-foundation-featurizer workspace member
+- *(foundation)* Address inverse beam decoder review findings
+- *(foundation)* Use opset13 dynamic unsqueeze inputs
+- *(foundation)* Normalize dynamic MS2 shape rank
+- *(foundation)* Use cleavage-length left residue slices
+- *(foundation)* Source dynamic residue shape from residue ids
+- *(foundation)* Slice position embeddings by runtime length
+- *(foundation)* Align dynamic MS2 fragment slices
+- *(foundation)* Derive attention reshape token length
+- *(foundation)* Derive pair init row shape dynamically
+- *(foundation)* Infer relative feature flatten length
+- *(foundation)* Derive pair projection shape at runtime
+- *(foundation)* Derive interaction pair bias shape dynamically
+- *(foundation)* Derive interaction reshape dimensions dynamically
+- *(foundation)* Derive MS2 cleavage broadcast length dynamically
+- *(foundation)* Correct MS2 dynamic shape axes
+- *(foundation)* Vectorize MS2 runtime batch shape
+- *(foundation)* Scalarize MS2 batch shape gather index
+- *(foundation)* Derive MS2 cleavage from full hidden shape
+- *(foundation)* Align MS2 residue slices to runtime length
+- *(foundation)* Derive MS2 head reshapes dynamically
+- *(foundation)* Derive transformer attention shapes dynamically
+- *(foundation)* Derive MS2 blend gate reshape dynamically
+- *(foundation)* Slice position embedding by sequence axis
+- *(foundation)* Slice positions with batch-safe sequence axis
+- *(foundation)* Allow single-checkpoint distill post smoke
+- *(foundation-onnx)* Resolve instrument_present through inference alias like native predict
+- *(ci)* Gate ONNX export example on feature
+- *(foundation-onnx)* Crop RT isolation bias to runtime tokens, configured pair width in fragment contracts; normalize pair widths in strict warm start; flush scorecard targets
+
+### 💼 Other
+
+- *(foundation-onnx)* Package_release.sh exports, gates parity/invariance, writes README and tarball
+- *(foundation-onnx)* Stress parity over 160 random peptides, lengths 2-64, mixed batches
+- *(foundation-onnx)* Gate package_release on 160-peptide stress parity
+- Cohort comparison of foundation, students, AlphaPeptDeep and Andes predictions
+- Per-family MS2 groups, extra models in comparison; ONNX op-time profiler
+- *(foundation-onnx)* Int8 quantization (dynamic/static, backbone scope) with fidelity and batch-invariance check
+- *(foundation)* Int8 release packaging (static QDQ, self-consistency gate), l2p<P>s distill arm, slim writer knobs
+- *(foundation-onnx)* Int8 reference at own length; gate on padding sensitivity (<=2% peptides)
+- *(foundation-onnx)* Keep raw-featurizer-input layers fp32 in int8 builds (1-ulp featurizer differences no longer flip int8 steps)
+- *(foundation)* Address review: nonfinite gates, vocab-bounded stress ids, caller-relative paths, numeric resume, cross-fit fallback, pair-aware scorecard
+- *(ms2)* Add ETD/EThcD c/z fragment channels (8-11)
+- *(ms2)* Normalize c/z intensities only over modeled channels
+- *(ms2)* Require prepared corpus channel count to match the model
+- *(foundation)* Add `redeem properties prepare` benchmark-manifest builder
+- *(manifest)* Round-trip-safe split fractions + validate written file
+
+### 🚜 Refactor
+
+- [**breaking**] Split workspace into reusable crates (#43)
+- *(io)* [**breaking**] Drop unused PIN reader from redeem-io (#45)
+
+### ⚡ Performance
+
+- *(foundation)* Reuse shared post-encoder in specialist heads
+
+### 🧪 Testing
+
+- *(foundation)* Update exporter contracts for symbolic dimensions
+- *(foundation)* Add ONNX length invariance checks
+- *(foundation)* Fix dynamic fixture loading
+- *(foundation-onnx)* Follow runtime-sliced relative pair constant
+- *(foundation-onnx)* Cover instrument_present alias masking
+
+### ⚙️ Miscellaneous Tasks
+
+- Update CHANGELOG.md
+- Do not auto-publish crates.io on release (git-pinned candle-onnx-export dep)
+- *(foundation)* Add v0.1.3 distillation launcher and ONNX Runtime bench script
+- *(foundation)* Add ONNX fixed-dimension audit
+- *(foundation)* Add distillation post-processing (average, fallback, scorecard)
+- Prepare all library crates and the CLI for crates.io (#46)
+
 ## [0.1.3] - 2026-12-15
 
 ### 🚀 Features
