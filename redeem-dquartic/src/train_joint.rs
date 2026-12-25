@@ -151,6 +151,18 @@ pub struct TrainJointArgs {
     /// with oracle presence (only truly present candidates visible). Written to oracle.tsv.
     #[arg(long)]
     pub sweep_oracle: bool,
+    /// Design 2 (DESIGN "Diffusion v2"): Gaussian diffusion over per-source intensity stacks
+    /// with the observation as a hard mixture constraint. `--sweep-teacher` values are then
+    /// noise levels sigma. Not combinable with `--diffusion` or `--recycle`.
+    #[arg(long, default_value_t = false)]
+    pub source_diffusion: bool,
+    #[arg(long, default_value_t = 0.05)]
+    pub sigma_min: f32,
+    #[arg(long, default_value_t = 20.0)]
+    pub sigma_max: f32,
+    /// Design 2 sampler stochasticity (0: DDIM, 1: ancestral).
+    #[arg(long, default_value_t = 0.0)]
+    pub eta: f32,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -258,15 +270,17 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
 
     anyhow::ensure!(!(a.diffusion && a.recycle > 0), "--diffusion and --recycle are separate methods");
     anyhow::ensure!(a.recycle_noise == 0.0 || a.recycle > 0, "--recycle-noise needs --recycle");
+    anyhow::ensure!(!a.source_diffusion || (!a.diffusion && a.recycle == 0), "--source-diffusion is a separate method");
     let cfg = JointConfig {
         scans: a.scans, dim: a.dim, layers: a.layers, heads: a.heads, rank: a.rank,
         refinement_steps: a.refinement_steps, refinement_noise: a.refinement_noise,
         diffusion: a.diffusion, sample_steps: a.sample_steps, noise: a.noise, self_cond: a.self_cond,
         recycle: a.recycle, recycle_noise: a.recycle_noise,
+        source_diffusion: a.source_diffusion, sigma_min: a.sigma_min, sigma_max: a.sigma_max, eta: a.eta,
     };
     // Validation step counts: "1" = one-shot (1 diffusion step, or 0 recycled passes), "N" = the
     // method's default (sample_steps, or all recycles).
-    let (steps_1, steps_n) = if a.recycle > 0 { (0, a.recycle) } else if a.diffusion { (1, a.sample_steps) } else { (1, 1) };
+    let (steps_1, steps_n) = if a.recycle > 0 { (0, a.recycle) } else if a.diffusion || a.source_diffusion { (1, a.sample_steps) } else { (1, 1) };
     std::fs::write(a.out.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
     std::fs::write(a.out.join("train_args.json"), serde_json::to_string_pretty(a)?)?;
     let mut vm = VarMap::new();
@@ -280,7 +294,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         for (name, var) in vm.data().lock().unwrap().iter() {
             match file.load(name, var.device()) {
                 Ok(t) => var.set(&t)?,
-                Err(_) if name.starts_with("diffusion_") || name.starts_with("recycle.") => missing.push(name.clone()),
+                Err(_) if name.starts_with("diffusion_") || name.starts_with("recycle.") || name.starts_with("source.") => missing.push(name.clone()),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -407,6 +421,9 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         let m1 = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_1)?;
         let mn = evaluate_joint(&model, &val, &dev, a.presence_weight, steps_n)?;
         report(&mut log, epoch, step, epoch_loss / epoch_k.max(1) as f64, &mn, &m1, &mn, t.elapsed().as_secs_f64())?;
+        if let Some(d) = model.source_diag()? {
+            eprintln!("epoch {epoch} source diffusion: {d}, share MAE 1 step {:.4} / N {:.4}, ambiguous {:.4} / {:.4}", m1.share_mae, mn.share_mae, m1.share_mae_amb, mn.share_mae_amb);
+        }
         targeted(epoch)?;
         vm.save(a.out.join("last.safetensors"))?;
         // Best = highest per-window cosine (every labelled source counts).
@@ -422,7 +439,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         }
         let sub = &val[..a.sweep_batches.min(val.len())];
         if !a.sweep_teacher.is_empty() {
-            anyhow::ensure!(a.diffusion, "--sweep-teacher needs a --diffusion model");
+            anyhow::ensure!(a.diffusion || a.source_diffusion, "--sweep-teacher needs a diffusion model");
             let mut tw = OpenOptions::new().create(true).append(true).open(a.out.join("teacher.tsv"))?;
             writeln!(tw, "t\tcosine_src\tcosine_src_raw\tn_src")?;
             for &t in &a.sweep_teacher {
@@ -447,7 +464,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             return Ok(());
         }
         let mut sw = OpenOptions::new().create(true).append(true).open(a.out.join("sweep.tsv"))?;
-        writeln!(sw, "steps\tcosine_src\tcosine_src_raw\tn_src\tseconds")?;
+        writeln!(sw, "steps\tcosine_src\tcosine_src_raw\tn_src\tseconds\tshare_mae\tshare_mae_amb")?;
         for &s in &a.sweep_steps {
             let t0 = Instant::now();
             // Recycling counts passes from 0; diffusion needs at least one step.
@@ -455,7 +472,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             let m = evaluate_joint(&model, sub, &dev, a.presence_weight, steps)?;
             let secs = t0.elapsed().as_secs_f64();
             eprintln!("sweep steps {s}: per window {:.4} (raw {:.4}, {}) [{secs:.0}s]", m.cosine_src, m.cosine_src_raw, m.n_src);
-            writeln!(sw, "{s}\t{:.5}\t{:.5}\t{}\t{secs:.1}", m.cosine_src, m.cosine_src_raw, m.n_src)?;
+            writeln!(sw, "{s}\t{:.5}\t{:.5}\t{}\t{secs:.1}\t{:.5}\t{:.5}", m.cosine_src, m.cosine_src_raw, m.n_src, m.share_mae, m.share_mae_amb)?;
             sw.flush()?;
         }
     }

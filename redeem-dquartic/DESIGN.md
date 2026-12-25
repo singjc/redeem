@@ -678,3 +678,51 @@ than one plausible answer.
 - Cost: implementation larger than design 1; same fine-tune budget.
 
 Order: design 1 first (cheaper, aimed at the measured presence failure), then design 2.
+
+Revised order (2026-12-25, after discussion): design 2 first. Design 1 needs a candidate list up
+front and decides presence only, which targets a symptom (the empty half of the losses), not
+how fragments group with precursors. Design 2 diffuses the grouping itself.
+
+### Design 2 as implemented (`--source-diffusion`, src/joint.rs)
+
+Constraints from the discussion: the model must learn grouping rules, not peptides.
+- Identity-free: a candidate is only its MS1 trace (isotope XIC), m/z, charge, apex and
+  position in the window; discovery candidates carry no sequence or library hint (the hint
+  inputs are zero). Train with no `--library` so no hint path exists at all.
+- Candidate-order equivariant: no positional encoding over candidates or tracks; every design 2
+  feature is per candidate. Test `candidate_order_does_not_matter` checks plain and design 2.
+- Explicit leftover: the diffused stack has K + 1 sources, the last one "unexplained" (sources
+  without a candidate), so signal of a missing precursor need not be pushed onto a wrong one.
+
+State and forward process: `w = ln(1 + I) / max_window ln(1 + I)` (sources in [0, 1]),
+`x_0 = w * s` with s the true per-candidate shares (a source's share split equally among its
+present candidates; the split inside one source is not graded), `x = x_0 + sigma * eps`,
+`ln sigma ~ U(ln 0.05, ln 20)`. At sigma 20 the per-track evidence is < 0.1 nats, i.e. the
+answer is gone.
+
+Denoiser (x_0-prediction, output = the K + 1 softmax, so `x0_hat = w * shares` is non-negative
+and sums to the observation: the mixture projection is exact at every step):
+- logits += `(1 + g0(sigma)) * w x / sigma^2` (the exact per-cell Bayes update for a one-hot
+  share under Gaussian noise) `+ g1(sigma) * ln(clamp(x / w))` (lets genuinely shared fragments
+  stay split at small sigma, where the one-hot evidence would harden them). g is a zero-init MLP
+  of ln sigma.
+- per-track posterior `q` under that evidence alone: added to the track-candidate attention
+  bias (zero-init weight), and summarised per candidate (XIC cosine of the claimed signal to the
+  candidate's MS1 XIC, claimed intensity fraction) and per track (unexplained and best
+  posterior) into the tokens (zero-init linears), plus a sigma embedding. This is the channel
+  through which the sampler conditions on a partial grouping hypothesis.
+- Loss: the usual source-level share cross-entropy plus presence BCE.
+
+Sampling: Karras rho = 7 schedule from 20 to 0.05; DDIM at `--eta 0`, ancestral at 1; one step
+equals one denoise of pure noise (the one-shot model), `steps = 0` the deterministic x = 0 pass.
+Chains (`--samples`) are independent samples for uncertainty.
+
+Diagnostics: each epoch logs the learned weights (evidence and log-share gates at sigma
+min/max, attention weight, token-linear norms; if the gates and norms stay near zero the network
+ignores x beyond the fixed evidence, the risk noted above), share MAE over all labelled cells
+and over ambiguous cells (true share 0.2-0.8) for 1 and N steps. `--sweep-teacher` takes
+sigmas for design 2. sweep.tsv gains `share_mae` and `share_mae_amb` columns.
+
+Planned run (needs go-ahead): 1-epoch fine-tune from `runs/train_joint_59546507/best.safetensors`
+(batch 16, lr 3e-4, mix-prob 0.5, 2-day limit), then sweep 1/8/32 steps (eta 0 and 1), and
+8 Th discovery against plain / A / B on peptides at 1% q with entrapment.

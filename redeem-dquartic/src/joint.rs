@@ -326,7 +326,7 @@ pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, de
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JointConfig {
     pub scans: usize,
     pub dim: usize,
@@ -359,9 +359,23 @@ pub struct JointConfig {
     /// sigma ~ U(0, recycle_noise); sampling anneals it to 0 over the passes of each chain).
     #[serde(default)]
     pub recycle_noise: f32,
+    /// Design 2 (DESIGN "Diffusion v2"): Gaussian diffusion over per-source intensity stacks
+    /// with the observation as a hard mixture constraint. Exclusive with `diffusion`/`recycle`.
+    #[serde(default)]
+    pub source_diffusion: bool,
+    /// Noise range of design 2 (sources are scaled to [0, 1] per window).
+    #[serde(default = "default_sigma_min")]
+    pub sigma_min: f32,
+    #[serde(default = "default_sigma_max")]
+    pub sigma_max: f32,
+    /// Sampler stochasticity: 0 = deterministic DDIM / Euler, 1 = ancestral.
+    #[serde(default)]
+    pub eta: f32,
 }
 
 fn default_sample_steps() -> usize { 8 }
+fn default_sigma_min() -> f32 { 0.05 }
+fn default_sigma_max() -> f32 { 20.0 }
 
 /// Recycle-only variables (zero-initialised: a warm start from a plain checkpoint is the plain
 /// model until they train).
@@ -383,15 +397,38 @@ fn zero_linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
     Ok(Linear::new(vb.get_with_hints((o, i), "weight", Init::Const(0.0))?, Some(vb.get_with_hints(o, "bias", Init::Const(0.0))?)))
 }
 
+/// Design 2 variables. Zero-initialised except the exact Gaussian evidence term (weight 1), so
+/// at sigma_max a warm start from a plain checkpoint is the plain model.
+struct Source {
+    /// Per noise level: (extra weight of the evidence `w x_t / sigma^2`, weight of the noisy
+    /// log-share `ln(x_t / w)`) on the logits. Evidence is exact for one-hot shares; the log-share
+    /// lets the model keep genuinely shared fragments split at small sigma.
+    gate: Mlp,
+    /// Weight of the per-track noisy posterior on the track-candidate attention bias.
+    attn: Tensor,
+    /// Per-track (unexplained posterior, best candidate posterior) to the track token.
+    track: Linear,
+    /// Per-candidate (XIC cosine of the claimed signal, claimed fraction) to the candidate token.
+    cand: Linear,
+    /// Noise-level embedding.
+    sigma: Mlp,
+    sigma_min: f32,
+    sigma_max: f32,
+    eta: f32,
+}
+
 /// Extra conditioning for one forward pass: additions to the track tokens `[B, 1|N, d]`, to all
-/// context tokens `[B, 1|K+M, d]`, to the candidate tokens `[B, K, d]`, and to the logits
-/// `[B, N, T, K]`.
+/// context tokens `[B, 1|K+M, d]`, to the candidate tokens `[B, K, d]`, to the logits
+/// `[B, N, T, K]`, to the unexplained logit `[B, N, T, 1]`, and to the track-candidate attention
+/// bias `[B, N, K]`.
 #[derive(Default)]
 struct Cond {
     h: Option<Tensor>,
     c_all: Option<Tensor>,
     c_cand: Option<Tensor>,
     logits: Option<Tensor>,
+    un: Option<Tensor>,
+    sim: Option<Tensor>,
 }
 
 pub struct JointModel {
@@ -420,6 +457,7 @@ pub struct JointModel {
     state_w2: Option<Tensor>,
     state_summary: Option<Linear>,
     recycle: Option<Recycle>,
+    source: Option<Source>,
     t: usize,
     rank: usize,
 }
@@ -492,6 +530,19 @@ impl JointModel {
                     noise: cfg.recycle_noise,
                 })
             } else { None },
+            source: if cfg.source_diffusion {
+                let vs = vb.pp("source");
+                Some(Source {
+                    gate: Mlp::new_zero_out(1, 16, 2, vs.pp("gate"))?,
+                    attn: vs.get_with_hints(1, "attn", Init::Const(0.0))?,
+                    track: zero_linear(2, d, vs.pp("track"))?,
+                    cand: zero_linear(2, d, vs.pp("cand"))?,
+                    sigma: Mlp::new_zero_out(1, d, d, vs.pp("sigma"))?,
+                    sigma_min: cfg.sigma_min,
+                    sigma_max: cfg.sigma_max,
+                    eta: cfg.eta,
+                })
+            } else { None },
             t,
             rank: cfg.rank,
         })
@@ -500,8 +551,29 @@ impl JointModel {
     /// True when the model recycles its own predictions (option A/B).
     pub fn recycles(&self) -> bool { self.recycle.is_some() }
 
+    /// True for a design 2 (source-space diffusion) model.
+    pub fn source_diffusion(&self) -> bool { self.source.is_some() }
+
+    /// Design 2 learned weights, to check the network uses x_t beyond the fixed evidence term.
+    pub fn source_diag(&self) -> Result<Option<String>> {
+        let Some(s) = &self.source else { return Ok(None) };
+        let norm = |t: &Tensor| -> Result<f32> { t.sqr()?.sum_all()?.sqrt()?.to_scalar::<f32>() };
+        let lvl = Tensor::new(&[s.sigma_min.ln() / 4.0, s.sigma_max.ln() / 4.0], s.attn.device())?.reshape((2, 1))?;
+        let g = s.gate.forward(&lvl)?.to_vec2::<f32>()?;
+        Ok(Some(format!(
+            "evidence {:.3}/{:.3}, log-share {:.3}/{:.3} (sigma min/max), attn {:.3}, |track| {:.4}, |cand| {:.4}",
+            1.0 + g[0][0], 1.0 + g[1][0], g[0][1], g[1][1], s.attn.to_vec1::<f32>()?[0], norm(s.track.weight())?, norm(s.cand.weight())?
+        )))
+    }
+
     pub fn forward(&self, b: &JointBatch) -> Result<JointOut> {
         if self.recycle.is_some() { return self.core(b, Cond::default()); }
+        if let Some(s) = &self.source {
+            // One-shot: no information in the state (x = 0 at sigma_max, zero evidence).
+            let (bs, n, t) = b.ms2.dims3()?;
+            let x = Tensor::zeros((bs, n, t, b.cand_mz.dim(1)? + 1), DType::F32, b.ms2.device())?;
+            return self.source_denoise(b, &x, &Tensor::full(s.sigma_max, (bs,), b.ms2.device())?);
+        }
         let (bs, n, t) = b.ms2.dims3()?;
         let k = b.cand_mz.dim(1)?;
         let state = Tensor::zeros((bs, n, t, k), DType::F32, b.ms2.device())?;
@@ -576,7 +648,7 @@ impl JointModel {
         let tracks = claimed.sum(1)?.broadcast_div(&n_tracks)?;
         let cand = r.cand.forward(&Tensor::stack(&[&cos_xic, &cos_hint, &frac, &tracks], 2)?)?; // [B, K, d]
 
-        let mut cond = Cond { h: Some(track), c_all: None, c_cand: Some(cand), logits: Some(logits) };
+        let mut cond = Cond { h: Some(track), c_all: None, c_cand: Some(cand), logits: Some(logits), ..Default::default() };
         if let (Some(se), Some(sigma)) = (&r.sigma, sigma) {
             let lvl = (sigma / (r.noise as f64).max(1e-6))?.reshape((bs, 1, 1))?;
             let emb = se.forward(&lvl)?;
@@ -635,7 +707,11 @@ impl JointModel {
             c = Tensor::cat(&[&ck, &c.narrow(1, k, c.dim(1)? - k)?], 1)?;
         }
         let c_mask = Tensor::cat(&[&b.cand_mask, &b.ms1_mask], 1)?;
-        let sim = Tensor::cat(&[&sim_cand, &sim_ms1], 2)?;
+        let sim_att = match &cond.sim {
+            Some(add) => (&sim_cand + add)?,
+            None => sim_cand.clone(),
+        };
+        let sim = Tensor::cat(&[&sim_att, &sim_ms1], 2)?;
         for blk in &self.blocks {
             (h, c) = blk.forward(&h, &c, &b.ms2_mask, &c_mask, &sim)?;
         }
@@ -654,13 +730,116 @@ impl JointModel {
             logits = logits.broadcast_add(add)?;
         }
         let logits = logits.broadcast_add(&pad)?;
-        let un = self.unassigned.forward(&h)?.unsqueeze(3)?;
+        let mut un = self.unassigned.forward(&h)?.unsqueeze(3)?;
+        if let Some(add) = &cond.un {
+            un = un.broadcast_add(add)?;
+        }
         let log_shares = log_softmax(&Tensor::cat(&[logits, un], 3)?, 3)?;
         let presence = self.presence.forward(&cz)?.squeeze(2)?;
         Ok(JointOut { log_shares, presence })
     }
 
+    /// Design 2 conditioning on noisy sources `x` `[B, N, T, K + 1]` at noise `sigma` `[B]`.
+    ///
+    /// With `x = w s + sigma eps` and a one-hot share s, `ln p(x | s = e_k) = w x_k / sigma^2 +
+    /// const`, so that term is added to the logits: the exact per-cell Bayes update, which keeps
+    /// the sampler consistent at every noise level. Per-track posteriors under that evidence
+    /// alone (`q`) then let the network reason about the current grouping hypothesis: they bias
+    /// track-candidate attention and give each candidate the XIC and fraction of what it claims.
+    /// All features are per candidate, so the model stays candidate-order equivariant.
+    fn source_cond(&self, b: &JointBatch, x: &Tensor, sigma: &Tensor) -> Result<Cond> {
+        let s = self.source.as_ref().expect("source_cond without source diffusion");
+        let bs = b.ms2.dim(0)?;
+        let k = b.cand_mz.dim(1)?;
+        let w = source_weight(b)?; // [B, N, T]
+        let ev = x.broadcast_mul(&w.unsqueeze(3)?)?.broadcast_div(&sigma.sqr()?.reshape((bs, 1, 1, 1))?)?;
+        let pad = Tensor::cat(&[((&b.cand_mask - 1.0)? * 1e9)?, Tensor::zeros((bs, 1), DType::F32, x.device())?], 1)?;
+        let q = candle_nn::ops::softmax(&ev.sum(2)?.broadcast_add(&pad.unsqueeze(1)?)?, 2)?; // [B, N, K + 1]
+        let qk = q.narrow(2, 0, k)?.contiguous()?;
+        let emb = s.sigma.forward(&(sigma.log()? / 4.0)?.reshape((bs, 1, 1))?)?; // [B, 1, d]
+        let track = Tensor::stack(&[&q.narrow(2, k, 1)?.squeeze(2)?, &qk.max(2)?], 2)?;
+        let h = s.track.forward(&track)?.broadcast_add(&emb)?;
+        let tw = w.sum(2)?; // [B, N]
+        let frac = qk.broadcast_mul(&tw.unsqueeze(2)?)?.sum(1)?.broadcast_div(&(tw.sum_keepdim(1)? + 1e-6)?)?;
+        let est = qk.transpose(1, 2)?.contiguous()?.matmul(&w)?; // [B, K, T]
+        let (xic, _) = candidate_xic(b)?;
+        let cos = unit(&est)?.mul(&unit(&xic)?)?.sum(2)?;
+        let cand = s.cand.forward(&Tensor::stack(&[&cos, &frac], 2)?)?;
+        let g = s.gate.forward(&(sigma.log()? / 4.0)?.reshape((bs, 1))?)?; // [B, 2]
+        let ev_w = (g.narrow(1, 0, 1)? + 1.0)?.reshape((bs, 1, 1, 1))?;
+        let ls_w = g.narrow(1, 1, 1)?.reshape((bs, 1, 1, 1))?;
+        let log_share = x.broadcast_div(&(w.unsqueeze(3)? + 1e-3)?)?.clamp(1e-3f32, 1f32)?.log()?;
+        let add = (ev.broadcast_mul(&ev_w)? + log_share.broadcast_mul(&ls_w)?)?;
+        Ok(Cond {
+            h: Some(h),
+            c_all: Some(emb),
+            c_cand: Some(cand),
+            logits: Some(add.narrow(3, 0, k)?),
+            un: Some(add.narrow(3, k, 1)?),
+            sim: Some(qk.broadcast_mul(&s.attn)?),
+        })
+    }
+
+    /// Design 2 denoiser: shares given noisy sources. `x0_hat = w * shares` is mixture-consistent
+    /// by construction (non-negative, sums to the observation).
+    fn source_denoise(&self, b: &JointBatch, x: &Tensor, sigma: &Tensor) -> Result<JointOut> {
+        self.core(b, self.source_cond(b, x, sigma)?)
+    }
+
+    /// Design 2 teacher diagnostic: denoise the true sources noised at `sigma`.
+    pub fn source_teacher(&self, b: &JointBatch, sigma: f32) -> Result<JointOut> {
+        let bs = b.ms2.dim(0)?;
+        let sigma = Tensor::full(sigma, (bs,), b.ms2.device())?;
+        self.source_denoise(b, &noised_sources(b, &sigma)?, &sigma)
+    }
+
+    /// Design 2 sampling: `chains` independent chains of `steps` denoiser calls on the Karras
+    /// schedule from sigma_max to sigma_min, DDIM (eta 0) to ancestral (eta 1). One step is one
+    /// denoise of pure noise, i.e. the one-shot model. Returns each chain's final prediction.
+    fn source_chains(&self, b: &JointBatch, steps: usize, chains: usize, seed: u64) -> Result<Vec<JointOut>> {
+        let s = self.source.as_ref().expect("source_chains without source diffusion");
+        let (bs, n, t) = b.ms2.dims3()?;
+        let shape = (bs, n, t, b.cand_mz.dim(1)? + 1);
+        let dev = b.ms2.device();
+        // CUDA chains are reproducible per seed; candle cannot seed its CPU generator.
+        if dev.is_cuda() { dev.set_seed(seed)?; }
+        let sigmas = karras(s.sigma_min, s.sigma_max, steps.max(1));
+        let w = source_weight(b)?.unsqueeze(3)?;
+        let mut outs = Vec::new();
+        for _ in 0..chains.max(1) {
+            let mut x = (Tensor::randn(0f32, 1f32, shape, dev)? * sigmas[0] as f64)?;
+            let mut last = None;
+            for (i, &sg) in sigmas.iter().enumerate() {
+                let out = self.source_denoise(b, &x, &Tensor::full(sg, (bs,), dev)?)?;
+                let out = JointOut { log_shares: out.log_shares.detach(), presence: out.presence.detach() };
+                if let Some(&next) = sigmas.get(i + 1) {
+                    let x0 = out.log_shares.exp()?.broadcast_mul(&w)?;
+                    let eps = ((&x - &x0)? / sg as f64)?;
+                    let up = s.eta * next * (1.0 - (next / sg).powi(2)).max(0.0).sqrt();
+                    let down = (next * next - up * up).max(0.0).sqrt();
+                    x = (&x0 + (eps * down as f64)?)?;
+                    if up > 0.0 {
+                        x = (&x + (Tensor::randn(0f32, 1f32, shape, dev)? * up as f64)?)?;
+                    }
+                    x = x.detach();
+                }
+                last = Some(out);
+            }
+            outs.push(last.expect("at least one step"));
+        }
+        Ok(outs)
+    }
+
     pub fn train_loss(&self, b: &JointBatch, presence_weight: f64) -> Result<Tensor> {
+        if let Some(s) = &self.source {
+            // Design 2: ln sigma ~ U(ln sigma_min, ln sigma_max); x0-prediction graded by the
+            // usual source-level share loss.
+            let bs = b.ms2.dim(0)?;
+            let (lo, hi) = ((s.sigma_min as f64).ln(), (s.sigma_max as f64).ln());
+            let sigma = Tensor::rand(0f32, 1f32, (bs,), b.ms2.device())?.affine(hi - lo, lo)?.exp()?;
+            let out = self.source_denoise(b, &noised_sources(b, &sigma)?, &sigma)?;
+            return joint_loss(&out, b, presence_weight);
+        }
         if let Some(r) = &self.recycle {
             // Recycling: r passes on the model's own (detached) predictions, then one graded pass.
             // No label ever enters the input, so there is nothing to copy but its own estimate.
@@ -734,12 +913,18 @@ impl JointModel {
         if self.recycle.is_some() {
             return self.recycle_chains(b, steps, chains, seed);
         }
+        if self.source.is_some() {
+            return if steps == 0 { Ok(vec![self.forward(b)?]) } else { self.source_chains(b, steps, chains, seed) };
+        }
         (0..chains as u64).map(|i| Ok(self.infer(b, steps, 1, seed.wrapping_add(i))?.0)).collect()
     }
 
     pub fn infer(&self, b: &JointBatch, steps: usize, samples: usize, seed: u64) -> Result<(JointOut, Option<Tensor>)> {
         if self.recycle.is_some() {
             return Self::summarise_chains(&self.recycle_chains(b, steps, samples.max(1), seed)?);
+        }
+        if self.source.is_some() {
+            return Self::summarise_chains(&self.infer_chains(b, steps, samples, seed)?);
         }
         if !self.diffusion || steps == 0 { return Ok((self.forward(b)?, None)); }
         let (bs, n, t) = b.ms2.dims3()?;
@@ -841,6 +1026,41 @@ fn interpolate(clean: &Tensor, t: &Tensor) -> Result<Tensor> {
     clean.broadcast_add(&tt.broadcast_mul(&clean.affine(-1.0, 1.0)?)?)
 }
 
+/// Design 2 per-cell scale `w` `[B, N, T]`: ln(1 + I) over its window maximum, so sources lie in
+/// [0, 1] whatever the instrument's intensity scale.
+fn source_weight(b: &JointBatch) -> Result<Tensor> {
+    let y = b.ms2.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?.relu()?;
+    y.broadcast_div(&(y.max_keepdim(2)?.max_keepdim(1)? + 1e-6)?)
+}
+
+/// Design 2 clean shares `[B, N, T, K + 1]` (x_0 = w * this): a present candidate gets its
+/// source's share split equally among the source's present candidates (the split inside a source
+/// is not graded), "unexplained" the share of sources without a candidate, absent candidates 0.
+fn clean_sources(b: &JointBatch) -> Result<Tensor> {
+    let (bs, n, t, s) = b.shares.dims4()?;
+    let k = b.present.dim(1)?;
+    let per_src = b.onehot.sum(1)?; // [B, S]
+    let count = b.onehot.matmul(&per_src.unsqueeze(2)?)?; // [B, K, 1]
+    let split = b.onehot.broadcast_div(&count.clamp(1f32, f32::MAX)?)?; // [B, K, S]
+    let cand = b.shares.reshape((bs, n * t, s))?.matmul(&split.transpose(1, 2)?.contiguous()?)?.reshape((bs, n, t, k))?;
+    let none = b.has_cand.affine(-1.0, 1.0)?.reshape((bs, 1, 1, s))?;
+    Tensor::cat(&[cand, b.shares.broadcast_mul(&none)?.sum_keepdim(3)?], 3)
+}
+
+/// Design 2 forward process: `x = w * clean + sigma * eps`, per-example sigma `[B]`.
+fn noised_sources(b: &JointBatch, sigma: &Tensor) -> Result<Tensor> {
+    let x0 = clean_sources(b)?.broadcast_mul(&source_weight(b)?.unsqueeze(3)?)?;
+    let eps = Tensor::randn(0f32, 1f32, x0.shape(), x0.device())?;
+    x0 + eps.broadcast_mul(&sigma.reshape((sigma.dim(0)?, 1, 1, 1))?)?
+}
+
+/// Karras et al. (2022) noise levels, rho = 7, from `hi` down to `lo` in `n` steps.
+fn karras(lo: f32, hi: f32, n: usize) -> Vec<f32> {
+    if n <= 1 { return vec![hi]; }
+    let (a, b) = (hi.powf(1.0 / 7.0), lo.powf(1.0 / 7.0));
+    (0..n).map(|i| (a + i as f32 / (n - 1) as f32 * (b - a)).powf(7.0)).collect()
+}
+
 fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
     let (bs, n, t, k1) = log_shares.dims4()?;
     let s = b.shares.dim(3)?;
@@ -887,6 +1107,10 @@ pub struct JointMetrics {
     pub cosine_src: f64,
     pub cosine_src_raw: f64,
     pub n_src: usize,
+    /// Intensity-weighted mean |predicted - true| source share over labelled sources, and the
+    /// same on ambiguous cells only (true share 0.2-0.8, design 2 evaluation).
+    pub share_mae: f64,
+    pub share_mae_amb: f64,
 }
 
 fn cosine(a: &[f64], b: &[f64]) -> f64 {
@@ -916,6 +1140,7 @@ pub fn evaluate_joint_oracle(model: &JointModel, val: &[JointBatch], dev: &Devic
 /// state at time `t` (as in training). Near-perfect cosine at small t means it copies the state.
 pub fn evaluate_joint_teacher(model: &JointModel, val: &[JointBatch], dev: &Device, presence_weight: f64, t: f32) -> Result<JointMetrics> {
     evaluate_joint_with(val, dev, presence_weight, &|b| {
+        if model.source_diffusion() { return model.source_teacher(b, t); }
         let time = Tensor::full(t, (b.ms2.dim(0)?,), b.ms2.device())?;
         model.forward_t(b, &corrupt(b, &time)?, &time)
     })
@@ -925,11 +1150,26 @@ pub fn evaluate_joint_teacher(model: &JointModel, val: &[JointBatch], dev: &Devi
 pub fn evaluate_joint_with(val: &[JointBatch], dev: &Device, presence_weight: f64, predict: &dyn Fn(&JointBatch) -> Result<JointOut>) -> Result<JointMetrics> {
     let mut m = JointMetrics::default();
     let (mut np, mut na) = (0usize, 0usize);
+    let (mut err, mut err_w, mut amb, mut amb_w) = (0f64, 0f64, 0f64, 0f64);
     for b in val {
         let b = b.to_device(dev)?;
         let out = predict(&b)?;
         m.loss += joint_loss(&out, &b, presence_weight)?.to_scalar::<f32>()? as f64 / val.len() as f64;
         let lin = (b.ms2.exp()? - 1.0)?.relu()?.broadcast_mul(&b.ms2_mask.unsqueeze(2)?)?;
+        {
+            let (bs, n, t, k1) = out.log_shares.dims4()?;
+            let s = b.shares.dim(3)?;
+            let p = out.log_shares.narrow(3, 0, k1 - 1)?.exp()?.reshape((bs, n * t, k1 - 1))?;
+            let q = p.matmul(&b.onehot)?.reshape((bs, n, t, s))?;
+            let has = b.has_cand.reshape((bs, 1, 1, s))?;
+            let y = b.shares.broadcast_mul(&has)?;
+            let wt = lin.unsqueeze(3)?.broadcast_mul(&has)?;
+            let e = (q - &y)?.abs()?.mul(&wt)?;
+            let mask = y.ge(0.2)?.mul(&y.le(0.8)?)?.to_dtype(DType::F32)?;
+            let sum = |t: &Tensor| -> Result<f64> { Ok(t.sum_all()?.to_scalar::<f32>()? as f64) };
+            (err, err_w) = (err + sum(&e)?, err_w + sum(&wt)?);
+            (amb, amb_w) = (amb + sum(&e.mul(&mask)?)?, amb_w + sum(&wt.mul(&mask)?)?);
+        }
         // Spectra `[B, N, K + 1]` and true per-source spectra `[B, N, S]`.
         let pred: Vec<Vec<Vec<f32>>> = out.log_shares.exp()?.broadcast_mul(&lin.unsqueeze(3)?)?.sum(2)?.to_vec3()?;
         let truth: Vec<Vec<Vec<f32>>> = b.shares.broadcast_mul(&lin.unsqueeze(3)?)?.sum(2)?.to_vec3()?;
@@ -972,6 +1212,7 @@ pub fn evaluate_joint_with(val: &[JointBatch], dev: &Device, presence_weight: f6
     }
     let s = m.n_src.max(1) as f64;
     (m.cosine_src, m.cosine_src_raw) = (m.cosine_src / s, m.cosine_src_raw / s);
+    (m.share_mae, m.share_mae_amb) = (err / err_w.max(1e-9), amb / amb_w.max(1e-9));
     let (u, np, na) = (m.n_unique.max(1) as f64, np.max(1) as f64, na.max(1) as f64);
     (m.cosine, m.cosine_raw) = (m.cosine / u, m.cosine_raw / u);
     (m.frac_present, m.presence_present) = (m.frac_present / np, m.presence_present / np);
@@ -1087,7 +1328,7 @@ mod tests {
         assign_hints(&mut none, &lib, &keys, 1.0, 0.0, &mut StdRng::seed_from_u64(0));
         assert!(none.iter().all(|c| c.library.is_empty()));
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0, ..Default::default() };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let out = model.forward(&batch).unwrap();
@@ -1119,7 +1360,7 @@ mod tests {
         s1.candidates.truncate(2);
         let batch = collate_joint(&[s0, s1], 64, 64, &Device::Cpu).unwrap();
 
-        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 32, layers: 2, heads: 2, rank: 8, refinement_steps: 2, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0, ..Default::default() };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let loss = model.train_loss(&batch, 1.0).unwrap();
@@ -1195,7 +1436,7 @@ mod tests {
 
     #[test]
     fn design_test_2_one_step_is_normalized() {
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0, ..Default::default() };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
@@ -1228,7 +1469,7 @@ mod tests {
         };
         let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
         let val = collate_joint(&[held], 64, 64, &Device::Cpu).unwrap();
-        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0 };
+        let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle: 0, recycle_noise: 0.0, ..Default::default() };
         let vm = VarMap::new();
         let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
         let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
@@ -1254,7 +1495,7 @@ mod tests {
     }
 
     fn recycle_cfg(recycle: usize, recycle_noise: f32) -> JointConfig {
-        JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle, recycle_noise }
+        JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: false, sample_steps: 8, noise: 0.0, self_cond: 0.0, recycle, recycle_noise, ..Default::default() }
     }
 
     fn flat(t: &Tensor) -> Vec<f32> { t.flatten_all().unwrap().to_vec1().unwrap() }
@@ -1356,6 +1597,109 @@ mod tests {
         assert!(row[3] >= row[0] - 0.01, "recycling hurt: {row:?}");
     }
 
+    fn source_cfg(eta: f32) -> JointConfig {
+        JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, sample_steps: 8, source_diffusion: true, sigma_min: 0.05, sigma_max: 20.0, eta, ..Default::default() }
+    }
+
+    /// Shares sum to 1 per (track, cycle) and padded candidates get nothing.
+    fn check_shares(p: &[f32], mask: &[f32], k1: usize) {
+        for row in p.chunks(k1) {
+            assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+            for (ci, &x) in row.iter().take(k1 - 1).enumerate() {
+                if mask[ci] == 0.0 { assert!(x < 1e-6, "padded candidate got {x}"); }
+            }
+        }
+    }
+
+    /// Design 2: the clean target is mixture-consistent (sums to each cell's share total), the
+    /// exact evidence term lets even an untrained model read nearly clean sources while sigma_max
+    /// hides them, the loss trains, and sampled chains are normalised, masked and diverse.
+    #[test]
+    fn source_diffusion_target_evidence_and_sampler() {
+        let (batch, val) = toy_two_candidates();
+        let tot = flat(&clean_sources(&batch).unwrap().sum(3).unwrap());
+        let want = flat(&batch.shares.sum(3).unwrap());
+        assert!(tot.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
+        assert_eq!(karras(0.05, 20.0, 1), vec![20.0]);
+        let ks = karras(0.05, 20.0, 8);
+        assert!((ks[0] - 20.0).abs() < 1e-3 && (ks[7] - 0.05).abs() < 1e-4 && ks.windows(2).all(|w| w[0] > w[1]));
+
+        let vm = VarMap::new();
+        let model = JointModel::new(&source_cfg(1.0), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let low = evaluate_joint_teacher(&model, std::slice::from_ref(&batch), &Device::Cpu, 1.0, 0.05).unwrap();
+        let high = evaluate_joint_teacher(&model, std::slice::from_ref(&batch), &Device::Cpu, 1.0, 20.0).unwrap();
+        assert!(low.cosine_src > 0.99 && low.cosine_src > high.cosine_src, "low {low:?} high {high:?}");
+
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+        for _ in 0..20 {
+            let l = model.train_loss(&batch, 1.0).unwrap();
+            assert!(l.to_scalar::<f32>().unwrap().is_finite());
+            opt.backward_step(&l).unwrap();
+        }
+        assert!(model.source_diag().unwrap().is_some());
+        let k1 = val.cand_mz.dim(1).unwrap() + 1;
+        let mask = flat(&val.cand_mask);
+        for steps in [0, 1, 4] {
+            let chains = model.infer_chains(&val, steps, 3, 0).unwrap();
+            chains.iter().for_each(|o| check_shares(&flat(&o.log_shares.exp().unwrap()), &mask, k1));
+            if steps == 4 {
+                let (a, b) = (flat(&chains[0].log_shares.exp().unwrap()), flat(&chains[1].log_shares.exp().unwrap()));
+                assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-6), "chains are identical");
+            }
+        }
+        let (mean, var) = model.infer(&val, 4, 3, 0).unwrap();
+        check_shares(&flat(&mean.log_shares.exp().unwrap()), &mask, k1);
+        assert!(flat(&var.expect("variance")).iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    /// The model has no notion of candidate order: permuting the candidates of a block permutes
+    /// the shares, for the plain model and the design 2 denoiser alike.
+    #[test]
+    fn candidate_order_does_not_matter() {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 2 };
+        let jp = JointParams { merge: 2, max_candidates: 8, negatives: 1 };
+        let qs = vec![q("A", 500.5, 54.0), q("C", 501.0, 230.0), q("B", 502.5, 60.0)];
+        let s = joint_pair(&run(18.0, 20.0), &qs, &qs[0], &p, &jp, 1).unwrap();
+        let mut r = joint_pair(&run(18.0, 20.0), &qs, &qs[0], &p, &jp, 1).unwrap();
+        r.candidates.reverse();
+        let (a, b) = (collate_joint(&[s], 64, 64, &Device::Cpu).unwrap(), collate_joint(&[r], 64, 64, &Device::Cpu).unwrap());
+        let k = a.cand_mz.dim(1).unwrap();
+        for cfg in [recycle_cfg(0, 0.0), source_cfg(0.0)] {
+            let vm = VarMap::new();
+            let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+            let pred = |bt: &JointBatch| -> Vec<Vec<f32>> {
+                // Deterministic input: the plain pass, or the true sources at sigma 0.5 without noise.
+                let out = if cfg.source_diffusion {
+                    let x = clean_sources(bt).unwrap().broadcast_mul(&source_weight(bt).unwrap().unsqueeze(3).unwrap()).unwrap();
+                    model.source_denoise(bt, &x, &Tensor::full(0.5f32, (1,), &Device::Cpu).unwrap()).unwrap()
+                } else { model.forward(bt).unwrap() };
+                let p = flat(&out.log_shares.exp().unwrap());
+                p.chunks(k + 1).map(|c| c.to_vec()).collect()
+            };
+            let (pa, pb) = (pred(&a), pred(&b));
+            for (ra, rb) in pa.iter().zip(&pb) {
+                for c in 0..k {
+                    assert!((ra[c] - rb[k - 1 - c]).abs() < 1e-4, "order changed shares: {ra:?} vs {rb:?}");
+                }
+                assert!((ra[k] - rb[k]).abs() < 1e-4);
+            }
+        }
+    }
+
+    /// Design 2 on the test-5 toy: 8 sampler steps are not worse than one (prints both).
+    #[test]
+    fn source_diffusion_multistep_on_the_toy() {
+        let (batch, val) = toy_two_candidates();
+        let vm = VarMap::new();
+        let model = JointModel::new(&source_cfg(0.0), VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
+        let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
+        for _ in 0..200 { opt.backward_step(&model.train_loss(&batch, 1.0).unwrap()).unwrap(); }
+        let row: Vec<f64> = [1usize, 8].iter().map(|&s| evaluate_joint(&model, std::slice::from_ref(&val), &Device::Cpu, 1.0, s).unwrap().cosine_src).collect();
+        eprintln!("source diffusion toy cosine_src steps 1/8 {row:?}; {}", model.source_diag().unwrap().unwrap());
+        assert!(row.iter().all(|c| c.is_finite()));
+        assert!(row[1] >= row[0] - 0.02, "multistep hurt: {row:?}");
+    }
+
     /// Toy step sweep up to the 500-1000 step regime of the original Gaussian dquartic.
     /// Run explicitly: `cargo test design_step_sweep -- --ignored --nocapture`.
     #[test]
@@ -1375,7 +1719,7 @@ mod tests {
         let batch = collate_joint(&train, 64, 64, &Device::Cpu).unwrap();
         let val = collate_joint(&held, 64, 64, &Device::Cpu).unwrap();
         for (seed, sc) in [(0, 0.0f32), (1, 0.0), (2, 0.0), (0, 0.5), (1, 0.5), (2, 0.5)] {
-            let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: sc, recycle: 0, recycle_noise: 0.0 };
+            let cfg = JointConfig { scans: 8, dim: 16, layers: 1, heads: 1, rank: 4, refinement_steps: 0, refinement_noise: 0.0, diffusion: true, sample_steps: 8, noise: 0.0, self_cond: sc, recycle: 0, recycle_noise: 0.0, ..Default::default() };
             let vm = VarMap::new();
             let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu)).unwrap();
             let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 2e-3, ..Default::default() }).unwrap();
