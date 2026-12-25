@@ -39,16 +39,20 @@ jobs:
           IFS=',' read -ra CRATES <<< "${{ github.event.inputs.crates }}"
           for crate in "${CRATES[@]}"; do
             crate=$(echo "$crate" | xargs)
-            if curl -sf -A "redeem-publish (github.com/singjc/redeem)" \
-                "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then
-              echo "$crate $version is already on crates.io, skipping"
-              continue
-            fi
-            echo "Publishing $crate $version..."
             for attempt in 1 2 3 4 5 6; do
-              cargo publish --allow-dirty -p "$crate" && break
+              # 200: already published. 404: publish it. Anything else: crates.io didn't answer, retry.
+              status=$(curl -s -o /dev/null -w '%{http_code}' -A "redeem-publish (github.com/singjc/redeem)" \
+                "https://crates.io/api/v1/crates/$crate/$version" || true)
+              if [ "$status" = 200 ]; then
+                echo "$crate $version is on crates.io"
+                break
+              fi
+              if [ "$status" = 404 ]; then
+                echo "Publishing $crate $version..."
+                cargo publish --allow-dirty -p "$crate" && break
+              fi
               [ "$attempt" = 6 ] && exit 1
-              echo "Upload failed, retrying in 10 minutes"
+              echo "Retrying in 10 minutes (crates.io lookup returned $status)"
               sleep 600
             done
           done

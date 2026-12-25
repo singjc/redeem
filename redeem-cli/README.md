@@ -20,6 +20,7 @@ cargo install redeem-cli
 cargo install --path .
 # with GPU support (requires the CUDA toolkit)
 cargo install redeem-cli --features cuda
+cargo install --path . --features cuda
 ```
 
 ## Usage
