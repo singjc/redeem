@@ -623,3 +623,58 @@ Conclusion for B: in this form, chain uncertainty carries almost no information 
 deterministic output and is ~20x slower. Together with A this closes the "iterate on the
 share state" line. Next steps are the gated directions in docs/directions/README.md, starting
 with the data/presence diagnostics.
+
+## Diffusion v2: two designs that keep diffusion as the deconvolver (2026-12-25)
+
+Why the v1 share diffusion was not a fair test of the idea: it diffused per-peak shares with the
+whole window visible, under a deterministic blend toward uniform that never hid the answer (D1:
+the model reads it back, 0.98-0.99), and per-peak shares given the window are close to unimodal,
+so the best possible sampler equals the one-shot mean (D2, A, B all confirm). Both designs below
+change *what* is diffused so that noise really removes information and the target has more
+than one plausible answer.
+
+### Design 1: masked discrete diffusion over candidate presence (MDLM-style)
+
+- State: per candidate `z_k` in {present, absent, MASK}. Embedded (zero-initialised, like the
+  recycle inputs, so a warm start from plain is exactly plain) and added to the candidate tokens.
+  Committed-absent candidates are also removed from the share softmax (`cand_mask`), so their
+  fragments must go to someone else or to "unexplained".
+- Training: t ~ U(0,1); each candidate is masked with probability t, the rest show their true
+  presence (absorbing-state forward process; MDLM, Sahoo et al. 2024). Loss = presence BCE on
+  masked candidates only, weighted 1/t, plus the usual share loss with committed-absent
+  candidates masked. Masked candidates carry no information, so there is no copy channel.
+- Sampling: all masked; S steps; at each step predict presence for masked candidates, commit
+  the most confident fraction (cosine schedule), sampled not thresholded; then one share pass on
+  the final set. K chains give K candidate sets, i.e. set-level uncertainty.
+- Reuse: presence head and `joint_loss` (src/joint.rs), schedule and unmasking code from
+  `src/denovo/diffusion.rs` (`collate_random_timesteps`, `collate_all_masked`).
+- Evaluation: sweep S in {1, 2, 4, 8} (S = 1 is one-shot presence) on the sweep set and 8 Th
+  Sage: peptides at 1% q with entrapment, plus the attribution rates (empty vs over-full
+  pseudo-spectra, scripts/lost_peptides.py), plus best-of-K vs mean over chains.
+  Kill if S = 8 does not beat S = 1 on peptides at equal entrapment.
+- Risk: it acts on the empty half of the losses (35%, candidates wrongly dropped) more directly
+  than on the over-full half (58%); removing absent candidates can push more fragments onto the
+  remaining ones. The attribution rates will show which way it moves.
+- Cost: 1-epoch fine-tune from `59546507` like plain (~17-27 h A100) plus evals.
+
+### Design 2: Gaussian diffusion over clean per-candidate sources with mixture consistency
+
+- State: per-candidate clean intensity stacks `x_k[n, c] = ln(1 + I[n, c]) * share_k[n, c]`
+  (`[B, N, T, K]`), noised as `x_t = x_0 + sigma * eps`, sigma log-uniform up to well above the
+  data scale (EDM, Karras et al. 2022), so at sigma_max nothing of the answer remains.
+- Denoiser: the existing `core` with the noised sources as an extra per-(track, candidate) input
+  and a sigma embedding; it predicts x_0. The output head stays the K+1 softmax, and
+  x_0_hat = observation x share, which *is* the projection onto {x >= 0, sum_k x_k + u = y}
+  (multi-source diffusion with a Dirac mixture likelihood, Mariani et al. 2023; null-space
+  projection, DDNM, Wang et al. 2022). The observation enters as a hard constraint at every
+  step, not as a copyable state.
+- Sampling: DDIM / Euler from sigma_max with the projected x_0_hat at each step, 1 vs 8 vs 32
+  steps; K samples.
+- Evaluation as design 1, plus the ambiguous subset (tracks whose true share is 0.2-0.8).
+  Kill if 32 steps <= 1 step on that subset and on peptides.
+- Risk: the conditional network still sees y and may ignore x_t (the A/B failure in a new
+  form). Check the gradient norm through the x_t input during training; if it collapses, the
+  fallback is an unconditional per-candidate source prior with posterior sampling.
+- Cost: implementation larger than design 1; same fine-tune budget.
+
+Order: design 1 first (cheaper, aimed at the measured presence failure), then design 2.
