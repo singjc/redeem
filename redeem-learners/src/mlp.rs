@@ -1,15 +1,18 @@
 //! A multilayer perceptron learner, trained by hand: each minibatch's gradient is split
 //! across cores in fixed row chunks.
 
+use crate::gbdt::calibrate;
 use gemm::{gemm, Parallelism};
 use rayon::prelude::*;
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
+use redeem_scoring::{MfnOpts, Svm};
 
 /// MLP hyperparameters: ReLU hidden layers of widths `hidden`, class-balanced BCE, AdamW.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mlp {
+    pub base: String,
     pub hidden: Vec<usize>,
     pub epochs: usize,
     /// Epochs of a round that continues from the previous round's model.
@@ -23,6 +26,7 @@ pub struct Mlp {
 impl Default for Mlp {
     fn default() -> Self {
         Self {
+            base: "none".to_string(),
             hidden: vec![32, 16],
             epochs: 20,
             warm_epochs: 5,
@@ -43,6 +47,7 @@ pub struct MlpModel {
     pub layers: Vec<Layer>,
     pub mean: Vec<f32>,
     pub sd: Vec<f32>,
+    pub base: Option<Vec<f64>>,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -71,6 +76,12 @@ impl Learner for Mlp {
         if np == 0 || np == n {
             return Err(FitError::SingleClass { pos: np, n });
         }
+        if self.base != "none" && self.base != "svm" {
+            return Err(FitError::Learner(format!(
+                "unknown mlp base {:?}",
+                self.base
+            )));
+        }
         let nf = view.nf();
         let mut x = Vec::with_capacity(n * nf);
         let mut y = Vec::with_capacity(n);
@@ -78,6 +89,47 @@ impl Learner for Mlp {
             x.extend_from_slice(row);
             y.push(f32::from(u8::from(target)));
         });
+        let base = if self.base == "svm" {
+            let svm = Svm {
+                opts: MfnOpts::default(),
+                cpos: 1.0,
+                cneg: 1.0,
+            }
+            .fit(view, None, seed)?;
+            let s: Vec<f64> = (0..n)
+                .map(|i| {
+                    svm.w[nf]
+                        + x[i * nf..(i + 1) * nf]
+                            .iter()
+                            .zip(&svm.w)
+                            .map(|(&v, &w)| f64::from(v) * w)
+                            .sum::<f64>()
+                })
+                .collect();
+            let labels: Vec<usize> = y.iter().map(|&v| usize::from(v > 0.5)).collect();
+            let (a, b) = calibrate(&s, &labels);
+            let mut w = svm.w;
+            w.iter_mut().for_each(|v| *v *= a);
+            w[nf] += b;
+            Some(w)
+        } else {
+            None
+        };
+        let base_offset: Vec<f32> = if let Some(ref w) = base {
+            let svm_scores: Vec<f64> = (0..n)
+                .map(|i| {
+                    w[nf]
+                        + x[i * nf..(i + 1) * nf]
+                            .iter()
+                            .zip(&w[..nf])
+                            .map(|(&v, &ww)| f64::from(v) * ww)
+                            .sum::<f64>()
+                })
+                .collect();
+            svm_scores.iter().map(|&v| v as f32).collect()
+        } else {
+            vec![0.0; n]
+        };
         let (mean, sd) = match warm {
             Some(w) => (w.mean.clone(), w.sd.clone()),
             None => {
@@ -155,7 +207,10 @@ impl Learner for Mlp {
                             .iter()
                             .flat_map(|&i| x[i * nf..(i + 1) * nf].iter().copied())
                             .collect();
-                        let acts = forward(input, rows.len(), &layers, &wt);
+                        let mut acts = forward(input, rows.len(), &layers, &wt);
+                        for (z, &i) in acts[layers.len()].iter_mut().zip(rows) {
+                            *z += base_offset[i];
+                        }
                         // d loss / d logit of each row: coef * class weight * (sigmoid(z) - y).
                         let delta = rows
                             .iter()
@@ -175,7 +230,12 @@ impl Learner for Mlp {
                 adam.step(&mut layers, &grad);
             }
         }
-        Ok(MlpModel { layers, mean, sd })
+        Ok(MlpModel {
+            layers,
+            mean,
+            sd,
+            base,
+        })
     }
     /// The output logit: a sigmoid would saturate to 1.0 in f32 and tie the best PSMs.
     fn score(&self, model: &MlpModel, rows: &RowsView<'_>, out: &mut [f32]) {
@@ -192,7 +252,26 @@ impl Learner for Mlp {
             .collect::<Vec<_>>();
         debug_assert_eq!(input.len(), rows.len() * nf);
         let acts = forward(input, rows.len(), &model.layers, &wt);
-        out[..rows.len()].copy_from_slice(&acts[model.layers.len()]);
+        for ((o, &z), i) in out
+            .iter_mut()
+            .zip(&acts[model.layers.len()])
+            .zip(0..rows.len())
+        {
+            let offset = model
+                .base
+                .as_ref()
+                .map(|w| {
+                    w[nf]
+                        + rows
+                            .row(i)
+                            .iter()
+                            .zip(&w[..nf])
+                            .map(|(&v, &ww)| f64::from(v) * ww)
+                            .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            *o = z + offset as f32;
+        }
     }
 }
 
@@ -387,6 +466,7 @@ mod tests {
         let folds = vec![1; d.len()];
         let names = vec!["x".into()];
         let m = Mlp {
+            base: "none".to_string(),
             hidden: vec![8],
             epochs: 100,
             warm_epochs: 0,

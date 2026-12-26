@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
-use redeem_scoring::Lda;
+use redeem_scoring::{Lda, MfnOpts, Svm};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -9,6 +9,8 @@ use std::collections::BinaryHeap;
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
+    pub init: String,
+    pub subsample: f64,
     pub trees: usize,
     pub learning_rate: f64,
     pub max_leaves: usize,
@@ -23,6 +25,8 @@ pub struct Gbdt {
 impl Default for Gbdt {
     fn default() -> Self {
         Self {
+            init: "lda".to_string(),
+            subsample: 1.0,
             trees: 10,
             learning_rate: 0.1,
             max_leaves: 8,
@@ -109,7 +113,7 @@ fn linear(w: &[f64], row: impl Iterator<Item = f32>) -> f64 {
 
 /// `(a, b)` fitting `y ~ sigmoid(a * s + b)` by Newton's method, ridge-penalised on `a` so a
 /// score that separates the labels keeps a finite slope.
-fn calibrate(s: &[f64], y: &[usize]) -> (f64, f64) {
+pub(crate) fn calibrate(s: &[f64], y: &[usize]) -> (f64, f64) {
     let (mut a, mut b) = (1.0, 0.0);
     for _ in 0..25 {
         let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (a, 0.0, 1.0, 0.0, 0.0);
@@ -243,6 +247,8 @@ impl Gbdt {
         nf: usize,
         nbin: usize,
         raw: &mut [f64],
+        train_rows: &[usize],
+        columns: &[Vec<f32>],
     ) -> Tree {
         struct Leaf {
             rows: Vec<usize>,
@@ -252,10 +258,11 @@ impl Gbdt {
             split: Option<Split>,
         }
         let mut tree = Tree { nodes: Vec::new() };
-        let all: Vec<usize> = (0..n).collect();
+        let all = train_rows.to_vec();
         let root_hist = self.histogram(&all, bins, n, grad, hess, nf, nbin);
-        let root_split = self.best_split(&root_hist, n, nf, nbin);
-        let root_value = (-grad.iter().sum::<f64>() / (hess.iter().sum::<f64>() + self.l2)
+        let root_split = self.best_split(&root_hist, all.len(), nf, nbin);
+        let root_value = (-train_rows.iter().map(|&i| grad[i]).sum::<f64>()
+            / (train_rows.iter().map(|&i| hess[i]).sum::<f64>() + self.l2)
             * self.learning_rate) as f32;
         tree.nodes.push(Node {
             feature: u32::MAX,
@@ -383,13 +390,11 @@ impl Gbdt {
                 });
             }
         }
-        for leaf in &leaves {
-            let node = &tree.nodes[leaf.node];
-            if node.feature == u32::MAX {
-                for &r in &leaf.rows {
-                    raw[r] += f64::from(node.value);
-                }
-            }
+        for r in 0..n {
+            raw[r] += f64::from(Self::tree_score(
+                &tree,
+                &columns.iter().map(|c| c[r]).collect::<Vec<_>>(),
+            ));
         }
         tree
     }
@@ -418,11 +423,23 @@ impl Learner for Gbdt {
         &self,
         view: &TrainView<'_, S>,
         _warm: Option<&Self::Model>,
-        _seed: u64,
+        seed: u64,
     ) -> Result<Self::Model, FitError> {
         let (n, pos) = view.counts();
         if pos == 0 || pos == n {
             return Err(FitError::SingleClass { pos, n });
+        }
+        if self.init != "lda" && self.init != "svm" {
+            return Err(FitError::Learner(format!(
+                "unknown gbdt init {:?}",
+                self.init
+            )));
+        }
+        if !(self.subsample > 0.0 && self.subsample <= 1.0) {
+            return Err(FitError::Learner(format!(
+                "gbdt subsample must be in (0, 1], got {}",
+                self.subsample
+            )));
         }
         let nf = view.nf();
         let mut columns = vec![Vec::with_capacity(n); nf];
@@ -433,7 +450,17 @@ impl Learner for Gbdt {
             }
             y.push(usize::from(target));
         });
-        let mut w = Lda.fit(view, None, 0)?.w;
+        let mut w = if self.init == "svm" {
+            Svm {
+                opts: MfnOpts::default(),
+                cpos: 1.0,
+                cneg: 1.0,
+            }
+            .fit(view, None, seed)?
+            .w
+        } else {
+            Lda.fit(view, None, 0)?.w
+        };
         let s: Vec<f64> = (0..n)
             .map(|i| linear(&w, columns.iter().map(|c| c[i])))
             .collect();
@@ -446,13 +473,34 @@ impl Learner for Gbdt {
         let mut grad = vec![0.0; n];
         let mut hess = vec![0.0; n];
         let mut trees = Vec::with_capacity(self.trees);
-        for _ in 0..self.trees {
+        for tree_index in 0..self.trees {
             for i in 0..n {
                 let p = sigmoid(raw[i]);
                 grad[i] = p - y[i] as f64;
                 hess[i] = (p * (1.0 - p)).max(1e-6);
             }
-            trees.push(self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin, &mut raw));
+            let rows: Vec<usize> = if self.subsample == 1.0 {
+                (0..n).collect()
+            } else {
+                (0..n)
+                    .filter(|&i| {
+                        let mut x = seed ^ ((tree_index as u64) << 32) ^ i as u64;
+                        x = x.wrapping_add(0x9e3779b97f4a7c15);
+                        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+                        let r = (x ^ (x >> 31)) as f64 / (u64::MAX as f64);
+                        r < self.subsample
+                    })
+                    .collect()
+            };
+            let rows = if rows.is_empty() {
+                vec![tree_index % n]
+            } else {
+                rows
+            };
+            trees.push(self.grow_tree(
+                &edges, &bins, n, &grad, &hess, nf, nbin, &mut raw, &rows, &columns,
+            ));
         }
         Ok(GbdtModel { linear: w, trees })
     }
@@ -553,6 +601,8 @@ mod tests {
         let target = rows.iter().map(|r| r[0].abs() > 1.0).collect();
         let data = Data { rows, target };
         let learner = Gbdt {
+            init: "lda".to_string(),
+            subsample: 1.0,
             trees: 40,
             learning_rate: 0.15,
             max_leaves: 15,
