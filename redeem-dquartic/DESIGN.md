@@ -743,3 +743,19 @@ Start check (61576947): 0.48 steps/s, ~18 h for the 30,416-step epoch. Warm-star
 1 step 0.5702 per-window cosine, equal to the plain base (0.5703, the zero-init design 2
 variables leave it unchanged); 8 steps 0.4534 before training (the sampler with untrained
 x-features). The plain fine-tune reached 0.766 after the same epoch.
+
+Epoch 1 (61576947, 17h50m), full 64-batch validation, per-window cosine:
+
+| | 1 step | 8 steps (eta 0) | plain fine-tune `60235673` |
+|---|---|---|---|
+| per-window cosine | 0.7389 | 0.6231 | 0.7657 |
+| share MAE, all labelled cells | 0.1167 | 0.1254 | |
+| share MAE, ambiguous cells (0.2-0.8) | 0.2790 | 0.4162 | |
+
+Learned weights: evidence gate 0.08 at sigma_min / 0.81 at sigma_max, log-share gate 1.14 / -0.01,
+attention weight 0.91, token-linear norms 5.6 (track) and 3.6 (cand). So the network does use
+the noisy sources (the risk that it would ignore x_t did not happen), and at small sigma it
+swapped the one-hot evidence for the log-share copy, as intended for shared fragments. But the
+sampler hurts: 8 steps lose 0.116 cosine against 1 step, and most on the ambiguous cells.
+1 step is also 0.027 below the plain fine-tune (training spends part of the epoch on low-noise
+copying). Sweeps (1/8/32, eta 0 and 1, teacher sigmas) and discovery pending.
