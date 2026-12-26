@@ -116,14 +116,26 @@ pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
 /// of Percolator's training or `--static` weights. Reading the PIN, the input checks,
 /// target-decoy competition (`-Y`) or mix-max, q-values, PEP and the result files are
 /// `run`'s, so another model (for example one from `redeem-learners`) can stand in for the
-/// SVM behind the same command line. `scores` runs on the `--num-threads` pool.
+/// SVM behind the same command line. `scores` runs on the `--num-threads` pool. Non-finite
+/// scores and scores that separate targets from decoys too well fail as Percolator's own do.
 pub fn run_scored(
     args: &[String],
     limit: MemLimit,
     scores: impl FnOnce(&Pin, &PercolatorConfig) -> Result<Vec<f64>, String> + Send,
 ) -> Result<(), String> {
     read_and_write(args, limit, |pin, cfg, pool| {
-        pool.install(|| percolate_with(pin, cfg, |_| scores(pin, cfg)))
+        pool.install(|| {
+            percolate_with(pin, cfg, |is_decoy| {
+                let s = scores(pin, cfg)?;
+                if let Some(i) = s.iter().position(|x| !x.is_finite()) {
+                    return Err(format!("score {} of PSM row {i} is not finite", s[i]));
+                }
+                if s.len() == is_decoy.len() {
+                    check_separation(&s, is_decoy)?;
+                }
+                Ok(s)
+            })
+        })
     })
 }
 

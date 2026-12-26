@@ -96,6 +96,9 @@ fn golden_static_cases_match_andes() {
             }
         };
         expect("run");
+        for file in ["result.target.psms", "result.decoy.psms"] {
+            std::fs::remove_file(dir.path().join(file)).unwrap();
+        }
         // The same static scores handed in from outside give the same files: without -Y
         // `percolate` returns every row's score in PIN order.
         let all_rows = |pin: &_, cfg: &PercolatorConfig| {
@@ -105,7 +108,15 @@ fn golden_static_cases_match_andes() {
             };
             percolate(pin, &cfg).map(|p| p.scores)
         };
-        run_scored(&args, limit, all_rows).unwrap();
+        run_scored(&args, limit.clone(), all_rows).unwrap();
         expect("run_scored");
+        let nan_first = |pin: &_, cfg: &PercolatorConfig| {
+            all_rows(pin, cfg).map(|mut s| {
+                s[0] = f64::NAN;
+                s
+            })
+        };
+        let err = run_scored(&args, limit, nan_first).unwrap_err();
+        assert!(err.contains("not finite"), "{case}: {err}");
     }
 }
