@@ -1,4 +1,4 @@
-use redeem_scoring::{run, MemLimit, Sizing};
+use redeem_scoring::{percolate, run, run_scored, MemLimit, PercolatorConfig, Sizing};
 use std::path::PathBuf;
 
 fn data(name: &str) -> PathBuf {
@@ -80,21 +80,43 @@ fn golden_static_cases_match_andes() {
             "2".into(),
             data("svm_ref.pin").to_string_lossy().into_owned(),
         ]);
-        run(
-            &args,
-            MemLimit {
-                bytes: 1 << 30,
-                spill_dir: dir.path().to_path_buf(),
-                sizing: Sizing::Fixed,
-            },
-        )
-        .unwrap();
+        let limit = MemLimit {
+            bytes: 1 << 30,
+            spill_dir: dir.path().to_path_buf(),
+            sizing: Sizing::Fixed,
+        };
+        run(&args, limit.clone()).unwrap();
+        let expect = |what: &str| {
+            for file in ["result.target.psms", "result.decoy.psms"] {
+                assert_eq!(
+                    std::fs::read(dir.path().join(file)).unwrap(),
+                    std::fs::read(data("golden").join(case).join(file)).unwrap(),
+                    "{case}, {what}: {file} differs"
+                );
+            }
+        };
+        expect("run");
         for file in ["result.target.psms", "result.decoy.psms"] {
-            assert_eq!(
-                std::fs::read(dir.path().join(file)).unwrap(),
-                std::fs::read(data("golden").join(case).join(file)).unwrap(),
-                "{case}: {file} differs"
-            );
+            std::fs::remove_file(dir.path().join(file)).unwrap();
         }
+        // The same static scores handed in from outside give the same files: without -Y
+        // `percolate` returns every row's score in PIN order.
+        let all_rows = |pin: &_, cfg: &PercolatorConfig| {
+            let cfg = PercolatorConfig {
+                tdc: false,
+                ..cfg.clone()
+            };
+            percolate(pin, &cfg).map(|p| p.scores)
+        };
+        run_scored(&args, limit.clone(), all_rows).unwrap();
+        expect("run_scored");
+        let nan_first = |pin: &_, cfg: &PercolatorConfig| {
+            all_rows(pin, cfg).map(|mut s| {
+                s[0] = f64::NAN;
+                s
+            })
+        };
+        let err = run_scored(&args, limit, nan_first).unwrap_err();
+        assert!(err.contains("not finite"), "{case}: {err}");
     }
 }

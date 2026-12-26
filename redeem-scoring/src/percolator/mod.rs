@@ -104,6 +104,46 @@ impl From<Args> for PercolatorConfig {
 }
 
 pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
+    read_and_write(args, limit, |pin, cfg, pool| {
+        if !cfg.static_model {
+            make_room(pin)?;
+        }
+        pool.install(|| percolate_with_pool(pin, cfg, pool))
+    })
+}
+
+/// [`run`] with the per-PSM scores (one per PIN row, higher is better) from `scores` instead
+/// of Percolator's training or `--static` weights. Reading the PIN, the input checks,
+/// target-decoy competition (`-Y`) or mix-max, q-values, PEP and the result files are
+/// `run`'s, so another model (for example one from `redeem-learners`) can stand in for the
+/// SVM behind the same command line. `scores` runs on the `--num-threads` pool. Non-finite
+/// scores and scores that separate targets from decoys too well fail as Percolator's own do.
+pub fn run_scored(
+    args: &[String],
+    limit: MemLimit,
+    scores: impl FnOnce(&Pin, &PercolatorConfig) -> Result<Vec<f64>, String> + Send,
+) -> Result<(), String> {
+    read_and_write(args, limit, |pin, cfg, pool| {
+        pool.install(|| {
+            percolate_with(pin, cfg, |is_decoy| {
+                let s = scores(pin, cfg)?;
+                if let Some(i) = s.iter().position(|x| !x.is_finite()) {
+                    return Err(format!("score {} of PSM row {i} is not finite", s[i]));
+                }
+                if s.len() == is_decoy.len() {
+                    check_separation(&s, is_decoy)?;
+                }
+                Ok(s)
+            })
+        })
+    })
+}
+
+fn read_and_write(
+    args: &[String],
+    limit: MemLimit,
+    score: impl FnOnce(&mut Pin, &PercolatorConfig, &rayon::ThreadPool) -> Result<Percolated, String>,
+) -> Result<(), String> {
     let cfg = PercolatorConfig::from(parse(args)?);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.threads)
@@ -114,10 +154,7 @@ pub fn run(args: &[String], limit: MemLimit) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| "run requires a PIN path".to_string())?;
     let mut pin = pool.install(|| read_pin(pin_path, limit))?;
-    if !cfg.static_model {
-        make_room(&mut pin)?;
-    }
-    let result = pool.install(|| percolate_with_pool(&pin, &cfg, &pool))?;
+    let result = score(&mut pin, &cfg, &pool)?;
     write_results_for_config(&pin, &cfg, &result.results())
 }
 
@@ -139,6 +176,20 @@ fn percolate_with_pool(
     if !cfg.static_model && !cfg.tdc {
         return Err("native training needs target-decoy competition: add -Y".to_string());
     }
+    percolate_with(pin, cfg, |is_decoy| {
+        if cfg.static_model {
+            pool.install(|| static_scores(pin, cfg, is_decoy))
+        } else {
+            pool.install(|| trained_scores(pin, cfg, is_decoy, pool))
+        }
+    })
+}
+
+fn percolate_with(
+    pin: &Pin,
+    cfg: &PercolatorConfig,
+    scores: impl FnOnce(&[bool]) -> Result<Vec<f64>, String>,
+) -> Result<Percolated, String> {
     if pin.meta.is_empty() {
         return Err("ERROR: Reading tab file, could not find any PSMs.".to_string());
     }
@@ -156,11 +207,14 @@ fn percolate_with_pool(
     } else {
         Mode::MixMax
     };
-    let scores = if cfg.static_model {
-        pool.install(|| static_scores(pin, cfg, &is_decoy))?
-    } else {
-        pool.install(|| trained_scores(pin, cfg, &is_decoy, pool))?
-    };
+    let scores = scores(&is_decoy)?;
+    if scores.len() != pin.meta.len() {
+        return Err(format!(
+            "{} scores for {} PSMs",
+            scores.len(),
+            pin.meta.len()
+        ));
+    }
     let result = finish(pin, &is_decoy, &scores, mode)?;
     log::debug!(target: "rescore", "storage budget {:.2} GiB, at most {:.2} GiB reserved at once; {} PSMs x {} features, features {}, texts {}", pin.budget.total() as f64 / GIB, pin.budget.peak() as f64 / GIB, pin.meta.len(), pin.rows.nfeat(), if pin.rows.is_spilled() { "spilled" } else { "in memory" }, if pin.texts.is_spilled() { "spilled" } else { "in memory" });
     Ok(result)
