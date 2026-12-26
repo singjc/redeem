@@ -8,11 +8,19 @@ use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
 use redeem_scoring::{MfnOpts, Svm};
 
+/// An optional linear margin added to the network's output logit.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Base {
+    None,
+    Svm,
+}
+
 /// MLP hyperparameters: ReLU hidden layers of widths `hidden`, class-balanced BCE, AdamW.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mlp {
-    pub base: String,
+    pub base: Base,
     pub hidden: Vec<usize>,
     pub epochs: usize,
     /// Epochs of a round that continues from the previous round's model.
@@ -26,7 +34,7 @@ pub struct Mlp {
 impl Default for Mlp {
     fn default() -> Self {
         Self {
-            base: "none".to_string(),
+            base: Base::None,
             hidden: vec![32, 16],
             epochs: 20,
             warm_epochs: 5,
@@ -76,12 +84,6 @@ impl Learner for Mlp {
         if np == 0 || np == n {
             return Err(FitError::SingleClass { pos: np, n });
         }
-        if self.base != "none" && self.base != "svm" {
-            return Err(FitError::Learner(format!(
-                "unknown mlp base {:?}",
-                self.base
-            )));
-        }
         let nf = view.nf();
         let mut x = Vec::with_capacity(n * nf);
         let mut y = Vec::with_capacity(n);
@@ -89,7 +91,7 @@ impl Learner for Mlp {
             x.extend_from_slice(row);
             y.push(f32::from(u8::from(target)));
         });
-        let base = if self.base == "svm" {
+        let base = if self.base == Base::Svm {
             let svm = Svm {
                 opts: MfnOpts::default(),
                 cpos: 1.0,
@@ -466,7 +468,7 @@ mod tests {
         let folds = vec![1; d.len()];
         let names = vec!["x".into()];
         let m = Mlp {
-            base: "none".to_string(),
+            base: Base::None,
             hidden: vec![8],
             epochs: 100,
             warm_epochs: 0,

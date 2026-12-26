@@ -39,7 +39,16 @@ pub fn rescore_with(
             rescore(pin, &svm, cfg)
         }
         "lda" => rescore(pin, &Lda, cfg),
-        "gbdt" => rescore(pin, &parse::<Gbdt>(params)?, cfg),
+        "gbdt" => {
+            let gbdt = parse::<Gbdt>(params)?;
+            if !(gbdt.subsample > 0.0 && gbdt.subsample <= 1.0) {
+                return Err(format!(
+                    "gbdt subsample must be in (0, 1], got {}",
+                    gbdt.subsample
+                ));
+            }
+            rescore(pin, &gbdt, cfg)
+        }
         "mlp" => rescore(pin, &parse::<Mlp>(params)?, cfg),
         other => Err(format!(
             "unknown model {other:?}, expected one of {MODELS:?}"

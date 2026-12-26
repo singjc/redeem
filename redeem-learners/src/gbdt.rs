@@ -6,10 +6,18 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 /// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from an LDA margin.
+/// The linear model the trees start from.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Init {
+    Lda,
+    Svm,
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
-    pub init: String,
+    pub init: Init,
     pub subsample: f64,
     pub trees: usize,
     pub learning_rate: f64,
@@ -25,7 +33,7 @@ pub struct Gbdt {
 impl Default for Gbdt {
     fn default() -> Self {
         Self {
-            init: "lda".to_string(),
+            init: Init::Lda,
             subsample: 1.0,
             trees: 10,
             learning_rate: 0.1,
@@ -439,18 +447,6 @@ impl Learner for Gbdt {
         if pos == 0 || pos == n {
             return Err(FitError::SingleClass { pos, n });
         }
-        if self.init != "lda" && self.init != "svm" {
-            return Err(FitError::Learner(format!(
-                "unknown gbdt init {:?}",
-                self.init
-            )));
-        }
-        if !(self.subsample > 0.0 && self.subsample <= 1.0) {
-            return Err(FitError::Learner(format!(
-                "gbdt subsample must be in (0, 1], got {}",
-                self.subsample
-            )));
-        }
         let nf = view.nf();
         let mut columns = vec![Vec::with_capacity(n); nf];
         let mut y = Vec::with_capacity(n);
@@ -460,7 +456,7 @@ impl Learner for Gbdt {
             }
             y.push(usize::from(target));
         });
-        let mut w = if self.init == "svm" {
+        let mut w = if self.init == Init::Svm {
             Svm {
                 opts: MfnOpts::default(),
                 cpos: 1.0,
@@ -611,7 +607,7 @@ mod tests {
         let target = rows.iter().map(|r| r[0].abs() > 1.0).collect();
         let data = Data { rows, target };
         let learner = Gbdt {
-            init: "lda".to_string(),
+            init: Init::Lda,
             subsample: 1.0,
             trees: 40,
             learning_rate: 0.15,

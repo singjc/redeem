@@ -58,4 +58,15 @@ fn unknown_models_and_parameters_are_errors() {
     assert!(rescore_with(&p, "gbdt", &typo, &cfg)
         .unwrap_err()
         .contains("treez"));
+    for (model, params) in [
+        ("gbdt", serde_json::json!({ "init": "foo" })),
+        ("gbdt", serde_json::json!({ "subsample": 0.0 })),
+        ("gbdt", serde_json::json!({ "subsample": 1.5 })),
+        ("mlp", serde_json::json!({ "base": "x" })),
+    ] {
+        assert!(
+            rescore_with(&p, model, &params, &cfg).is_err(),
+            "{model} {params}"
+        );
+    }
 }
