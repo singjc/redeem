@@ -832,3 +832,66 @@ checkpoint curve suggests the joint models do, and it is structurally closer to 
 single-query model (40k peptides). Decision rule: worth pursuing only if 8 or 32 steps beat
 1 step clearly and the peptides approach or beat plain (16.7k); below the raw window (8.6k)
 it is dead.
+
+Runs (pinned `7adf7ab3`): build `61906346`, train `61906347` (2 epochs from scratch), sweeps
+`61906348` (eta 0, teacher sigmas) and `61906349` (eta 1), discovery `61906351` (8 steps) and
+`61906352` (32 steps), separation audit `61906653` (below) on both.
+
+## Why diffusion does not help: separation audit on real 8 Th data (2026-12-26)
+
+Question: is the problem that the pseudo-spectra are not separated well enough for Sage?
+`scripts/separation_audit.py` (CPU job `61906499`, output `analysis/sepaudit.tsv` on Codon)
+needs no labels. Reference: the union over runs of rank-1 target PSMs at 1% q (52,396
+precursors, one peptide each, lowest q wins). For every run, the pseudo-spectrum of each
+reference precursor is matched to that peptide's b/y ions (20 ppm, as Sage is configured):
+- recall: the fraction of the peptide's ions present in the raw window that the pseudo-spectrum keeps;
+- purity (explained): the fraction of pseudo-spectrum intensity on the peptide's ions;
+- enrichment: purity divided by the raw window's purity for the same precursor (1 means no separation).
+
+| run | found | empty | median peaks | recall | purity | enrichment vs raw (p25-p75) |
+|---|---|---|---|---|---|---|
+| raw window | 12,330 | 0% | 2,048 | 1.00 | 0.017 | 1 |
+| single-query `56576931` | 47,211 | 1% | 122 | 0.67 | 0.245 | 12.4 (6.0-23.5) |
+| plain joint `60235673` | 19,486 | 25% | 1,190 | 0.88 | 0.020 | 1.9 (1.2-3.0) |
+| design 2, 1 step | 18,731 | 24% | 1,204 | 0.88 | 0.019 | 1.85 (1.2-2.8) |
+| design 2, 8 steps | 13,115 | 31% | 563 | 0.44 | 0.015 | 1.9 (1.1-3.0) |
+| v1 cold diffusion, 8 steps | 11,168 | 57% | 0 | 0.00 | 0.000 | 2.1 (1.0-3.8) |
+
+(found: precursors whose reference peptide Sage reports at 1% q. Recall and enrichment
+medians are over non-empty spectra in the last column.)
+
+Sage outcome is predicted by purity, given recall. Pooled over runs, with recall >= 0.75
+the ID rate is 0.24 at purity < 0.05, 0.84 at 0.05-0.10, 0.94 at 0.10-0.20 and 0.98 above.
+Recall matters as a second factor: with purity 0.10-0.20 the rate is 0.12 / 0.80 / 0.91 / 0.94
+across recall quartiles.
+
+Findings:
+1. Yes, it is separation, and specifically purity. The joint models barely separate: their
+   pseudo-spectra are ~2x purer than the raw window, against 12x for the single-query model, and
+   most of their non-empty spectra sit in the purity < 0.05 bin, where Sage finds a third of
+   them. The 16.7k vs 40k gap is this gap. The reference is biased toward the single-query
+   model (it supplies 47k of the 52k precursors), but the joint models' enrichment is just as
+   low on precursors the plain model itself identifies (2.5x vs 9.8x) or the raw window
+   identifies (2.3x vs 5.4x).
+2. The joint model's failure mode is "keep or drop the whole window". It keeps 94% of the ions
+   (median recall) and almost all interference, or it returns an empty spectrum (25%). It does
+   not cut the window down to one precursor's fragments.
+3. Diffusion sampling thins the spectrum *at random* with respect to the true peptide. Paired
+   design 2, 1 -> 8 steps (34,294 precursors non-empty in both): 48% of peaks kept, 71% of the
+   peptide's matched ions kept, purity x1.04. A sampler that separated better would raise
+   purity. This one drops peaks nearly regardless of which precursor they belong to, so it
+   loses recall without gaining purity, and Sage loses 30% of the IDs. v1 cold diffusion is
+   the same thing, taken further.
+4. So more sampler steps cannot help as long as the denoiser's sense of which fragments belong
+   to a precursor is this weak. Sampling commits to choices, and when the choices are no better
+   than chance, committing only removes signal. The one-shot mean keeps every fragment a
+   little, which is the best Sage can do with an uninformative assignment.
+
+Implication: the work is in the assignment signal (what the model knows about which fragments
+belong to which precursor on *real* wide windows), not in the sampler. The single-query model
+gets 12x enrichment from the same window. Its differences from the joint models are the target
+(library-narrowed peptide targets), the data (overlay on wide stores instead of merged narrow
+windows), and the per-query architecture. The checkpoint curve (held-out IDs fall while narrow
+validation rises) points at the data. Design 3 is a fair test of the same point: its prior never
+sees the window, so it cannot learn merged-window shortcuts. Its audit row shows whether it
+separates, independent of the ID count.
