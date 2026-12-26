@@ -390,11 +390,21 @@ impl Gbdt {
                 });
             }
         }
-        for r in 0..n {
-            raw[r] += f64::from(Self::tree_score(
-                &tree,
-                &columns.iter().map(|c| c[r]).collect::<Vec<_>>(),
-            ));
+        let mut fitted = vec![false; n];
+        for leaf in &leaves {
+            let node = &tree.nodes[leaf.node];
+            if node.feature == u32::MAX {
+                for &r in &leaf.rows {
+                    raw[r] += f64::from(node.value);
+                    fitted[r] = true;
+                }
+            }
+        }
+        if train_rows.len() < n {
+            for r in (0..n).filter(|&r| !fitted[r]) {
+                let row: Vec<f32> = columns.iter().map(|c| c[r]).collect();
+                raw[r] += f64::from(Self::tree_score(&tree, &row));
+            }
         }
         tree
     }
