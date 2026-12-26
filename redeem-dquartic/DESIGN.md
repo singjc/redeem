@@ -833,9 +833,13 @@ single-query model (40k peptides). Decision rule: worth pursuing only if 8 or 32
 1 step clearly and the peptides approach or beat plain (16.7k); below the raw window (8.6k)
 it is dead.
 
-Runs (pinned `7adf7ab3`): build `61906346`, train `61906347` (2 epochs from scratch), sweeps
-`61906348` (eta 0, teacher sigmas) and `61906349` (eta 1), discovery `61906351` (8 steps) and
-`61906352` (32 steps), separation audit `61906653` (below) on both.
+Runs: the first submission (`7adf7ab3`, train `61906347`) ran out of memory on an 80 GB A100
+before its first step. The prior's activations are `[batch, candidates, tracks, width]`, i.e.
+16 x 64 x 2048 x 128 floats (1 GB) per tensor and dozens per step at 4 layers. Its dependents
+were cancelled. Resubmitted at `a964da9a` with `--prior-dim 64 --prior-layers 3` (about a
+quarter of the memory): build `61907845`, train `61907846` (2 epochs from scratch), sweeps
+`61907847` (eta 0, teacher sigmas) and `61907848` (eta 1), discovery `61907849` (8 steps) and
+`61907850` (32 steps), separation audit `61907858` (below) on both.
 
 ## Why diffusion does not help: separation audit on real 8 Th data (2026-12-26)
 
