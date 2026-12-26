@@ -798,3 +798,37 @@ posterior over shares is effectively unimodal, so a sampler can only add varianc
 The larger, unexplained gap is 16-17k (every joint model) vs 40k (the earlier single-query
 model) and 33k (direct Sage), together with the checkpoint curve (held-out peptides fall as
 narrow-window cosine rises), which points at the training target, not the sampler.
+
+## Diffusion v3: a window-blind source prior (2026-12-26)
+
+Why: in v1, A, B and design 2 the network saw the whole window, so the best it can do is the
+posterior mean, which a one-shot pass already gives; sampling only added variance. Here the
+denoiser never sees the window intensities. It models what one precursor's clean fragment stack
+looks like, and the window enters only through the mixture projection at every sampler step
+(multi-source diffusion with a mixture constraint, as in audio source separation). Iteration is
+then the only way prior and observation meet, so steps are needed by construction.
+
+- Prior (src/source_prior.rs): per candidate k, EDM denoiser `D(x_k, sigma | c_k)` over its
+  stack `x_k` `[N, T]` (`w * share`, as in design 2). Inputs: the noisy stack, cosine of each
+  track to k's own MS1 isotope trace, track m/z and m/z relative to the precursor, k's MS1
+  trace, m/z, charge, apex and position, and sigma. Not the window intensities (test
+  `prior_diffusion_projection_sampler_and_window_blindness` scales the window and checks the
+  prior's output is unchanged). Only the track list (which m/z had signal) is shared with the
+  window. Per-track MLP plus pooled mixing over k's own tracks, so candidates are processed
+  independently (order-equivariant, no peptide identity).
+- Training: EDM loss, `ln sigma` half from N(-1.2, 1.2^2), half from U(ln 0.05, ln 20) (so the sampler's high-sigma steps are trained), clamped to [0.05, 20], sigma_data 0.25, from
+  scratch, targets as design 2 (absent candidates 0).
+- Sampling: Karras schedule; at each step every candidate's estimate is projected onto the
+  window (shares = estimate ratios, plus `beta * w` "unexplained", beta 0.1), then a DDIM /
+  ancestral update from the projected stacks. One step = prior means projected, i.e. an
+  MS1-trace apportionment baseline.
+
+Realistic expectations. Without peptide identity, what the prior can know about one precursor's
+fragments is mostly elution (fragments co-elute with its MS1 trace with a similar shape) and weak
+mass relations, which the conditional model also sees. Posterior sampling with a learned prior
+usually trails a well-trained conditional model on in-distribution data. The case for it is
+generalisation: it cannot fit window-level statistics of merged narrow windows, which the
+checkpoint curve suggests the joint models do, and it is structurally closer to the earlier
+single-query model (40k peptides). Decision rule: worth pursuing only if 8 or 32 steps beat
+1 step clearly and the peptides approach or beat plain (16.7k); below the raw window (8.6k)
+it is dead.

@@ -17,6 +17,7 @@ pub mod joint;
 pub mod joint_mix;
 pub mod library;
 pub mod model;
+pub mod source_prior;
 pub mod telemetry;
 pub mod train;
 pub mod train_joint;
