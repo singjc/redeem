@@ -779,3 +779,22 @@ the ambiguous-cell MAE was the metric meant to favour the sampler and it went th
 the sampler hardens shared fragments onto one precursor. The kill criterion (32 steps <= 1 step
 on the ambiguous subset) is met. Discovery (1 vs 8 steps, 61576950/51) decides whether the
 harder assignments help identification anyway.
+
+Discovery, PXD046285 8 Th, peptides at 1% q (entrapment share in brackets):
+
+| Model | pseudo (model) | model only | direct + model |
+|---|---|---|---|
+| plain fine-tune `60235673` | 16,708 | | |
+| A, 0 passes `60926601` | 16,668 (0.009) | 1,466 | 34,735 |
+| design 2, 1 step | 16,069 (0.008) | 1,322 | 34,591 |
+| design 2, 8 steps | 11,753 (0.010) | 693 | 33,962 |
+
+Conclusion: design 2 fails. 8 sampler steps lose 27% of the peptides against 1 step, and the
+hardened assignments do not help identification. 1 step is 4% below plain.
+
+Across v1 share diffusion, A, B and design 2, every iterative or stochastic sampler conditioned
+on the full window has matched or lost to the one-shot model. With the window visible, the
+posterior over shares is effectively unimodal, so a sampler can only add variance to the mean.
+The larger, unexplained gap is 16-17k (every joint model) vs 40k (the earlier single-query
+model) and 33k (direct Sage), together with the checkpoint curve (held-out peptides fall as
+narrow-window cosine rises), which points at the training target, not the sampler.
