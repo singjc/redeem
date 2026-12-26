@@ -171,6 +171,13 @@ pub struct TrainJointArgs {
     /// Design 3 weight of the "unexplained" share in the projection.
     #[arg(long, default_value_t = 0.1)]
     pub prior_beta: f32,
+    /// Design 3 hidden width and mixing layers (0 = --dim / --layers). Activations are
+    /// `[batch, candidates, tracks, width]`: at the defaults (16, 64, 2048, 128) and 4 layers
+    /// they exceed an 80 GB A100.
+    #[arg(long, default_value_t = 0)]
+    pub prior_dim: usize,
+    #[arg(long, default_value_t = 0)]
+    pub prior_layers: usize,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -287,6 +294,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         recycle: a.recycle, recycle_noise: a.recycle_noise,
         source_diffusion: a.source_diffusion, sigma_min: a.sigma_min, sigma_max: a.sigma_max, eta: a.eta,
         prior_diffusion: a.prior_diffusion, prior_beta: a.prior_beta,
+        prior_dim: a.prior_dim, prior_layers: a.prior_layers,
     };
     // Validation step counts: "1" = one-shot (1 diffusion step, or 0 recycled passes), "N" = the
     // method's default (sample_steps, or all recycles).

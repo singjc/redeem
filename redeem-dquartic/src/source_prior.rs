@@ -51,11 +51,13 @@ fn unit_last(x: &Tensor) -> Result<Tensor> {
 
 impl SourcePrior {
     pub(crate) fn new(cfg: &JointConfig, vb: VarBuilder) -> Result<Self> {
-        let (t, d) = (cfg.scans, cfg.dim);
+        let t = cfg.scans;
+        let d = if cfg.prior_dim > 0 { cfg.prior_dim } else { cfg.dim };
+        let layers = if cfg.prior_layers > 0 { cfg.prior_layers } else { cfg.layers };
         Ok(Self {
             track_in: Mlp::new(t + 4, d, d, vb.pp("track_in"))?,
             ctx_in: Mlp::new(t + CAND_F + 2, d, d, vb.pp("ctx_in"))?,
-            mix: (0..cfg.layers.max(1))
+            mix: (0..layers.max(1))
                 .map(|i| Ok((layer_norm(d, vb.pp(format!("mix{i}.ln")))?, Mlp::new(2 * d, 2 * d, d, vb.pp(format!("mix{i}.mlp")))?)))
                 .collect::<Result<_>>()?,
             ln_out: layer_norm(d, vb.pp("ln_out"))?,

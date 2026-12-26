@@ -378,6 +378,12 @@ pub struct JointConfig {
     /// Design 3 weight of the "unexplained" share in the projection (times the cell scale).
     #[serde(default = "default_prior_beta")]
     pub prior_beta: f32,
+    /// Design 3 hidden width and mixing layers (0 = `dim` / `layers`). The prior works on
+    /// `[B, K, N, d]`, K times the core's `[B, N, d]`, so it needs a smaller width.
+    #[serde(default)]
+    pub prior_dim: usize,
+    #[serde(default)]
+    pub prior_layers: usize,
 }
 
 fn default_prior_beta() -> f32 { 0.1 }

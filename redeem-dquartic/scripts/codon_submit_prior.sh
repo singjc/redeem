@@ -9,7 +9,7 @@ export DQ_SOURCE DQ_BIN_DIR
 build=$1
 dep=(); [ "$build" != none ] && dep=(--dependency="afterok:$build")
 s=$DQ_SOURCE/redeem-dquartic/scripts
-ft=(--batch 16 --lr 1e-3 --mix-prob 0.5 --prior-diffusion --sample-steps 8)
+ft=(--batch 16 --lr 1e-3 --mix-prob 0.5 --prior-diffusion --prior-dim 64 --prior-layers 3 --sample-steps 8)
 sub() { local j; j=$(sbatch --parsable --mem=128G "$@"); echo "${j%%;*}"; }
 
 # From scratch: 2 epochs (checkpoints are written at each epoch end).
