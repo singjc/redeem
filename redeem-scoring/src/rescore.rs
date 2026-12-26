@@ -167,10 +167,10 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         seed: seeds.of(Purpose::Folds),
         mix: HashMix::Splitmix,
     };
-    let units: Vec<u64> = pin
-        .meta
-        .iter()
-        .map(|m| m.scan ^ (u64::from(m.file) << 32))
+    // Group by precursor peptide so no peptide straddles folds, matching the Percolator path.
+    let units: Vec<u64> = crate::percolator::folds::fold_groups(&pin.meta)
+        .into_iter()
+        .map(u64::from)
         .collect();
     let all_fold: Vec<usize> = units.iter().map(|&u| folds.fold_of(u)).collect();
     let kept_fold: Vec<usize> = keep.iter().map(|&i| all_fold[i]).collect();
@@ -207,8 +207,7 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         target: pseudo.clone(),
         meta: keep
             .iter()
-            .map(|&i| &pin.meta[i])
-            .map(|m| (m.scan ^ (u64::from(m.file) << 32), m.sequence))
+            .map(|&i| (units[i], pin.meta[i].sequence))
             .collect(),
     };
     let names = pin.feature_names.clone();
