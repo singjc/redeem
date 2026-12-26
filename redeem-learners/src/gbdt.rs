@@ -5,7 +5,7 @@ use redeem_scoring::{Lda, MfnOpts, Svm};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from an LDA margin.
+/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from a linear margin.
 /// The linear model the trees start from.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,7 +18,6 @@ pub enum Init {
 #[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
     pub init: Init,
-    pub subsample: f64,
     pub trees: usize,
     pub learning_rate: f64,
     pub max_leaves: usize,
@@ -27,14 +26,13 @@ pub struct Gbdt {
     pub l2: f64,
     pub max_bins: usize,
 }
-/// Defaults are small, regularised trees: on PXD003881 PINs, 100 trees of 31 leaves found
+/// Defaults are small, regularised trees from an SVM start: on PXD003881 PINs, 100 trees of 31 leaves found
 /// 15% fewer PSMs at 1% FDR than the linear start on one run and 4% more on another, while
 /// 10 trees of 8 leaves stayed within 6% of it on every run tried.
 impl Default for Gbdt {
     fn default() -> Self {
         Self {
-            init: Init::Lda,
-            subsample: 1.0,
+            init: Init::Svm,
             trees: 10,
             learning_rate: 0.1,
             max_leaves: 8,
@@ -256,7 +254,6 @@ impl Gbdt {
         nbin: usize,
         raw: &mut [f64],
         train_rows: &[usize],
-        columns: &[Vec<f32>],
     ) -> Tree {
         struct Leaf {
             rows: Vec<usize>,
@@ -398,20 +395,12 @@ impl Gbdt {
                 });
             }
         }
-        let mut fitted = vec![false; n];
         for leaf in &leaves {
             let node = &tree.nodes[leaf.node];
             if node.feature == u32::MAX {
                 for &r in &leaf.rows {
                     raw[r] += f64::from(node.value);
-                    fitted[r] = true;
                 }
-            }
-        }
-        if train_rows.len() < n {
-            for r in (0..n).filter(|&r| !fitted[r]) {
-                let row: Vec<f32> = columns.iter().map(|c| c[r]).collect();
-                raw[r] += f64::from(Self::tree_score(&tree, &row));
             }
         }
         tree
@@ -479,34 +468,14 @@ impl Learner for Gbdt {
         let mut grad = vec![0.0; n];
         let mut hess = vec![0.0; n];
         let mut trees = Vec::with_capacity(self.trees);
-        for tree_index in 0..self.trees {
+        for _ in 0..self.trees {
             for i in 0..n {
                 let p = sigmoid(raw[i]);
                 grad[i] = p - y[i] as f64;
                 hess[i] = (p * (1.0 - p)).max(1e-6);
             }
-            let rows: Vec<usize> = if self.subsample == 1.0 {
-                (0..n).collect()
-            } else {
-                (0..n)
-                    .filter(|&i| {
-                        let mut x = seed ^ ((tree_index as u64) << 32) ^ i as u64;
-                        x = x.wrapping_add(0x9e3779b97f4a7c15);
-                        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-                        let r = (x ^ (x >> 31)) as f64 / (u64::MAX as f64);
-                        r < self.subsample
-                    })
-                    .collect()
-            };
-            let rows = if rows.is_empty() {
-                vec![tree_index % n]
-            } else {
-                rows
-            };
-            trees.push(self.grow_tree(
-                &edges, &bins, n, &grad, &hess, nf, nbin, &mut raw, &rows, &columns,
-            ));
+            let rows: Vec<usize> = (0..n).collect();
+            trees.push(self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin, &mut raw, &rows));
         }
         Ok(GbdtModel { linear: w, trees })
     }
@@ -608,7 +577,6 @@ mod tests {
         let data = Data { rows, target };
         let learner = Gbdt {
             init: Init::Lda,
-            subsample: 1.0,
             trees: 40,
             learning_rate: 0.15,
             max_leaves: 15,

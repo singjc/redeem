@@ -60,8 +60,6 @@ fn unknown_models_and_parameters_are_errors() {
         .contains("treez"));
     for (model, params) in [
         ("gbdt", serde_json::json!({ "init": "foo" })),
-        ("gbdt", serde_json::json!({ "subsample": 0.0 })),
-        ("gbdt", serde_json::json!({ "subsample": 1.5 })),
         ("mlp", serde_json::json!({ "base": "x" })),
     ] {
         assert!(
