@@ -759,3 +759,23 @@ swapped the one-hot evidence for the log-share copy, as intended for shared frag
 sampler hurts: 8 steps lose 0.116 cosine against 1 step, and most on the ambiguous cells.
 1 step is also 0.027 below the plain fine-tune (training spends part of the epoch on low-noise
 copying). Sweeps (1/8/32, eta 0 and 1, teacher sigmas) and discovery pending.
+
+Sweeps on the 2,482-window sweep set (61576948 eta 0, 61576949 eta 1; plain 0.7881, A 0.7886,
+B 0.7880 on the same set):
+
+| steps | cosine eta 0 | cosine eta 1 | share MAE (eta 0) | ambiguous MAE (eta 0) |
+|---|---|---|---|---|
+| 1 | 0.7659 | 0.7659 | 0.1104 | 0.2636 |
+| 8 | 0.6509 | 0.6529 | 0.1212 | 0.4196 |
+| 32 | 0.6219 | 0.6234 | 0.1275 | 0.4497 |
+
+Teacher (true sources noised at sigma): 0.975 / 0.890 / 0.773 / 0.769 / 0.766 at sigma
+0.05 / 0.2 / 1 / 5 / 20. The denoiser only gains from x below sigma ~ 1.
+
+Reading: more steps are monotonically worse on every per-window metric, with eta barely
+mattering, and worst on the ambiguous cells. That is partly by construction (one posterior
+sample is further from the truth than the posterior mean, and 1 step is roughly that mean), but
+the ambiguous-cell MAE was the metric meant to favour the sampler and it went the wrong way:
+the sampler hardens shared fragments onto one precursor. The kill criterion (32 steps <= 1 step
+on the ambiguous subset) is met. Discovery (1 vs 8 steps, 61576950/51) decides whether the
+harder assignments help identification anyway.
