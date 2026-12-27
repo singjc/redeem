@@ -850,6 +850,20 @@ which fails the decision rule above. Training was cancelled after epoch 1 to fre
 20 A100-hours). The `afterany` sweeps, discovery evals and audit then ran on the epoch-1
 checkpoint for the final numbers. The checkpoint can be resumed with `--init` if wanted.
 
+Sweep set (2,482 windows, raw 0.379, plain 0.788), epoch-1 checkpoint:
+
+| steps | 1 | 8 | 32 |
+|---|---|---|---|
+| eta 0 (`61907847`) | 0.380 | 0.331 | 0.309 |
+| eta 1 (`61907848`) | 0.380 | 0.338 | 0.307 |
+
+Teacher (true stacks noised at sigma, one denoise + projection): 0.965 at sigma 0.05, 0.639 at
+0.2, 0.407 at 1, 0.382 at 5, 0.380 at 20. Once the noise reaches the data scale (sigma_data
+0.25), the prior adds almost nothing over the raw window. The 0.965 at sigma 0.05 is copying the
+almost-clean input, not knowledge. So the window-blind prior has learned essentially no grouping
+information, and the sampler makes things worse with every step, as in designs 1 and 2. Ambiguous-cell
+share MAE is flat (0.388 -> 0.381).
+
 ## Why diffusion does not help: separation audit on real 8 Th data (2026-12-26)
 
 Question: is the problem that the pseudo-spectra are not separated well enough for Sage?
