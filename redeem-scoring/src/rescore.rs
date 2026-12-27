@@ -88,13 +88,26 @@ fn fold_scales(score: &[f32], fold: &[usize], target: &[bool], fdr: f64) -> Vec<
         .collect()
 }
 
+/// Puts every fold's scores on one scale, or leaves all of them raw when any fold cannot be
+/// normalised (too few decoys for a scale), so raw and normalised scores never mix.
 fn apply_scales(score: &mut [f32], fold: &[usize], scales: &[(f64, f64)]) {
+    if !scales.iter().all(|&(_, scale)| scale > 0.0) {
+        return;
+    }
     for (x, &f) in score.iter_mut().zip(fold) {
         let (sub, scale) = scales[f];
-        if scale > 0.0 {
-            *x = ((f64::from(*x) - sub) / scale) as f32;
-        }
+        *x = ((f64::from(*x) - sub) / scale) as f32;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn one_unscalable_fold_leaves_every_fold_raw() {
+    let mut s = [1.0f32, 2.0, 3.0];
+    apply_scales(&mut s, &[0, 1, 2], &[(1.0, 2.0), (0.0, 0.0), (1.0, 2.0)]);
+    assert_eq!(s, [1.0, 2.0, 3.0]);
+    apply_scales(&mut s, &[0, 1, 2], &[(1.0, 2.0), (0.0, 1.0), (1.0, 2.0)]);
+    assert_eq!(s, [0.0, 2.0, 1.0]);
 }
 
 const RESET_SALT: u64 = 0x7265_7365_745f_7370;
@@ -167,11 +180,18 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         seed: seeds.of(Purpose::Folds),
         mix: HashMix::Splitmix,
     };
-    let units: Vec<u64> = pin
-        .meta
-        .iter()
-        .map(|m| m.scan ^ (u64::from(m.file) << 32))
-        .collect();
+    // Group by precursor peptide so no peptide straddles folds, and fall back to spectra when one
+    // peptide is too large to balance the folds, as the Percolator path does.
+    let groups = crate::percolator::folds::fold_groups(&pin.meta);
+    let units: Vec<u64> = if crate::percolator::folds::largest_unit(&groups) * 2 * crate::FOLDS > n
+    {
+        pin.meta
+            .iter()
+            .map(|m| m.scan ^ (u64::from(m.file) << 32))
+            .collect()
+    } else {
+        groups.into_iter().map(u64::from).collect()
+    };
     let all_fold: Vec<usize> = units.iter().map(|&u| folds.fold_of(u)).collect();
     let kept_fold: Vec<usize> = keep.iter().map(|&i| all_fold[i]).collect();
     // Selection reads the held-out scores of all folds at once, so they go on one scale first;
@@ -207,8 +227,7 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         target: pseudo.clone(),
         meta: keep
             .iter()
-            .map(|&i| &pin.meta[i])
-            .map(|m| (m.scan ^ (u64::from(m.file) << 32), m.sequence))
+            .map(|&i| (units[i], pin.meta[i].sequence))
             .collect(),
     };
     let names = pin.feature_names.clone();

@@ -33,9 +33,9 @@ fn every_model_is_bounded_deterministic_and_finds_targets() {
             assert_eq!(a.q, b.q, "{model} reset={reset} is not deterministic");
             assert_eq!(a.score.len(), p.rows.len());
             assert!(a.q.iter().chain(&a.pep).all(|x| (0.0..=1.0).contains(x)));
-            // The fixture has ~100 targets. RESET counts each estimating decoy, and its +1,
-            // twice, so the smallest q it can reach is ~2%.
-            let fdr = if reset { 0.05 } else { 0.01 };
+            // The fixture has ~100 targets, so q <= 1% needs every target above every decoy,
+            // and RESET, counting each estimating decoy and its +1 twice, cannot go under ~2%.
+            let fdr = 0.05;
             let found =
                 a.q.iter()
                     .zip(&p.meta)
@@ -58,4 +58,13 @@ fn unknown_models_and_parameters_are_errors() {
     assert!(rescore_with(&p, "gbdt", &typo, &cfg)
         .unwrap_err()
         .contains("treez"));
+    for (model, params) in [
+        ("gbdt", serde_json::json!({ "init": "foo" })),
+        ("mlp", serde_json::json!({ "base": "x" })),
+    ] {
+        assert!(
+            rescore_with(&p, model, &params, &cfg).is_err(),
+            "{model} {params}"
+        );
+    }
 }

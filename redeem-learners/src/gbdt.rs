@@ -1,14 +1,24 @@
 use rayon::prelude::*;
 use redeem_scoring::learn::learner::{FitError, Learner, RowsView, TrainView};
 use redeem_scoring::learn::train::Sample;
-use redeem_scoring::Lda;
+use redeem_scoring::{Lda, MfnOpts, Svm};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from an LDA margin.
+/// The linear model the trees start from.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Init {
+    Lda,
+    Svm,
+}
+
+/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from a linear margin
+/// (`init`: `svm` by default, or `lda`).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
+    pub init: Init,
     pub trees: usize,
     pub learning_rate: f64,
     pub max_leaves: usize,
@@ -17,12 +27,13 @@ pub struct Gbdt {
     pub l2: f64,
     pub max_bins: usize,
 }
-/// Defaults are small, regularised trees: on PXD003881 PINs, 100 trees of 31 leaves found
+/// Defaults are small, regularised trees from an SVM start: on PXD003881 PINs, 100 trees of 31 leaves found
 /// 15% fewer PSMs at 1% FDR than the linear start on one run and 4% more on another, while
 /// 10 trees of 8 leaves stayed within 6% of it on every run tried.
 impl Default for Gbdt {
     fn default() -> Self {
         Self {
+            init: Init::Svm,
             trees: 10,
             learning_rate: 0.1,
             max_leaves: 8,
@@ -34,9 +45,9 @@ impl Default for Gbdt {
     }
 }
 
-/// Trees boosted from a linear margin: an LDA direction calibrated to log-odds (feature
-/// weights, then the bias). Starting from it, the trees refine a continuous score rather than
-/// relearning the threshold that selected the training targets.
+/// Trees boosted from a linear margin: the `init` direction (SVM or LDA) calibrated to log-odds
+/// (feature weights, then the bias). Starting from it, the trees refine a continuous score rather
+/// than relearning the threshold that selected the training targets.
 #[derive(Debug, Clone)]
 pub struct GbdtModel {
     pub linear: Vec<f64>,
@@ -109,7 +120,7 @@ fn linear(w: &[f64], row: impl Iterator<Item = f32>) -> f64 {
 
 /// `(a, b)` fitting `y ~ sigmoid(a * s + b)` by Newton's method, ridge-penalised on `a` so a
 /// score that separates the labels keeps a finite slope.
-fn calibrate(s: &[f64], y: &[usize]) -> (f64, f64) {
+pub(crate) fn calibrate(s: &[f64], y: &[usize]) -> (f64, f64) {
     let (mut a, mut b) = (1.0, 0.0);
     for _ in 0..25 {
         let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (a, 0.0, 1.0, 0.0, 0.0);
@@ -243,6 +254,7 @@ impl Gbdt {
         nf: usize,
         nbin: usize,
         raw: &mut [f64],
+        train_rows: &[usize],
     ) -> Tree {
         struct Leaf {
             rows: Vec<usize>,
@@ -252,10 +264,11 @@ impl Gbdt {
             split: Option<Split>,
         }
         let mut tree = Tree { nodes: Vec::new() };
-        let all: Vec<usize> = (0..n).collect();
+        let all = train_rows.to_vec();
         let root_hist = self.histogram(&all, bins, n, grad, hess, nf, nbin);
-        let root_split = self.best_split(&root_hist, n, nf, nbin);
-        let root_value = (-grad.iter().sum::<f64>() / (hess.iter().sum::<f64>() + self.l2)
+        let root_split = self.best_split(&root_hist, all.len(), nf, nbin);
+        let root_value = (-train_rows.iter().map(|&i| grad[i]).sum::<f64>()
+            / (train_rows.iter().map(|&i| hess[i]).sum::<f64>() + self.l2)
             * self.learning_rate) as f32;
         tree.nodes.push(Node {
             feature: u32::MAX,
@@ -418,7 +431,7 @@ impl Learner for Gbdt {
         &self,
         view: &TrainView<'_, S>,
         _warm: Option<&Self::Model>,
-        _seed: u64,
+        seed: u64,
     ) -> Result<Self::Model, FitError> {
         let (n, pos) = view.counts();
         if pos == 0 || pos == n {
@@ -433,7 +446,17 @@ impl Learner for Gbdt {
             }
             y.push(usize::from(target));
         });
-        let mut w = Lda.fit(view, None, 0)?.w;
+        let mut w = if self.init == Init::Svm {
+            Svm {
+                opts: MfnOpts::default(),
+                cpos: 1.0,
+                cneg: 1.0,
+            }
+            .fit(view, None, seed)?
+            .w
+        } else {
+            Lda.fit(view, None, 0)?.w
+        };
         let s: Vec<f64> = (0..n)
             .map(|i| linear(&w, columns.iter().map(|c| c[i])))
             .collect();
@@ -452,7 +475,8 @@ impl Learner for Gbdt {
                 grad[i] = p - y[i] as f64;
                 hess[i] = (p * (1.0 - p)).max(1e-6);
             }
-            trees.push(self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin, &mut raw));
+            let rows: Vec<usize> = (0..n).collect();
+            trees.push(self.grow_tree(&edges, &bins, n, &grad, &hess, nf, nbin, &mut raw, &rows));
         }
         Ok(GbdtModel { linear: w, trees })
     }
@@ -553,6 +577,7 @@ mod tests {
         let target = rows.iter().map(|r| r[0].abs() > 1.0).collect();
         let data = Data { rows, target };
         let learner = Gbdt {
+            init: Init::Lda,
             trees: 40,
             learning_rate: 0.15,
             max_leaves: 15,

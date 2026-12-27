@@ -28,7 +28,7 @@ pub use percolator::cv::{train, CvConfig, CvResult};
 pub use percolator::direction::init_direction;
 pub use percolator::folds::{fold_groups, folds_by_precursor, folds_by_spectrum};
 pub use percolator::merge::{merge_folds, normalize_fold_scores, MIN_FOLD_DECOYS};
-pub use percolator::{percolate, run, Percolated, PercolatorConfig};
+pub use percolator::{percolate, run, run_scored, Percolated, PercolatorConfig};
 pub use rescore::{rescore, RescoreConfig, Scored};
 pub use stats::pep::{estimate_pi0, pep_from_q, too_good_separation};
 pub use stats::scores::{count_at, mix_max_q, tdc_q, tdc_winners, training_sets};

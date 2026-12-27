@@ -56,7 +56,7 @@ pub fn fold_groups(meta: &[RowMeta]) -> Vec<u32> {
     unit
 }
 
-fn largest_unit(unit: &[u32]) -> usize {
+pub(crate) fn largest_unit(unit: &[u32]) -> usize {
     let mut sorted = unit.to_vec();
     sorted.par_sort_unstable();
     sorted
