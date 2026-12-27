@@ -323,6 +323,11 @@ pub fn distill_from_records(
     let instrument_names = teacher
         .map(|t| t.instrument_names().to_vec())
         .unwrap_or_default();
+    // Size presets carry a small default instrument table; grow it to hold the
+    // inherited vocabulary (the embedding table cost is negligible).
+    if instrument_names.len() > student_config.peptide.instrument_vocab_size {
+        student_config.peptide.instrument_vocab_size = instrument_names.len();
+    }
     let student = Model::new(
         student_config.clone(),
         normalization,
