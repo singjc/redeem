@@ -7,6 +7,9 @@
 //! Corpus mode (replaces --peptides/--labels; requires --teacher-checkpoint):
 //!     --corpus-run prepared_run.yaml --sample N [--sample-seed S]
 //!     [--exclude-meta cohort_meta.tsv]
+//! With `--sample-out request.yaml` the sampled peptides are written as a
+//! batch-prediction request and the process exits: the memory-hungry corpus pass then
+//! runs once, and labelling/training jobs reuse the request without the corpus.
 //! TRAIN-partition records are converted to prediction requests, rows whose
 //! (sequence, charge) appears in the exclusion meta TSV are dropped (so evaluation
 //! cohorts stay unseen), N are sampled deterministically, and the teacher labels them.
@@ -60,6 +63,7 @@ fn main() -> Result<()> {
                 "--sample",
                 "--sample-seed",
                 "--exclude-meta",
+                "--sample-out",
                 "--embedding-relational",
                 "--embedding-projection"
             ]
@@ -106,9 +110,6 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let records = if let Some(run_yaml) = options.get("--corpus-run") {
-        let teacher = teacher
-            .as_ref()
-            .context("--corpus-run requires --teacher-checkpoint")?;
         let sample: usize = get("--sample")?.parse().context("--sample")?;
         let seed: u64 = options
             .get("--sample-seed")
@@ -129,6 +130,16 @@ fn main() -> Result<()> {
         for (index, record) in corpus.iter().enumerate() {
             use std::hash::{Hash, Hasher};
             let charge = record.context.charge.unwrap_or(0);
+            // Batch-prediction rows carry charge with precursor m/z; skip records that
+            // cannot become valid rows instead of failing a 150k-row request later.
+            if charge <= 0
+                || !record
+                    .context
+                    .precursor_mz
+                    .is_some_and(|mz| mz.is_finite() && mz > 0.0)
+            {
+                continue;
+            }
             if excluded.contains(&(record.peptidoform.sequence.clone(), charge)) {
                 continue;
             }
@@ -165,6 +176,19 @@ fn main() -> Result<()> {
             inputs.len(),
             t.elapsed().as_secs_f64()
         );
+        if let Some(path) = options.get("--sample-out") {
+            let yaml = request_yaml(&inputs);
+            // The written request must satisfy the same validation labelling will apply.
+            let parsed: BatchPredictionRequest =
+                serde_yaml::from_str(&yaml).context("re-parse generated request")?;
+            parsed.validate().context("generated request is invalid")?;
+            std::fs::write(path, yaml).with_context(|| format!("write {path}"))?;
+            eprintln!("wrote {} request rows to {path}", inputs.len());
+            return Ok(());
+        }
+        let teacher = teacher
+            .as_ref()
+            .context("--corpus-run requires --teacher-checkpoint (or --sample-out)")?;
         teacher_labelled_records(teacher, &inputs, config.teacher_batch_size)?
     } else {
         let request: BatchPredictionRequest =
@@ -250,6 +274,49 @@ fn main() -> Result<()> {
         summary.validation
     );
     Ok(())
+}
+
+/// Render prediction inputs as a `schema_version: 1` batch-prediction request, the exact
+/// format `--peptides` and `foundation_batch_predict --request` consume.
+fn request_yaml(inputs: &[redeem_core::PredictionInput]) -> String {
+    use redeem_core::ModificationSite;
+    let mut out = String::from("schema_version: 1\nrows:\n");
+    for (i, input) in inputs.iter().enumerate() {
+        out.push_str(&format!("  - id: p{i}\n    sequence: {}\n", input.sequence));
+        if !input.modifications.is_empty() {
+            out.push_str("    modifications:\n");
+            let length = input.sequence.chars().count();
+            for m in &input.modifications {
+                let position = match m.site {
+                    ModificationSite::Residue(index) => index + 1,
+                    ModificationSite::NTerm => 0,
+                    ModificationSite::CTerm => length + 1,
+                };
+                out.push_str(&format!(
+                    "      - {{position: {position}, mass_delta: {}{}}}\n",
+                    m.mass_delta,
+                    m.unimod_id
+                        .map(|u| format!(", unimod_id: {u}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        if let Some(charge) = input.charge {
+            out.push_str(&format!("    charge: {charge}\n"));
+        }
+        if let Some(mz) = input.precursor_mz {
+            out.push_str(&format!("    precursor_mz: {mz}\n"));
+        }
+        if let Some(nce) = input.nce {
+            out.push_str(&format!("    nce: {nce}\n"));
+        }
+        if let Some(instrument) = &input.instrument_name {
+            out.push_str(&format!("    instrument: {instrument:?}\n"));
+        }
+        // `peaks` has no serde default; an explicit empty list keeps the row parseable.
+        out.push_str("    peaks: []\n");
+    }
+    out
 }
 
 /// (sequence, charge) keys from a scorecard meta TSV (columns `sequence` and `charge`),
