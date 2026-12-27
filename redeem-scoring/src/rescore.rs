@@ -167,11 +167,18 @@ pub fn rescore<L: Learner>(pin: &Pin, learner: &L, cfg: &RescoreConfig) -> Resul
         seed: seeds.of(Purpose::Folds),
         mix: HashMix::Splitmix,
     };
-    // Group by precursor peptide so no peptide straddles folds, matching the Percolator path.
-    let units: Vec<u64> = crate::percolator::folds::fold_groups(&pin.meta)
-        .into_iter()
-        .map(u64::from)
-        .collect();
+    // Group by precursor peptide so no peptide straddles folds, and fall back to spectra when one
+    // peptide is too large to balance the folds, as the Percolator path does.
+    let groups = crate::percolator::folds::fold_groups(&pin.meta);
+    let units: Vec<u64> = if crate::percolator::folds::largest_unit(&groups) * 2 * crate::FOLDS > n
+    {
+        pin.meta
+            .iter()
+            .map(|m| m.scan ^ (u64::from(m.file) << 32))
+            .collect()
+    } else {
+        groups.into_iter().map(u64::from).collect()
+    };
     let all_fold: Vec<usize> = units.iter().map(|&u| folds.fold_of(u)).collect();
     let kept_fold: Vec<usize> = keep.iter().map(|&i| all_fold[i]).collect();
     // Selection reads the held-out scores of all folds at once, so they go on one scale first;
