@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+### 🚀 Features
+
+- *(scoring)* Run_scored, Percolator's I/O around caller-provided scores (#47)
+
+### ⚙️ Miscellaneous Tasks
+
+- Update CHANGELOG.md
+- *(release)* Set version to 0.2.0
+
 ## [0.2.0] - 2026-12-25
 
 ### 🚀 Features
