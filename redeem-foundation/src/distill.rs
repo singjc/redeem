@@ -522,7 +522,15 @@ fn teacher_residue_embeddings(
     let mut cache: Vec<Option<Tensor>> = vec![None; records.len()];
     for chunk in order.chunks(batch_size.max(1)) {
         let batch: Vec<_> = chunk.iter().map(|&i| records[i].clone()).collect();
-        let collated = crop_to_longest(collator.collate(&batch, device, 0)?, &batch)?;
+        let mut collated = collator.collate(&batch, device, 0)?;
+        // Only a width-agnostic backbone tolerates cropping; the pair encoder
+        // requires its configured fixed width.
+        if matches!(
+            teacher.config().peptide_backbone,
+            PeptideBackbone::ResidueTransformer
+        ) {
+            collated = crop_to_longest(collated, &batch)?;
+        }
         let output = teacher.forward_properties_t(&collated.input, &collated.context, false)?;
         let embeddings = output.foundation.residue_embeddings.detach();
         for (j, &i) in chunk.iter().enumerate() {
@@ -532,11 +540,14 @@ fn teacher_residue_embeddings(
                 .chars()
                 .count()
                 .clamp(1, embeddings.dim(1)?);
+            // copy() breaks the view into the batch tensor so the cache holds
+            // only per-record slices, not every batch's full storage.
             cache[i] = Some(
                 embeddings
                     .narrow(0, j, 1)?
                     .squeeze(0)?
-                    .narrow(0, 0, length)?,
+                    .narrow(0, 0, length)?
+                    .copy()?,
             );
         }
     }
@@ -894,20 +905,29 @@ mod tests {
 
     #[test]
     fn embedding_distillation_trains_and_keeps_checkpoint_clean() {
-        // Teacher: a slightly wider unified model; student: narrower. The embedding terms
-        // must train finitely across the width gap and the projection scratch must not
-        // reach the saved checkpoint.
+        // Teacher: production-shaped - fixed-width pair backbone with an instrument
+        // vocabulary larger than the student preset's table. Student: narrower,
+        // width-agnostic. The embedding terms must train finitely across the width
+        // gap and the projection scratch must not reach the saved checkpoint.
         let mut teacher_cfg = small_student_config();
+        teacher_cfg.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
+        teacher_cfg.peptide.max_sequence_len = 16;
+        teacher_cfg.peptide.pair_dim = Some(16);
+        teacher_cfg.peptide.pair_ff_dim = Some(32);
+        teacher_cfg.peptide.instrument_vocab_size = 32;
         teacher_cfg.peptide.model_dim = 48;
         teacher_cfg.peptide.transformer_ff_dim = 64;
         teacher_cfg.peptide.transformer_layers = 1;
         teacher_cfg.peptide.graph_hidden_dim = 16;
         teacher_cfg.peptide.graph_layers = 1;
         teacher_cfg.rt_objective = RetentionTimeObjective::Harmonized;
+        let instrument_names: Vec<String> = std::iter::once("unknown".to_string())
+            .chain((1..20).map(|i| format!("instrument{i}")))
+            .collect();
         let teacher = Model::new(
             teacher_cfg,
             TargetNormalizationConfig::default(),
-            vec!["unknown".into(), "timsTOF".into()],
+            instrument_names,
             Device::Cpu,
         )
         .unwrap();
@@ -919,6 +939,7 @@ mod tests {
             .collect();
         let records = teacher_labelled_records(&teacher, &inputs, 4).unwrap();
         let mut student_cfg = small_student_config();
+        student_cfg.peptide.max_sequence_len = 16;
         student_cfg.peptide.model_dim = 32;
         student_cfg.peptide.transformer_ff_dim = 48;
         student_cfg.peptide.transformer_layers = 1;
@@ -952,6 +973,9 @@ mod tests {
         // no training-only projection tensors.
         let loaded = Model::load(&dir, Device::Cpu).unwrap();
         assert_eq!(loaded.instrument_names(), teacher.instrument_names());
+        // The inherited vocabulary outgrew the student preset's table (16), so the
+        // saved config must carry the grown capacity.
+        assert!(loaded.config().peptide.instrument_vocab_size >= 20);
         let names: Vec<String> = {
             let data = loaded.varmap().data().lock().unwrap();
             data.keys().cloned().collect()
