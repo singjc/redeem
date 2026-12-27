@@ -9,7 +9,7 @@ architectures. Nothing here knows about peptides or a specific model.
 |--------|-----------|
 | `layers` | `Linear` (fast inference path), `linear`, `linear_no_bias`, `LayerNorm`, `set_fused_layer_norm`, `MultiHeadSelfAttention`, `MultiHeadCrossAttention` |
 | `transformer` | `TransformerEncoder`, `TransformerEncoderLayer`, `MultiHeadAttention`, `FeedForward`, `create_sinusoidal_encoding` |
-| `bilstm` | `BidirectionalLSTM` |
+| `lstm` | `Lstm`, `LstmConfig`: multi-layer, optionally bidirectional LSTM with PyTorch weight names |
 | `sequential` | `Sequential`, `seq` |
 | `optim` | `AdamW` and `AdamWConfig` with SafeTensors-checkpointable moment state |
 | `schedule` | `LRScheduler` trait, `CosineWithWarmup` |
@@ -72,7 +72,7 @@ Override `Trainable::loss_with_metrics` to also report MAE/RMSE/R2/accuracy per 
 
 ## Related crates
 
-- `redeem-peptdeep`: builds its architectures from `bilstm`, `transformer`, `sequential`
+- `redeem-peptdeep`: builds its architectures from `lstm`, `transformer`, `sequential`
   and `schedule`, and `PropertyModel` implements `Trainable`.
 - `redeem-cli`: `redeem properties train` selects a device with `get_device` and trains a
   peptdeep `PropertyModel` with `train`.

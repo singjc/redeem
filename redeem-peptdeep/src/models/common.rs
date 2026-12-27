@@ -33,9 +33,7 @@ pub fn load_tensors_from_model<P: AsRef<Path>>(
     match extension.as_str() {
         "pt" | "pth" | "pkl" => {
             log::trace!("Loading tensors from PyTorch model: {:?}", path);
-            let tensor_data = candle_core::pickle::read_all(path)
-                .with_context(|| format!("Failed to read PyTorch model from: {:?}", path))?;
-            Ok(tensor_data)
+            read_pth(path).with_context(|| format!("Failed to read PyTorch model from: {:?}", path))
         }
         "safetensors" => {
             log::trace!("Loading tensors from SafeTensors model: {:?}", path);
@@ -49,6 +47,39 @@ pub fn load_tensors_from_model<P: AsRef<Path>>(
         }
         _ => Err(anyhow::anyhow!("Unsupported model format: {:?}", path)),
     }
+}
+
+/// Reads every tensor of a PyTorch checkpoint.
+///
+/// candle 0.8's `pickle::read_all` skips `storage_offset` bytes rather than elements, which
+/// corrupts tensors that are views into a shared storage, such as LSTM weights flattened by
+/// cuDNN in AlphaPeptDeep checkpoints. Each tensor is cut from its whole storage instead.
+fn read_pth(path: &Path) -> Result<Vec<(String, Tensor)>> {
+    let pth = candle_core::pickle::PthTensors::new(path, None)?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    pth.tensor_infos()
+        .iter()
+        .map(|(name, info)| {
+            let mut bytes = Vec::with_capacity(info.storage_size * info.dtype.size_in_bytes());
+            std::io::Read::read_to_end(&mut zip.by_name(&info.path)?, &mut bytes)?;
+            let storage =
+                Tensor::from_raw_buffer(&bytes, info.dtype, &[info.storage_size], &Device::Cpu)?;
+            let layout = &info.layout;
+            let n = layout.shape().elem_count();
+            let flat = storage.narrow(0, layout.start_offset(), n)?;
+            let tensor = if layout.is_contiguous() {
+                flat.reshape(layout.shape())?
+            } else if layout.is_fortran_contiguous() {
+                let rank = layout.dims().len();
+                let reversed: Vec<usize> = layout.dims().iter().rev().copied().collect();
+                flat.reshape(reversed)?
+                    .permute((0..rank).rev().collect::<Vec<_>>())?
+            } else {
+                anyhow::bail!("{name}: non-contiguous tensor {layout:?}");
+            };
+            Ok((name.clone(), tensor))
+        })
+        .collect()
 }
 
 /// Populates a mutable `VarMap` instance with tensors.
