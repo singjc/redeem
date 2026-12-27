@@ -121,31 +121,47 @@ fn main() -> Result<()> {
         };
         let corpus = load_foundation_records_from_run_partition(run_yaml, Partition::Train)?;
         let total = corpus.len();
+        // Memory-lean pass over a corpus that already fills most of the node: dedupe by a
+        // 64-bit request hash and keep only candidate indices; requests are built for the
+        // sampled subset alone.
         let mut seen = std::collections::HashSet::new();
-        let mut inputs: Vec<_> = corpus
+        let mut candidates: Vec<usize> = Vec::new();
+        for (index, record) in corpus.iter().enumerate() {
+            use std::hash::{Hash, Hasher};
+            let charge = record.context.charge.unwrap_or(0);
+            if excluded.contains(&(record.peptidoform.sequence.clone(), charge)) {
+                continue;
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            record.peptidoform.sequence.hash(&mut hasher);
+            for m in &record.peptidoform.modifications {
+                m.residue_index.hash(&mut hasher);
+                m.unimod_id.hash(&mut hasher);
+                m.mass_delta.to_bits().hash(&mut hasher);
+            }
+            charge.hash(&mut hasher);
+            record.context.instrument_id.hash(&mut hasher);
+            record
+                .context
+                .nce
+                .map(|v| (v * 10.0).round() as i64)
+                .hash(&mut hasher);
+            if seen.insert(hasher.finish()) {
+                candidates.push(index);
+            }
+        }
+        let distinct = candidates.len();
+        SplitMix64(seed).shuffle(&mut candidates);
+        candidates.truncate(sample);
+        let inputs: Vec<_> = candidates
             .iter()
-            .map(record_prediction_input)
-            .filter(|input| {
-                !excluded.contains(&(input.sequence.clone(), input.charge.unwrap_or(0)))
-            })
-            .filter(|input| {
-                seen.insert(format!(
-                    "{}|{:?}|{:?}|{:?}|{:?}",
-                    input.sequence,
-                    input.modifications,
-                    input.charge,
-                    input.instrument_id,
-                    input.nce.map(|v| (v * 10.0).round() as i64),
-                ))
-            })
+            .map(|&index| record_prediction_input(&corpus[index]))
             .collect();
         drop(corpus);
-        SplitMix64(seed).shuffle(&mut inputs);
-        inputs.truncate(sample);
         ensure!(!inputs.is_empty(), "no corpus peptides left after sampling");
         eprintln!(
             "corpus TRAIN: {total} records -> {} distinct unseen requests -> {} sampled in {:.0}s",
-            seen.len(),
+            distinct,
             inputs.len(),
             t.elapsed().as_secs_f64()
         );
