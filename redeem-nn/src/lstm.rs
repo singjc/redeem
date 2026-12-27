@@ -4,9 +4,10 @@
 //! with a `_reverse` suffix for the backward direction), so PyTorch and AlphaPeptDeep checkpoints
 //! load unchanged.
 //!
-//! The input projection of a whole layer (every step, both directions) is one matmul, so each
-//! time step is one `(B, H) x (H, 4H)` matmul plus the gates. All four gates come from a single
-//! sigmoid (see [`LstmLayer`]). Everything is a tensor op on the stored weights, so gradients
+//! Each time step is two matmuls plus the gates, and all four gates come from a single sigmoid
+//! (see [`LstmLayer`]). The input is sliced into steps once per layer and shared by both
+//! directions: candle's backward of a slice pads it to the full input, so slicing the narrow
+//! input costs far less than slicing a precomputed `4H`-wide projection. Everything is a tensor op on the stored weights, so gradients
 //! reach the input and every weight, and optimizer updates are seen by the next forward.
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor};
@@ -96,36 +97,21 @@ impl LstmLayer {
 
     /// `xs`: `(B, T, in)`, `h0`/`c0`: `(D, B, H)`. Returns `(B, T, D * H)` and the final `(h, c)`.
     fn forward(&self, xs: &Tensor, h0: &Tensor, c0: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
-        let (b, t, _) = xs.dims3()?;
-        let d = self.directions.len();
-        let h4 = self.gate_scale.dim(0)?;
+        let t = xs.dim(1)?;
         let rows = |w: &Tensor| w.broadcast_mul(&self.gate_scale.unsqueeze(1)?);
-
-        // Input projection of every step and direction in one matmul: (T, D, B, 4H).
-        let w_ih = self
-            .directions
-            .iter()
-            .map(|w| rows(&w.w_ih))
-            .collect::<Result<Vec<_>>>()?;
-        let bias = self
-            .directions
-            .iter()
-            .map(|w| (&w.b_ih + &w.b_hh)?.mul(&self.gate_scale))
-            .collect::<Result<Vec<_>>>()?;
-        let gates_x = xs
-            .reshape((b * t, ()))?
-            .matmul(&Tensor::cat(&w_ih, 0)?.t()?)?
-            .broadcast_add(&Tensor::cat(&bias, 0)?)?
-            .reshape((b, t, d, h4))?
-            .permute((1, 2, 0, 3))?
-            .contiguous()?;
-
+        // One slice per step, shared by both directions: each slice's backward pads to the full
+        // input, so slicing the narrow input beats slicing the 4H-wide projected gates.
+        let steps = (0..t).map(|s| xs.i((.., s))).collect::<Result<Vec<_>>>()?;
         let (mut out, mut hn, mut cn) = (vec![], vec![], vec![]);
         for (k, w) in self.directions.iter().enumerate() {
+            let w_ih_t = rows(&w.w_ih)?.t()?.contiguous()?;
             let w_hh_t = rows(&w.w_hh)?.t()?.contiguous()?;
+            let bias = ((&w.b_ih + &w.b_hh)? * &self.gate_scale)?;
             let (hs, h, c) = recur(
-                &gates_x.i((.., k))?,
+                &steps,
+                &w_ih_t,
                 &w_hh_t,
+                &bias,
                 h0.get(k)?,
                 c0.get(k)?,
                 k == 1,
@@ -142,21 +128,24 @@ impl LstmLayer {
     }
 }
 
-/// One direction over `gates_x` `(T, B, 4H)`, reading it backwards in time if `reverse`.
+/// One direction over the per-step inputs, walking them backwards in time if `reverse`.
 /// Returns the hidden state of every step in input order and the final `(h, c)`.
 fn recur(
-    gates_x: &Tensor,
+    steps: &[Tensor],
+    w_ih_t: &Tensor,
     w_hh_t: &Tensor,
+    bias: &Tensor,
     mut h: Tensor,
     mut c: Tensor,
     reverse: bool,
 ) -> Result<(Vec<Tensor>, Tensor, Tensor)> {
-    let (t, _, h4) = gates_x.dims3()?;
-    let hidden = h4 / 4;
+    let t = steps.len();
+    let hidden = w_hh_t.dim(0)?;
     let mut hs = Vec::with_capacity(t);
     for step in 0..t {
         let step = if reverse { t - 1 - step } else { step };
-        let act = sigmoid(&(gates_x.i(step)? + h.matmul(w_hh_t)?)?)?;
+        let gates = (steps[step].matmul(w_ih_t)? + h.matmul(w_hh_t)?)?.broadcast_add(bias)?;
+        let act = sigmoid(&gates)?;
         let gate = |k: usize| act.narrow(1, k * hidden, hidden);
         let cell = gate(2)?.affine(2., -1.)?;
         c = ((gate(1)? * &c)? + (gate(0)? * cell)?)?;
