@@ -168,9 +168,34 @@ impl PropertyModel {
         Ok(outputs)
     }
 
+    /// Predicts `peptides`. AlphaPeptDeep's CNN-LSTM models run their LSTM over padding, so, as
+    /// in AlphaPeptDeep, they get one forward pass per peptide length; other models get one
+    /// padded pass.
+    fn run_batch(
+        &self,
+        peptides: &[PeptideData],
+        gate_instruments: bool,
+    ) -> Result<Vec<PeptideData>> {
+        if !self.architecture.architecture_name().ends_with("_cnn_lstm") {
+            return self.run_padded(peptides, gate_instruments);
+        }
+        let mut by_len = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (i, p) in peptides.iter().enumerate() {
+            by_len.entry(p.naked_sequence.len()).or_default().push(i);
+        }
+        let mut out = peptides.to_vec();
+        for rows in by_len.values() {
+            let group: Vec<PeptideData> = rows.iter().map(|&i| peptides[i].clone()).collect();
+            for (&i, p) in rows.iter().zip(self.run_padded(&group, gate_instruments)?) {
+                out[i] = p;
+            }
+        }
+        Ok(out)
+    }
+
     /// One padded forward pass. Charges, NCEs and (if `gate_instruments`)
     /// instruments are only encoded when every peptide in the batch has one.
-    fn run_batch(
+    fn run_padded(
         &self,
         peptides: &[PeptideData],
         gate_instruments: bool,

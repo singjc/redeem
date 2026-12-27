@@ -11,9 +11,9 @@
 //! calling the trainer, or it may retain a task-aware loop when per-task metrics
 //! and schedules are part of its public behavior.
 
-pub mod bilstm;
 pub mod device;
 pub mod layers;
+pub mod lstm;
 pub mod optim;
 pub mod progress;
 pub mod schedule;
