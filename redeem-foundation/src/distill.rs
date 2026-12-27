@@ -11,7 +11,10 @@
 
 use super::collate::{Collator, CollatorConfig, CorruptionConfig};
 use super::data::{FragmentTarget, RetentionTimeObjective, TrainingRecord};
-use super::loss::{multi_task_loss_with_ms2_config, LossWeights, Ms2LossConfig};
+use super::loss::{
+    multi_task_loss_with_ms2_config, residue_relational_distillation_loss, LossWeights,
+    Ms2LossConfig,
+};
 use super::normalization::{
     RegressionNormalization, RegressionNormalizationStrategy, TargetNormalizationConfig,
 };
@@ -20,7 +23,7 @@ use super::runtime::{
 };
 use crate::rng::SplitMix64;
 use anyhow::{ensure, Context, Result};
-use candle_core::Device;
+use candle_core::{Device, Tensor};
 use redeem_core::{PredictionInput, PredictionModel, PredictionOutput};
 use redeem_nn::optim::{AdamW, AdamWConfig};
 use serde::{Deserialize, Serialize};
@@ -80,6 +83,13 @@ pub struct DistillConfig {
     pub teacher_batch_size: usize,
     /// Per-task loss weights (RT, CCS, MS2). Defaults to 1.0 each.
     pub task_weights: [f64; 3],
+    /// Weight of the relational (Gram-matrix) residue-embedding distillation term.
+    /// Width-agnostic, no extra parameters; requires a live teacher. 0 disables.
+    pub embedding_relational_weight: f64,
+    /// Weight of the projected residue-embedding reconstruction term: a learned
+    /// `[student_dim, teacher_dim]` linear map trained jointly and dropped from the
+    /// saved checkpoint. Requires a live teacher. 0 disables.
+    pub embedding_projection_weight: f64,
 }
 
 impl Default for DistillConfig {
@@ -99,6 +109,8 @@ impl Default for DistillConfig {
             },
             teacher_batch_size: 1,
             task_weights: [1.0, 1.0, 1.0],
+            embedding_relational_weight: 0.0,
+            embedding_projection_weight: 0.0,
         }
     }
 }
@@ -112,6 +124,13 @@ pub struct DistillFidelity {
     pub ccs_mae: f64,
     /// Mean cosine between student and teacher MS2 over b1/b2/y1/y2 channels.
     pub ms2_core_cosine: f64,
+    /// Mean relational (Gram-matrix) embedding loss on held-out records (teacher runs only).
+    #[serde(default)]
+    pub embedding_relational: Option<f64>,
+    /// Mean projected-embedding reconstruction error on held-out records, normalized by
+    /// the teacher embedding power, so 0 = perfect and 1 ≈ predicting zeros (teacher runs only).
+    #[serde(default)]
+    pub embedding_projection_nmse: Option<f64>,
 }
 
 /// Summary returned by [`distill_foundation_student`].
@@ -209,7 +228,11 @@ pub fn distill_foundation_student(
     );
     validate_distill_config(config)?;
     let records = teacher_labelled_records(teacher, inputs, config.teacher_batch_size)?;
-    distill_from_records(records, student_config, config, output_dir, device)
+    ensure!(
+        config.embedding_relational_weight == 0.0 && config.embedding_projection_weight == 0.0,
+        "embedding distillation needs a native Model teacher: call teacher_labelled_records + distill_from_records(.., Some(teacher))"
+    );
+    distill_from_records(records, student_config, config, output_dir, device, None)
 }
 
 /// Reject configurations that cannot train before any teacher pass runs.
@@ -228,6 +251,13 @@ fn validate_distill_config(config: &DistillConfig) -> Result<()> {
         "task_weights [rt, ccs, ms2] must be finite and nonnegative with at least one positive, got {:?}",
         config.task_weights
     );
+    ensure!(
+        config.embedding_relational_weight.is_finite()
+            && config.embedding_relational_weight >= 0.0
+            && config.embedding_projection_weight.is_finite()
+            && config.embedding_projection_weight >= 0.0,
+        "embedding distillation weights must be finite and nonnegative"
+    );
     Ok(())
 }
 
@@ -240,16 +270,29 @@ fn validation_split(n: usize, fraction: f64) -> Vec<bool> {
 
 /// Train a student on already teacher-labelled records (see [`teacher_labelled_records`]).
 /// Lets callers cache the expensive teacher pass and re-run training cheaply.
+///
+/// `teacher` (a native unified checkpoint) enables residue-embedding distillation: the
+/// relational term matches the student's residue Gram matrix to the teacher's, and the
+/// projection term reconstructs the teacher embedding through a learned linear map that is
+/// trained jointly but stripped from the saved checkpoint. With both weights at 0 the
+/// teacher is only used to inherit the instrument vocabulary.
 pub fn distill_from_records(
     records: Vec<TrainingRecord>,
     student_config: ModelConfig,
     config: &DistillConfig,
     output_dir: &Path,
     device: Device,
+    teacher: Option<&Model>,
 ) -> Result<DistillSummary> {
     ensure!(
         !records.is_empty(),
         "distillation needs at least one labelled record"
+    );
+    let embedding_distillation =
+        config.embedding_relational_weight > 0.0 || config.embedding_projection_weight > 0.0;
+    ensure!(
+        !embedding_distillation || teacher.is_some(),
+        "embedding distillation weights are set but no teacher model was provided"
     );
     let n = records.len();
     // The head trains on harmonized RT labels, so the saved checkpoint must say so.
@@ -276,10 +319,14 @@ pub fn distill_from_records(
         rt: fit_standardize(train.iter().filter_map(|r| r.retention_time.harmonized)),
         ccs: fit_standardize(train.iter().filter_map(|r| r.ccs)),
     };
+    // Students answer production requests with the teacher's instrument vocabulary.
+    let instrument_names = teacher
+        .map(|t| t.instrument_names().to_vec())
+        .unwrap_or_default();
     let student = Model::new(
         student_config.clone(),
         normalization,
-        Vec::new(),
+        instrument_names.clone(),
         device.clone(),
     )?;
     let collator = Collator::new(
@@ -293,6 +340,36 @@ pub fn distill_from_records(
             },
         },
     )?;
+    // One teacher pass per record, cached: embeddings do not change across epochs.
+    let teacher_train_embeddings = match (embedding_distillation, teacher) {
+        (true, Some(teacher)) => Some(teacher_residue_embeddings(
+            teacher,
+            &train,
+            &collator,
+            &device,
+            config.batch_size,
+        )?),
+        _ => None,
+    };
+    // The projection map must exist before the optimizer snapshots the variable set.
+    let projection = if config.embedding_projection_weight > 0.0 {
+        let teacher_dim = teacher
+            .map(|t| t.config().peptide.model_dim)
+            .unwrap_or_default();
+        let student_dim = student_config.peptide.model_dim;
+        Some(student.varmap().get(
+            (student_dim, teacher_dim),
+            "distill.embedding_projection",
+            candle_nn::Init::Randn {
+                mean: 0.0,
+                stdev: (1.0 / student_dim as f64).sqrt(),
+            },
+            candle_core::DType::F32,
+            &device,
+        )?)
+    } else {
+        None
+    };
     let mut optimizer = AdamW::new(
         student.varmap(),
         AdamWConfig {
@@ -329,13 +406,30 @@ pub fn distill_from_records(
             let targets = normalize_targets(&collated.targets, normalization)?;
             let loss =
                 multi_task_loss_with_ms2_config(&output, &targets, weights, config.ms2_loss)?;
+            let mut total = loss.total;
+            if let Some(cache) = &teacher_train_embeddings {
+                let teacher_batch = stacked_teacher_embeddings(
+                    cache,
+                    chunk,
+                    collated.input.residue_ids.dim(1)?,
+                    &device,
+                )?;
+                total = (total
+                    + embedding_distillation_terms(
+                        &output.foundation.residue_embeddings,
+                        &teacher_batch,
+                        &collated.input.residue_mask,
+                        projection.as_ref(),
+                        config,
+                    )?)?;
+            }
             // Cosine decay to 5% of the base learning rate.
             let progress = step as f64 / total_steps.max(1) as f64;
             let lr = config.learning_rate
                 * (0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * progress).cos()));
             optimizer.set_learning_rate(lr)?;
-            optimizer.backward_step(&loss.total, Some(1.0))?;
-            sum += f64::from(loss.total.to_scalar::<f32>()?);
+            optimizer.backward_step(&total, Some(1.0))?;
+            sum += f64::from(total.to_scalar::<f32>()?);
             batches += 1;
             step += 1;
         }
@@ -348,18 +442,228 @@ pub fn distill_from_records(
         epoch_train_loss.push(mean);
     }
 
-    let mut metadata = CheckpointMetadata::new(student_config, normalization, Vec::new());
+    // Training-only scratch (the projection map) must not leak into the checkpoint.
+    {
+        let mut data = student
+            .varmap()
+            .data()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("student VarMap lock poisoned"))?;
+        data.retain(|name, _| !name.starts_with("distill."));
+    }
+    let mut metadata = CheckpointMetadata::new(student_config, normalization, instrument_names);
     metadata.completed_epochs = config.epochs;
     student
         .save_checkpoint(output_dir, &metadata)
         .with_context(|| format!("save distilled student to {}", output_dir.display()))?;
-    let validation_fidelity = fidelity(&student, &validation)?;
+    let mut validation_fidelity = fidelity(&student, &validation)?;
+    if embedding_distillation {
+        if let Some(teacher) = teacher {
+            let (relational, nmse) = validation_embedding_fidelity(
+                &student,
+                teacher,
+                &validation,
+                &collator,
+                &device,
+                config.batch_size,
+                projection.as_ref(),
+            )?;
+            validation_fidelity.embedding_relational = Some(relational);
+            validation_fidelity.embedding_projection_nmse = nmse;
+        }
+    }
     Ok(DistillSummary {
         train_records: train.len(),
         validation_records: validation.len(),
         epoch_train_loss,
         validation: validation_fidelity,
     })
+}
+
+/// A corpus record as a production prediction request: the peptidoform plus its
+/// acquisition context. Used to teacher-label corpus peptides without a request YAML.
+pub fn record_prediction_input(record: &TrainingRecord) -> PredictionInput {
+    PredictionInput {
+        sequence: record.peptidoform.sequence.clone(),
+        modifications: record
+            .peptidoform
+            .modifications
+            .iter()
+            .map(|m| redeem_core::PredictionModification {
+                site: m.site,
+                mass_delta: m.mass_delta,
+                unimod_id: m.unimod_id,
+            })
+            .collect(),
+        charge: record.context.charge,
+        precursor_mz: record.context.precursor_mz,
+        nce: record.context.nce,
+        instrument_id: record.context.instrument_id,
+        instrument_name: record.context.instrument_name.clone(),
+    }
+}
+
+/// One teacher forward per record, returning each record's `[length, teacher_dim]`
+/// residue embeddings. Batches are length-sorted so cropping removes most padding.
+fn teacher_residue_embeddings(
+    teacher: &Model,
+    records: &[TrainingRecord],
+    collator: &Collator,
+    device: &Device,
+    batch_size: usize,
+) -> Result<Vec<Tensor>> {
+    let mut order: Vec<usize> = (0..records.len()).collect();
+    order.sort_by_key(|&i| records[i].peptidoform.sequence.chars().count());
+    let mut cache: Vec<Option<Tensor>> = vec![None; records.len()];
+    for chunk in order.chunks(batch_size.max(1)) {
+        let batch: Vec<_> = chunk.iter().map(|&i| records[i].clone()).collect();
+        let collated = crop_to_longest(collator.collate(&batch, device, 0)?, &batch)?;
+        let output = teacher.forward_properties_t(&collated.input, &collated.context, false)?;
+        let embeddings = output.foundation.residue_embeddings.detach();
+        for (j, &i) in chunk.iter().enumerate() {
+            let length = records[i]
+                .peptidoform
+                .sequence
+                .chars()
+                .count()
+                .clamp(1, embeddings.dim(1)?);
+            cache[i] = Some(
+                embeddings
+                    .narrow(0, j, 1)?
+                    .squeeze(0)?
+                    .narrow(0, 0, length)?,
+            );
+        }
+    }
+    cache
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| t.ok_or_else(|| anyhow::anyhow!("no teacher embedding for record {i}")))
+        .collect()
+}
+
+/// Stack cached per-record `[length, teacher_dim]` embeddings into a zero-padded
+/// `[batch, width, teacher_dim]` tensor matching the cropped student batch.
+fn stacked_teacher_embeddings(
+    cache: &[Tensor],
+    indices: &[usize],
+    width: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let rows = indices
+        .iter()
+        .map(|&i| {
+            let embedding = &cache[i];
+            let length = embedding.dim(0)?.min(width);
+            let embedding = embedding.narrow(0, 0, length)?;
+            if length == width {
+                Ok(embedding)
+            } else {
+                let pad = Tensor::zeros(
+                    (width - length, embedding.dim(1)?),
+                    embedding.dtype(),
+                    device,
+                )?;
+                Tensor::cat(&[&embedding, &pad], 0)
+            }
+        })
+        .collect::<candle_core::Result<Vec<_>>>()?;
+    let refs: Vec<&Tensor> = rows.iter().collect();
+    Ok(Tensor::stack(&refs, 0)?)
+}
+
+/// Weighted relational + projected-reconstruction embedding terms for one batch.
+fn embedding_distillation_terms(
+    student: &Tensor,
+    teacher: &Tensor,
+    residue_mask: &Tensor,
+    projection: Option<&Tensor>,
+    config: &DistillConfig,
+) -> Result<Tensor> {
+    let mut term = Tensor::zeros((), student.dtype(), student.device())?;
+    if config.embedding_relational_weight > 0.0 {
+        let relational = residue_relational_distillation_loss(student, teacher, residue_mask)?;
+        term = (term + (relational * config.embedding_relational_weight)?)?;
+    }
+    if config.embedding_projection_weight > 0.0 {
+        let projection = projection
+            .ok_or_else(|| anyhow::anyhow!("projection weight set without a projection map"))?;
+        let nmse = projected_embedding_nmse(student, teacher, residue_mask, projection)?;
+        term = (term + (nmse * config.embedding_projection_weight)?)?;
+    }
+    Ok(term)
+}
+
+/// Masked reconstruction error of `student @ projection` against the teacher embedding,
+/// normalized by the teacher embedding power so the value is comparable across scales
+/// (0 = perfect, ~1 = no better than predicting zeros).
+fn projected_embedding_nmse(
+    student: &Tensor,
+    teacher: &Tensor,
+    residue_mask: &Tensor,
+    projection: &Tensor,
+) -> Result<Tensor> {
+    let (batch, width, student_dim) = student.dims3()?;
+    let predicted = student
+        .reshape((batch * width, student_dim))?
+        .matmul(projection)?
+        .reshape((batch, width, projection.dim(1)?))?;
+    let mask = residue_mask.to_dtype(student.dtype())?.unsqueeze(2)?; // [B, W, 1]
+    let squared_error = (predicted - teacher)?.sqr()?.broadcast_mul(&mask)?;
+    let teacher_power = teacher.sqr()?.broadcast_mul(&mask)?;
+    let denom = teacher_power.sum_all()?.clamp(1e-12, f64::INFINITY)?;
+    Ok(squared_error.sum_all()?.div(&denom)?)
+}
+
+/// Mean relational loss and projected NMSE of the trained student on held-out records.
+#[allow(clippy::too_many_arguments)]
+fn validation_embedding_fidelity(
+    student: &Model,
+    teacher: &Model,
+    records: &[TrainingRecord],
+    collator: &Collator,
+    device: &Device,
+    batch_size: usize,
+    projection: Option<&Tensor>,
+) -> Result<(f64, Option<f64>)> {
+    if records.is_empty() {
+        return Ok((0.0, None));
+    }
+    let (mut relational_sum, mut nmse_sum, mut batches) = (0.0, 0.0, 0usize);
+    for chunk in records.chunks(batch_size.max(1)) {
+        let collated = crop_to_longest(collator.collate(chunk, device, 0)?, chunk)?;
+        let student_output =
+            student.forward_properties_t(&collated.input, &collated.context, false)?;
+        let teacher_output =
+            teacher.forward_properties_t(&collated.input, &collated.context, false)?;
+        let student_embeddings = student_output.foundation.residue_embeddings.detach();
+        let teacher_embeddings = teacher_output.foundation.residue_embeddings.detach();
+        relational_sum += f64::from(
+            residue_relational_distillation_loss(
+                &student_embeddings,
+                &teacher_embeddings,
+                &collated.input.residue_mask,
+            )?
+            .to_scalar::<f32>()?,
+        );
+        if let Some(projection) = projection {
+            nmse_sum += f64::from(
+                projected_embedding_nmse(
+                    &student_embeddings,
+                    &teacher_embeddings,
+                    &collated.input.residue_mask,
+                    projection,
+                )?
+                .to_scalar::<f32>()?,
+            );
+        }
+        batches += 1;
+    }
+    let batches = batches.max(1) as f64;
+    Ok((
+        relational_sum / batches,
+        projection.map(|_| nmse_sum / batches),
+    ))
 }
 
 /// Crop a collated batch to its longest peptide. The student encoder is width-agnostic
@@ -464,6 +768,8 @@ pub fn fidelity(student: &Model, records: &[TrainingRecord]) -> Result<DistillFi
     Ok(DistillFidelity {
         records: records.len(),
         rt_mae,
+        embedding_relational: None,
+        embedding_projection_nmse: None,
         rt_pearson: if vt > 0.0 && vp > 0.0 {
             cov / (vt * vp).sqrt()
         } else {
@@ -579,6 +885,104 @@ mod tests {
             ..Default::default()
         };
         validate_distill_config(&config).unwrap();
+    }
+
+    #[test]
+    fn embedding_distillation_trains_and_keeps_checkpoint_clean() {
+        // Teacher: a slightly wider unified model; student: narrower. The embedding terms
+        // must train finitely across the width gap and the projection scratch must not
+        // reach the saved checkpoint.
+        let mut teacher_cfg = small_student_config();
+        teacher_cfg.peptide.model_dim = 48;
+        teacher_cfg.peptide.transformer_ff_dim = 64;
+        teacher_cfg.peptide.transformer_layers = 1;
+        teacher_cfg.peptide.graph_hidden_dim = 16;
+        teacher_cfg.peptide.graph_layers = 1;
+        teacher_cfg.rt_objective = RetentionTimeObjective::Harmonized;
+        let teacher = Model::new(
+            teacher_cfg,
+            TargetNormalizationConfig::default(),
+            vec!["unknown".into(), "timsTOF".into()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let inputs: Vec<_> = ["PEPTIDEK", "ACDEFGHIK", "LVNELTEFAK", "GLAGLGDVAEVR"]
+            .iter()
+            .cycle()
+            .take(16)
+            .map(|s| input(s))
+            .collect();
+        let records = teacher_labelled_records(&teacher, &inputs, 4).unwrap();
+        let mut student_cfg = small_student_config();
+        student_cfg.peptide.model_dim = 32;
+        student_cfg.peptide.transformer_ff_dim = 48;
+        student_cfg.peptide.transformer_layers = 1;
+        student_cfg.peptide.graph_hidden_dim = 16;
+        student_cfg.peptide.graph_layers = 1;
+        let dir =
+            std::env::temp_dir().join(format!("redeem-distill-embed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DistillConfig {
+            epochs: 2,
+            batch_size: 8,
+            embedding_relational_weight: 0.25,
+            embedding_projection_weight: 0.5,
+            ..Default::default()
+        };
+        let summary = distill_from_records(
+            records,
+            student_cfg,
+            &config,
+            &dir,
+            Device::Cpu,
+            Some(&teacher),
+        )
+        .unwrap();
+        assert!(summary.epoch_train_loss.iter().all(|l| l.is_finite()));
+        let relational = summary.validation.embedding_relational.unwrap();
+        let nmse = summary.validation.embedding_projection_nmse.unwrap();
+        assert!(relational.is_finite() && relational >= 0.0);
+        assert!(nmse.is_finite() && nmse >= 0.0);
+        // The checkpoint must load, carry the teacher's instrument vocabulary, and hold
+        // no training-only projection tensors.
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
+        assert_eq!(loaded.instrument_names(), teacher.instrument_names());
+        let names: Vec<String> = {
+            let data = loaded.varmap().data().lock().unwrap();
+            data.keys().cloned().collect()
+        };
+        assert!(
+            names.iter().all(|n| !n.starts_with("distill.")),
+            "{names:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn embedding_weights_require_a_teacher_model() {
+        let toy = Toy(AtomicUsize::new(0));
+        let records = teacher_labelled_records(&toy, &[input("PEPTIDEK")], 1).unwrap();
+        let config = DistillConfig {
+            embedding_relational_weight: 0.25,
+            ..Default::default()
+        };
+        let error = distill_from_records(
+            records,
+            small_student_config(),
+            &config,
+            Path::new("/nonexistent"),
+            Device::Cpu,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no teacher"), "{error}");
+        for bad in [f64::NAN, -0.5] {
+            let config = DistillConfig {
+                embedding_projection_weight: bad,
+                ..Default::default()
+            };
+            assert!(validate_distill_config(&config).is_err());
+        }
     }
 
     #[test]

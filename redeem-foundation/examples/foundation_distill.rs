@@ -4,6 +4,16 @@
 //!     (--teacher-checkpoint TEACHER_DIR | --labels teacher_response.yaml)
 //!     [--config distill.yaml] [--size tiny|small|medium] [--train-threads N]
 //!
+//! Corpus mode (replaces --peptides/--labels; requires --teacher-checkpoint):
+//!     --corpus-run prepared_run.yaml --sample N [--sample-seed S]
+//!     [--exclude-meta cohort_meta.tsv]
+//! TRAIN-partition records are converted to prediction requests, rows whose
+//! (sequence, charge) appears in the exclusion meta TSV are dropped (so evaluation
+//! cohorts stay unseen), N are sampled deterministically, and the teacher labels them.
+//!
+//! Embedding distillation (requires --teacher-checkpoint):
+//!     [--embedding-relational W] [--embedding-projection W]
+//!
 //! `peptides.yaml` uses the batch-prediction request schema (rows of sequence,
 //! modifications, charge, precursor_mz, nce, instrument); peaks/rt are ignored. With
 //! `--teacher-checkpoint` a unified Model teacher labels the peptides live. With
@@ -19,9 +29,12 @@ use redeem_foundation::batch_prediction::{
     input_fingerprint, BatchPredictionRequest, BatchPredictionResponse,
 };
 use redeem_foundation::distill::{
-    distill_from_records, labelled_record, small_student_config, teacher_labelled_records,
-    DistillConfig,
+    distill_from_records, labelled_record, record_prediction_input, small_student_config,
+    teacher_labelled_records, DistillConfig,
 };
+use redeem_foundation::experiment::Partition;
+use redeem_foundation::rng::SplitMix64;
+use redeem_foundation::training::load_foundation_records_from_run_partition;
 use redeem_foundation::Model;
 use std::{collections::HashMap, path::Path, time::Instant};
 
@@ -42,7 +55,13 @@ fn main() -> Result<()> {
                 "--output",
                 "--config",
                 "--size",
-                "--train-threads"
+                "--train-threads",
+                "--corpus-run",
+                "--sample",
+                "--sample-seed",
+                "--exclude-meta",
+                "--embedding-relational",
+                "--embedding-projection"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -50,13 +69,16 @@ fn main() -> Result<()> {
         options.insert(key, args.next().context("option requires a value")?);
     }
     let get = |k: &str| options.get(k).with_context(|| format!("missing {k}"));
-    let request: BatchPredictionRequest =
-        serde_yaml::from_str(&std::fs::read_to_string(get("--peptides")?)?)?;
-    let inputs = request.prediction_inputs()?;
-    let config: DistillConfig = match options.get("--config") {
+    let mut config: DistillConfig = match options.get("--config") {
         Some(p) => serde_yaml::from_str(&std::fs::read_to_string(p)?)?,
         None => DistillConfig::default(),
     };
+    if let Some(w) = options.get("--embedding-relational") {
+        config.embedding_relational_weight = w.parse().context("--embedding-relational")?;
+    }
+    if let Some(w) = options.get("--embedding-projection") {
+        config.embedding_projection_weight = w.parse().context("--embedding-projection")?;
+    }
     let mut student = small_student_config();
     match options.get("--size").map(String::as_str).unwrap_or("small") {
         "small" => {}
@@ -76,21 +98,77 @@ fn main() -> Result<()> {
         other => bail!("unknown --size {other} (tiny|small|medium)"),
     }
     let t = Instant::now();
-    let records = match options.get("--labels") {
-        Some(path) => {
-            let response: BatchPredictionResponse =
-                serde_yaml::from_str(&std::fs::read_to_string(path)?)
-                    .with_context(|| format!("parse teacher labels {path}"))?;
-            let by_id: HashMap<_, _> = response
-                .rows
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-            ensure!(
-                by_id.len() == request.rows.len(),
-                "labels must cover every peptide row"
-            );
-            request
+    let teacher = options
+        .get("--teacher-checkpoint")
+        .map(|path| {
+            Model::load(path, Device::Cpu)
+                .context("--teacher-checkpoint must be a FoundationModel checkpoint")
+        })
+        .transpose()?;
+    let records = if let Some(run_yaml) = options.get("--corpus-run") {
+        let teacher = teacher
+            .as_ref()
+            .context("--corpus-run requires --teacher-checkpoint")?;
+        let sample: usize = get("--sample")?.parse().context("--sample")?;
+        let seed: u64 = options
+            .get("--sample-seed")
+            .map(|s| s.parse().context("--sample-seed"))
+            .transpose()?
+            .unwrap_or(20261227);
+        let excluded = match options.get("--exclude-meta") {
+            Some(path) => exclusion_keys(path)?,
+            None => std::collections::HashSet::new(),
+        };
+        let corpus = load_foundation_records_from_run_partition(run_yaml, Partition::Train)?;
+        let total = corpus.len();
+        let mut seen = std::collections::HashSet::new();
+        let mut inputs: Vec<_> = corpus
+            .iter()
+            .map(record_prediction_input)
+            .filter(|input| {
+                !excluded.contains(&(input.sequence.clone(), input.charge.unwrap_or(0)))
+            })
+            .filter(|input| {
+                seen.insert(format!(
+                    "{}|{:?}|{:?}|{:?}|{:?}",
+                    input.sequence,
+                    input.modifications,
+                    input.charge,
+                    input.instrument_id,
+                    input.nce.map(|v| (v * 10.0).round() as i64),
+                ))
+            })
+            .collect();
+        drop(corpus);
+        SplitMix64(seed).shuffle(&mut inputs);
+        inputs.truncate(sample);
+        ensure!(!inputs.is_empty(), "no corpus peptides left after sampling");
+        eprintln!(
+            "corpus TRAIN: {total} records -> {} distinct unseen requests -> {} sampled in {:.0}s",
+            seen.len(),
+            inputs.len(),
+            t.elapsed().as_secs_f64()
+        );
+        teacher_labelled_records(teacher, &inputs, config.teacher_batch_size)?
+    } else {
+        let request: BatchPredictionRequest =
+            serde_yaml::from_str(&std::fs::read_to_string(get("--peptides")?)?)?;
+        let inputs = request.prediction_inputs()?;
+        match options.get("--labels") {
+            Some(path) => {
+                let response: BatchPredictionResponse =
+                    serde_yaml::from_str(&std::fs::read_to_string(path)?)
+                        .with_context(|| format!("parse teacher labels {path}"))?;
+                let by_id: HashMap<_, _> = response
+                    .rows
+                    .into_iter()
+                    .map(|r| (r.id.clone(), r))
+                    .collect();
+                ensure!(
+                    by_id.len() == request.rows.len(),
+                    "labels must cover every peptide row"
+                );
+                request
                 .rows
                 .iter()
                 .zip(&inputs)
@@ -112,11 +190,13 @@ fn main() -> Result<()> {
                     labelled_record(input, output)
                 })
                 .collect::<Result<Vec<_>>>()?
-        }
-        None => {
-            let teacher = Model::load(get("--teacher-checkpoint")?, Device::Cpu)
-                .context("--teacher-checkpoint must be a FoundationModel checkpoint")?;
-            teacher_labelled_records(&teacher, &inputs, config.teacher_batch_size)?
+            }
+            None => {
+                let teacher = teacher
+                    .as_ref()
+                    .context("either --labels or --teacher-checkpoint is required")?;
+                teacher_labelled_records(teacher, &inputs, config.teacher_batch_size)?
+            }
         }
     };
     eprintln!(
@@ -125,7 +205,16 @@ fn main() -> Result<()> {
         t.elapsed().as_secs_f64()
     );
     let output = Path::new(get("--output")?);
-    let train = || distill_from_records(records, student, &config, output, Device::Cpu);
+    let train = || {
+        distill_from_records(
+            records,
+            student,
+            &config,
+            output,
+            Device::Cpu,
+            teacher.as_ref(),
+        )
+    };
     let summary = match options.get("--train-threads") {
         Some(n) => rayon::ThreadPoolBuilder::new()
             .num_threads(n.parse().context("--train-threads must be a number")?)
@@ -145,4 +234,32 @@ fn main() -> Result<()> {
         summary.validation
     );
     Ok(())
+}
+
+/// (sequence, charge) keys from a scorecard meta TSV (columns `sequence` and `charge`),
+/// so evaluation-cohort peptides never enter distillation training.
+fn exclusion_keys(path: &str) -> Result<std::collections::HashSet<(String, i32)>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let header: Vec<&str> = lines
+        .next()
+        .context("empty exclusion meta TSV")?
+        .split('\t')
+        .collect();
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|c| *c == name)
+            .with_context(|| format!("exclusion meta TSV has no `{name}` column"))
+    };
+    let (sequence, charge) = (column("sequence")?, column("charge")?);
+    let mut keys = std::collections::HashSet::new();
+    for line in lines {
+        let cells: Vec<&str> = line.split('\t').collect();
+        if let (Some(s), Some(c)) = (cells.get(sequence), cells.get(charge)) {
+            keys.insert((s.to_string(), c.parse().unwrap_or(0)));
+        }
+    }
+    ensure!(!keys.is_empty(), "no exclusion keys parsed from {path}");
+    Ok(keys)
 }
