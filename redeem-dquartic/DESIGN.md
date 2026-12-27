@@ -864,6 +864,21 @@ almost-clean input, not knowledge. So the window-blind prior has learned essenti
 information, and the sampler makes things worse with every step, as in designs 1 and 2. Ambiguous-cell
 share MAE is flat (0.388 -> 0.381).
 
+Held-out 8 Th discovery, 8 steps (`61907849`): **2,472 peptides** at 1% q (entrapment 0.010),
+against raw window 8,611 and plain 16,708. Separation audit (`62391215`, same reference set as
+below): median purity enrichment over raw **0.82x** (plain 1.93x, design 2 at 8 steps 1.9x),
+recall 0.23, purity 0.012. Design 3 at 8 steps is less pure than the raw window. The 32-step
+eval and the combined audit were cancelled (32 steps scored lower than 8 on the sweep, 0.309
+vs 0.331).
+
+Verdict: design 3 is dead by its own decision rule (below the raw window). It confirms the
+conclusion of the audit below. No sampler, conditional (designs 1-2) or prior-based (design 3),
+separates better than the information in its denoiser. A window-blind, identity-free prior
+knows almost nothing about which fragments belong to a precursor: MS1 co-elution is not enough
+on its own. The information has to come from the window itself (as in plain and single-query),
+from fragment-level priors (predicted spectra, which the identity-free constraint rules out), or
+from better training data for the conditional model.
+
 ## Why diffusion does not help: separation audit on real 8 Th data (2026-12-26)
 
 Question: is the problem that the pseudo-spectra are not separated well enough for Sage?
