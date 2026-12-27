@@ -937,3 +937,36 @@ windows), and the per-query architecture. The checkpoint curve (held-out IDs fal
 validation rises) points at the data. Design 3 is a fair test of the same point: its prior never
 sees the window, so it cannot learn merged-window shortcuts. Its audit row shows whether it
 separates, independent of the ID count.
+
+## Next route: gate 1 (co-eluting candidates over-claiming fragments), 2026-12-27
+
+Proposed next diffusion direction: start from the single-query model (12x purity) and use
+diffusion to make the candidates of a window consistent with each other. The single-query model
+scores each candidate independently with sigmoid shares, so co-eluting candidates can each claim
+the same fragment intensity. Gate 1 checks whether that happens and whether it costs IDs.
+`scripts/overclaim.py` (CPU `62397223`): for each candidate it sums the shares that
+co-eluting candidates of the same window put on its peaks (weighted by RT overlap), then writes
+a post-hoc mixture-consistent MGF (each peak divided by max(1, summed claim)), which Sage then
+searches (`62397224`, `runs/search_sq_projected`).
+
+- Over-claiming is common: 84 co-eluting neighbours per candidate (median). A median 27% (mean
+  38%) of a pseudo-spectrum's intensity sits on peaks claimed > 1.2x in total. Projection would
+  remove a median 10% (mean 19%) of each spectrum's intensity.
+- It barely costs IDs. The Sage ID rate is about 0.21 in every over-claim bin, except the top bin
+  (>= 75% of intensity over-claimed: 0.18). That bin's entrapment share is 1.4% against 0.6-0.8%
+  elsewhere, so heavy over-claiming mainly adds false hits. 4,142 of 47,684 PSMs at 1% q share
+  their peptide with another candidate of the same window.
+- Post-hoc projection: **40,529 peptides at 1% q (entrapment 0.010)** against 40,390 (1.0%) as
+  is. +0.3%, i.e. noise.
+
+So "make the candidates agree" has little headroom on peptide counts. A learned joint version
+could move intensity rather than only rescale it, but the gate does not justify a diffusion model
+built for it. The more relevant difference is in the training targets (src/library.rs
+`peptide_target`, train.rs). The single-query model was trained to output only the tracks that
+co-elute (cosine >= 0.8) with the peptide's fragment XIC. The joint models are trained to output
+the whole narrow source window, which also holds other co-isolated ions and background (the code
+notes a peptide's top fragments are ~8% of a narrow window's intensity). A perfect joint model
+would therefore still emit impure pseudo-spectra. That fits its 2x purity better than the
+architecture or the sampler does. A library-free version of the same narrowing keeps the
+identity-free constraint on targets as well as inputs: own = tracks of the source window whose
+XIC co-elutes with the candidate's MS1 isotope trace.
