@@ -5,7 +5,6 @@ use redeem_scoring::{Lda, MfnOpts, Svm};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from a linear margin.
 /// The linear model the trees start from.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -14,6 +13,8 @@ pub enum Init {
     Svm,
 }
 
+/// Histogram gradient-boosted trees with logistic loss, grown leaf-wise from a linear margin
+/// (`init`: `svm` by default, or `lda`).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Gbdt {
@@ -44,9 +45,9 @@ impl Default for Gbdt {
     }
 }
 
-/// Trees boosted from a linear margin: an LDA direction calibrated to log-odds (feature
-/// weights, then the bias). Starting from it, the trees refine a continuous score rather than
-/// relearning the threshold that selected the training targets.
+/// Trees boosted from a linear margin: the `init` direction (SVM or LDA) calibrated to log-odds
+/// (feature weights, then the bias). Starting from it, the trees refine a continuous score rather
+/// than relearning the threshold that selected the training targets.
 #[derive(Debug, Clone)]
 pub struct GbdtModel {
     pub linear: Vec<f64>,

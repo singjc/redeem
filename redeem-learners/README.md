@@ -8,8 +8,8 @@ or Percolator-RESET FDR control, and PEP estimation apply to it unchanged.
 |---|---|
 | `svm` | `redeem_scoring::Svm`, linear L2-SVM with fixed C (`cpos`, `cneg`) |
 | `lda` | `redeem_scoring::Lda` |
-| `gbdt` | `Gbdt`, histogram gradient-boosted trees (std + rayon), boosted from an LDA margin |
-| `mlp` | `Mlp`, a multilayer perceptron (hand-written backprop on `gemm`, minibatches split across cores) |
+| `gbdt` | `Gbdt`, histogram gradient-boosted trees (std + rayon), boosted from an SVM margin (`"init": "lda"` for an LDA one) |
+| `mlp` | `Mlp`, a multilayer perceptron added to an SVM margin (hand-written backprop on `gemm`, minibatches split across cores; `"base": "none"` for the network alone) |
 
 `rescore_with(&pin, "gbdt", &json!({"trees": 30}), &cfg)` picks a model by name. Its
 hyperparameters come from a JSON object, and missing fields take their defaults. `redeem score
