@@ -95,6 +95,20 @@ fn test_ccs_pretrained_parity_fixture() {
     }
 }
 
+/// An optional channel only some peptides carry (here NCE) stays out of every per-length
+/// CNN-LSTM pass, as it stays out of a single padded batch.
+#[test]
+fn test_ccs_cnn_lstm_partial_metadata() {
+    let mut peps = peptides(true, false);
+    peps[1].nce = Some(30);
+    let out = load(PropertyKind::CCS, "alphapeptdeep-ccs")
+        .predict_peptides(&peps)
+        .unwrap();
+    let ccs: Vec<f32> = out.iter().map(|p| p.ccs.unwrap_or_default()).collect();
+    assert_close(&ccs, &fixtures::CCS_CCS_CNN_LSTM);
+    assert_eq!(out[1].nce, Some(30));
+}
+
 #[test]
 fn test_ms2_pretrained_parity_fixture() {
     let out = load(PropertyKind::MS2, "ms2")

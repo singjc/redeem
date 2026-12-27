@@ -170,7 +170,7 @@ impl PropertyModel {
 
     /// Predicts `peptides`. AlphaPeptDeep's CNN-LSTM models run their LSTM over padding, so, as
     /// in AlphaPeptDeep, they get one forward pass per peptide length; other models get one
-    /// padded pass.
+    /// padded pass. Length groups encode the same optional channels as the whole input would.
     fn run_batch(
         &self,
         peptides: &[PeptideData],
@@ -179,15 +179,29 @@ impl PropertyModel {
         if !self.architecture.architecture_name().ends_with("_cnn_lstm") {
             return self.run_padded(peptides, gate_instruments);
         }
+        let all = |has: fn(&PeptideData) -> bool| peptides.iter().all(has);
+        let charges = all(|p| p.charge.is_some());
+        let nces = all(|p| p.nce.is_some());
+        let instruments = !gate_instruments || all(|p| p.instrument.is_some());
         let mut by_len = std::collections::BTreeMap::<usize, Vec<usize>>::new();
         for (i, p) in peptides.iter().enumerate() {
             by_len.entry(p.naked_sequence.len()).or_default().push(i);
         }
         let mut out = peptides.to_vec();
         for rows in by_len.values() {
-            let group: Vec<PeptideData> = rows.iter().map(|&i| peptides[i].clone()).collect();
+            let group: Vec<PeptideData> = rows
+                .iter()
+                .map(|&i| {
+                    let mut p = peptides[i].clone();
+                    p.charge = p.charge.filter(|_| charges);
+                    p.nce = p.nce.filter(|_| nces);
+                    p.instrument = p.instrument.filter(|_| instruments);
+                    p
+                })
+                .collect();
             for (&i, p) in rows.iter().zip(self.run_padded(&group, gate_instruments)?) {
-                out[i] = p;
+                out[i].retention_time = p.retention_time;
+                out[i].ccs = p.ccs;
             }
         }
         Ok(out)
