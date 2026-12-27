@@ -841,6 +841,15 @@ quarter of the memory): build `61907845`, train `61907846` (2 epochs from scratc
 `61907847` (eta 0, teacher sigmas) and `61907848` (eta 1), discovery `61907849` (8 steps) and
 `61907850` (32 steps), separation audit `61907858` (below) on both.
 
+Epoch 1 (30,416 steps, 21.2 h, 0.40 steps/s, ~10 GB): train loss 0.024, validation per-window
+cosine 0.371 at 1 step and 0.324 at 8 steps (raw window 0.369; plain joint ~0.77 on the same
+metric family). Per-candidate cosine 0.225 (raw 0.359). Intensity fraction present 0.014 /
+absent 0.017, presence 0.015 / 0.017: the prior does not even tell absent candidates (eluting
+> 120 s away) from present ones. So one step is about the raw window and 8 steps are below it,
+which fails the decision rule above. Training was cancelled after epoch 1 to free the GPU (about
+20 A100-hours). The `afterany` sweeps, discovery evals and audit then ran on the epoch-1
+checkpoint for the final numbers. The checkpoint can be resumed with `--init` if wanted.
+
 ## Why diffusion does not help: separation audit on real 8 Th data (2026-12-26)
 
 Question: is the problem that the pseudo-spectra are not separated well enough for Sage?
