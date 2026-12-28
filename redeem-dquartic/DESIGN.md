@@ -1006,3 +1006,16 @@ the summed XIC of the candidate's b/y-matched tracks; needs no predicted library
 query peptidoforms already in the corpus), everything else as the plain joint model; judge on
 held-out 8 Th peptides at 1% q and the separation audit. Diffusion is re-tested only after the
 one-shot model trained on this target approaches single-query purity.
+
+### Narrow-target fine-tune (pinned `587389fa`, swarm-implemented)
+
+`narrow_shares` (src/joint.rs) narrows each labelled source to the union, over its candidates,
+of own-window tracks that co-elute (cos >= `--narrow-target`) with the candidate's b/y-matched
+reference XIC; >= 4 kept matched tracks required per candidate, else it narrows nothing.
+Identity (the query peptidoform) builds the target only; model inputs are unchanged, as is
+inference, and no model variables change. Harness `scripts/codon_submit_narrow.sh`.
+Jobs: build `62418314`, train `62418315` (1 epoch from `59546507` best, `--narrow-target 0.8
+--mix-prob 0.5 --lr 3e-4`), discovery eval `62418316` (1 step), separation audit `62418317`
+(vs raw / single-query / plain). Control: plain fine-tune `60235673` (16,708 peptides,
+1.93x purity enrichment). Success: purity enrichment moves toward the single-query 12x and
+peptides clearly exceed 16.7k at <= 1% entrapment.
