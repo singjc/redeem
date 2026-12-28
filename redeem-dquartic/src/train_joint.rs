@@ -178,6 +178,9 @@ pub struct TrainJointArgs {
     pub prior_dim: usize,
     #[arg(long, default_value_t = 0)]
     pub prior_layers: usize,
+    /// Cosine threshold for peptide-pure source targets; 0 disables narrowing.
+    #[arg(long, default_value_t = 0.0)]
+    pub narrow_target: f32,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -203,6 +206,7 @@ struct Loader {
     mix_prob: f64,
     max_donors: usize,
     donor_scale: (f32, f32),
+    narrow_target: f32,
 }
 
 impl Loader {
@@ -224,6 +228,9 @@ impl Loader {
                         } else {
                             joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)?
                         };
+                        if l.narrow_target > 0.0 {
+                            crate::joint::narrow_shares(&mut s, l.narrow_target);
+                        }
                         let mut rng = StdRng::seed_from_u64(h ^ 0x5bd1_e995);
                         assign_hints(&mut s.candidates, &l.library, &l.keys, l.hint_dropout, l.decoy_hint, &mut rng);
                         Some(s)
@@ -344,6 +351,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         mix_prob: a.mix_prob,
         max_donors: a.max_donors,
         donor_scale: (a.donor_scale.first().copied().unwrap_or(0.1), a.donor_scale.get(1).copied().unwrap_or_else(|| a.donor_scale.first().copied().unwrap_or(1.0))),
+        narrow_target: a.narrow_target,
     };
     let stride = (val_idx.len() / a.val_max.max(1)).max(1);
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
