@@ -21,7 +21,7 @@ e=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-narrow-eval \
 e=${e%%;*}
 
 R=runs/search_discovery_pxd046285_w8_nolibneg_long_feat_pseudo
-a=$(sbatch --parsable --dependency="afterany:$e" --time=3:00:00 --mem=96G -c 2 \
+a=$(sbatch --parsable --dependency="afterany:$e" -J dq-narrow-audit --time=3:00:00 --mem=96G -c 2 \
   -o logs/sepaudit.%j.out --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_narrow raw=$R:raw.parquet sq=$R plain=runs/search_joint_60235673_steps_1 narrow=runs/search_joint_${t}_step1")
 a=${a%%;*}
 
