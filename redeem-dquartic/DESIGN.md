@@ -1026,3 +1026,24 @@ i.e. 3.0x raw); per-candidate 0.251 -> 0.277 (raw 0.153); intensity fraction giv
 candidates 0.0185 -> 0.0150 (the model keeps less of the window, as intended), absent 0.005 ->
 0.007. The model learns the purer target; whether that becomes purer pseudo-spectra and more IDs
 on real 8 Th data is the eval (`62418316`) and audit (`62420161`).
+
+**Result (eval `62418316`, audit `62420161`): the target was the bottleneck.**
+
+| model | peptides at 1% q (entrapment) | purity enrichment vs raw, median (p25-p75) | empty | median peaks |
+|---|---|---|---|---|
+| raw window | 8,611 (1.2%) | 1 | 0% | 2,048 |
+| plain fine-tune `60235673` | 16,708 (0.9%) | 1.9x (1.2-3.0) | 25% | 1,124 |
+| **narrow-target fine-tune `62418315`** | **30,406 (0.9%)** | **6.4x (2.9-12.8)** | 5% | 224 |
+| single-query `56576931` | 40,390 (1.0%) | 12.2x (5.9-23.3) | 1% | 121 |
+
+One epoch on the narrowed target, same architecture, same inputs, same inference: +82%
+peptides over the matched plain fine-tune at equal entrapment, 3.3x purer pseudo-spectra, and
+the all-or-nothing failure mode is gone (empty 25% -> 5%, median recall 0.75). Direct Sage plus
+this model: 40,085 peptides (6,816 model-only at 3.4% entrapment). It closes ~60% of the gap
+to the single-query model, and was still improving at the end of the epoch.
+
+Next, in order: (1) train longer and from scratch on the narrowed target (and add wide-window
+overlay data, the single-query model's other ingredient); (2) only then re-test diffusion
+(design 2's source-space sampler retrained on narrowed targets): with a denoiser that now
+separates (6.4x), the sampler finally has real signal to commit to, so 1 vs 8 steps is a fair
+test for the first time.
