@@ -647,7 +647,15 @@ fn validation_embedding_fidelity(
     }
     let (mut relational_sum, mut nmse_sum, mut batches) = (0.0, 0.0, 0usize);
     for chunk in records.chunks(batch_size.max(1)) {
-        let collated = crop_to_longest(collator.collate(chunk, device, 0)?, chunk)?;
+        let mut collated = collator.collate(chunk, device, 0)?;
+        // Both models run the same batch, so crop only when the teacher is also
+        // width-agnostic; the pair encoder requires its configured fixed width.
+        if matches!(
+            teacher.config().peptide_backbone,
+            PeptideBackbone::ResidueTransformer
+        ) {
+            collated = crop_to_longest(collated, chunk)?;
+        }
         let student_output =
             student.forward_properties_t(&collated.input, &collated.context, false)?;
         let teacher_output =
