@@ -1019,3 +1019,10 @@ Jobs: build `62418314`, train `62418315` (1 epoch from `59546507` best, `--narro
 (vs raw / single-query / plain). Control: plain fine-tune `60235673` (16,708 peptides,
 1.93x purity enrichment). Success: purity enrichment moves toward the single-query 12x and
 peptides clearly exceed 16.7k at <= 1% entrapment.
+
+Epoch-1 validation (narrowed targets, so not comparable with earlier cosines): val loss
+0.540 -> 0.234; per-window cosine to the narrowed source 0.199 -> **0.290** (raw window 0.097,
+i.e. 3.0x raw); per-candidate 0.251 -> 0.277 (raw 0.153); intensity fraction given to present
+candidates 0.0185 -> 0.0150 (the model keeps less of the window, as intended), absent 0.005 ->
+0.007. The model learns the purer target; whether that becomes purer pseudo-spectra and more IDs
+on real 8 Th data is the eval (`62418316`) and audit (`62420161`).
