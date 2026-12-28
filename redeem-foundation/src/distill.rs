@@ -508,18 +508,33 @@ pub fn record_prediction_input(record: &TrainingRecord) -> PredictionInput {
     }
 }
 
+/// Per-record teacher residue embeddings held as plain host floats.
+///
+/// The pair teacher's forward allocates a large per-batch pair grid; keeping any
+/// candle `Tensor` slice of its output alive (even a `narrow`/`detach`) pins that
+/// whole batch storage, so caching 2000+ batches climbs past 200 GB. Materializing
+/// each slice into an owned `Vec<f32>` severs every reference to candle storage and
+/// the autograd graph, bounding the cache at `sum(length) * teacher_dim * 4 bytes`.
+struct TeacherEmbeddingCache {
+    teacher_dim: usize,
+    /// `rows[i]` is the record's `[length, teacher_dim]` embedding, row-major.
+    rows: Vec<Vec<f32>>,
+}
+
 /// One teacher forward per record, returning each record's `[length, teacher_dim]`
-/// residue embeddings. Batches are length-sorted so cropping removes most padding.
+/// residue embeddings as host floats. Batches are length-sorted so cropping removes
+/// most padding.
 fn teacher_residue_embeddings(
     teacher: &Model,
     records: &[TrainingRecord],
     collator: &Collator,
     device: &Device,
     batch_size: usize,
-) -> Result<Vec<Tensor>> {
+) -> Result<TeacherEmbeddingCache> {
     let mut order: Vec<usize> = (0..records.len()).collect();
     order.sort_by_key(|&i| records[i].peptidoform.sequence.chars().count());
-    let mut cache: Vec<Option<Tensor>> = vec![None; records.len()];
+    let mut rows: Vec<Vec<f32>> = vec![Vec::new(); records.len()];
+    let mut teacher_dim = 0usize;
     for chunk in order.chunks(batch_size.max(1)) {
         let batch: Vec<_> = chunk.iter().map(|&i| records[i].clone()).collect();
         let mut collated = collator.collate(&batch, device, 0)?;
@@ -533,59 +548,44 @@ fn teacher_residue_embeddings(
         }
         let output = teacher.forward_properties_t(&collated.input, &collated.context, false)?;
         let embeddings = output.foundation.residue_embeddings.detach();
+        let width = embeddings.dim(1)?;
+        teacher_dim = embeddings.dim(2)?;
+        // One host materialization per batch: to_vec3 copies every value out of candle
+        // storage, so the batch tensor (and its pair-grid parent) frees at loop end.
+        let host = embeddings.to_vec3::<f32>()?;
         for (j, &i) in chunk.iter().enumerate() {
-            let length = records[i]
-                .peptidoform
-                .sequence
-                .chars()
-                .count()
-                .clamp(1, embeddings.dim(1)?);
-            // copy() breaks the view into the batch tensor so the cache holds
-            // only per-record slices, not every batch's full storage.
-            cache[i] = Some(
-                embeddings
-                    .narrow(0, j, 1)?
-                    .squeeze(0)?
-                    .narrow(0, 0, length)?
-                    .copy()?,
-            );
+            let length = records[i].peptidoform.sequence.chars().count().clamp(1, width);
+            let mut flat = Vec::with_capacity(length * teacher_dim);
+            for row in host[j].iter().take(length) {
+                flat.extend_from_slice(row);
+            }
+            rows[i] = flat;
         }
     }
-    cache
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| t.ok_or_else(|| anyhow::anyhow!("no teacher embedding for record {i}")))
-        .collect()
+    ensure!(teacher_dim > 0, "no teacher embeddings were produced");
+    for (i, row) in rows.iter().enumerate() {
+        ensure!(!row.is_empty(), "no teacher embedding for record {i}");
+    }
+    Ok(TeacherEmbeddingCache { teacher_dim, rows })
 }
 
-/// Stack cached per-record `[length, teacher_dim]` embeddings into a zero-padded
-/// `[batch, width, teacher_dim]` tensor matching the cropped student batch.
+/// Stack cached per-record embeddings into a zero-padded `[batch, width, teacher_dim]`
+/// tensor matching the cropped student batch.
 fn stacked_teacher_embeddings(
-    cache: &[Tensor],
+    cache: &TeacherEmbeddingCache,
     indices: &[usize],
     width: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let rows = indices
-        .iter()
-        .map(|&i| {
-            let embedding = &cache[i];
-            let length = embedding.dim(0)?.min(width);
-            let embedding = embedding.narrow(0, 0, length)?;
-            if length == width {
-                Ok(embedding)
-            } else {
-                let pad = Tensor::zeros(
-                    (width - length, embedding.dim(1)?),
-                    embedding.dtype(),
-                    device,
-                )?;
-                Tensor::cat(&[&embedding, &pad], 0)
-            }
-        })
-        .collect::<candle_core::Result<Vec<_>>>()?;
-    let refs: Vec<&Tensor> = rows.iter().collect();
-    Ok(Tensor::stack(&refs, 0)?)
+    let dim = cache.teacher_dim;
+    let mut data = vec![0f32; indices.len() * width * dim];
+    for (b, &i) in indices.iter().enumerate() {
+        let row = &cache.rows[i];
+        let length = (row.len() / dim).min(width);
+        let dst = b * width * dim;
+        data[dst..dst + length * dim].copy_from_slice(&row[..length * dim]);
+    }
+    Ok(Tensor::from_vec(data, (indices.len(), width, dim), device)?)
 }
 
 /// Weighted relational + projected-reconstruction embedding terms for one batch.
