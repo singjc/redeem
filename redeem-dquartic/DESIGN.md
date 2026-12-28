@@ -970,3 +970,39 @@ would therefore still emit impure pseudo-spectra. That fits its 2x purity better
 architecture or the sampler does. A library-free version of the same narrowing keeps the
 identity-free constraint on targets as well as inputs: own = tracks of the source window whose
 XIC co-elutes with the candidate's MS1 isotope trace.
+
+## Target-purity gate (2026-12-28): the joint target is ~1% peptide
+
+`scripts/target_purity.py` (CPU `62415026`/`62415027`) measures, for 3,000 identified queries
+per store on two narrow stores (Astral 2 Th `ci_astral_2th_mixed` run 01, QE-HFX `pxd013658`),
+the purity of three target definitions against the peptide's own b/y ions (20 ppm; purity =
+b/y-matched intensity / kept intensity; recall = kept b/y intensity / all b/y intensity in the
+window; b/y-only, so purities are lower bounds, but comparable across definitions):
+
+| target | Astral 2 Th purity (recall) | QE-HFX purity (recall) |
+|---|---|---|
+| whole narrow window (joint models' target) | **0.011** (1.0) | **0.010** (1.0) |
+| MS1-co-elution narrowed, cos >= 0.6 | 0.032 (0.29) | 0.058 (0.45) |
+| MS1-co-elution narrowed, cos >= 0.8 | 0.000 (0.00) | 0.071 (0.17) |
+| peptide-narrowed, cos >= 0.6 | 0.121 (0.82) | 0.048 (0.84) |
+| peptide-narrowed, cos >= 0.8 (single-query recipe) | **0.290** (0.64) | 0.128 (0.62) |
+
+Findings:
+1. The joint models' training target is ~99% not the peptide, even in a 2 Th window. A perfect
+   model of that target emits ~1%-pure pseudo-spectra; the measured 2x enrichment on 8 Th data
+   is close to what that target allows (2 Th -> 8 Th is ~4x more ions, and the model keeps the
+   window). This, not the architecture or sampler, caps the joint models.
+2. The library-free narrowing (co-elution with the candidate's MS1 isotope XIC) fails its gate:
+   it loses most of the peptide's fragments (recall 0.17-0.45 at useful thresholds, 0 on the
+   Astral store at 0.8) while gaining little purity. The MS1 trace is too coarse a reference,
+   and co-eluting neighbours pass it: this is also why design 3 learned nothing.
+3. The peptide-narrowed target (the `--peptide-target 0.8` recipe of the 40k single-query model)
+   is ~26x purer than the whole window at 0.64 recall. Identity is used only to build the
+   training target; the model input stays identity-free, like the single-query model itself.
+
+Conclusion: fix the target, with peptide narrowing. Next experiment: per-candidate
+peptide-narrowed shares in `train-joint` (own = own-window tracks co-eluting, cos >= 0.8, with
+the summed XIC of the candidate's b/y-matched tracks; needs no predicted library, only the
+query peptidoforms already in the corpus), everything else as the plain joint model; judge on
+held-out 8 Th peptides at 1% q and the separation audit. Diffusion is re-tested only after the
+one-shot model trained on this target approaches single-query purity.
