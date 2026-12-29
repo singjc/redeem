@@ -56,50 +56,82 @@ pub struct JointSample {
 
 /// Narrows each present source to co-eluting theoretical b/y fragments for its candidates.
 /// This keeps candidate identity out of model inputs while making training targets peptide-pure.
-pub fn narrow_shares(s: &mut JointSample, min_cos: f32) {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NarrowMode {
+    pub all_tracks: bool,
+    pub unassigned: bool,
+}
+
+pub fn kept_tracks(s: &JointSample, c: &Candidate, src: usize, min_cos: f32, all_tracks: bool) -> Option<Vec<usize>> {
     let t = s.rt.len();
     let n = s.ms2.mz.len();
-    let mut keep = vec![HashSet::new(); s.n_src];
+    if src >= s.n_src { return None; }
+    let Ok((seq, mods, z)) = crate::library::parse_precursor(&c.id) else { return None; };
+    let ions: Vec<f64> = crate::library::fragment_mz(&seq, &mods).into_iter().flat_map(|f| {
+        let mut v = vec![f[0], f[2]];
+        if z >= 3 { v.extend([f[1], f[3]]); }
+        v
+    }).filter(|&m| (150.0..=2000.0).contains(&m)).collect();
+    let own = |i: usize| -> Vec<f32> {
+        (0..t).map(|cycle| s.ms2.int[i * t + cycle] * s.shares[(i * t + cycle) * s.n_src + src]).collect()
+    };
+    let matched: Vec<usize> = (0..n).filter(|&i| ions.iter().any(|&m| ((s.ms2.mz[i] as f64 - m).abs() / m) <= 20e-6)).collect();
+    if matched.is_empty() { return None; }
+    let mut reference = vec![0.0; t];
+    for &i in &matched { for (r, x) in reference.iter_mut().zip(own(i)) { *r += x; } }
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let rn = norm(&reference);
+    if rn == 0.0 { return None; }
+    let passing: Vec<usize> = matched.iter().copied().filter(|&i| {
+        let row = own(i);
+        row.iter().zip(&reference).map(|(a, b)| a * b).sum::<f32>() / (norm(&row) * rn).max(1e-12) >= min_cos
+    }).collect();
+    if passing.len() < 4 { return None; }
+    let mut kept = if all_tracks { (0..n).filter(|&i| {
+        let row = own(i);
+        row.iter().zip(&reference).map(|(a, b)| a * b).sum::<f32>() / (norm(&row) * rn).max(1e-12) >= min_cos
+    }).collect() } else { passing };
+    kept.sort_unstable();
+    kept.dedup();
+    Some(kept)
+}
+
+pub fn narrow_shares_with(s: &mut JointSample, min_cos: f32, mode: NarrowMode) {
+    let old_n_src = s.n_src;
+    let n = s.ms2.mz.len();
+    let t = s.rt.len();
+    let mut keep = vec![HashSet::new(); old_n_src];
     for c in &s.candidates {
-        let Some(src) = c.source.map(usize::from).filter(|&src| src < s.n_src) else { continue };
-        let Ok((seq, mods, z)) = crate::library::parse_precursor(&c.id) else { continue };
-        let ions: Vec<f64> = crate::library::fragment_mz(&seq, &mods)
-            .into_iter()
-            .flat_map(|f| {
-                let mut v = vec![f[0], f[2]];
-                if z >= 3 {
-                    v.extend([f[1], f[3]]);
-                }
-                v
-            })
-            .filter(|&m| (150.0..=2000.0).contains(&m))
-            .collect();
-        let own = |i: usize| -> Vec<f32> {
-            (0..t).map(|cycle| s.ms2.int[i * t + cycle] * s.shares[(i * t + cycle) * s.n_src + src]).collect()
-        };
-        let matched: Vec<usize> = (0..n).filter(|&i| ions.iter().any(|&m| ((s.ms2.mz[i] as f64 - m).abs() / m) <= 20e-6)).collect();
-        if matched.is_empty() { continue; }
-        let mut reference = vec![0.0; t];
-        for &i in &matched { for (r, x) in reference.iter_mut().zip(own(i)) { *r += x; } }
-        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let rn = norm(&reference);
-        if rn == 0.0 { continue; }
-        let mut candidate_keep = Vec::new();
-        for &i in &matched {
-            let row = own(i);
-            let cosine = row.iter().zip(&reference).map(|(a, b)| a * b).sum::<f32>() / (norm(&row) * rn).max(1e-12);
-            if cosine >= min_cos { candidate_keep.push(i); }
-        }
-        if candidate_keep.len() >= 4 { keep[src].extend(candidate_keep); }
+        let Some(src) = c.source.map(usize::from).filter(|&src| src < old_n_src) else { continue };
+        if let Some(tracks) = kept_tracks(s, c, src, min_cos, mode.all_tracks) { keep[src].extend(tracks); }
     }
-    for src in 0..s.n_src {
+    let before = s.shares.clone();
+    let mut removed = vec![0.0; n * t];
+    for src in 0..old_n_src {
         if keep[src].is_empty() { continue; }
         for i in 0..n {
             if !keep[src].contains(&i) {
-                for cycle in 0..t { s.shares[(i * t + cycle) * s.n_src + src] = 0.0; }
+                for cycle in 0..t {
+                    let pos = (i * t + cycle) * old_n_src + src;
+                    removed[i * t + cycle] += before[pos];
+                    s.shares[pos] = 0.0;
+                }
             }
         }
     }
+    if mode.unassigned && removed.iter().any(|&x| x != 0.0) {
+        let mut shares = Vec::with_capacity(n * t * (old_n_src + 1));
+        for value in 0..n * t {
+            shares.extend_from_slice(&s.shares[value * old_n_src..(value + 1) * old_n_src]);
+            shares.push(removed[value]);
+        }
+        s.shares = shares;
+        s.n_src = old_n_src + 1;
+    }
+}
+
+pub fn narrow_shares(s: &mut JointSample, min_cos: f32) {
+    narrow_shares_with(s, min_cos, NarrowMode::default());
 }
 
 #[derive(Debug, Clone)]
@@ -1368,6 +1400,46 @@ mod tests {
         let other: Vec<f32> = s.shares.iter().skip(1).step_by(2).copied().collect();
         narrow_shares(&mut s, 0.8);
         assert_eq!(s.shares.iter().skip(1).step_by(2).copied().collect::<Vec<_>>(), other);
+    }
+
+    #[test]
+    fn narrow_shares_all_tracks_keeps_coeluting_non_by_track() {
+        let mut default = narrow_toy("PECK/2", 4, 1);
+        let mut all = narrow_toy("PECK/2", 4, 1);
+        let t = all.rt.len();
+        let extra = 4 * t;
+        all.ms2.int[extra..extra + t].copy_from_slice(&[1.0, 2.0, 1.0]);
+        default.ms2.int[extra..extra + t].copy_from_slice(&[1.0, 2.0, 1.0]);
+        narrow_shares(&mut default, 0.8);
+        narrow_shares_with(&mut all, 0.8, NarrowMode { all_tracks: true, unassigned: false });
+        assert_eq!(&default.shares[extra..extra + t], &[0.0; 3]);
+        assert_eq!(&all.shares[extra..extra + t], &[1.0; 3]);
+    }
+
+    #[test]
+    fn narrow_shares_unassigned_preserves_mass_in_background() {
+        let mut s = narrow_toy("PECK/2", 4, 1);
+        let before = s.shares.clone();
+        let t = s.rt.len();
+        narrow_shares_with(&mut s, 0.8, NarrowMode { all_tracks: false, unassigned: true });
+        assert_eq!(s.n_src, 2);
+        for value in 0..s.ms2.mz.len() * t {
+            let old = before[value];
+            let new: f32 = s.shares[value * 2..value * 2 + 2].iter().sum();
+            assert_eq!(new, old);
+            let removed = if value / t >= 4 { old } else { 0.0 };
+            assert_eq!(s.shares[value * 2 + 1], removed);
+        }
+    }
+
+    #[test]
+    fn narrow_shares_default_mode_is_unchanged() {
+        let mut wrapped = narrow_toy("PECK/2", 4, 1);
+        let mut explicit = narrow_toy("PECK/2", 4, 1);
+        narrow_shares(&mut wrapped, 0.8);
+        narrow_shares_with(&mut explicit, 0.8, NarrowMode::default());
+        assert_eq!(wrapped.n_src, explicit.n_src);
+        assert_eq!(wrapped.shares, explicit.shares);
     }
 
     /// Gaussian elution over `n` cycles (3 s each).
