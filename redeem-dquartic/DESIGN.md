@@ -1064,3 +1064,10 @@ Three chains (`scripts/codon_submit_round2.sh`), implemented by gpt-5.6-luna swa
   and 8 steps. First fair diffusion test: the denoiser now separates (6.4x).
 - C: single-query recipe ported (`--narrow-all --narrow-unassigned`), otherwise matched to
   `62418315`.
+
+Round 2 jobs. B (diffusion) and C (recipe ablation), pinned `f204900c`: build `62885033`;
+B train `62885035`, sweeps `62885036` (eta 0) / `62885037` (eta 1), evals `62885038` (1 step)
+/ `62885039` (8 steps), audit `62885040`; C train `62885041`, eval `62885042`, audit `62885043`.
+A (from scratch + wide windows), pinned `88c0b933` after a positive-path `joint_wide` test
+(two real peptidoforms, shared-ion 0.5/0.5 split, background unlabelled): build `62885485`,
+train `62885486`, eval `62885487`, audit `62885488`.
