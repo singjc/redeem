@@ -1071,3 +1071,6 @@ B train `62885035`, sweeps `62885036` (eta 0) / `62885037` (eta 1), evals `62885
 A (from scratch + wide windows), pinned `88c0b933` after a positive-path `joint_wide` test
 (two real peptidoforms, shared-ion 0.5/0.5 split, background unlabelled): build `62885485`,
 train `62885486`, eval `62885487`, audit `62885488`.
+Start-up checks: A loads 54 stores (12 narrow, 42 wide; 486,647 narrow and 549,569 wide train
+anchors; validation narrow-only), 80,000 steps at 0.65 steps/s (~34 h). C's unassigned
+background holds 70.6% of validation intensity (the share narrowing removes, now labelled not-own).
