@@ -15,6 +15,7 @@ pub mod export;
 pub mod extract;
 pub mod joint;
 pub mod joint_mix;
+pub mod joint_wide;
 pub mod library;
 pub mod model;
 pub mod source_prior;

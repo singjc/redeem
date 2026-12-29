@@ -16,9 +16,10 @@ use rayon::prelude::*;
 use crate::extract::Run;
 use crate::joint::{
     assign_hints, collate_joint, evaluate_joint, evaluate_joint_oracle, evaluate_joint_teacher, joint_pair, JointBatch, JointConfig, JointMetrics, JointModel, JointParams,
-    JointSample,
+    JointSample, NarrowMode,
 };
 use crate::joint_mix::{donors_for, mixed_joint_pair};
+use crate::joint_wide::joint_wide;
 use crate::library::{self, Library};
 use crate::window::{Params, Query};
 
@@ -181,6 +182,21 @@ pub struct TrainJointArgs {
     /// Cosine threshold for peptide-pure source targets; 0 disables narrowing.
     #[arg(long, default_value_t = 0.0)]
     pub narrow_target: f32,
+    /// Keep real wide-window stores and sample them with `joint_wide`.
+    #[arg(long)]
+    pub wide_joint: bool,
+    /// Probability of drawing a wide item when both pools remain.
+    #[arg(long, default_value_t = 0.5)]
+    pub wide_frac: f64,
+    /// Limit each epoch to this many batches (0: full shuffled order).
+    #[arg(long, default_value_t = 0)]
+    pub epoch_steps: usize,
+    /// Keep all tracks selected by the narrow target helper.
+    #[arg(long)]
+    pub narrow_all: bool,
+    /// Keep unassigned tracks when constructing narrow targets.
+    #[arg(long)]
+    pub narrow_unassigned: bool,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -193,6 +209,7 @@ struct Loader {
     /// Per-run queries sorted by m/z; items are `(run, query)` anchors.
     queries: Arc<Vec<Vec<Query>>>,
     items: Arc<Vec<(usize, usize)>>,
+    wide: Arc<Vec<bool>>,
     merges: Vec<usize>,
     params: Params,
     jp: JointParams,
@@ -207,6 +224,9 @@ struct Loader {
     max_donors: usize,
     donor_scale: (f32, f32),
     narrow_target: f32,
+    narrow_mode: NarrowMode,
+    wide_joint: bool,
+    wide_frac: f64,
 }
 
 impl Loader {
@@ -222,14 +242,16 @@ impl Loader {
                         let jp = JointParams { merge: l.merges[(h >> 32) as usize % l.merges.len()], ..l.jp.clone() };
                         let (ri, qi) = l.items[i];
                         let qs = &l.queries[ri];
-                        let mut s = if l.mix_prob > 0.0 && StdRng::seed_from_u64(h ^ 0xa5a5).gen::<f64>() < l.mix_prob {
+                        let mut s = if l.wide_joint && l.wide[i] {
+                            joint_wide(&l.runs[ri], qs, &qs[qi], &l.params, &jp, l.narrow_target, l.narrow_mode.all_tracks, h)?
+                        } else if l.mix_prob > 0.0 && StdRng::seed_from_u64(h ^ 0xa5a5).gen::<f64>() < l.mix_prob {
                             let ds = donors_for(qs, &qs[qi], l.max_donors, l.donor_scale, h ^ 0x41c6);
                             mixed_joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, &ds, h)?
                         } else {
                             joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, h)?
                         };
-                        if l.narrow_target > 0.0 {
-                            crate::joint::narrow_shares(&mut s, l.narrow_target);
+                        if l.narrow_target > 0.0 && !(l.wide_joint && l.wide[i]) {
+                            crate::joint::narrow_shares_with(&mut s, l.narrow_target, l.narrow_mode);
                         }
                         let mut rng = StdRng::seed_from_u64(h ^ 0x5bd1_e995);
                         assign_hints(&mut s.candidates, &l.library, &l.keys, l.hint_dropout, l.decoy_hint, &mut rng);
@@ -274,21 +296,33 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     let files: Vec<Vec<Query>> = a.queries.iter().map(read).collect::<Result<_>>()?;
     anyhow::ensure!(files.len() == 1 || files.len() == runs.len(), "--queries: one file, or one per store");
     let queries: Vec<Vec<Query>> = (0..runs.len()).map(|r| files[r.min(files.len() - 1)].clone()).collect();
-    // Narrow stores only (median window <= --max-window).
+    // Keep narrow stores for pair training and optionally retain wide stores for real-window training.
     let narrow = |r: &Run| {
         let mut w: Vec<f64> = r.windows.iter().map(|w| w.hi - w.lo).collect();
         w.sort_by(f64::total_cmp);
         a.max_window <= 0.0 || w.get(w.len() / 2).is_some_and(|&m| m <= a.max_window)
     };
-    let (runs, queries): (Vec<Run>, Vec<Vec<Query>>) = runs.into_iter().zip(queries).filter(|(r, _)| narrow(r)).unzip();
-    anyhow::ensure!(!runs.is_empty(), "no store with median window <= {} Th", a.max_window);
+    let mut kept_runs = Vec::new();
+    let mut kept_queries = Vec::new();
+    let mut wide_flags = Vec::new();
+    for (r, q) in runs.into_iter().zip(queries) {
+        let is_narrow = narrow(&r);
+        if is_narrow || a.wide_joint {
+            wide_flags.push(!is_narrow);
+            kept_runs.push(r);
+            kept_queries.push(q);
+        }
+    }
+    let (runs, queries) = (kept_runs, kept_queries);
+    anyhow::ensure!(!runs.is_empty(), "no usable store with --max-window {} Th", a.max_window);
     let is_val = |q: &Query| {
         let peptide = q.precursor_id.split('/').next().unwrap_or("");
         (fnv(peptide) % 10_000) as f64 / 10_000.0 < a.val_frac
     };
     let items: Vec<(usize, usize)> = queries.iter().enumerate().flat_map(|(r, q)| (0..q.len()).map(move |i| (r, i))).collect();
-    let (val_idx, train_idx): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| is_val(&queries[items[i].0][items[i].1]));
-    eprintln!("loaded {} store(s), {} train / {} val anchors ({:.1}s)", runs.len(), train_idx.len(), val_idx.len(), t0.elapsed().as_secs_f64());
+    let item_wide: Vec<bool> = items.iter().map(|(r, _)| wide_flags[*r]).collect();
+    let (val_idx, train_idx): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| !item_wide[i] && is_val(&queries[items[i].0][items[i].1]));
+    eprintln!("loaded {} store(s), {} narrow / {} wide stores, {} narrow / {} wide train anchors, {} val anchors ({:.1}s)", runs.len(), wide_flags.iter().filter(|&&x| !x).count(), wide_flags.iter().filter(|&&x| x).count(), train_idx.iter().filter(|&&i| !item_wide[i]).count(), train_idx.iter().filter(|&&i| item_wide[i]).count(), val_idx.len(), t0.elapsed().as_secs_f64());
 
     anyhow::ensure!(!(a.diffusion && a.recycle > 0), "--diffusion and --recycle are separate methods");
     anyhow::ensure!(a.recycle_noise == 0.0 || a.recycle > 0, "--recycle-noise needs --recycle");
@@ -338,6 +372,7 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         runs: Arc::new(runs),
         queries: Arc::new(queries),
         items: Arc::new(items),
+        wide: Arc::new(item_wide.clone()),
         merges: a.merge.clone(),
         params: Params { scans: a.scans, ppm: a.ppm, min_points: a.min_points },
         jp: JointParams { merge: a.merge[0], max_candidates: a.max_candidates, negatives: a.negatives },
@@ -352,6 +387,9 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         max_donors: a.max_donors,
         donor_scale: (a.donor_scale.first().copied().unwrap_or(0.1), a.donor_scale.get(1).copied().unwrap_or_else(|| a.donor_scale.first().copied().unwrap_or(1.0))),
         narrow_target: a.narrow_target,
+        narrow_mode: NarrowMode { all_tracks: a.narrow_all, unassigned: a.narrow_unassigned },
+        wide_joint: a.wide_joint,
+        wide_frac: a.wide_frac,
     };
     let stride = (val_idx.len() / a.val_max.max(1)).max(1);
     let val_pick: Vec<usize> = val_idx.iter().step_by(stride).take(a.val_max).copied().collect();
@@ -400,7 +438,8 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
     };
     targeted(0)?;
 
-    let mut total = a.epochs * train_idx.len().div_ceil(a.batch);
+    let batches_per_epoch = a.epoch_steps.max(1).min(train_idx.len().div_ceil(a.batch));
+    let mut total = a.epochs * if a.epoch_steps == 0 { train_idx.len().div_ceil(a.batch) } else { batches_per_epoch };
     if a.max_steps > 0 {
         total = total.min(a.max_steps);
     }
@@ -413,6 +452,21 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
         }
         let mut order = train_idx.clone();
         order.shuffle(&mut rng);
+        if a.wide_joint {
+            let mut narrow_order: Vec<usize> = order.iter().copied().filter(|&i| !item_wide[i]).collect();
+            let mut wide_order: Vec<usize> = order.iter().copied().filter(|&i| item_wide[i]).collect();
+            let mut mixed = Vec::with_capacity(order.len());
+            while !narrow_order.is_empty() || !wide_order.is_empty() {
+                let take_wide = if narrow_order.is_empty() { true } else if wide_order.is_empty() { false } else { rng.gen::<f64>() < a.wide_frac.clamp(0.0, 1.0) };
+                if take_wide { mixed.push(wide_order.pop().unwrap()); } else { mixed.push(narrow_order.pop().unwrap()); }
+            }
+            order = mixed;
+            if a.epoch_steps > 0 {
+                order.truncate(a.epoch_steps * a.batch);
+            }
+        } else if a.epoch_steps > 0 {
+            order.truncate(a.epoch_steps * a.batch);
+        }
         let (mut acc, mut k, mut epoch_loss, mut epoch_k) = (0.0, 0, 0.0, 0);
         let (mut tick, mut waited) = (Instant::now(), 0.0);
         let rx = loader.batches(order, epoch as u64);
