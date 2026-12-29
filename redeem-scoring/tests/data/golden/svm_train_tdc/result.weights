@@ -1,0 +1,12 @@
+# This file contains the weights from each cross validation bin from percolator training
+# First line is the feature names, followed by normalized weights, and the raw weights of bin 1
+# This is repeated for the other bins
+sep	f2	f3	f4	f5	m0
+0.406	0.0000	0.0000	0.0000	0.0000	-0.6087
+0.2857	0.0000	0.0000	0.0000	0.0000	-1.1027
+sep	f2	f3	f4	f5	m0
+0.407	0.0000	0.0000	0.0000	0.0000	-0.6428
+0.2870	0.0000	0.0000	0.0000	0.0000	-1.1390
+sep	f2	f3	f4	f5	m0
+0.417	0.0000	0.0000	0.0000	0.0000	-0.6576
+0.2936	0.0000	0.0000	0.0000	0.0000	-1.1651

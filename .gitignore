@@ -39,6 +39,10 @@ Thumbs.db
 **/data/**
 **/generic/**
 scripts/*
+!scripts/set_version.py
 tools/*
 scratch/*
 examples/*
+# redeem-scoring Percolator/andes reference data and goldens
+!redeem-scoring/tests/data/
+!redeem-scoring/tests/data/**

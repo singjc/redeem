@@ -1,3 +1,4 @@
-pub mod classifier_trait;
-pub mod factory;
+//! Models used by the scoring engine.
+
+pub mod lda;
 pub mod svm;

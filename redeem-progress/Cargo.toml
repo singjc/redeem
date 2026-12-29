@@ -1,0 +1,13 @@
+[package]
+name = "redeem-progress"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Shared progress bars for ReDeeM crates"
+readme = "README.md"
+license = "BSD-3-Clause"
+repository = "https://github.com/singjc/redeem"
+
+[dependencies]
+indicatif = "0.17"
+log = { workspace = true, features = ["std"] }

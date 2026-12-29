@@ -3,7 +3,7 @@ name = "redeem-peptdeep"
 version.workspace = true
 authors = ["Justin Sing <justincsing@gmail.com>"]
 edition = "2021"
-rust-version = "1.76"
+rust-version.workspace = true
 description = "AlphaPeptDeep-compatible RT/CCS/MS2 models (CNN-LSTM, CNN-Transformer, BERT) for ReDeeM"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -23,13 +23,14 @@ include = [
 [dependencies]
 redeem-nn.workspace = true
 redeem-core.workspace = true
+redeem-progress.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
 once_cell = "1.8"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
-zip = { version = "2.2.2", optional = true }
+zip = "2.2.2"
 csv.workspace = true
 regex = "1.6"
 rayon.workspace = true
@@ -54,7 +55,7 @@ default = ["legacy-peptdeep-models", "pretrained-download"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda", "redeem-nn/cuda"]
 embed-pretrained = ["include_dir"]
 legacy-peptdeep-models = []
-pretrained-download = ["dep:reqwest", "dep:zip"]
+pretrained-download = ["dep:reqwest"]
 
 
 [lib]

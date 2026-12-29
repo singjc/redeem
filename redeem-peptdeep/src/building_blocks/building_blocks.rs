@@ -4,8 +4,8 @@ use candle_transformers as transformers;
 use std::fmt;
 
 use crate::building_blocks::featurize::aa_one_hot;
-use redeem_nn::bilstm::BidirectionalLSTM;
 use redeem_nn::device::get_tensor_stats;
+use redeem_nn::lstm::{Lstm, LstmConfig};
 use redeem_nn::sequential::{seq, Sequential};
 use redeem_nn::transformer::TransformerEncoder;
 
@@ -923,31 +923,37 @@ impl Module for SeqCNN {
     }
 }
 
-/// LSTM applied on sequence input
+/// AlphaPeptDeep `SeqLSTM`: a bidirectional `rnn` started from the stored `rnn_h0`/`rnn_c0`.
 #[derive(Debug, Clone)]
 struct SeqLSTM {
-    lstm: BidirectionalLSTM,
+    rnn: Lstm,
+    h0: Tensor,
+    c0: Tensor,
 }
 
 impl SeqLSTM {
-    fn _new() -> Self {
-        unimplemented!();
-    }
-
     pub fn from_varstore(
         varstore: nn::VarBuilder,
         input_size: usize,
         hidden_dim: usize,
         num_layers: usize,
     ) -> Result<Self> {
-        let lstm = BidirectionalLSTM::new(input_size, hidden_dim, num_layers, &varstore)?;
-        Ok(Self { lstm })
+        let config = LstmConfig {
+            num_layers,
+            bidirectional: true,
+        };
+        let state = (num_layers * config.directions(), 1, hidden_dim);
+        Ok(Self {
+            rnn: Lstm::new(input_size, hidden_dim, config, varstore.pp("rnn"))?,
+            h0: varstore.get_with_hints(state, "rnn_h0", nn::Init::Const(0.))?,
+            c0: varstore.get_with_hints(state, "rnn_c0", nn::Init::Const(0.))?,
+        })
     }
 }
 
 impl Module for SeqLSTM {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.lstm.forward(x)
+        Ok(self.rnn.forward_with_state(x, &self.h0, &self.c0)?.0)
     }
 }
 
