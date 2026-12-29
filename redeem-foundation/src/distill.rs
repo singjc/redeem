@@ -9,6 +9,7 @@
 //! RT is learned in the teacher's own coordinate (for example the harmonized TRAIN scale) and
 //! standardized with statistics fitted on the teacher labels of the TRAIN split only.
 
+use super::ccs_physics::{fit_foundation_ccs_physics_baseline, CcsPhysicsFitConfig};
 use super::collate::{Collator, CollatorConfig, CorruptionConfig};
 use super::data::{FragmentTarget, RetentionTimeObjective, TrainingRecord};
 use super::loss::{
@@ -315,10 +316,55 @@ pub fn distill_from_records(
         "no training records after the validation split"
     );
 
-    let normalization = TargetNormalizationConfig {
+    let mut normalization = TargetNormalizationConfig {
         rt: fit_standardize(train.iter().filter_map(|r| r.retention_time.harmonized)),
         ccs: fit_standardize(train.iter().filter_map(|r| r.ccs)),
     };
+    // Give the student a frozen CCS physics prior so it only learns the peptide-specific
+    // residual instead of relearning gross precursor physics (charge, charge^2, m/z, mass
+    // proxy, length) from scratch. A no-pair student otherwise systematically underfits CCS
+    // (observed ~-28 native offset, with error exploding at high charge where the charge^2
+    // term dominates; a global affine recalibration alone cut MAE ~31->~16). Prefer the
+    // teacher's own frozen prior when it has one; otherwise fit a fresh prior on the
+    // student's TRAIN labels (the teacher predictions it is learning from). Either way we
+    // pin the student's CCS standardization to the prior's native train statistics so the
+    // native physics term and the standardized learned residual share one coordinate system.
+    let inherited = teacher.and_then(|t| t.config().peptide.ccs_physics_baseline.clone());
+    let physics_baseline = match inherited {
+        Some(baseline) => Some(baseline),
+        None => {
+            let train_indices: Vec<usize> = (0..train.len()).collect();
+            match fit_foundation_ccs_physics_baseline(
+                &train,
+                &train_indices,
+                CcsPhysicsFitConfig::default(),
+            ) {
+                Ok(fit) => {
+                    eprintln!(
+                        "distill_ccs_physics source=refit train_labels={} mae_native={:?}",
+                        fit.train_label_count, fit.train_metrics.mae_native
+                    );
+                    Some(fit.baseline)
+                }
+                // Too few finite CCS labels (or a chargeless corpus): keep the historical
+                // head-only CCS path rather than failing an RT/MS2-focused distillation.
+                Err(error) => {
+                    eprintln!("distill_ccs_physics source=none reason={error}");
+                    None
+                }
+            }
+        }
+    };
+    if let Some(baseline) = physics_baseline {
+        normalization.ccs = RegressionNormalization {
+            strategy: RegressionNormalizationStrategy::TrainStandardize,
+            mean: Some(baseline.target_mean_native),
+            standard_deviation: Some(baseline.target_std_native),
+            label_count: normalization.ccs.label_count,
+            min_standard_deviation: 1e-6,
+        };
+        student_config.peptide.ccs_physics_baseline = Some(baseline);
+    }
     // Students answer production requests with the teacher's instrument vocabulary.
     let instrument_names = teacher
         .map(|t| t.instrument_names().to_vec())
@@ -992,6 +1038,142 @@ mod tests {
             names.iter().all(|n| !n.starts_with("distill.")),
             "{names:?}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn student_inherits_teacher_ccs_physics_baseline() {
+        // A teacher that carries a frozen CCS physics prior must hand it to the student
+        // verbatim, and the student's CCS standardization must be pinned to the baseline's
+        // own train statistics so the native physics term and the learned residual share
+        // one coordinate system. Without this the student relearns gross precursor physics
+        // from scratch and underfits CCS.
+        use super::super::config::CcsPhysicsBaselineConfig;
+        let baseline = CcsPhysicsBaselineConfig {
+            coefficients_native: [320.0, 180.0, -40.0, 60.0, 25.0, 12.0, 0.0, 0.0],
+            target_mean_native: 450.0,
+            target_std_native: 55.0,
+        };
+        let mut teacher_cfg = small_student_config();
+        teacher_cfg.peptide.max_sequence_len = 16;
+        teacher_cfg.peptide.transformer_layers = 1;
+        teacher_cfg.peptide.graph_layers = 1;
+        teacher_cfg.rt_objective = RetentionTimeObjective::Harmonized;
+        teacher_cfg.peptide.ccs_physics_baseline = Some(baseline.clone());
+        let teacher = Model::new(
+            teacher_cfg,
+            TargetNormalizationConfig::default(),
+            vec!["unknown".to_string()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let inputs: Vec<_> = ["PEPTIDEK", "ACDEFGHIK", "LVNELTEFAK", "GLAGLGDVAEVR"]
+            .iter()
+            .cycle()
+            .take(16)
+            .map(|s| input(s))
+            .collect();
+        let records = teacher_labelled_records(&teacher, &inputs, 4).unwrap();
+        let mut student_cfg = small_student_config();
+        student_cfg.peptide.max_sequence_len = 16;
+        student_cfg.peptide.transformer_layers = 1;
+        student_cfg.peptide.graph_layers = 1;
+        // The student preset has no baseline of its own; it must come from the teacher.
+        assert!(student_cfg.peptide.ccs_physics_baseline.is_none());
+        let dir = std::env::temp_dir()
+            .join(format!("redeem-distill-ccs-physics-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DistillConfig {
+            epochs: 1,
+            batch_size: 8,
+            ..Default::default()
+        };
+        distill_from_records(records, student_cfg, &config, &dir, Device::Cpu, Some(&teacher))
+            .unwrap();
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
+        // The frozen prior reaches the saved checkpoint unchanged.
+        assert_eq!(loaded.config().peptide.ccs_physics_baseline, Some(baseline.clone()));
+        // CCS standardization is pinned to the baseline's own train statistics.
+        let ccs = loaded.target_normalization().ccs;
+        assert_eq!(ccs.mean, Some(baseline.target_mean_native));
+        assert_eq!(ccs.standard_deviation, Some(baseline.target_std_native));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn student_without_teacher_baseline_refits_its_own_ccs_physics_prior() {
+        // When the teacher carries no CCS physics prior (the production averaged teacher
+        // leaves it null), the student must fit a fresh prior on its own training labels so
+        // it still only learns the residual, and the CCS standardization must be pinned to
+        // the fitted prior's native statistics.
+        let mut teacher_cfg = small_student_config();
+        teacher_cfg.peptide.max_sequence_len = 16;
+        teacher_cfg.peptide.transformer_layers = 1;
+        teacher_cfg.peptide.graph_layers = 1;
+        teacher_cfg.rt_objective = RetentionTimeObjective::Harmonized;
+        assert!(teacher_cfg.peptide.ccs_physics_baseline.is_none());
+        let teacher = Model::new(
+            teacher_cfg,
+            TargetNormalizationConfig::default(),
+            vec!["unknown".to_string()],
+            Device::Cpu,
+        )
+        .unwrap();
+        // Synthesize teacher labels with real CCS variance (an untrained toy teacher emits
+        // near-constant CCS, which a physics fit correctly refuses; the production 135k
+        // teacher has ample variance). Distinct charges exercise the charge/charge^2 columns.
+        let specs = [
+            ("PEPTIDEK", 2, 410.0f32),
+            ("ACDEFGHIK", 3, 520.0),
+            ("LVNELTEFAK", 2, 445.0),
+            ("GLAGLGDVAEVR", 4, 690.0),
+        ];
+        let records = specs
+            .iter()
+            .cycle()
+            .take(24)
+            .enumerate()
+            .map(|(k, (seq, charge, ccs))| {
+                let mut i = input(seq);
+                i.charge = Some(*charge);
+                let output = PredictionOutput {
+                    rt: Some(10.0 + k as f32),
+                    ccs: Some(*ccs + (k % 5) as f32),
+                    ms2: None,
+                };
+                labelled_record(&i, output)
+            })
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let mut student_cfg = small_student_config();
+        student_cfg.peptide.max_sequence_len = 16;
+        student_cfg.peptide.transformer_layers = 1;
+        student_cfg.peptide.graph_layers = 1;
+        let dir = std::env::temp_dir().join(format!(
+            "redeem-distill-ccs-refit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DistillConfig {
+            epochs: 1,
+            batch_size: 8,
+            ..Default::default()
+        };
+        distill_from_records(records, student_cfg, &config, &dir, Device::Cpu, Some(&teacher))
+            .unwrap();
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
+        let baseline = loaded
+            .config()
+            .peptide
+            .ccs_physics_baseline
+            .clone()
+            .expect("student must refit a CCS physics prior when the teacher has none");
+        assert!(baseline.coefficients_native.iter().all(|c| c.is_finite()));
+        assert!(baseline.target_std_native > 0.0);
+        // CCS standardization is pinned to the fitted prior's statistics.
+        let ccs = loaded.target_normalization().ccs;
+        assert_eq!(ccs.mean, Some(baseline.target_mean_native));
+        assert_eq!(ccs.standard_deviation, Some(baseline.target_std_native));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
