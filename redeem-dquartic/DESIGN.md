@@ -1047,3 +1047,20 @@ overlay data, the single-query model's other ingredient); (2) only then re-test 
 (design 2's source-space sampler retrained on narrowed targets): with a denoiser that now
 separates (6.4x), the sampler finally has real signal to commit to, so 1 vs 8 steps is a fair
 test for the first time.
+
+## Round 2 (2026-12-29): longer + real wide windows, diffusion re-test, recipe ablation
+
+Review note on the 30k run: `narrow_shares` keeps only the b/y-matched tracks that co-elute
+(not every co-eluting track as `peptide_target` does), and the zeroed intensity is left
+unlabelled (grouped_share_loss gives it neither a source nor "unassigned"). The single-query
+recipe keeps every co-eluting track and labels the rest explicitly not-own. Both are tested.
+
+Three chains (`scripts/codon_submit_round2.sh`), implemented by gpt-5.6-luna swarm workers:
+- A: from scratch, 4 x 20k steps, narrowed target, plus real wide-window stores
+  (`--wide-joint --wide-frac 0.5`: real acquired windows, one source per identified candidate
+  holding its narrowed tracks; held-out PXD046285 stays excluded by pretrain_args.py).
+- B: design 2 source-space diffusion fine-tuned from the narrow model (`62418315`) on narrowed
+  targets; sweeps at 1/8/32 steps (eta 0 with teacher sigmas, eta 1) and 8 Th discovery at 1
+  and 8 steps. First fair diffusion test: the denoiser now separates (6.4x).
+- C: single-query recipe ported (`--narrow-all --narrow-unassigned`), otherwise matched to
+  `62418315`.
