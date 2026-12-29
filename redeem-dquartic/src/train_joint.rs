@@ -191,10 +191,12 @@ pub struct TrainJointArgs {
     /// Limit each epoch to this many batches (0: full shuffled order).
     #[arg(long, default_value_t = 0)]
     pub epoch_steps: usize,
-    /// Keep all tracks selected by the narrow target helper.
+    /// Narrow-target ablation: keep every co-eluting track of the candidate's window, not only
+    /// its b/y-matched ones (the single-query `peptide_target` rule).
     #[arg(long)]
     pub narrow_all: bool,
-    /// Keep unassigned tracks when constructing narrow targets.
+    /// Narrow-target ablation: label the intensity removed by narrowing as unassigned (a
+    /// background source without candidate) instead of leaving it unlabelled.
     #[arg(long)]
     pub narrow_unassigned: bool,
 }
