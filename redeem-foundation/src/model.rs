@@ -250,12 +250,29 @@ pub struct PeptideFoundationMultiTaskModel {
     encoder: PeptideFoundationEncoder,
     rt_head: Linear,
     ccs_head: Linear,
+    /// Optional self-attention stack over residue embeddings feeding the CCS head. Empty
+    /// restores the historical mean-pooled peptide embedding.
+    ccs_attention: Vec<PeptideTransformerBlock>,
     instrument_embedding: InstrumentContextEmbedding,
     ms2_head: Linear,
+    /// Optional cross-cleavage attention MS2 head. `None` restores the historical per-cleavage
+    /// linear head that reads only the two flanking residues.
+    ms2_attention: Option<Ms2AttentionHead>,
     residue_head: Linear,
     chemistry_head: Linear,
     contrastive_head: Linear,
     config: Config,
+}
+
+/// Cross-cleavage attention MS2 head. Projects the per-cleavage flanking features to the
+/// model width, lets every cleavage attend to every other (fragmentation competition), and
+/// projects to fragment channels. Cost is O(cleavages^2 * model_dim) for one small stack,
+/// far below the teacher's O(L^2 * pair_dim) pair grid.
+#[derive(Clone)]
+struct Ms2AttentionHead {
+    input: Linear,
+    blocks: Vec<PeptideTransformerBlock>,
+    output: Linear,
 }
 
 impl PeptideFoundationMultiTaskModel {
@@ -263,9 +280,51 @@ impl PeptideFoundationMultiTaskModel {
     pub fn new(config: Config, vb: VarBuilder<'_>) -> Result<Self> {
         config.validate().map_err(candle_core::Error::Msg)?;
         let encoder = PeptideFoundationEncoder::new(config.clone(), vb.pp("encoder"))?;
+        let ccs_attention = (0..config.ccs_head_attention_layers)
+            .map(|index| {
+                PeptideTransformerBlock::new(
+                    config.model_dim,
+                    config.num_attention_heads,
+                    config.transformer_ff_dim,
+                    config.dropout,
+                    vb.pp(format!("heads.ccs_attention.{index}")),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ms2_attention = if config.ms2_head_attention_layers > 0 {
+            let input = linear(
+                config.model_dim * 2 + 21,
+                config.model_dim,
+                vb.pp("heads.ms2_attention.input"),
+            )?;
+            let blocks = (0..config.ms2_head_attention_layers)
+                .map(|index| {
+                    PeptideTransformerBlock::new(
+                        config.model_dim,
+                        config.num_attention_heads,
+                        config.transformer_ff_dim,
+                        config.dropout,
+                        vb.pp(format!("heads.ms2_attention.block.{index}")),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let output = linear(
+                config.model_dim,
+                config.ms2_fragment_channels,
+                vb.pp("heads.ms2_attention.output"),
+            )?;
+            Some(Ms2AttentionHead {
+                input,
+                blocks,
+                output,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             rt_head: zero_initialized_regression_linear(config.model_dim, vb.pp("heads.rt"))?,
             ccs_head: zero_initialized_regression_linear(config.model_dim + 2, vb.pp("heads.ccs"))?,
+            ccs_attention,
             instrument_embedding: InstrumentContextEmbedding::new(
                 config.instrument_vocab_size,
                 16,
@@ -277,6 +336,7 @@ impl PeptideFoundationMultiTaskModel {
                 config.ms2_fragment_channels,
                 vb.pp("heads.ms2"),
             )?,
+            ms2_attention,
             residue_head: linear(config.model_dim, 21, vb.pp("heads.masked_residue"))?,
             chemistry_head: linear(
                 config.model_dim,
@@ -318,7 +378,7 @@ impl PeptideFoundationMultiTaskModel {
         train: bool,
     ) -> Result<Tensor> {
         let foundation = self.encoder.forward_t(batch, train)?;
-        self.forward_ms2_from_foundation(&foundation, context)
+        self.forward_ms2_from_foundation(&foundation, context, train)
     }
 
     /// Forward pass with independent control over the RT gradient entering the shared encoder.
@@ -366,8 +426,22 @@ impl PeptideFoundationMultiTaskModel {
             gradient_scaled_identity(&foundation.peptide_embedding, rt_encoder_gradient_scale)?;
         let rt = self.rt_head.forward(&rt_features)?;
 
-        let ccs_embedding =
-            gradient_scaled_identity(&foundation.peptide_embedding, ccs_encoder_gradient_scale)?;
+        let ccs_embedding = if self.ccs_attention.is_empty() {
+            gradient_scaled_identity(&foundation.peptide_embedding, ccs_encoder_gradient_scale)?
+        } else {
+            // Let residues interact pairwise (cheap self-attention) before pooling, so the
+            // scalar CCS head sees some contact structure rather than a flat mean. The
+            // encoder gradient scale is applied to the residue embeddings up front; the
+            // attention blocks are head parameters and receive full gradient.
+            let mut hidden = gradient_scaled_identity(
+                &foundation.residue_embeddings,
+                ccs_encoder_gradient_scale,
+            )?;
+            for block in &self.ccs_attention {
+                hidden = block.forward_t(&hidden, &foundation.residue_mask, train)?;
+            }
+            masked_mean_pool(&hidden, &foundation.residue_mask)?
+        };
         let scaled_charge = context.charge.affine(1.0 / 6.0, 0.0)?.unsqueeze(1)?;
         let ccs_scalar_context = match self.config.ccs_context_mode {
             CcsContextMode::ChargePresence => {
@@ -399,7 +473,7 @@ impl PeptideFoundationMultiTaskModel {
             ccs_residual
         };
 
-        let ms2 = self.forward_ms2_from_foundation(&foundation, context)?;
+        let ms2 = self.forward_ms2_from_foundation(&foundation, context, train)?;
 
         let residue_logits = self.residue_head.forward(&foundation.residue_embeddings)?;
         let chemistry_reconstruction = self
@@ -424,6 +498,7 @@ impl PeptideFoundationMultiTaskModel {
         &self,
         foundation: &Output,
         context: &PrecursorContextBatch,
+        train: bool,
     ) -> Result<Tensor> {
         let (batch_size, sequence_len, _) = foundation.residue_embeddings.dims3()?;
         if sequence_len < 2 {
@@ -453,26 +528,46 @@ impl PeptideFoundationMultiTaskModel {
             .broadcast_as((batch_size, cleavage_count, 21))?;
         let cleavage_features =
             Tensor::cat(&[&left, &right, &context_features], 2)?.contiguous()?;
-        let (_, _, feature_dim) = cleavage_features.dims3()?;
-        let flat = cleavage_features
-            .reshape((batch_size * cleavage_count, feature_dim))?
-            .contiguous()?;
-        let ms2_logits = self.ms2_head.forward(&flat)?.reshape((
-            batch_size,
-            cleavage_count,
-            self.config.ms2_fragment_channels,
-        ))?;
-        let ms2 = apply_ms2_output_activation(&ms2_logits, self.config.ms2_output_activation)?;
         let left_mask = foundation.residue_mask.narrow(1, 0, cleavage_count)?;
         let right_mask = foundation.residue_mask.narrow(1, 1, cleavage_count)?;
-        let cleavage_mask = left_mask
-            .broadcast_mul(&right_mask)?
-            .unsqueeze(2)?
-            .broadcast_as((
+        let cleavage_mask_1d = left_mask.broadcast_mul(&right_mask)?;
+        let ms2 = if let Some(head) = &self.ms2_attention {
+            // Cross-cleavage attention: every cleavage attends to every other so the predicted
+            // intensities compete over the whole peptide (what the pair grid does), instead of
+            // each cleavage being read from only its two flanking residues.
+            let model_dim = self.config.model_dim;
+            let token_mask = cleavage_mask_1d
+                .unsqueeze(2)?
+                .broadcast_as((batch_size, cleavage_count, model_dim))?;
+            let mut tokens = head
+                .input
+                .forward(&cleavage_features)?
+                .broadcast_mul(&token_mask)?;
+            for block in &head.blocks {
+                tokens = block.forward_t(&tokens, &cleavage_mask_1d, train)?;
+            }
+            let logits = head
+                .output
+                .forward(&tokens.reshape((batch_size * cleavage_count, model_dim))?)?
+                .reshape((batch_size, cleavage_count, self.config.ms2_fragment_channels))?;
+            apply_ms2_output_activation(&logits, self.config.ms2_output_activation)?
+        } else {
+            let (_, _, feature_dim) = cleavage_features.dims3()?;
+            let flat = cleavage_features
+                .reshape((batch_size * cleavage_count, feature_dim))?
+                .contiguous()?;
+            let ms2_logits = self.ms2_head.forward(&flat)?.reshape((
                 batch_size,
                 cleavage_count,
                 self.config.ms2_fragment_channels,
             ))?;
+            apply_ms2_output_activation(&ms2_logits, self.config.ms2_output_activation)?
+        };
+        let cleavage_mask = cleavage_mask_1d.unsqueeze(2)?.broadcast_as((
+            batch_size,
+            cleavage_count,
+            self.config.ms2_fragment_channels,
+        ))?;
         ms2.broadcast_mul(&cleavage_mask)
     }
 
@@ -601,4 +696,15 @@ pub fn gradient_scaled_identity(input: &Tensor, scale: f64) -> Result<Tensor> {
     let residual = (input - &detached)?;
     let scaled_residual = residual.affine(scale, 0.0)?;
     &detached + &scaled_residual
+}
+
+/// Mask-aware mean over the sequence axis: `sum(hidden * mask) / max(sum(mask), 1)`.
+/// Matches the encoder's peptide-embedding pooling so a zero-layer CCS attention stack
+/// reproduces the historical mean-pooled embedding exactly.
+fn masked_mean_pool(hidden: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    let (batch, sequence, width) = hidden.dims3()?;
+    let expanded = mask.unsqueeze(2)?.broadcast_as((batch, sequence, width))?;
+    let masked_sum = hidden.broadcast_mul(&expanded)?.sum(1)?;
+    let denominator = mask.sum(1)?.clamp(1.0, f64::INFINITY)?.unsqueeze(1)?;
+    masked_sum.broadcast_div(&denominator)
 }

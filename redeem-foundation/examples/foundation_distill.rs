@@ -65,7 +65,9 @@ fn main() -> Result<()> {
                 "--exclude-meta",
                 "--sample-out",
                 "--embedding-relational",
-                "--embedding-projection"
+                "--embedding-projection",
+                "--ms2-attn-layers",
+                "--ccs-attn-layers"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -100,6 +102,12 @@ fn main() -> Result<()> {
             student.peptide.graph_hidden_dim = 128;
         }
         other => bail!("unknown --size {other} (tiny|small|medium)"),
+    }
+    if let Some(n) = options.get("--ms2-attn-layers") {
+        student.peptide.ms2_head_attention_layers = n.parse().context("--ms2-attn-layers")?;
+    }
+    if let Some(n) = options.get("--ccs-attn-layers") {
+        student.peptide.ccs_head_attention_layers = n.parse().context("--ccs-attn-layers")?;
     }
     let t = Instant::now();
     let teacher = options

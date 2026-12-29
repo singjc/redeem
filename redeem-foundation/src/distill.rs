@@ -1178,6 +1178,66 @@ mod tests {
     }
 
     #[test]
+    fn student_with_attention_heads_trains_and_round_trips() {
+        // The opt-in attention MS2 head (cross-cleavage) and attention CCS head (residue
+        // self-attention before pooling) must train finitely and survive a checkpoint round
+        // trip with their config flags and parameters intact.
+        let mut teacher_cfg = small_student_config();
+        teacher_cfg.peptide.max_sequence_len = 16;
+        teacher_cfg.peptide.transformer_layers = 1;
+        teacher_cfg.peptide.graph_layers = 1;
+        teacher_cfg.rt_objective = RetentionTimeObjective::Harmonized;
+        let teacher = Model::new(
+            teacher_cfg,
+            TargetNormalizationConfig::default(),
+            vec!["unknown".to_string()],
+            Device::Cpu,
+        )
+        .unwrap();
+        let inputs: Vec<_> = ["PEPTIDEK", "ACDEFGHIK", "LVNELTEFAK", "GLAGLGDVAEVR"]
+            .iter()
+            .cycle()
+            .take(16)
+            .map(|s| input(s))
+            .collect();
+        let records = teacher_labelled_records(&teacher, &inputs, 4).unwrap();
+        let mut student_cfg = small_student_config();
+        student_cfg.peptide.max_sequence_len = 16;
+        student_cfg.peptide.transformer_layers = 1;
+        student_cfg.peptide.graph_layers = 1;
+        student_cfg.peptide.ms2_head_attention_layers = 1;
+        student_cfg.peptide.ccs_head_attention_layers = 1;
+        let dir = std::env::temp_dir()
+            .join(format!("redeem-distill-attn-heads-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DistillConfig {
+            epochs: 2,
+            batch_size: 8,
+            ..Default::default()
+        };
+        let summary =
+            distill_from_records(records, student_cfg, &config, &dir, Device::Cpu, Some(&teacher))
+                .unwrap();
+        assert!(summary.epoch_train_loss.iter().all(|l| l.is_finite()));
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
+        assert_eq!(loaded.config().peptide.ms2_head_attention_layers, 1);
+        assert_eq!(loaded.config().peptide.ccs_head_attention_layers, 1);
+        let names: Vec<String> = {
+            let data = loaded.varmap().data().lock().unwrap();
+            data.keys().cloned().collect()
+        };
+        assert!(
+            names.iter().any(|n| n.contains("heads.ms2_attention")),
+            "missing ms2 attention params: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("heads.ccs_attention")),
+            "missing ccs attention params: {names:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn embedding_weights_require_a_teacher_model() {
         let toy = Toy(AtomicUsize::new(0));
         let records = teacher_labelled_records(&toy, &[input("PEPTIDEK")], 1).unwrap();

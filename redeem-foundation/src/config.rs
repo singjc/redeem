@@ -129,6 +129,19 @@ pub struct Config {
     /// trainable CCS head learns an additive residual in standardized target
     /// space rather than the entire CCS value from scratch.
     pub ccs_physics_baseline: Option<CcsPhysicsBaselineConfig>,
+    /// Number of self-attention layers in the MS2 head. 0 (default) keeps the historical
+    /// per-cleavage linear head that reads only the two flanking residue embeddings. A value
+    /// > 0 inserts a small self-attention stack over the cleavage tokens, so each fragment
+    /// prediction can see every other cleavage (fragmentation competition) without the
+    /// teacher's O(L^2) pair grid.
+    #[serde(default)]
+    pub ms2_head_attention_layers: usize,
+    /// Number of self-attention layers in the CCS head. 0 (default) pools the encoder's mean
+    /// peptide embedding as before. A value > 0 runs a small self-attention stack over the
+    /// residue embeddings (letting residues interact) before masked-mean pooling, giving the
+    /// scalar CCS head some pairwise structure cheaply.
+    #[serde(default)]
+    pub ccs_head_attention_layers: usize,
     /// Make RT predictions independent of precursor context (charge, m/z, NCE, instrument).
     ///
     /// The pair encoder's CCS and MS2 task tokens carry precursor context. With this flag the
@@ -195,6 +208,8 @@ impl Default for Config {
             ms2_output_activation: Ms2OutputActivation::Relu,
             ccs_context_mode: CcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
+            ms2_head_attention_layers: 0,
+            ccs_head_attention_layers: 0,
             charge_invariant_rt: false,
             acquisition_invariant_ccs: false,
             instrument_context: None,
