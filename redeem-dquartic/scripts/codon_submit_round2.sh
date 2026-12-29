@@ -22,8 +22,8 @@ for chain in $chains; do
       t=$(sub "${dep[@]}" --time=2-00:00:00 --job-name=dq-r2-wide \
         "$s/codon_train_joint.sbatch" --epochs 4 --epoch-steps 20000 --batch 16 \
         --lr 1e-3 --mix-prob 0.5 --narrow-target 0.8 --wide-joint --wide-frac 0.5)
-      e=$(sub --dependency="afterany:$t" --job-name=dq-r2-wide-eval \
-        "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1)
+      e=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r2-wide-eval \
+        "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1); e=${e%%;*}
       a=$(sbatch --parsable --dependency="afterany:$e" --job-name=dq-r2-wide-audit \
         --time=3:00:00 --mem=96G -c 2 -o logs/sepaudit.%j.out \
         --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_A raw=$R:raw.parquet sq=$R plain=$plain narrow=$narrow a=runs/search_joint_${t}_step1")
@@ -42,10 +42,10 @@ for chain in $chains; do
       sw1=$(sub --dependency="afterany:$t" --time=12:00:00 --job-name=dq-r2-diff-sweep-eta1 \
         "$s/codon_train_joint.sbatch" --epochs 0 "${ft[@]}" --eta 1 \
         --init "$best" --sweep-steps 1,8,32)
-      e1=$(sub --dependency="afterany:$t" --job-name=dq-r2-diff-eval1 \
+      e1=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r2-diff-eval1 \
         "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1)
-      e8=$(sub --dependency="afterany:$t" --job-name=dq-r2-diff-eval8 \
-        "$s/codon_joint_eval.sbatch" "$t" step8 --steps 8)
+      e8=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r2-diff-eval8 \
+        "$s/codon_joint_eval.sbatch" "$t" step8 --steps 8); e1=${e1%%;*}; e8=${e8%%;*}
       a=$(sbatch --parsable --dependency="afterany:$e1:$e8" --job-name=dq-r2-diff-audit \
         --time=3:00:00 --mem=96G -c 2 -o logs/sepaudit.%j.out \
         --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_B raw=$R:raw.parquet sq=$R plain=$plain narrow=$narrow b1=runs/search_joint_${t}_step1 b8=runs/search_joint_${t}_step8")
@@ -57,8 +57,8 @@ for chain in $chains; do
         "$s/codon_train_joint.sbatch" --epochs 1 --batch 16 --lr 3e-4 \
         --mix-prob 0.5 --narrow-target 0.8 --narrow-all --narrow-unassigned \
         --init runs/train_joint_59546507/best.safetensors)
-      e=$(sub --dependency="afterany:$t" --job-name=dq-r2-sqrecipe-eval \
-        "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1)
+      e=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r2-sqrecipe-eval \
+        "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1); e=${e%%;*}
       a=$(sbatch --parsable --dependency="afterany:$e" --job-name=dq-r2-sqrecipe-audit \
         --time=3:00:00 --mem=96G -c 2 -o logs/sepaudit.%j.out \
         --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_C raw=$R:raw.parquet sq=$R plain=$plain narrow=$narrow c=runs/search_joint_${t}_step1")
