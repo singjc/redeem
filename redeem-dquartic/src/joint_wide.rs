@@ -143,10 +143,56 @@ mod tests {
     }
 
     #[test]
-    fn wide_keeps_window_and_anchor_source() {
-        let p = Params { scans: 4, ppm: 10.0, min_points: 1 };
-        let jp = JointParams { merge: 1, max_candidates: 4, negatives: 0 };
-        let qs = vec![q("PEPTIDE/2", 500.0, 13.0)];
-        assert!(joint_wide(&run(), &qs, &qs[0], &p, &jp, 0.0, true, 1).is_none());
+    fn wide_labels_real_peptides_and_background() {
+        let p = Params { scans: 8, ppm: 10.0, min_points: 1 };
+        let jp = JointParams { merge: 1, max_candidates: 8, negatives: 1 };
+        let anchor = q("PEPTIDEK/2", 500.0, 107.5);
+        let second = q("PEPTIDER/2", 550.0, 107.5);
+        let negative = q("PEPTIDE/2", 600.0, 300.0);
+        let (sa, ma, za) = crate::library::parse_precursor(&anchor.precursor_id).unwrap();
+        let (sb, mb, zb) = crate::library::parse_precursor(&second.precursor_id).unwrap();
+        let ions = |seq: &str, mods: &[Option<(u32, f64)>], z: i32| -> Vec<f64> {
+            crate::library::fragment_mz(seq, mods).into_iter().flat_map(|f| {
+                let mut v = vec![f[0], f[2]];
+                if z >= 3 { v.extend([f[1], f[3]]); }
+                v
+            }).filter(|&m| (150.0..=2000.0).contains(&m)).collect()
+        };
+        let ia = ions(&sa, &ma, za);
+        let ib = ions(&sb, &mb, zb);
+        let common = ia.iter().copied().find(|&a| ib.iter().any(|&b| ((a - b).abs() / a) < 20e-6)).unwrap();
+        let mut aa = vec![common];
+        aa.extend(ia.iter().copied().filter(|&m| (m - common).abs() > 1e-5).take(3));
+        let mut bb = vec![common];
+        bb.extend(ib.iter().copied().filter(|&m| (m - common).abs() > 1e-5).take(3));
+        assert_eq!(aa.len(), 4);
+        assert_eq!(bb.len(), 4);
+        let mut mzs = aa.clone();
+        let extra: Vec<f64> = bb.iter().copied().filter(|m| !mzs.iter().any(|x| (x - m).abs() < 1e-5)).collect();
+        mzs.extend(extra);
+        mzs.push(1750.0);
+        mzs.sort_by(f64::total_cmp);
+        let scans = (0..16).map(|i| {
+            let rt = 100.0 + i as f64;
+            let gauss = |centre: f64| (-(rt - centre).powi(2) / 8.0).exp() as f32;
+            let peaks = mzs.iter().map(|&mz| (mz, if mz == 1750.0 { 100.0 * gauss(100.0) } else { 100.0 * gauss(107.5) })).collect();
+            Scan::new(rt, peaks)
+        }).collect();
+        let run = Run { ms1: Vec::new(), windows: vec![Window { lo: 400.0, hi: 1800.0, scans }] };
+        let qs = vec![anchor, second, negative];
+        let s = joint_wide(&run, &qs, &qs[0], &p, &jp, 0.8, false, 1).unwrap();
+        assert_eq!(s.n_src, 2);
+        assert_eq!(s.candidates[0].source, Some(0));
+        assert_eq!(s.candidates[1].source, Some(1));
+        assert!(s.candidates.iter().any(|c| c.source.is_none()));
+        for (i, &mz) in s.ms2.mz.iter().enumerate() {
+            let a = aa.iter().any(|&x| (x - mz as f64).abs() / x < 20e-6);
+            let b = bb.iter().any(|&x| (x - mz as f64).abs() / x < 20e-6);
+            let row = &s.shares[i * s.rt.len() * s.n_src..(i + 1) * s.rt.len() * s.n_src];
+            if a && b { assert!(row.iter().all(|x| (*x - 0.5).abs() < 1e-6)); }
+            else if a { assert!(row.chunks(2).all(|x| x[0] == 1.0 && x[1] == 0.0)); }
+            else if b { assert!(row.chunks(2).all(|x| x[0] == 0.0 && x[1] == 1.0)); }
+            else { assert!(row.iter().all(|&x| x == 0.0)); }
+        }
     }
 }
