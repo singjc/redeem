@@ -1127,3 +1127,12 @@ and fewer spectra are empty. Caveat: A changes two things at once, the wide-wind
 much longer training from scratch (80k steps against one 30k-step fine-tune), so the cause is
 not isolated. C's recipe raised purity and A's raised coverage, so the obvious next run combines
 them: A's setup with `--narrow-all --narrow-unassigned`.
+
+### Round 3 chain D (2026-12-30): A's setup with C's recipe
+
+Wide samples now honour `--narrow-unassigned` (`1fcf855c`): intensity that no kept source claims
+goes to one extra unowned source, as on narrow samples. Before this fix a combined run would have
+applied C's recipe to the narrow half only. Chain D is A (from scratch, 4 x 20k steps, wide
+windows) plus `--narrow-all --narrow-unassigned`, pinned `1fcf855c`: build `63383311`, train
+`63383312`, eval `63383313`, audit `63383314` (compares raw, sq, plain, narrow, A and D).
+Question: does C's purity gain (11x against 6.9x) stack with A's coverage gain (+15% found)?
