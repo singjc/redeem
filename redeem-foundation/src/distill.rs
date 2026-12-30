@@ -452,7 +452,15 @@ pub fn distill_from_records(
         let (mut sum, mut batches) = (0.0, 0usize);
         for chunk in order.chunks(config.batch_size) {
             let batch: Vec<_> = chunk.iter().map(|&i| train[i].clone()).collect();
-            let collated = crop_to_longest(collator.collate(&batch, &device, 0)?, &batch)?;
+            let mut collated = collator.collate(&batch, &device, 0)?;
+            // Only a width-agnostic backbone tolerates cropping; the pair encoder
+            // requires its configured fixed width (max_sequence_len).
+            if matches!(
+                student_config.peptide_backbone,
+                PeptideBackbone::ResidueTransformer
+            ) {
+                collated = crop_to_longest(collated, &batch)?;
+            }
             let output = student.forward_properties_t(&collated.input, &collated.context, true)?;
             let targets = normalize_targets(&collated.targets, normalization)?;
             let loss =
