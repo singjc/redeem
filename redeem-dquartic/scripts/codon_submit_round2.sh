@@ -65,6 +65,19 @@ for chain in $chains; do
       a=${a%%;*}
       echo "C train $t eval $e audit $a"
       ;;
+    D)
+      t=$(sub "${dep[@]}" --time=2-00:00:00 --job-name=dq-r3-widesq \
+        "$s/codon_train_joint.sbatch" --epochs 4 --epoch-steps 20000 --batch 16 \
+        --lr 1e-3 --mix-prob 0.5 --narrow-target 0.8 --wide-joint --wide-frac 0.5 \
+        --narrow-all --narrow-unassigned)
+      e=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r3-widesq-eval \
+        "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1); e=${e%%;*}
+      a=$(sbatch --parsable --dependency="afterany:$e" --job-name=dq-r3-widesq-audit \
+        --time=3:00:00 --mem=96G -c 2 -o logs/sepaudit.%j.out \
+        --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_D raw=$R:raw.parquet sq=$R plain=$plain narrow=$narrow a=runs/search_joint_62885486_step1 d=runs/search_joint_${t}_step1")
+      a=${a%%;*}
+      echo "D train $t eval $e audit $a"
+      ;;
     *)
       echo "unknown chain: $chain" >&2
       exit 2

@@ -245,7 +245,7 @@ impl Loader {
                         let (ri, qi) = l.items[i];
                         let qs = &l.queries[ri];
                         let mut s = if l.wide_joint && l.wide[i] {
-                            joint_wide(&l.runs[ri], qs, &qs[qi], &l.params, &jp, l.narrow_target, l.narrow_mode.all_tracks, h)?
+                            joint_wide(&l.runs[ri], qs, &qs[qi], &l.params, &jp, l.narrow_target, l.narrow_mode, h)?
                         } else if l.mix_prob > 0.0 && StdRng::seed_from_u64(h ^ 0xa5a5).gen::<f64>() < l.mix_prob {
                             let ds = donors_for(qs, &qs[qi], l.max_donors, l.donor_scale, h ^ 0x41c6);
                             mixed_joint_pair(&l.runs[ri], qs, &qs[qi], &l.params, &jp, &ds, h)?

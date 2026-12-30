@@ -8,14 +8,15 @@ use std::collections::HashSet;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 use crate::extract::Run;
-use crate::joint::{kept_tracks, Candidate, JointParams, JointSample};
+use crate::joint::{kept_tracks, Candidate, JointParams, JointSample, NarrowMode};
 use crate::window::{covers, grid, tracks, Params, Part, Query, MS1_MARGIN_TH};
 
 /// Build a training sample from one acquired wide DIA window.
 ///
 /// The window covering `anchor` is used exactly as acquired. Present candidates receive
 /// independent sources made from the tracks retained by `kept_tracks`; overlapping candidate
-/// tracks are split evenly, and all other intensity remains unlabelled.
+/// tracks are split evenly. All other intensity remains unlabelled, or with
+/// `mode.unassigned` goes to one extra source that no candidate owns.
 pub fn joint_wide(
     run: &Run,
     queries: &[Query],
@@ -23,7 +24,7 @@ pub fn joint_wide(
     p: &Params,
     jp: &JointParams,
     min_cos: f32,
-    all_tracks: bool,
+    mode: NarrowMode,
     seed: u64,
 ) -> Option<JointSample> {
     let t = p.scans.max(2);
@@ -87,7 +88,7 @@ pub fn joint_wide(
         if c.source.is_none() {
             continue;
         }
-        let Some(tracks) = kept_tracks(&tmp, c, 0, min_cos, all_tracks) else {
+        let Some(tracks) = kept_tracks(&tmp, c, 0, min_cos, mode.all_tracks) else {
             if i == 0 {
                 return None;
             }
@@ -108,19 +109,24 @@ pub fn joint_wide(
         out_tracks.push(tracks);
     }
     out_candidates.extend(tmp.candidates.iter().filter(|c| c.source.is_none()).cloned());
-    let n_src = out_tracks.len();
     let t = tmp.rt.len();
     let n = tmp.ms2.mz.len();
+    let owners: Vec<usize> = (0..n).map(|i| out_tracks.iter().filter(|tracks| tracks.contains(&i)).count()).collect();
+    let unassigned = mode.unassigned && owners.contains(&0);
+    let n_src = out_tracks.len() + unassigned as usize;
     let mut out_shares = vec![0.0f32; n * t * n_src];
     for i in 0..n {
         for cycle in 0..t {
-            let m = out_tracks.iter().filter(|tracks| tracks.contains(&i)).count();
-            if m == 0 {
+            let row = &mut out_shares[(i * t + cycle) * n_src..(i * t + cycle + 1) * n_src];
+            if owners[i] == 0 {
+                if unassigned {
+                    row[n_src - 1] = 1.0;
+                }
                 continue;
             }
             for (src, tracks) in out_tracks.iter().enumerate() {
                 if tracks.contains(&i) {
-                    out_shares[(i * t + cycle) * n_src + src] = 1.0 / m as f32;
+                    row[src] = 1.0 / owners[i] as f32;
                 }
             }
         }
@@ -180,7 +186,7 @@ mod tests {
         }).collect();
         let run = Run { ms1: Vec::new(), windows: vec![Window { lo: 400.0, hi: 1800.0, scans }] };
         let qs = vec![anchor, second, negative];
-        let s = joint_wide(&run, &qs, &qs[0], &p, &jp, 0.8, false, 1).unwrap();
+        let s = joint_wide(&run, &qs, &qs[0], &p, &jp, 0.8, NarrowMode::default(), 1).unwrap();
         assert_eq!(s.n_src, 2);
         assert_eq!(s.candidates[0].source, Some(0));
         assert_eq!(s.candidates[1].source, Some(1));
@@ -193,6 +199,20 @@ mod tests {
             else if a { assert!(row.chunks(2).all(|x| x[0] == 1.0 && x[1] == 0.0)); }
             else if b { assert!(row.chunks(2).all(|x| x[0] == 0.0 && x[1] == 1.0)); }
             else { assert!(row.iter().all(|&x| x == 0.0)); }
+        }
+
+        let mode = NarrowMode { all_tracks: false, unassigned: true };
+        let u = joint_wide(&run, &qs, &qs[0], &p, &jp, 0.8, mode, 1).unwrap();
+        assert_eq!(u.n_src, 3);
+        assert!(u.candidates.iter().all(|c| c.source.map_or(true, |x| x < 2)));
+        for (i, &mz) in u.ms2.mz.iter().enumerate() {
+            let a = aa.iter().any(|&x| (x - mz as f64).abs() / x < 20e-6);
+            let b = bb.iter().any(|&x| (x - mz as f64).abs() / x < 20e-6);
+            let row = &u.shares[i * u.rt.len() * 3..(i + 1) * u.rt.len() * 3];
+            for x in row.chunks(3) {
+                assert!((x.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+                assert_eq!(x[2], if a || b { 0.0 } else { 1.0 });
+            }
         }
     }
 }
