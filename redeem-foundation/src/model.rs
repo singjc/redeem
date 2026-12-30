@@ -513,6 +513,32 @@ impl PeptideFoundationMultiTaskModel {
         let charge_present = context.charge_present.unsqueeze(1)?;
         let nce_present = context.nce_present.unsqueeze(1)?;
         let instrument_present = context.instrument_present.unsqueeze(1)?;
+        // Acquisition-context dropout (attention MS2 head, train only): with probability
+        // `ms2_context_dropout` per example, blank the instrument + NCE context (keeping
+        // charge) so the head learns the context-free fragment pattern and cannot overfit
+        // training-instrument signatures that fail on unseen instruments at full context.
+        let (instrument, scaled_nce, nce_present, instrument_present) = if train
+            && self.ms2_attention.is_some()
+            && self.config.ms2_context_dropout > 0.0
+        {
+            let device = instrument.device();
+            let threshold = Tensor::full(
+                self.config.ms2_context_dropout as f32,
+                (batch_size, 1),
+                device,
+            )?;
+            let keep = Tensor::rand(0f32, 1f32, (batch_size, 1), device)?
+                .ge(&threshold)?
+                .to_dtype(DType::F32)?;
+            (
+                instrument.broadcast_mul(&keep)?,
+                scaled_nce.broadcast_mul(&keep)?,
+                nce_present.broadcast_mul(&keep)?,
+                instrument_present.broadcast_mul(&keep)?,
+            )
+        } else {
+            (instrument, scaled_nce, nce_present, instrument_present)
+        };
         let scalar_context = Tensor::cat(
             &[
                 &scaled_charge,

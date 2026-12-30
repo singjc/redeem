@@ -67,7 +67,8 @@ fn main() -> Result<()> {
                 "--embedding-relational",
                 "--embedding-projection",
                 "--ms2-attn-layers",
-                "--ccs-attn-layers"
+                "--ccs-attn-layers",
+                "--ms2-context-dropout"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -105,6 +106,9 @@ fn main() -> Result<()> {
     }
     if let Some(n) = options.get("--ms2-attn-layers") {
         student.peptide.ms2_head_attention_layers = n.parse().context("--ms2-attn-layers")?;
+    }
+    if let Some(p) = options.get("--ms2-context-dropout") {
+        student.peptide.ms2_context_dropout = p.parse().context("--ms2-context-dropout")?;
     }
     if let Some(n) = options.get("--ccs-attn-layers") {
         student.peptide.ccs_head_attention_layers = n.parse().context("--ccs-attn-layers")?;

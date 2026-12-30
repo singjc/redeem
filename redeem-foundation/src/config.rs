@@ -136,6 +136,13 @@ pub struct Config {
     /// teacher's O(L^2) pair grid.
     #[serde(default)]
     pub ms2_head_attention_layers: usize,
+    /// Probability of dropping acquisition context (instrument + NCE, keeping charge) from
+    /// the attention MS2 head per example during training. 0 (default) disables it. A value
+    /// in (0,1) regularizes the head so it cannot overfit training-instrument signatures,
+    /// which otherwise makes full-context predictions on unseen instruments worse than the
+    /// context-free path. Only affects the attention MS2 head at train time.
+    #[serde(default)]
+    pub ms2_context_dropout: f64,
     /// Number of self-attention layers in the CCS head. 0 (default) pools the encoder's mean
     /// peptide embedding as before. A value > 0 runs a small self-attention stack over the
     /// residue embeddings (letting residues interact) before masked-mean pooling, giving the
@@ -209,6 +216,7 @@ impl Default for Config {
             ccs_context_mode: CcsContextMode::ChargePresence,
             ccs_physics_baseline: None,
             ms2_head_attention_layers: 0,
+            ms2_context_dropout: 0.0,
             ccs_head_attention_layers: 0,
             charge_invariant_rt: false,
             acquisition_invariant_ccs: false,
@@ -279,6 +287,9 @@ impl Config {
         }
         if !(0.0..1.0).contains(&self.dropout) {
             return Err("dropout must be in [0, 1)".into());
+        }
+        if !(0.0..1.0).contains(&self.ms2_context_dropout) {
+            return Err("ms2_context_dropout must be in [0, 1)".into());
         }
         if self.pair_dim() == 0 || self.pair_ff_dim() == 0 {
             return Err("pair_dim and pair_ff_dim must be non-zero".into());

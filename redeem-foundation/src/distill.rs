@@ -1206,6 +1206,7 @@ mod tests {
         student_cfg.peptide.transformer_layers = 1;
         student_cfg.peptide.graph_layers = 1;
         student_cfg.peptide.ms2_head_attention_layers = 1;
+        student_cfg.peptide.ms2_context_dropout = 0.5;
         student_cfg.peptide.ccs_head_attention_layers = 1;
         let dir = std::env::temp_dir()
             .join(format!("redeem-distill-attn-heads-test-{}", std::process::id()));
