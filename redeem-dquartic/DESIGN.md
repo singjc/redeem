@@ -1107,3 +1107,23 @@ C, the recipe ablation (same init and epoch count as narrow `62418315`): +10% pe
 above 0.9%. Labelling the unassigned background as not-own works. C closes most of the purity
 gap to single query (0.187 against 0.233) but still trails it on peptides by 17%. Its higher
 empty rate (7%) and lower recall (0.60) point at over-suppression on hard precursors.
+
+### Round 2 result for A (2026-12-30): from scratch with real wide windows
+
+Train `62885486` (80k steps, 33.8 h), eval `62885487`, audit `62885488` (57.5k reference
+precursors; the medians for the reference runs move by at most 0.01 against the B/C audits).
+Validation source cosine was 0.218, 0.228, 0.247 and 0.249 at 20k, 40k, 60k and 80k, still
+rising slowly at the end.
+
+| run | pseudo peptides | direct + model | explained | recall | peaks | empty |
+|---|---|---|---|---|---|---|
+| narrow `62418315` | 30,406 (0.9%) | 40,085 | 0.111 | 0.74 | 218 | 6% |
+| A wide from scratch | 34,467 (1.0%) | 42,668 | 0.117 | 0.73 | 205 | 3% |
+
+A is the best joint model so far: +13% over narrow and +3% over C. Combined with the direct
+search it gives 42,668, the highest of any run. The gain is coverage, not purity: purity is
+unchanged (7.3x raw) while 15% more precursors are identified (41,634 against 36,117 PSMs found)
+and fewer spectra are empty. Caveat: A changes two things at once, the wide-window data and
+much longer training from scratch (80k steps against one 30k-step fine-tune), so the cause is
+not isolated. C's recipe raised purity and A's raised coverage, so the obvious next run combines
+them: A's setup with `--narrow-all --narrow-unassigned`.
