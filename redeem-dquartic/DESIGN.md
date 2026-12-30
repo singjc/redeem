@@ -1074,3 +1074,36 @@ train `62885486`, eval `62885487`, audit `62885488`.
 Start-up checks: A loads 54 stores (12 narrow, 42 wide; 486,647 narrow and 549,569 wide train
 anchors; validation narrow-only), 80,000 steps at 0.65 steps/s (~34 h). C's unassigned
 background holds 70.6% of validation intensity (the share narrowing removes, now labelled not-own).
+
+### Round 2 results for B and C (2026-12-30); A still training
+
+8 Th PXD046285 discovery, unique peptides at 1% q (entrapment share in brackets). The audit
+columns are medians over the 55.8k reference precursors from `logs/sepaudit.62885040.out` and
+`.62885043.out`. "explained" is the b/y share of the pseudo-spectrum's intensity (raw 0.017).
+
+| run | pseudo peptides | direct + model | explained | recall | peaks | empty |
+|---|---|---|---|---|---|---|
+| raw window | 8,611 (1.2%) | | 0.017 | 1.00 | 2048 | 0 |
+| plain joint `60235673` | 16,708 (0.9%) | 34,752 | 0.018 | 0.86 | 1065 | 26% |
+| narrow `62418315` | 30,406 (0.9%) | 40,085 | 0.118 | 0.75 | 222 | 5% |
+| B diffusion, 1 step | 33,074 (0.9%) | 41,723 | 0.139 | 0.73 | 179 | 3% |
+| B diffusion, 8 steps | 19,645 (1.0%) | 36,070 | 0.106 | 0.30 | 48 | 14% |
+| C single-query recipe | 33,433 (1.1%) | 41,739 | 0.187 | 0.60 | 102 | 7% |
+| single query (reference) | 40,390 | | 0.233 | 0.64 | 120 | 1% |
+
+B, the diffusion re-test: diffusion sampling still hurts. 8 steps lose 41% of peptides against
+1 step at the same entrapment. Recall falls from 0.73 to 0.30, so the sampler again drops true
+peaks and does not purify (explained 0.139 to 0.106). The validation sweeps agree: source cosine
+is 0.324 at 1 step, 0.294 at 8 and 0.279 at 32 with eta 0, and 0.300 and 0.285 with eta 1.
+The teacher sweep explains why. With the clean target noised only to sigma 0.05 the denoiser
+reaches 0.342, against 0.324 from pure noise. So it barely uses x_t: the conditioning carries
+almost all of the information, and iterating only adds error. B's 1-step gain over narrow
+(+8.8%) is confounded. It is one more epoch on the same target with noise-augmented input, so
+it is not evidence for diffusion. Verdict: separating well (6.4x) did not make iterative
+sampling useful.
+
+C, the recipe ablation (same init and epoch count as narrow `62418315`): +10% peptides
+(33,433 against 30,406), and purity rises to 11x raw against 6.9x. Entrapment is 1.1%, a little
+above 0.9%. Labelling the unassigned background as not-own works. C closes most of the purity
+gap to single query (0.187 against 0.233) but still trails it on peptides by 17%. Its higher
+empty rate (7%) and lower recall (0.60) point at over-suppression on hard precursors.
