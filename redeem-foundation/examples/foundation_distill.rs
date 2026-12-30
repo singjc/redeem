@@ -39,6 +39,7 @@ use redeem_foundation::experiment::Partition;
 use redeem_foundation::rng::SplitMix64;
 use redeem_foundation::training::load_foundation_records_from_run_partition;
 use redeem_foundation::Model;
+use redeem_foundation::PeptideBackbone;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 fn main() -> Result<()> {
@@ -102,7 +103,20 @@ fn main() -> Result<()> {
             student.peptide.transformer_layers = 4;
             student.peptide.graph_hidden_dim = 128;
         }
-        other => bail!("unknown --size {other} (tiny|small|medium)"),
+        // Minimal residue-pair student: keeps the pair contact grid that CCS and
+        // context-conditioned MS2 need, but at ~1/3 the deployed pair cost (speed probe).
+        "small_pair" => {
+            student.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
+            student.peptide.model_dim = 160;
+            student.peptide.num_attention_heads = 4;
+            student.peptide.transformer_ff_dim = 320;
+            student.peptide.transformer_layers = 2;
+            student.peptide.graph_hidden_dim = 64;
+            student.peptide.graph_layers = 2;
+            student.peptide.pair_dim = Some(24);
+            student.peptide.pair_ff_dim = Some(64);
+        }
+        other => bail!("unknown --size {other} (tiny|small|medium|small_pair)"),
     }
     if let Some(n) = options.get("--ms2-attn-layers") {
         student.peptide.ms2_head_attention_layers = n.parse().context("--ms2-attn-layers")?;
