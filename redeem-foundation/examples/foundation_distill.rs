@@ -115,6 +115,13 @@ fn main() -> Result<()> {
             student.peptide.graph_layers = 2;
             student.peptide.pair_dim = Some(24);
             student.peptide.pair_ff_dim = Some(64);
+            // Mask-only (no extra params): isolate RT/CCS task tokens from the acquisition
+            // context so they do not overfit instrument/NCE and break on cohort instruments
+            // unknown to the model. Measured: without these, full-context CCS blew up to 137
+            // (vs 12.2 unknown-context); the no-pair baselines are acquisition-invariant by
+            // construction. Implemented only for the pair backbone.
+            student.peptide.charge_invariant_rt = true;
+            student.peptide.acquisition_invariant_ccs = true;
         }
         other => bail!("unknown --size {other} (tiny|small|medium|small_pair)"),
     }
