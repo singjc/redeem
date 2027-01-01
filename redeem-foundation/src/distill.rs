@@ -453,14 +453,12 @@ pub fn distill_from_records(
         for chunk in order.chunks(config.batch_size) {
             let batch: Vec<_> = chunk.iter().map(|&i| train[i].clone()).collect();
             let mut collated = collator.collate(&batch, &device, 0)?;
-            // Only a width-agnostic backbone tolerates cropping; the pair encoder
-            // requires its configured fixed width (max_sequence_len).
-            if matches!(
-                student_config.peptide_backbone,
-                PeptideBackbone::ResidueTransformer
-            ) {
-                collated = crop_to_longest(collated, &batch)?;
-            }
+            // Both backbones are width-agnostic (masked attention/means, positions
+            // from 0, relative features normalized by the fixed training width), so
+            // cropping to the batch's longest peptide is numerically faithful and
+            // removes most padding from the O((4+W)^2) pair grid. Teacher KD
+            // embeddings below are stacked at this same cropped width, staying aligned.
+            collated = crop_to_longest(collated, &batch)?;
             let output = student.forward_properties_t(&collated.input, &collated.context, true)?;
             let targets = normalize_targets(&collated.targets, normalization)?;
             let loss =
@@ -1376,6 +1374,57 @@ mod tests {
             loaded.config().rt_objective,
             RetentionTimeObjective::Harmonized
         );
+        let out = loaded.predict_batch(&[input("PEPTIDEK")]).unwrap();
+        assert!(out[0].rt.unwrap().is_finite() && out[0].ccs.unwrap().is_finite());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pair_student_trains_with_width_crop() {
+        // The pair backbone is now cropped to the batch's longest peptide during
+        // training (batches here are <=12 residues, max_sequence_len 20), so this
+        // exercises the cropped forward AND backward pass for the O((4+W)^2) grid.
+        // Loss must decrease and the checkpoint must round-trip to finite outputs.
+        let seqs = [
+            "PEPTIDEK", "ACDEFGHIK", "LVNELTEFAK", "GLAGLGDVAEVR", "YICDNQDTISSK",
+            "HLVDEPQNLIK", "QTALVELLK", "SAEGLDASASLR", "AEFVEVTK", "LSQKFPK",
+        ];
+        let inputs: Vec<_> = seqs.iter().cycle().take(40).map(|s| input(s)).collect();
+        let mut cfg = small_student_config();
+        cfg.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
+        cfg.peptide.max_sequence_len = 20;
+        cfg.peptide.pair_dim = Some(16);
+        cfg.peptide.pair_ff_dim = Some(32);
+        cfg.peptide.model_dim = 32;
+        cfg.peptide.num_attention_heads = 4;
+        cfg.peptide.transformer_ff_dim = 64;
+        cfg.peptide.transformer_layers = 1;
+        cfg.peptide.graph_hidden_dim = 16;
+        cfg.peptide.graph_layers = 1;
+        let dir = std::env::temp_dir()
+            .join(format!("redeem-distill-pair-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = DistillConfig {
+            epochs: 20,
+            batch_size: 8,
+            learning_rate: 3e-3,
+            ..Default::default()
+        };
+        let summary = distill_foundation_student(
+            &Toy(AtomicUsize::new(0)),
+            &inputs,
+            cfg,
+            &d,
+            &dir,
+            Device::Cpu,
+        )
+        .unwrap();
+        assert!(
+            summary.epoch_train_loss.last().unwrap() < &summary.epoch_train_loss[0],
+            "pair-student loss did not decrease: {:?}",
+            summary.epoch_train_loss
+        );
+        let loaded = Model::load(&dir, Device::Cpu).unwrap();
         let out = loaded.predict_batch(&[input("PEPTIDEK")]).unwrap();
         assert!(out[0].rt.unwrap().is_finite() && out[0].ccs.unwrap().is_finite());
         std::fs::remove_dir_all(&dir).unwrap();
