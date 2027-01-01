@@ -69,6 +69,13 @@ pub struct DeconvolveJointArgs {
     /// Diffusion noise scale (defaults to the model config's noise).
     #[arg(long)]
     pub noise: Option<f32>,
+    /// Design-2 sampler stochasticity override (0: DDIM, 1: ancestral; default: model config).
+    #[arg(long)]
+    pub eta: Option<f32>,
+    /// With --samples > 1, write every chain as its own spectrum (id suffixed `#s<j>`) instead
+    /// of the chain mean: multiple hypotheses per candidate, for the search engine to choose.
+    #[arg(long, default_value_t = false)]
+    pub emit_chains: bool,
     /// Drop candidates whose intensity-weighted mean peak CV exceeds this value.
     #[arg(long)]
     pub max_peak_cv: Option<f32>,
@@ -119,6 +126,9 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
     if let Some(noise) = a.noise {
         cfg.noise = noise;
     }
+    if let Some(eta) = a.eta {
+        cfg.eta = eta;
+    }
     let mut vm = VarMap::new();
     let model = JointModel::new(&cfg, VarBuilder::from_varmap(&vm, DType::F32, &dev))?;
     vm.load(a.model.join(&a.weights))?;
@@ -154,11 +164,17 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
             None
         };
         let variance: Option<Vec<Vec<Vec<f32>>>> = uncertainty.map(|u| u.to_vec3()).transpose()?;
-        let share: Vec<Vec<Vec<Vec<f32>>>> = {
-            let s = out.log_shares.exp()?;
+        let to4 = |ls: &candle_core::Tensor| -> Result<Vec<Vec<Vec<Vec<f32>>>>> {
+            let s = ls.exp()?;
             let (bs, n, tt, k1) = s.dims4()?;
             let flat: Vec<f32> = s.flatten_all()?.to_vec1()?;
-            (0..bs).map(|i| (0..n).map(|k| (0..tt).map(|c| flat[((i * n + k) * tt + c) * k1..((i * n + k) * tt + c + 1) * k1].to_vec()).collect()).collect()).collect()
+            Ok((0..bs).map(|i| (0..n).map(|k| (0..tt).map(|c| flat[((i * n + k) * tt + c) * k1..((i * n + k) * tt + c + 1) * k1].to_vec()).collect()).collect()).collect())
+        };
+        // One view per written spectrum: the chain mean, or every chain with --emit-chains.
+        let views: Vec<(String, Vec<Vec<Vec<Vec<f32>>>>)> = if a.emit_chains && chains.len() > 1 {
+            chains.iter().enumerate().map(|(j, c)| Ok((format!("#s{j}"), to4(&c.log_shares)?))).collect::<Result<_>>()?
+        } else {
+            vec![(String::new(), to4(&out.log_shares)?)]
         };
         let presence: Vec<Vec<f32>> = sigmoid(&out.presence)?.to_vec2()?;
         let x: Vec<Vec<Vec<f32>>> = b.ms2.to_vec3()?;
@@ -170,6 +186,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 if presence[i][ci] < a.min_presence {
                     continue;
                 }
+                for (suffix, share) in &views {
                 let (mut out_mz, mut out_int, mut out_share, mut out_sd, mut out_cv) = (vec![], vec![], vec![], vec![], vec![]);
                 let mut total_pred = 0.0f64;
                 let mut total_raw = 0.0f64;
@@ -207,7 +224,7 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 let spectrum_cv = (weighted_cv / weight_sum.max(f64::MIN_POSITIVE)) as f32;
                 if a.max_peak_cv.is_some_and(|limit| out_cv.iter().any(|&v| v > limit)) || agreement < a.min_agreement { continue; }
                 let iso: Vec<usize> = (0..s.ms1.mz.len()).filter(|&m| is_isotope(c, s.ms1.mz[m])).collect();
-                rows.id.push(c.id.clone());
+                rows.id.push(format!("{}{}", c.id, suffix));
                 rows.mz.push(c.mz);
                 rows.charge.push(c.charge);
                 rows.query_rt.push(c.rt);
@@ -219,7 +236,8 @@ pub fn deconvolve_joint(a: &DeconvolveJointArgs) -> Result<()> {
                 rows.ms1_mz.push(iso.iter().map(|&m| s.ms1.mz[m]).collect());
                 rows.ms1_int.push(iso.iter().map(|&m| s.ms1.int[m * t..(m + 1) * t].iter().sum()).collect());
                 rows.presence.push(presence[i][ci]);
-                uncertainty_rows.push((c.id.clone(), spectrum_cv, agreement));
+                uncertainty_rows.push((format!("{}{}", c.id, suffix), spectrum_cv, agreement));
+                }
             }
         }
     }
