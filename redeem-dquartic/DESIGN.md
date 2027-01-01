@@ -1225,3 +1225,20 @@ peaks with the right ones. So a design 3 rerun has low expected value, and it is
 as the next GPU spend. The headroom points at D's recall instead: its unassigned label
 over-suppresses. Cheaper fixes to test first: post-hoc share tempering or a share floor on D's
 outputs (CPU), then a down-weighted unassigned loss (GPU).
+
+### Follow-up: lower share cutoff on D (CPU, jobs `63883554`, `63883555`, 1.2 h each)
+
+`deconvolve-joint --min-share` (default 0.05) drops peaks below that share. 44% of D's
+candidate spectra are empty although their median presence is 0.75, so the cutoff was the
+obvious identity-free version of the oracle restore.
+
+| min share | peptides | entrapment |
+|---|---|---|
+| 0.05 (D) | 35,401 | 0.9% |
+| 0.02 | 35,839 | 0.9% |
+| 0.01 | 34,611 | 1.1% |
+
+0.02 gains 1.2%, and 0.01 loses peptides and raises entrapment. So the cutoff is not what hides
+the oracle's headroom. The true peaks D drops mostly get shares near zero, below the wrong peaks
+that come back first. Recovering them needs a better ranking inside the model, not a looser
+output threshold. 0.02 is a small free gain for D's default.
