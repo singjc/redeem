@@ -91,8 +91,15 @@ def main():
         for k in range(4):
           iso=qmz+k*ISO/qz;l,h=np.searchsorted(m,iso*(1-MS1_PPM)),np.searchsorted(m,iso*(1+MS1_PPM));m1[c]+=v[l:h].sum()
       rp=x[iby].sum(0) if iby.any() else np.zeros(n);ms=cos(x,m1);pep=cos(x,rp);own=pep>=.8; apex=np.argmax(x,1)-np.argmax(m1); widths=(np.sum(x>.5*x.max(1,keepdims=True),1)+1)/(np.sum(m1>.5*m1.max()+1e-12)+1); order=np.argsort(-tot);rank=np.empty(len(tot));rank[order]=np.arange(len(tot))/(max(len(tot)-1,1)); top=ms>=np.quantile(ms,.75);cons=x[top].mean(0) if top.any() else m1; selfc=cos(x,cons); neutral=qz*qmz-(qz-1)*PROTON; ladder1=np.zeros(len(tmz));ladder2=np.zeros(len(tmz));comp=np.zeros(len(tmz))
-      for i in range(len(tmz)):
-        d=abs(tmz-tmz[i]);ladder1[i]=np.any((d>0)&(np.min(abs(d[:,None]-AA_VALUES[None,:]),1)<=tmz[i]*20e-6));ladder2[i]=np.any((d>0)&(np.min(abs(d[:,None]-AA_VALUES[None,:]/2),1)<=tmz[i]*20e-6));comp[i]=np.any(abs(tmz+tmz[i]-(neutral+2*PROTON))<=np.maximum(tmz,tmz[i])*20e-6)
+      high=np.flatnonzero(top); sorted_mz=np.sort(tmz[high])
+      for i,mzi in enumerate(tmz):
+        n1=n2=0
+        for mass in AA_VALUES:
+          k=np.searchsorted(sorted_mz,mzi+mass); n1 += int(k<len(sorted_mz) and abs(sorted_mz[k]-(mzi+mass)) <= (mzi+mass)*20e-6)
+          k=np.searchsorted(sorted_mz,mzi+mass/2); n2 += int(k<len(sorted_mz) and abs(sorted_mz[k]-(mzi+mass/2)) <= (mzi+mass/2)*20e-6)
+        ladder1[i]=n1; ladder2[i]=n2
+        target=neutral+2*PROTON-mzi; k=np.searchsorted(sorted_mz,target)
+        comp[i]=int(k<len(sorted_mz) and abs(sorted_mz[k]-target)<=max(target,mzi)*20e-6)
       F=np.c_[ms,abs(apex)/n,widths,selfc,tmz,tmz/qmz,tmz/neutral,np.log1p(tot),rank,ladder1,ladder2,comp];
       for k,row in enumerate(F):rec.append([qi,int(own[k]),*row.tolist(),float(tot[k]),int(iby[k])])
     arr=np.asarray(rec,float);np.savetxt(a.out,arr,delimiter='\t',header='query own '+' '.join(names)+' intensity is_by',comments='')
