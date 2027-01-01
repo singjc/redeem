@@ -1161,3 +1161,67 @@ recall is 0.06 in D against 0.50 in A. The unassigned label teaches the model to
 on hard precursors instead of returning a noisy spectrum. D still trails single query by 12%
 on peptides. Candidate next step (no new training): fall back to A's spectrum where D's is
 empty, or search both and take the union at matched FDR.
+
+## Is diffusion used wrongly? Two CPU checks before any new diffusion run (2027-01-01)
+
+Why diffusion lost so far: the search engine rewards the posterior mean. Splitting an ambiguous
+fragment 0.5/0.5 keeps the true peak, while a sampler commits and drops it about half the time,
+which is why recall fell from 0.73 to 0.30 with more steps in chain B. Designs 1, 2 and B also
+saw the whole window, so the noisy state carried almost nothing (B teacher: 0.324 to 0.342).
+Design 3 is the textbook inverse-problem use, a window-blind prior plus an exact mixture
+constraint. But it was trained on 2026-12-26, on the old ~1%-pure targets, for one epoch at
+reduced size, so its failure was not conclusive. Two cheap checks decide whether it deserves a
+proper rerun. (The loader narrows targets for every model type, so `--prior-diffusion
+--narrow-target 0.8` would already train the prior on pure targets, with no code change.)
+
+### Check 1: headroom on D (`scripts/headroom.py`, jobs `63882672`, `63883348`)
+
+8 Th PXD046285, same Sage config as the evals, unique peptides at 1% q:
+
+| variant | peptides | entrapment |
+|---|---|---|
+| D | 35,401 | 0.9% |
+| fallback: D's empty spectra replaced by A's (97,000 replaced) | 35,549 | 0.9% |
+| concat: D and A spectra in one search | 35,186 | 1.4% |
+| oracle restore: D plus the window's true b/y peaks it dropped, on lost reference precursors (240,152 peaks) | 44,157 | 2.0% |
+
+- D misses 17,309 of its reference precursors (6,003 with an empty spectrum, 11,306 non-empty).
+  For 99.9% of them the raw window still holds at least 4 matched b/y ions. The information is
+  in the window, and D suppresses it.
+- Identity-free combining of D and A gives nothing (+0.4% fallback, concat worse).
+- The oracle is an upper bound and leaks: it restores the ions of the union reference, which
+  holds the 1%-FDR false hits of six runs, so entrapment doubles. Counting targets only
+  (peptides minus entrapment), it gains 8,173 (+23%). The real ceiling for "restore suppressed
+  true peaks" lies between that and zero, likely near the upper end, since most of the reference
+  comes from single query at 1% FDR.
+
+### Check 2: can a window-blind prior know which tracks are own? (`scripts/prior_signal.py`)
+
+Narrow stores (Astral 2 Th, 212 queries; QE-HFX, 155), tracks as in `target_purity.py`, label =
+in the peptide-narrowed target (uses identity only for labels), identity-free per-track features
+(MS1 cosine, apex offset, width ratio, consensus cosine, m/z features, intensity and rank,
+amino-acid ladder counts, b/y complement pairs), 5-fold CV grouped by query. Own tracks are 2.8%
+and 3.5% of all tracks.
+
+| store | model | PR AUC | precision at recall 0.3 / 0.5 / 0.7 |
+|---|---|---|---|
+| Astral | MS1 cosine only | 0.208 | 0.28 / 0.18 / 0.08 |
+| Astral | logistic, all features | 0.171 | 0.26 / 0.18 / 0.09 |
+| QE-HFX | MS1 cosine only | 0.274 | 0.42 / 0.32 / 0.13 |
+| QE-HFX | logistic, all features | 0.262 | 0.42 / 0.33 / 0.15 |
+
+Ladder and complement features add nothing, and the logistic model does not beat MS1 cosine
+alone. The numpy tree model scored far below both (PR AUC 0.05 to 0.06), so it is broken, not
+informative. Caveats: per-track models only, a set-level prior could exploit more; small query
+samples.
+
+### Verdict
+
+The headroom is real, up to about +23% peptides, and it sits in recall: D drops true window peaks
+on hard precursors. But the only identity-free signal for which tracks belong to a precursor is
+MS1 co-elution, at low precision, and the conditional model already sees it. A window-blind prior
+retrained on pure targets would therefore restore peaks by co-elution alone, bringing back wrong
+peaks with the right ones. So a design 3 rerun has low expected value, and it is not recommended
+as the next GPU spend. The headroom points at D's recall instead: its unassigned label
+over-suppresses. Cheaper fixes to test first: post-hoc share tempering or a share floor on D's
+outputs (CPU), then a down-weighted unassigned loss (GPU).
