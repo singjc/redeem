@@ -1254,3 +1254,25 @@ settings, with weight 1 as the matched control for the extra training. Pinned `1
 build `63893744`; w=1 train `63893745` eval `63893746`; w=0.3 train `63893747` eval
 `63893748`; w=0.1 train `63893749` eval `63893750`; audit `63893751` (sepaudit_E, vs D).
 Decision rule: a weight below 1 must beat the control on peptides at <= 1% entrapment.
+
+### Chain E result (2027-01-01)
+
+8 Th discovery at 1% q; the audit is `logs/sepaudit.63893751.out` (58.8k reference precursors).
+
+| run | peptides | direct + model | PSMs found | explained | recall | peaks | empty |
+|---|---|---|---|---|---|---|---|
+| D | 35,401 (0.9%) | 43,313 | 41,247 | 0.158 | 0.60 | 104 | 10.2% |
+| w=1 control (+20k steps) | 35,819 (0.9%) | 43,534 | 41,776 | 0.157 | 0.62 | 109 | 9.6% |
+| w=0.3 | 36,038 (0.9%) | 43,655 | 43,305 | 0.134 | 0.70 | 166 | 5.1% |
+| w=0.1 | 35,195 (1.0%) | 43,158 | 43,097 | 0.116 | 0.75 | 220 | 3.3% |
+
+The weight does what it was meant to. At 0.3, empty spectra halve, recall rises from 0.62 to
+0.70 and precursor IDs rise 3.7% over the control. Median recall on lost precursors rises from
+0.10 to 0.38. But peptides gain only 0.6% over the control (219) at the same entrapment. At 0.1
+the purity loss wins and peptides fall below the control. So 0.3 passes the decision rule,
+narrowly. Most of the extra precursors are peptides already found through another precursor
+(charge state or window), so the recovered recall barely becomes new peptides. The extra 20k
+steps alone gave +1.2% (the control over D). w=0.3 (`63893747`) is now the best joint model,
+36,038 peptides and 43,655 with the direct search, still 11% below single query (40,390).
+Neither recall tuning nor the share cutoff closes the gap. The oracle headroom (+23% targets)
+needs true peaks ranked above wrong ones, which the current model cannot do.
