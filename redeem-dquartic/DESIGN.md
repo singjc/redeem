@@ -1276,3 +1276,17 @@ steps alone gave +1.2% (the control over D). w=0.3 (`63893747`) is now the best 
 36,038 peptides and 43,655 with the direct search, still 11% below single query (40,390).
 Neither recall tuning nor the share cutoff closes the gap. The oracle headroom (+23% targets)
 needs true peaks ranked above wrong ones, which the current model cannot do.
+
+## Multiple-hypothesis diffusion test (2027-01-01)
+
+The one use of sampling the search engine might reward: draw several separations per candidate
+and let Sage pick whichever identifies, instead of averaging them. `deconvolve-joint
+--emit-chains` writes every chain as its own spectrum (id `<precursor>#s<j>`), and `--eta`
+overrides the design-2 sampler's stochasticity. Model B (`62885035`, design 2, narrowed
+targets), K = 4 chains at 8 steps, eta 0 (chains differ only by their start noise) and eta 1.
+Per eta: (a) the 4 chains searched alone, (b) the 4 chains plus B's 1-step spectra in one Sage
+search (`scripts/codon_concat_search.sbatch`, FDR controlled jointly). Baselines: B 1-step 33,074
+and B 8-step 19,645 peptides. Pass: (b) beats 33,074 at <= 1% entrapment. Caveat from the
+headroom check: more spectra per candidate means more decoy chances (D+A concat rose to 1.4%).
+Pinned `2983f025`: build `64099495`; eta 0 samples `64099496`, plus 1-step `64099497`; eta 1
+samples `64099498`, plus 1-step `64099499` (`scripts/codon_submit_multihyp.sh`).
