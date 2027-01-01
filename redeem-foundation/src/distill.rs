@@ -925,6 +925,64 @@ mod tests {
     }
 
     #[test]
+    fn pair_encoder_is_width_invariant() {
+        // Cropped-vs-full numerical equivalence for the residue-pair backbone:
+        // running a peptide cropped to its own length must match running it in a
+        // batch padded to a longer peptide. This proves the width-agnostic pair
+        // encoder (sliced position table, fixed-denom relative features,
+        // per-width narrow) banks the O((4+W)^2) speedup without touching
+        // accuracy.
+        let mut cfg = small_student_config();
+        cfg.peptide_backbone = PeptideBackbone::ResiduePairTaskTokens;
+        cfg.peptide.max_sequence_len = 40;
+        cfg.peptide.pair_dim = Some(16);
+        cfg.peptide.pair_ff_dim = Some(32);
+        cfg.peptide.model_dim = 48;
+        cfg.peptide.num_attention_heads = 4;
+        cfg.peptide.transformer_ff_dim = 64;
+        cfg.peptide.transformer_layers = 2;
+        cfg.peptide.graph_hidden_dim = 16;
+        cfg.peptide.graph_layers = 1;
+        let model = Model::new(
+            cfg,
+            TargetNormalizationConfig::default(),
+            Vec::new(),
+            Device::Cpu,
+        )
+        .unwrap();
+        // short cropped to width 8; same peptide in a batch cropped to width 35.
+        let short = input("PEPTIDEK");
+        let long = input("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQR");
+        let alone = model.predict_batch(&[short.clone()]).unwrap();
+        let mixed = model.predict_batch(&[short, long]).unwrap();
+        let (a, m) = (&alone[0], &mixed[0]);
+        assert!(
+            (a.rt.unwrap() - m.rt.unwrap()).abs() < 1e-4,
+            "rt {} vs {}",
+            a.rt.unwrap(),
+            m.rt.unwrap()
+        );
+        assert!(
+            (a.ccs.unwrap() - m.ccs.unwrap()).abs() < 1e-4,
+            "ccs {} vs {}",
+            a.ccs.unwrap(),
+            m.ccs.unwrap()
+        );
+        let diff = a
+            .ms2
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flatten()
+            .zip(m.ms2.as_ref().unwrap().iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(diff < 1e-4, "ms2 diff {diff}");
+        // MS2 is padded back to the fixed-width fragment count regardless of crop.
+        assert_eq!(a.ms2.as_ref().unwrap().len(), 39);
+    }
+
+    #[test]
     fn labels_carry_teacher_predictions() {
         let toy = Toy(AtomicUsize::new(0));
         let r = teacher_labelled_records(&toy, &[input("PEPTIDEK")], 1).unwrap();

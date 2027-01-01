@@ -1070,8 +1070,10 @@ impl Model {
             return Ok(Vec::new());
         }
         let mut batch = self.peptide_collator.collate(records, &self.device, 0)?;
-        // ResidueTransformer is width-agnostic (masked attention/means, positions from 0):
-        // run it over the batch's longest peptide, then pad MS2 back to the fixed width.
+        // Both backbones are width-agnostic: masked attention/means and
+        // positions-from-0 make a cropped batch numerically identical to the
+        // padded one. Run over the batch's longest peptide, then pad MS2 back to
+        // the fixed width.
         let full = batch.input.residue_ids.dim(1)?;
         let width = records
             .iter()
@@ -1079,10 +1081,7 @@ impl Model {
             .max()
             .unwrap_or(2)
             .clamp(2, full);
-        let crop = matches!(
-            self.config.peptide_backbone,
-            PeptideBackbone::ResidueTransformer
-        ) && width < full;
+        let crop = width < full;
         if crop {
             let i = &mut batch.input;
             i.atom_features = i.atom_features.narrow(1, 0, width)?;

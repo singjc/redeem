@@ -585,9 +585,16 @@ impl ProductionPairEncoder {
         train: bool,
     ) -> Result<PairRepresentation> {
         let (batch_size, sequence_len, _, feature_dim) = batch.atom_features.dims4()?;
-        if sequence_len != self.config.max_sequence_len {
+        // Width-agnostic: the encoder runs at any width up to its configured
+        // maximum. Cropping padding away is numerically identical to running at
+        // full width because (a) padding keys are masked with -10000 before the
+        // attention softmax (zero weight), (b) pair states mask padding after
+        // every update, and (c) relative-position features normalize by the
+        // fixed training width, not the cropped width. See the
+        // `pair_encoder_is_width_invariant` distill test.
+        if sequence_len > self.config.max_sequence_len {
             candle_core::bail!(
-                "foundation pair encoder expected sequence width {}, got {}",
+                "foundation pair encoder expected sequence width at most {}, got {}",
                 self.config.max_sequence_len,
                 sequence_len
             );
@@ -611,7 +618,8 @@ impl ProductionPairEncoder {
             .unsqueeze(2)?
             .broadcast_mul(&token_mask.unsqueeze(1)?)?;
         let mut pair = self.initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
-        let isolation_bias = self.context_isolation_bias(hidden.device())?;
+        let isolation_bias =
+            self.context_isolation_bias(TASK_COUNT + sequence_len, hidden.device())?;
         for block in &self.interaction_blocks {
             (hidden, pair) = block.forward_t(
                 &hidden,
@@ -630,7 +638,7 @@ impl ProductionPairEncoder {
         let ms2_embedding = hidden.narrow(1, TASK_MS2, 1)?.squeeze(1)?.contiguous()?;
         let global_embedding = hidden.narrow(1, TASK_GLOBAL, 1)?.squeeze(1)?.contiguous()?;
         let residue_embeddings = hidden
-            .narrow(1, TASK_COUNT, self.config.max_sequence_len)?
+            .narrow(1, TASK_COUNT, sequence_len)?
             .contiguous()?;
 
         Ok(PairRepresentation {
@@ -653,11 +661,14 @@ impl ProductionPairEncoder {
     /// CCS and MS2 task tokens gets `-10000` on the CCS and MS2 keys. Pair updates are
     /// strictly per `(i, j)`, so this mask alone keeps the RT token, global token, residue
     /// tokens and their pair rows free of charge, m/z, NCE and instrument.
-    fn context_isolation_bias(&self, device: &candle_core::Device) -> Result<Option<Tensor>> {
+    fn context_isolation_bias(
+        &self,
+        tokens: usize,
+        device: &candle_core::Device,
+    ) -> Result<Option<Tensor>> {
         if !self.config.charge_invariant_rt && !self.config.acquisition_invariant_ccs {
             return Ok(None);
         }
-        let tokens = TASK_COUNT + self.config.max_sequence_len;
         Tensor::from_vec(
             isolation_bias_values(
                 tokens,
@@ -797,7 +808,9 @@ impl ProductionPairEncoder {
         pair_mask: &Tensor,
     ) -> Result<Tensor> {
         let (batch, tokens, _) = hidden.dims3()?;
-        let sequence = self.config.max_sequence_len;
+        // Derive the residue count from the actual hidden width so the pair grid
+        // matches the (possibly cropped) batch width.
+        let sequence = tokens - TASK_COUNT;
         let hidden = hidden.contiguous()?;
         let left = self
             .pair_left
@@ -824,7 +837,11 @@ impl ProductionPairEncoder {
             .unsqueeze(1)?
             .broadcast_as((batch, tokens, tokens, self.config.pair_dim()))?;
 
-        let relative = relative_pair_features(sequence, hidden.device())?;
+        // Normalize relative positions by the fixed training width, not the
+        // cropped width, so a residue pair (i, j) yields identical features at
+        // any batch width.
+        let relative =
+            relative_pair_features(sequence, self.config.max_sequence_len, hidden.device())?;
         let relative = self
             .pair_relative_projection
             .forward(
@@ -1751,8 +1768,11 @@ impl PairTaskPeptideModel {
         )?;
         let chemistry_left_rows = Tensor::cat(&[&task_zeros, &chemistry_left_rows], 1)?;
         let chemistry_right_rows = Tensor::cat(&[&task_zeros, &chemistry_right_rows], 1)?;
-        let relative_features =
-            relative_pair_features(self.config.max_sequence_len, hidden.device())?;
+        let relative_features = relative_pair_features(
+            self.config.max_sequence_len,
+            self.config.max_sequence_len,
+            hidden.device(),
+        )?;
         let relative_projection = self
             .encoder
             .pair_relative_projection
@@ -1766,7 +1786,7 @@ impl PairTaskPeptideModel {
             self.encoder
                 .initialize_pair_state(&hidden, &chemistry_targets, &pair_mask)?;
         let pair_initial = pair.clone();
-        let isolation_bias = self.encoder.context_isolation_bias(hidden.device())?;
+        let isolation_bias = self.encoder.context_isolation_bias(tokens, hidden.device())?;
         let mut hidden = hidden;
         let mut hidden_after_interaction_0 = hidden.clone();
         let mut pair_after_interaction_0 = pair.clone();
@@ -2108,9 +2128,13 @@ fn mask_pair_state(pair: &Tensor, pair_mask: &Tensor) -> Result<Tensor> {
     )
 }
 
-fn relative_pair_features(sequence_len: usize, device: &candle_core::Device) -> Result<Tensor> {
+fn relative_pair_features(
+    sequence_len: usize,
+    norm_len: usize,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
     let tokens = TASK_COUNT + sequence_len;
-    let denom = sequence_len.max(1) as f32;
+    let denom = norm_len.max(1) as f32;
     let mut values = Vec::with_capacity(tokens * tokens * RELATIVE_FEATURE_DIM);
     for i in 0..tokens {
         for j in 0..tokens {
@@ -2167,7 +2191,7 @@ mod tests {
 
     #[test]
     fn relative_pair_features_cover_tasks_and_residues() {
-        let features = relative_pair_features(8, &Device::Cpu).unwrap();
+        let features = relative_pair_features(8, 8, &Device::Cpu).unwrap();
         assert_eq!(
             features.dims4().unwrap(),
             (1, TASK_COUNT + 8, TASK_COUNT + 8, RELATIVE_FEATURE_DIM)
