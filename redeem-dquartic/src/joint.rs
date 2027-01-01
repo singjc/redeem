@@ -263,6 +263,9 @@ pub struct JointBatch {
     pub present: Tensor,
     pub candidates: Vec<Vec<Candidate>>,
     pub rt: Vec<Vec<f32>>,
+    /// Weight of the share loss on intensity whose source has no candidate ("unassigned"),
+    /// 1 by default. Training only; validation batches keep 1 so losses stay comparable.
+    pub un_weight: f64,
 }
 
 impl JointBatch {
@@ -286,6 +289,7 @@ impl JointBatch {
             present: m(&self.present)?,
             candidates: self.candidates.clone(),
             rt: self.rt.clone(),
+            un_weight: self.un_weight,
         })
     }
 }
@@ -403,6 +407,7 @@ pub fn collate_joint(samples: &[JointSample], max_ms2: usize, max_ms1: usize, de
         present: Tensor::from_vec(present, (b, k), dev)?,
         candidates: samples.iter().map(|s| s.candidates.clone()).collect(),
         rt: samples.iter().map(|s| s.rt.clone()).collect(),
+        un_weight: 1.0,
     })
 }
 
@@ -1180,7 +1185,7 @@ fn grouped_share_loss(log_shares: &Tensor, b: &JointBatch) -> Result<Tensor> {
     let y_src = b.shares.broadcast_mul(&has)?;
     let y_un = b.shares.broadcast_mul(&has.affine(-1.0, 1.0)?)?.sum(3)?;
     let log_un = log_shares.narrow(3, k1 - 1, 1)?.squeeze(3)?;
-    let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + (y_un * log_un)?)?.neg()?;
+    let ce = ((y_src * (q_src + 1e-6)?.log()?)?.sum(3)? + ((y_un * log_un)? * b.un_weight)?)?.neg()?;
     (ce * weights(b)?)?.sum_all()? / bs as f64
 }
 
@@ -1534,6 +1539,12 @@ mod tests {
         let sums: Vec<f32> = out.log_shares.exp().unwrap().sum(3).unwrap().flatten_all().unwrap().to_vec1().unwrap();
         assert!(sums.iter().all(|s| (s - 1.0).abs() < 1e-4));
         let first = joint_loss(&out, &batch, 1.0).unwrap().to_scalar::<f32>().unwrap();
+        // --unassigned-weight: 1 is the default loss, 0 drops the unassigned term (every CE term
+        // is non-negative, so the loss can only fall, and strictly when the toy has such mass).
+        let un_mass = batch.shares.broadcast_mul(&batch.has_cand.affine(-1.0, 1.0).unwrap().unsqueeze(1).unwrap().unsqueeze(1).unwrap()).unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
+        let w = |x: f64| joint_loss(&out, &JointBatch { un_weight: x, ..batch.clone() }, 1.0).unwrap().to_scalar::<f32>().unwrap();
+        assert!((w(1.0) - first).abs() < 1e-6);
+        assert!(if un_mass > 0.0 { w(0.0) < first } else { (w(0.0) - first).abs() < 1e-6 }, "{un_mass} {} {first}", w(0.0));
         let mut opt = AdamW::new(vm.all_vars(), ParamsAdamW { lr: 3e-3, ..Default::default() }).unwrap();
         for _ in 0..200 {
             let l = joint_loss(&model.forward(&batch).unwrap(), &batch, 1.0).unwrap();

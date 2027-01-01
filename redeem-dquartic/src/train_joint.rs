@@ -57,6 +57,10 @@ pub struct TrainJointArgs {
     pub negatives: usize,
     #[arg(long, default_value_t = 0.5)]
     pub presence_weight: f64,
+    /// Weight of the share loss on unassigned intensity (background without a candidate). Below 1
+    /// it penalises over-suppression less: D empties 10% of spectra on hard precursors.
+    #[arg(long, default_value_t = 1.0)]
+    pub unassigned_weight: f64,
     #[arg(long, default_value_t = 10)]
     pub epochs: usize,
     #[arg(long, default_value_t = 1e-3)]
@@ -478,7 +482,8 @@ pub fn train_joint(a: &TrainJointArgs) -> Result<()> {
             waited += w.elapsed().as_secs_f64();
             step += 1;
             opt.set_learning_rate(lr_at(step, a.warmup, total, a.lr));
-            let b = b.to_device(&dev)?;
+            let mut b = b.to_device(&dev)?;
+            b.un_weight = a.unassigned_weight;
             let l = model.train_loss(&b, a.presence_weight)?;
             opt.backward_step(&l)?;
             let l = l.to_scalar::<f32>()? as f64;

@@ -78,6 +78,26 @@ for chain in $chains; do
       a=${a%%;*}
       echo "D train $t eval $e audit $a"
       ;;
+    E)
+      # Unassigned-loss weight sweep: 20k-step fine-tunes of D; weight 1 is the matched control.
+      ev=(); names=()
+      for uw in ${UN_WEIGHTS:-1 0.3 0.1}; do
+        n=${uw/./}
+        t=$(sub "${dep[@]}" --time=1-00:00:00 --job-name=dq-r4-unw$n \
+          "$s/codon_train_joint.sbatch" --epochs 1 --epoch-steps 20000 --batch 16 \
+          --lr 3e-4 --mix-prob 0.5 --narrow-target 0.8 --wide-joint --wide-frac 0.5 \
+          --narrow-all --narrow-unassigned --unassigned-weight "$uw" \
+          --init runs/train_joint_63383312/best.safetensors)
+        e=$(sbatch --parsable --dependency="afterany:$t" --job-name=dq-r4-unw$n-eval \
+          "$s/codon_joint_eval.sbatch" "$t" step1 --steps 1); e=${e%%;*}
+        ev+=("$e"); names+=("w$n=runs/search_joint_${t}_step1")
+        echo "E weight $uw train $t eval $e"
+      done
+      a=$(sbatch --parsable --dependency="afterany:$(IFS=:; echo "${ev[*]}")" --job-name=dq-r4-unw-audit \
+        --time=3:00:00 --mem=96G -c 2 -o logs/sepaudit.%j.out \
+        --wrap="venv/bin/python analysis/separation_audit.py analysis/sepaudit_E raw=$R:raw.parquet sq=$R narrow=$narrow d=runs/search_joint_63383312_step1 ${names[*]}")
+      echo "E audit ${a%%;*}"
+      ;;
     *)
       echo "unknown chain: $chain" >&2
       exit 2
