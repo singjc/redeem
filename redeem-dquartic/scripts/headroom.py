@@ -77,7 +77,10 @@ def main():
         if not np.any(di>0): d_empty.add(p)
         else: d_nonempty.add(p)
         # Add raw peaks matching true ions that were absent from D, retaining D peaks.
-        keep=(ri>0)&(matched(rm,ri,theo)>0)
+        keep=np.zeros(len(rm), dtype=bool)
+        for t in theo:
+            keep |= np.abs(rm-t) <= t*20e-6
+        keep &= ri > 0
         dropped=[]
         for mz,inten in zip(rm[keep],ri[keep]):
             if not np.any(np.abs(dm-mz)<=mz*20e-6): dropped.append((mz,inten))
