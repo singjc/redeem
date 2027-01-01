@@ -42,12 +42,19 @@ def write_mgf(path, specs, ids=None, prefix=''):
         for pid,(mz,ch,rt,x,y) in specs.items():
             if ids is None or pid in ids: f.write(block(prefix+pid,mz,ch,rt,x,y))
 def main():
-    ap=argparse.ArgumentParser(); ap.add_argument('--d',required=True); ap.add_argument('--a',required=True); ap.add_argument('--raw',required=True); ap.add_argument('--d-psms',required=True); ap.add_argument('--raw-psms',required=True); ap.add_argument('--out',required=True); args=ap.parse_args()
+    ap=argparse.ArgumentParser()
+    for name in ('d','a','raw','d_psms','out'):
+        ap.add_argument('--'+name.replace('_','-'), required=True)
+    ap.add_argument('--audit', required=True)
+    args=ap.parse_args()
     out=Path(args.out); out.mkdir(parents=True,exist_ok=True)
-    d=load(args.d); a=load(args.a); raw=load(args.raw); dp=psms(args.d_psms); rp=psms(args.raw_psms)
-    ref={**rp}
-    for p,v in dp.items():
-        if p not in ref or v[2]<ref[p][2]: ref[p]=v
+    d=load(args.d); a=load(args.a); raw=load(args.raw)
+    ref={}
+    with open(args.audit) as f:
+        for r in csv.DictReader(f, delimiter='\t'):
+            p=r['precursor']; pep=r['peptide']; ch=int(p.rsplit('/',1)[1]); ref[p]=(pep,ch,0.0)
+    dp=psms(args.d_psms)
+
     empty=set(); fallback={}
     for p,v in d.items():
         if not np.any(v[4]>0) and p in a: fallback[p]=a[p]; empty.add(p)
