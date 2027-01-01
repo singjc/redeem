@@ -1242,3 +1242,15 @@ obvious identity-free version of the oracle restore.
 the oracle's headroom. The true peaks D drops mostly get shares near zero, below the wrong peaks
 that come back first. Recovering them needs a better ranking inside the model, not a looser
 output threshold. 0.02 is a small free gain for D's default.
+
+### Round 4 chain E (2027-01-01): unassigned-loss weight sweep on D
+
+`--unassigned-weight w` scales the share-loss term on intensity with no candidate (the
+unassigned label) during training only; validation keeps weight 1, so losses stay comparable
+(test in `joint_pair_labels_and_learns`). Hypothesis: D's unassigned label teaches it to
+empty hard precursors (10% empty spectra, median recall 0.06 on lost precursors), and a lower
+weight restores true peaks at some purity cost. Three 20k-step fine-tunes of D with identical
+settings, with weight 1 as the matched control for the extra training. Pinned `144a03b2`:
+build `63893744`; w=1 train `63893745` eval `63893746`; w=0.3 train `63893747` eval
+`63893748`; w=0.1 train `63893749` eval `63893750`; audit `63893751` (sepaudit_E, vs D).
+Decision rule: a weight below 1 must beat the control on peptides at <= 1% entrapment.
