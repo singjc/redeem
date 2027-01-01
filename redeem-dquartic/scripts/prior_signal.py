@@ -97,11 +97,20 @@ def main():
       for k,row in enumerate(F):rec.append([qi,int(own[k]),*row.tolist(),float(tot[k]),int(iby[k])])
     arr=np.asarray(rec,float);np.savetxt(a.out,arr,delimiter='\t',header='query own '+' '.join(names)+' intensity is_by',comments='')
     q=arr[:,0].astype(int);y=arr[:,1].astype(int);X=arr[:,2:14];fold=q%5;out=[]
-    for label,cols in [('ms1',[0]),('ms1+ladder',[0,9,10,11]),('all',list(range(12)))]:
+    base=np.zeros(len(y));
+    for f in range(5):
+      tr=fold!=f; base[~tr]=X[~tr,0]
+    out=[('ms1-threshold',auc(y,base),base,None)]
+    for label,cols in [('logistic-ms1',[0]),('logistic-ms1+ladder',[0,9,10,11]),('logistic-all',list(range(12)))]:
       sc=np.zeros(len(y));imp=None
       for f in range(5):
         tr=fold!=f; pred,w=fitlog(X[tr][:,cols],y[tr]);sc[~tr]=pred(X[~tr][:,cols]);imp=w
       out.append((label,auc(y,sc),sc,imp))
+    # A small numpy-only boosted stump model on all features.
+    sc=np.zeros(len(y)); counts=np.zeros(X.shape[1])
+    for f in range(5):
+      tr=fold!=f; pred,imp=stump_boost(X[tr],y[tr]);sc[~tr]=pred(X[~tr]);counts+=imp
+    out.append(('gbt-all',auc(y,sc),sc,counts))
     print('rows',len(y),'queries',len(np.unique(q)),'positive',y.mean())
     for label,au,sc,imp in out:
       for th in [.5,.7,.8]:
