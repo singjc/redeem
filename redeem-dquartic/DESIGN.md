@@ -1136,3 +1136,28 @@ applied C's recipe to the narrow half only. Chain D is A (from scratch, 4 x 20k 
 windows) plus `--narrow-all --narrow-unassigned`, pinned `1fcf855c`: build `63383311`, train
 `63383312`, eval `63383313`, audit `63383314` (compares raw, sq, plain, narrow, A and D).
 Question: does C's purity gain (11x against 6.9x) stack with A's coverage gain (+15% found)?
+
+### Round 3 chain D result (2027-01-01)
+
+Train `63383312` (80k steps), eval `63383313`, audit `63383314` (58.8k reference precursors).
+Validation source cosine was 0.390, 0.417, 0.442 and 0.451 at 20k, 40k, 60k and 80k (C's target
+scale, raw 0.171).
+
+| run | pseudo peptides | direct + model | PSMs | explained | recall | peaks | empty |
+|---|---|---|---|---|---|---|---|
+| narrow `62418315` | 30,406 (0.9%) | 40,085 | 36,542 | 0.108 | 0.73 | 218 | 6% |
+| C sq recipe | 33,433 (1.1%) | 41,739 | 39,382 | 0.187* | 0.60* | 102* | 7%* |
+| A wide scratch | 34,467 (1.0%) | 42,668 | 42,100 | 0.114 | 0.73 | 205 | 3% |
+| D wide + sq recipe | 35,401 (0.9%) | 43,313 | 41,532 | 0.159 | 0.60 | 105 | 10% |
+| single query | 40,390 | | 47,684 | 0.223 | 0.63 | 118 | 2% |
+
+(*from the C audit, whose reference set differs slightly; medians move by at most 0.01.)
+
+D is the best joint model: 35,401 peptides at 0.9% entrapment (+2.7% over A, +5.9% over C,
++16% over narrow), and 43,313 with the direct search, the highest of any run. The two gains only
+partly stack. Purity rises from A's 7.1x raw to 10x, but PSMs stay flat (41,532 against 42,100)
+because more spectra come out empty (10% against 3%). Lost precursors show it: their median
+recall is 0.06 in D against 0.50 in A. The unassigned label teaches the model to drop everything
+on hard precursors instead of returning a noisy spectrum. D still trails single query by 12%
+on peptides. Candidate next step (no new training): fall back to A's spectrum where D's is
+empty, or search both and take the union at matched FDR.
