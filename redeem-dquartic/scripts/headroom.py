@@ -52,7 +52,8 @@ def main():
     ref={}
     with open(args.audit) as f:
         for r in csv.DictReader(f, delimiter='\t'):
-            p=r['precursor']; pep=r['peptide']; ch=int(p.rsplit('/',1)[1]); ref[p]=(pep,ch,0.0)
+            p=r['precursor']; pep=r['peptide']; ch=int(p.rsplit('/',1)[1])
+            if p in d: ref[p]=(pep,ch,0.0)
     dp=psms(args.d_psms)
 
     empty=set(); fallback={}
