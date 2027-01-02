@@ -70,7 +70,8 @@ fn main() -> Result<()> {
                 "--ms2-attn-layers",
                 "--ccs-attn-layers",
                 "--ms2-context-dropout",
-                "--context-free-ccs"
+                "--context-free-ccs",
+                "--transformer-layers"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -136,6 +137,11 @@ fn main() -> Result<()> {
     }
     if let Some(v) = options.get("--context-free-ccs") {
         student.peptide.context_free_ccs_trunk = v.parse().context("--context-free-ccs")?;
+    }
+    if let Some(n) = options.get("--transformer-layers") {
+        // For the residue-pair backbone this is the number of pair interaction blocks (L);
+        // halving 2->1 is the dominant architectural speed lever (~2x, pair cost ~linear in L).
+        student.peptide.transformer_layers = n.parse().context("--transformer-layers")?;
     }
     let t = Instant::now();
     let teacher = options
