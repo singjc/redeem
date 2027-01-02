@@ -69,7 +69,8 @@ fn main() -> Result<()> {
                 "--embedding-projection",
                 "--ms2-attn-layers",
                 "--ccs-attn-layers",
-                "--ms2-context-dropout"
+                "--ms2-context-dropout",
+                "--context-free-ccs"
             ]
             .contains(&key.as_str()),
             "unknown option {key}"
@@ -132,6 +133,9 @@ fn main() -> Result<()> {
     }
     if let Some(n) = options.get("--ccs-attn-layers") {
         student.peptide.ccs_head_attention_layers = n.parse().context("--ccs-attn-layers")?;
+    }
+    if let Some(v) = options.get("--context-free-ccs") {
+        student.peptide.context_free_ccs_trunk = v.parse().context("--context-free-ccs")?;
     }
     let t = Instant::now();
     let teacher = options

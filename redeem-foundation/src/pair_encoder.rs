@@ -795,7 +795,14 @@ impl ProductionPairEncoder {
             .unsqueeze(1)?;
 
         let rt = tasks.narrow(1, TASK_RT, 1)?;
-        let ccs = (tasks.narrow(1, TASK_CCS, 1)? + ccs_context)?;
+        // Decoupled geometry: when `context_free_ccs_trunk` is set the CCS token carries no
+        // acquisition context, so the shared pair trunk computes a context-free (cacheable) CCS
+        // geometry embedding; charge is re-injected downstream in the cheap CCS head.
+        let ccs = if self.config.context_free_ccs_trunk {
+            tasks.narrow(1, TASK_CCS, 1)?
+        } else {
+            (tasks.narrow(1, TASK_CCS, 1)? + ccs_context)?
+        };
         let ms2 = (tasks.narrow(1, TASK_MS2, 1)? + ms2_context)?;
         let global = tasks.narrow(1, TASK_GLOBAL, 1)?;
         Tensor::cat(&[&rt, &ccs, &ms2, &global], 1)
@@ -2661,6 +2668,70 @@ mod tests {
         let rt_only = isolation_bias_values(tokens, true, false);
         for (index, value) in both.iter().enumerate() {
             assert_eq!(*value, rt_only[index].min(values[index]), "index {index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_free_ccs_trunk_makes_ccs_token_context_free_but_head_keeps_charge() -> Result<()> {
+        let device = Device::Cpu;
+        let specialists = SpecialistConfig {
+            enabled: false,
+            ..SpecialistConfig::default()
+        };
+        let peptides = [
+            Peptidoform::unmodified("PEPTIDEK"),
+            Peptidoform::unmodified("ACDKLMNPQR"),
+        ];
+        let mut ctx_a = PrecursorContextBatch::unknown(2, &device)?;
+        ctx_a.charge = Tensor::new(&[2.0f32, 2.0], &device)?;
+        ctx_a.charge_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        ctx_a.precursor_mz = Tensor::new(&[465.0f32, 390.0], &device)?;
+        ctx_a.precursor_mz_present = Tensor::new(&[1.0f32, 1.0], &device)?;
+        let mut ctx_b = ctx_a.clone();
+        ctx_b.charge = Tensor::new(&[3.0f32, 4.0], &device)?;
+        ctx_b.precursor_mz = Tensor::new(&[310.0f32, 260.0], &device)?;
+        let max_abs = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+        };
+        // With the flag the CCS task token fed into the shared trunk carries no acquisition
+        // context (cacheable geometry), yet the CCS head must still move with charge because it
+        // re-injects `ccs_scalar_context`. Without the flag the token carries charge directly.
+        for flag in [false, true] {
+            let mut config = smoke_config();
+            config.context_free_ccs_trunk = flag;
+            let featurizer = PeptideGraphFeaturizer::new(config.clone())?;
+            let batch = featurizer.featurize(&peptides, &device)?;
+            let varmap = VarMap::new();
+            let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+            let model = PairTaskPeptideModel::new(config, specialists.clone(), false, vb)?;
+            let tok_a = model
+                .encoder
+                .contextual_task_tokens(2, &ctx_a)?
+                .narrow(1, TASK_CCS, 1)?;
+            let tok_b = model
+                .encoder
+                .contextual_task_tokens(2, &ctx_b)?
+                .narrow(1, TASK_CCS, 1)?;
+            let tok_delta = max_abs(&tok_a, &tok_b)?;
+            let out_a = model.forward_t(&batch, &ctx_a, false)?;
+            let out_b = model.forward_t(&batch, &ctx_b, false)?;
+            let ccs_delta = max_abs(&out_a.ccs, &out_b.ccs)?;
+            if flag {
+                assert!(
+                    tok_delta <= 1.0e-6,
+                    "context-free CCS token still moved with charge ({tok_delta})"
+                );
+                assert!(
+                    ccs_delta > 1.0e-5,
+                    "CCS head must still re-inject charge ({ccs_delta})"
+                );
+            } else {
+                assert!(
+                    tok_delta > 1.0e-5,
+                    "default CCS token should carry charge ({tok_delta})"
+                );
+            }
         }
         Ok(())
     }

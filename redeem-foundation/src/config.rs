@@ -176,6 +176,17 @@ pub struct Config {
     /// serialized configs while `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acquisition_invariant_ccs: bool,
+    /// Decoupled-geometry experiment: drop the acquisition context (charge, m/z, neutral-mass
+    /// proxy) from the CCS task token so the shared pair trunk computes a context-free CCS
+    /// geometry embedding, and re-inject charge only in the cheap CCS head. Unlike
+    /// `acquisition_invariant_ccs` this adds NO attention mask (so it does not cut the CCS/MS2
+    /// cross-task pathway the earlier invariance run accidentally severed); it only makes the CCS
+    /// token itself context-free. If CCS holds, the CCS geometry is cacheable per peptide and a
+    /// charge-conditioned head can run cheaply per charge (fast proteome-digest serving).
+    ///
+    /// Training YAML path: `model.peptide.context_free_ccs_trunk: true`. Omitted while `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_free_ccs_trunk: bool,
     /// Factorized structured instrument context (see `foundation::acquisition_context`).
     ///
     /// When present, instrument id `i` names one (instrument level, activation, FAIMS) context and
@@ -220,6 +231,7 @@ impl Default for Config {
             ccs_head_attention_layers: 0,
             charge_invariant_rt: false,
             acquisition_invariant_ccs: false,
+            context_free_ccs_trunk: false,
             instrument_context: None,
             pair_dim: None,
             pair_ff_dim: None,
