@@ -1300,3 +1300,14 @@ diversity is which true peaks each chain happens to keep, not alternative separa
 reach precursors the mean misses. Each extra spectrum is another decoy chance, which tightens
 the FDR cutoff more than the union adds. Sampling took 4 h 39 min on an A100 (about 70 min
 per chain).
+
+**Eta 1 result: fails, slightly worse than eta 0.** The 4 chains alone gave 24,992 peptides at
+2.3% entrapment, and with B 1-step 31,222 at 2.2% (eta 0: 26,154 and 31,364). Per-chain PSMs fell
+to about 20.7k. Of 27,791 identified precursors, 14,537 are found by all 4 chains, 5,658 by only
+one, and 253 have chains that disagree on the peptide. More sampler noise adds no useful
+alternative separations, only more dropped peaks. Sampling took 4 h 53 min.
+
+**Verdict.** Letting Sage pick among sampled hypotheses does not rescue diffusion. Both etas lose
+to the 1-step posterior mean (33,074 at 0.9%) and double the entrapment rate. Together with the
+round-2 results this closes the multiple-hypothesis route for design 2: sampled chains are noisy
+copies of the mean, not distinct explanations of the window.
