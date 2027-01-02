@@ -1290,3 +1290,13 @@ and B 8-step 19,645 peptides. Pass: (b) beats 33,074 at <= 1% entrapment. Caveat
 headroom check: more spectra per candidate means more decoy chances (D+A concat rose to 1.4%).
 Pinned `2983f025`: build `64099495`; eta 0 samples `64099496`, plus 1-step `64099497`; eta 1
 samples `64099498`, plus 1-step `64099499` (`scripts/codon_submit_multihyp.sh`).
+
+**Eta 0 result: fails.** The 4 chains alone gave 26,154 peptides at 2.0% entrapment (8-step
+single sample: 19,645 at 1.0%). The 4 chains plus B 1-step gave 31,364 at 2.2%, below B 1-step
+alone (33,074 at 0.9%), so the samples cost IDs and double the false-match rate. The chains do
+differ: each identifies about 21.6k PSMs, and of 29,307 identified precursors 14,929 are found
+by all 4 chains and 6,300 by only one (205 where chains disagree on the peptide). But the
+diversity is which true peaks each chain happens to keep, not alternative separations that
+reach precursors the mean misses. Each extra spectrum is another decoy chance, which tightens
+the FDR cutoff more than the union adds. Sampling took 4 h 39 min on an A100 (about 70 min
+per chain).
